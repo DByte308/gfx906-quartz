@@ -481,6 +481,12 @@ def model_id(eng):
     return "quartz-" + re.sub(r"[^a-z0-9.]+", "-", name.lower()).strip("-")
 
 
+def tool_finish(finish, calls):
+    """The finish to report: tool_calls when the model ended on its own and calls came
+    out, so an answer cut at max_new or failed keeps its length or error."""
+    return "tool_calls" if calls and finish == "stop" else finish
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     eng = None
@@ -651,19 +657,20 @@ class Handler(BaseHTTPRequestHandler):
                                                   sampling, imgs, chat and self.eng.dialect.special_pieces)
         usage = {"prompt_tokens": len(prompt), "completion_tokens": st.n_gen,
                  "total_tokens": len(prompt) + st.n_gen}
+        complete = finish == "stop"              # the model ended on its own, not cut at max_new
         if chat:
-            reasoning, content, calls = self.eng.dialect.parse(text, think_open, req.get("tools"))
+            reasoning, content, calls = self.eng.dialect.parse(text, think_open, req.get("tools"), complete)
             msg = {"role": "assistant", "content": content if (content or not calls) else None}
             if reasoning is not None:
                 msg["reasoning_content"] = reasoning
             if calls:
                 msg["tool_calls"] = calls
-                finish = "tool_calls"
+            finish = tool_finish(finish, calls)
             choice = {"index": 0, "message": msg, "finish_reason": finish}
         else:
             choice = {"index": 0, "text": text, "finish_reason": finish}
         self._summary(st, choice["finish_reason"])
-        self._trace(tr, chat, text, ids, st, choice["finish_reason"], think_open, req.get("tools"), max_new)
+        self._trace(tr, chat, text, ids, st, choice["finish_reason"], think_open, req.get("tools"), max_new, complete)
         if finish == "error":
             return self._json(500, ENGINE_ERROR)
         out = {"id": rid, "object": obj, "created": created, "model": self.model_id,
@@ -674,14 +681,14 @@ class Handler(BaseHTTPRequestHandler):
             out["quartz_note"] = "; ".join(notes)
         self._json(200, out)
 
-    def _trace(self, tr, chat, text, ids, st, finish, think_open, tools, max_new):
+    def _trace(self, tr, chat, text, ids, st, finish, think_open, tools, max_new, complete):
         """Write the QZ_TRACE record and flag answers that look cut short."""
         if tr is None:
             return
         try:
             reasoning, content, calls = None, text, []
             if chat:
-                reasoning, content, calls = self.eng.dialect.parse(text, think_open, tools)
+                reasoning, content, calls = self.eng.dialect.parse(text, think_open, tools, complete)
             flags = []
             if st.stop != 1:
                 flags.append("engine stop: " + ENGINE_STOP.get(st.stop, str(st.stop)))
@@ -759,10 +766,12 @@ class Handler(BaseHTTPRequestHandler):
 
         text, ids, st, finish = self.eng.generate(prompt, max_new, on_text, stop, want_ids or tr is not None, ign, sampling, imgs,
                                                   chat and self.eng.dialect.special_pieces)
-        if chat and ps.close():
-            finish = "tool_calls"
+        complete = finish == "stop"              # the model ended on its own, not cut at max_new
+        if chat:
+            calls = ps.close(complete)
+            finish = tool_finish(finish, calls)
         self._summary(st, finish)
-        self._trace(tr, chat, text, ids, st, finish, think_open, tools, max_new)
+        self._trace(tr, chat, text, ids, st, finish, think_open, tools, max_new, complete)
         if finish == "error":                    # headers are out: send it as an SSE event
             try:
                 self.wfile.write(b"data: " + json.dumps(ENGINE_ERROR).encode() + b"\n\n")

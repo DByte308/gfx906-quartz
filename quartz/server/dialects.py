@@ -35,12 +35,14 @@ class Dialect:
         Templates that skip thinking on their own (enable_thinking) leave it as is."""
         return rendered
 
-    def parse(self, text, think_open, tools):
-        """Split a whole answer into (reasoning or None, content, tool calls)."""
+    def parse(self, text, think_open, tools, complete=True):
+        """Split a whole answer into (reasoning or None, content, tool calls). `complete`
+        is whether the model ended on its own: a cut answer keeps a half-written call
+        as content."""
         raise NotImplementedError
 
     def stream(self, think_open, tools, reasoning, content, calls):
-        """The streaming parser. feed(s) -> bool, close() -> the tool calls sent."""
+        """The streaming parser. feed(s) -> bool, close(complete) -> the tool calls sent."""
         raise NotImplementedError
 
     def flags(self, text, think_open, content, calls):
@@ -68,19 +70,26 @@ class Qwen(Dialect):
         return text.replace("<think>", "").strip(), ""
 
     @classmethod
-    def parse_tool_calls(cls, text, tools):
+    def parse_tool_calls(cls, text, tools, complete=True):
         """Split XML or JSON tool calls off the text, giving the content before the first
-        call and OpenAI tool_calls; values parse as JSON unless the schema says string."""
+        call, OpenAI tool_calls and the raw text of a call cut short (empty when none);
+        values parse as JSON unless the schema says string."""
         i = text.find(cls.TOOL_OPEN)
         if i < 0:
-            return text, []
+            return text, [], ""
         content = text[:i].rstrip()
         types = _param_types(tools)
-        calls = []
+        calls, raw = [], ""
         # </tool_call> closes the element only when the next <tool_call> or the end
         # follows, so values that contain the tag itself (code, docs) survive
-        for blk in re.finditer(r"<tool_call>(.*?)(?:</tool_call>\s*(?=<tool_call>|$)|$)", text[i:], re.S):
+        for blk in re.finditer(r"<tool_call>(.*?)(</tool_call>\s*(?=<tool_call>|$)|$)", text[i:], re.S):
             body = blk.group(1)
+            is_json = body.strip().startswith("{")
+            # a cut answer keeps only the calls the model closed: </function> ends the XML
+            # form, </tool_call> the JSON one, which group 2 holds when it ended the block
+            if not complete and not (blk.group(2) or ("</tool_call>" if is_json else "</function>") in body):
+                raw = text[i + blk.start():]
+                break
             name, args = None, {}
             fm = (re.search(r"<function=([^>\n]+)>(.*)</function>\s*$", body, re.S)
                   or re.search(r"<function=([^>\n]+)>(.*?)(?:</function>|$)", body, re.S))
@@ -100,9 +109,9 @@ class Qwen(Dialect):
                         except ValueError:
                             pass
                     args[k] = v
-            elif body.strip().startswith("{"):
+            elif is_json:
                 try:
-                    j = json.loads(body.strip())
+                    j, _ = json.JSONDecoder().raw_decode(body.strip())   # text after the call is not ours
                     name, args = j.get("name"), j.get("arguments") or {}
                     if isinstance(args, str):
                         args = json.loads(args)
@@ -110,13 +119,15 @@ class Qwen(Dialect):
                     name = None
             if name:
                 calls.append(_call(name, args))
-        return content, calls
+        return content, calls, raw
 
-    def parse(self, text, think_open, tools):
+    def parse(self, text, think_open, tools, complete=True):
         reasoning, content = self.split_reasoning(text, think_open)
         calls = []
         if tools:
-            content, calls = self.parse_tool_calls(content, tools)
+            content, calls, raw = self.parse_tool_calls(content, tools, complete)
+            if raw:                                  # a call cut short stays text
+                content = (content + "\n" + raw) if content else raw
         return reasoning, content, calls
 
     def stream(self, think_open, tools, reasoning, content, calls):
@@ -176,18 +187,20 @@ class _QwenStream:
         out = out.replace("<think>", "")
         return self.send_r(out) if out else True
 
-    def close(self):
+    def close(self, complete=True):
         if self.think and self.buf:
             self.send_r(self.buf.replace("<think>", ""))
         if self.tools and self.pend and not self.on:
             self.send_c(self.pend)
         calls = []
         if self.tools and self.on:
-            _, calls = self.d.parse_tool_calls(self.tail, self.tools)
+            _, calls, raw = self.d.parse_tool_calls(self.tail, self.tools, complete)
+            if raw:                              # a call cut short stays text
+                self.send_c(raw)
+            elif not calls:                      # no parsable call: the text goes out as content
+                self.send_c(self.tail)
             if calls:
                 self.send_calls(calls)
-            else:                                # no parsable call: the text goes out as content
-                self.send_c(self.tail)
         return calls
 
 
@@ -211,12 +224,12 @@ class Inkling(Dialect):
             rendered += "<|message_model|>"
         return rendered + "<|content_text|>"
 
-    def parse(self, text, think_open, tools):
+    def parse(self, text, think_open, tools, complete=True):
         out = {"r": [], "c": [], "calls": []}
         s = _InklingStream(lambda x: out["r"].append(x) or True, lambda x: out["c"].append(x) or True,
                            lambda x: out["calls"].extend(x) or True)
         s.feed(text)
-        s.close()
+        s.close(complete)
         r = "".join(out["r"]).strip()
         return (r if out["r"] else None), "".join(out["c"]).strip("\n"), out["calls"]
 
@@ -291,11 +304,14 @@ class _InklingStream:
         out, self.buf = (self.buf[:i], self.buf[i:]) if hold else (self.buf, "")
         return self._text(out) and ok
 
-    def close(self):
+    def close(self, complete=True):
         self._text(self.buf)
         self.buf = ""
         if self.mode.startswith("tool"):
-            self._end_tool()
+            if complete:                         # the model ended on its own: the call counts
+                self._end_tool()
+            else:                                # cut mid-call: its body stays text
+                self.send_c(self.body)
             self.mode = "skip"
         if self.calls:
             self.send_calls(self.calls)

@@ -36,7 +36,9 @@ adds a `quartz_note` to the response.
 
 - Reasoning comes back in `reasoning_content`, separate from `content`.
 - Tool calls are parsed from the output into `tool_calls`, with
-  `finish_reason: "tool_calls"`. Each architecture has its own parser
+  `finish_reason: "tool_calls"` when the model stopped on its own. An answer cut
+  at `max_tokens` keeps `length` and returns only the calls that were closed; a
+  half-written call stays in `content`. Each architecture has its own parser
   (`quartz/server/dialects.py`).
 - Images must be base64 `data:` URLs and need `--mmproj`; otherwise HTTP 400.
 - `timings` follows llama-server: tokens from the prefix cache, prompt and
