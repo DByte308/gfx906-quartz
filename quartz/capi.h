@@ -15,7 +15,9 @@ typedef struct qz_stats {
     int n_prompt, n_gen;            // prompt tokens, emitted tokens
     // decode_tok counts the accepted tokens, overshoot included
     int prefill_cycles, decode_cycles, decode_tok;
-    int stop;                       // 0 max_new / arena, 1 stop id, 2 abort, 3 callback, -1 error
+    int stop;                       // 0 max_new / arena, 1 stop id, 2 abort, 3 callback (client
+                                    // gone), -1 error; 4 (a drafter switch) stays inside the
+                                    // engine, where generate goes on
     int n_cached;                   // prompt tokens from the prefix cache
     int dspine;                     // 1: decoded by DSpine, decode_cycles counts rounds
     int wide_cycles;                // DSpine rounds with the 12-row verify
@@ -25,9 +27,27 @@ typedef bool (*qz_emit_cb)(void * user, const int32_t * toks, int n);
 
 qz_ctx * qz_create(const char * model, int max_ctx, int slot_t, int adapt_slack);
 int      qz_max_ctx(const qz_ctx * c);
+
+// qz_generate, qz_generate_s and qz_generate_mm, the same in every arch:
+//  - *out is written when it is non-null, on every return: n_prompt always, stop always,
+//    the other fields as far as the call got (0 otherwise).
+//  - rc is -1 exactly when stop is -1, a failure. rc is 0 for stop 0 (max_new or the
+//    arena), 1 (a stop id), 2 (qz_abort) and 3 (cb returned false).
+//  - the argument checks come first, in this order, the same in every arch and before any
+//    cache or engine state is touched (no cache drop, no reset): prompt null or
+//    n_prompt < 1; n_images < 0, or images null with n_images > 0; max_new < 0; a sampling
+//    chain the engine cannot run; n_prompt + max_new beyond the context (the rule of
+//    qz_max_ctx). Each prints one stderr line, "<arch>: <what>", and returns -1.
+//  - the image checks that need the image cache come after those, also without touching a
+//    cache or the engine state: a prompt that ends in an image row, an id that is not
+//    cached, a run that does not match its image, a count that does not match the runs.
+//    Each prints its stderr line and returns -1.
 int      qz_generate(qz_ctx * c, const int32_t * prompt, int n_prompt, int max_new,
                      const int32_t * stop, int n_stop, qz_emit_cb cb, void * user, qz_stats * out);
-void     qz_abort(qz_ctx * c);   // any thread, stops qz_generate at the next cycle
+// any thread: ends the qz_generate call in progress with stop 2, at its next check (a decode
+// round, a prefill chunk, a drafter switch). It is cleared at the entry of the next generate,
+// so one that lands after the call returned changes nothing.
+void     qz_abort(qz_ctx * c);
 
 typedef struct qz_sampling_c {
     float temp;

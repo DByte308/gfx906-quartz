@@ -105,6 +105,8 @@ public:
     float eps = 1e-6f;
     int slot_t = 3, adapt_slack = 0;
     size_t scratch_min = 0;    // set before init: the largest need of the other scratch users (qz_card::scr)
+    // prompt + generated tokens: the arena keeps 2 * QZ_TMAX rows of cycle / MTP overhang
+    int max_ctx() const { return steps - 2 * QZ_TMAX; }
 
     // Loads both cards and checks residency; 0 on success, nonzero with a message
     int init(const char * model, int steps, int slot_t, int adapt_slack);
@@ -485,18 +487,18 @@ inline int qz_engine::generate(const std::vector<int32_t> & prompt_in, int max_n
     struct { const std::vector<int32_t> & v; int o; int32_t operator[](int p) const { return v[p - o]; } } prompt{prompt_in, pos0};
     const int P = pos0 + (int) prompt_in.size();
     st.n_prompt = (int) prompt_in.size();
-    if (prompt_in.empty() || pos0 < 0 || max_new < 0 || P + max_new + 2 * QZ_TMAX > steps) { st.stop = -1; if (out) *out = st; return -1; }
+    if (prompt_in.empty() || pos0 < 0 || max_new < 0 || P + max_new > max_ctx()) { st.stop = -1; if (out) *out = st; return -1; }
     using clk = std::chrono::steady_clock;
     const auto t0 = clk::now();
     const int TF = slot_t ? slot_t : 3;          // forced chunk rows
     int ctl[8];
     if (pos0 == 0) reset_state();
-    abort_flag = 0;
     H_mtp = true;
     H.mtp_t = 0;
     int pos = pos0;
     // prefill: forced chunks; the last chunk's ctl[1] holds the token after the prompt
     while (pos < P) {
+        if (abort_flag) { st.stop = 2; break; }      // qz_abort: between chunks
         const int r = std::min(TF, P - pos);
         const bool last = pos + r == P;
         for (int t = 0; t < QZ_TMAX; t++) H.toks[t] = t < r ? prompt[pos + t] : 0;
@@ -521,6 +523,7 @@ inline int qz_engine::generate(const std::vector<int32_t> & prompt_in, int max_n
         pos += r;
     }
     st.prefill_ms = std::chrono::duration<double, std::milli>(clk::now() - t0).count();
+    if (st.stop == 2) { H_mtp = false; H.mtp_t = 0; if (out) *out = st; return 0; }
     if (st.stop < 0) { H_mtp = false; H.mtp_t = 0; if (out) *out = st; return -1; }
     const auto t1 = clk::now();
     // emit tokens of v while they fit under max_new, cut at the first stop id

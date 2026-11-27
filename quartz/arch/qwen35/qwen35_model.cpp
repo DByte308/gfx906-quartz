@@ -85,7 +85,7 @@ struct q35_ctx : qz_ctx {
 
     ~q35_ctx() override;
     void info(qz_model_info * out) const override;
-    int  max_ctx() const override { return eng.steps - 2 * QZ_TMAX; }
+    int  max_ctx() const override { return eng.max_ctx(); }
     int  generate(const int32_t * prompt, int n_prompt, const int * images, int n_images,
                   int max_new, const int32_t * stop, int n_stop, qz_emit_cb cb, void * user,
                   qz_stats * out, const qz_sampling_c * smp) override;
@@ -227,6 +227,7 @@ static int qz_switch_run(q35_ctx * c, int pos, int32_t anchor, int max_new, cons
     e.C[0].A.fcap = pf.feat;
     e.C[0].A.fcap_cap = fcap;
     for (;;) {
+        if (e.abort_flag) { tot.stop = 2; break; }      // qz_abort: before a segment
         win = qz_win();
         pts.assign(1, {0, now_ms()});
         int r;
@@ -256,6 +257,7 @@ static int qz_switch_run(q35_ctx * c, int pos, int32_t anchor, int max_new, cons
         cu_ms[on_ds] += std::chrono::duration<double, std::milli>(clk::now() - t).count();
         on_ds = !on_ds;
         nsw++;
+        if (e.abort_flag) { tot.stop = 2; break; }      // qz_abort: after the switch's catch-up
     }
     ds.forced.clear();
     ds.sw_hook = nullptr; e.sw_hook = nullptr;
@@ -276,9 +278,12 @@ static int qz_run(q35_ctx * c, const std::vector<int32_t> & p, int max_new, cons
                   const qz_mm_view * mm = nullptr, const std::vector<uint64_t> * row_hash = nullptr) {
     const int P = (int) p.size();
     c->last_cached = 0;
+    // generate() refused a request that does not fit the arena before this: no cache is
+    // dropped for one, and nothing here may write past max_ctx()
+    if (P + max_new > c->max_ctx()) { if (st) st->stop = -1; return -1; }
     c->eng.set_rope_shift(mm ? mm->shift : 0);
     if (c->ds.on) c->ds.set_rope_shift(mm ? mm->shift : 0);
-    if (!c->pf_ok || (P < c->pf_min && !mm) || P + max_new + 2 * QZ_TMAX > c->eng.steps) {
+    if (!c->pf_ok || (P < c->pf_min && !mm)) {
         qz_cache_drop(c);   // the engine's own path resets the arena
         if (mm) { if (st) st->stop = -1; return -1; }   // image rows need the batched prefill
         return c->eng.generate(p, max_new, s, (qz_emit_fn) cb, user, st);
@@ -309,7 +314,11 @@ static int qz_run(q35_ctx * c, const std::vector<int32_t> & p, int max_new, cons
     h.sync = [&] { c->eng.sync2(); };
     // message boundary: <|im_start|>
     const int start = c->pc.prefill(p.data(), P, qz_keys(p, mm, row_hash), QZ_IM_START, 2048, c->tail, h);
-    if (start < 0) { if (st) st->stop = -1; return -1; }
+    if (start < 0) {   // an abort is not a failure: the cache was dropped, the state is stale
+        const bool ab = c->eng.abort_flag;
+        if (st) st->stop = ab ? 2 : -1;
+        return ab ? 0 : -1;
+    }
     c->last_cached = start;
     const double pf_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     // greedy and sampled requests both run on DSpine. A sampled one drafts from the
@@ -337,6 +346,16 @@ static void qz_stats_out(const q35_ctx * c, const qz_gen_stats & st, qz_stats * 
     out->n_cached = c->last_cached;
     out->dspine = st.dspine;
     out->wide_cycles = st.wide_cycles;
+}
+
+// a call that failed before it ran: *out as capi.h promises, nothing but the prompt count
+static int qz_fail(qz_stats * out, int n_prompt) {
+    if (out) {
+        memset(out, 0, sizeof(*out));
+        out->n_prompt = n_prompt;
+        out->stop = -1;
+    }
+    return -1;
 }
 
 int q35_ctx::vision_attach(const char * mmproj) {
@@ -396,9 +415,18 @@ int q35_ctx::generate(const int32_t * prompt, int n_prompt, const int * images, 
                       int max_new, const int32_t * stop, int n_stop, qz_emit_cb cb, void * user, qz_stats * out,
                       const qz_sampling_c * smp) {
     q35_ctx * c = this;
-    if (!prompt || n_prompt < 1 || n_images < 0 || (n_images && !images)) return -1;
+    c->eng.abort_flag = 0;      // qz_abort ends the call in progress: cleared here, and only here
+    // the argument checks of capi.h, in its order and before anything else is touched
+    if (!prompt || n_prompt < 1) { fprintf(stderr, "qwen35: no prompt\n"); return qz_fail(out, n_prompt); }
+    if (n_images < 0) { fprintf(stderr, "qwen35: n_images %d < 0\n", n_images); return qz_fail(out, n_prompt); }
+    if (n_images > 0 && !images) { fprintf(stderr, "qwen35: %d images, no ids\n", n_images); return qz_fail(out, n_prompt); }
+    if (max_new < 0) { fprintf(stderr, "qwen35: max_new %d < 0\n", max_new); return qz_fail(out, n_prompt); }
     qz_sampling ms;
-    if (smp && !qz_sampling_from_c(smp, ms)) return -1;
+    if (smp && !qz_sampling_from_c(smp, ms)) { fprintf(stderr, "qwen35: the sampler chain is not supported\n"); return qz_fail(out, n_prompt); }
+    if (n_prompt + max_new > max_ctx()) {
+        fprintf(stderr, "qwen35: %d + %d tokens exceed the context %d\n", n_prompt, max_new, max_ctx());
+        return qz_fail(out, n_prompt);
+    }
     std::vector<int32_t> p(prompt, prompt + n_prompt);
     std::vector<int32_t> s;
     if (stop && n_stop > 0) s.assign(stop, stop + n_stop);
@@ -411,12 +439,13 @@ int q35_ctx::generate(const int32_t * prompt, int n_prompt, const int * images, 
     bool has_img = false;
     for (int q = 0; q < P; q++) has_img |= p[q] == QZ_IMG_PAD;
     if (has_img || n_images) {
-        if (p[P - 1] == QZ_IMG_PAD) return -1;
+        // the image checks: no cache or engine state is touched by any of them
+        if (p[P - 1] == QZ_IMG_PAD) { fprintf(stderr, "qwen35: the prompt ends in an image row\n"); return qz_fail(out, n_prompt); }
         std::vector<const q35_ctx::img *> im(n_images);
         size_t R = 0;
         for (int k = 0; k < n_images; k++) {
             for (auto & e : c->imgs) if (e.id == images[k]) im[k] = &e;
-            if (!im[k]) { fprintf(stderr, "quartz: image %d not in the cache\n", images[k]); return -1; }
+            if (!im[k]) { fprintf(stderr, "qwen35: image %d not in the cache\n", images[k]); return qz_fail(out, n_prompt); }
             R += (size_t) im[k]->nx * im[k]->ny;
         }
         irow.assign(P, -1);
@@ -428,8 +457,8 @@ int q35_ctx::generate(const int32_t * prompt, int n_prompt, const int * images, 
             int e = q;
             while (e < P && p[e] == QZ_IMG_PAD) e++;
             if (k >= n_images || e - q != im[k]->nx * im[k]->ny) {
-                fprintf(stderr, "quartz: image run of %d tokens at %d does not match image %d\n", e - q, q, k);
-                return -1;
+                fprintf(stderr, "qwen35: image run of %d tokens at %d does not match image %d\n", e - q, q, k);
+                return qz_fail(out, n_prompt);
             }
             const int nx = im[k]->nx, ny = im[k]->ny;
             for (int i = 0; i < e - q; i++) {
@@ -444,14 +473,18 @@ int q35_ctx::generate(const int32_t * prompt, int n_prompt, const int * images, 
             q = e;
             k++;
         }
-        if (k != n_images) { fprintf(stderr, "quartz: %d images for %d image runs\n", n_images, k); return -1; }
+        if (k != n_images) { fprintf(stderr, "qwen35: %d images for %d image runs\n", n_images, k); return qz_fail(out, n_prompt); }
         if (R > c->img_cap) {
             for (int i = 0; i < QZ_NC; i++) {
                 CHECK(hipSetDevice(qz_dev_of(i)));
                 if (c->img_dev[i]) (void) qz_dfree(c->img_dev[i]);
                 c->img_dev[i] = nullptr;
                 qz_mem_scope mem("images");
-                if (qz_dmalloc(&c->img_dev[i], R * QZ_D * sizeof(float)) != hipSuccess) { c->img_cap = 0; return -1; }
+                if (qz_dmalloc(&c->img_dev[i], R * QZ_D * sizeof(float)) != hipSuccess) {
+                    fprintf(stderr, "qwen35: no device memory for %zu image rows\n", R);
+                    c->img_cap = 0;
+                    return qz_fail(out, n_prompt);
+                }
             }
             c->img_cap = R;
         }
@@ -470,6 +503,7 @@ int q35_ctx::generate(const int32_t * prompt, int n_prompt, const int * images, 
 
     c->eng.set_sampling(smp ? &ms : nullptr);
     qz_gen_stats st;
+    st.n_prompt = n_prompt;
     const int rc = qz_run(c, p, max_new, s, cb, user, &st, mm.n_pos ? &mm : nullptr, mm.n_pos ? &row_hash : nullptr);
     c->eng.set_sampling(nullptr);
     c->eng.set_rope_shift(0);

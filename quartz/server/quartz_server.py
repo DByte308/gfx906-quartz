@@ -47,6 +47,62 @@ class QzInfo(ctypes.Structure):
 
 EMIT_CB = ctypes.CFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int32), ctypes.c_int)
 
+# A blocked send or recv on a request connection gives up after this: a client that stops
+# reading makes wfile.write raise, and the emit callback ends the request. It is a per-call
+# timeout, so a long prefill that writes nothing is not affected.
+SEND_TIMEOUT = 60
+WATCH_POLL = 0.2        # s between the disconnect watcher's looks at the request socket
+
+
+class ClientWatch:
+    """Ends the generate call in progress when the client behind `sock` goes away.
+
+    A daemon thread looks at the request socket while qz_generate_mm runs: end of file, or a
+    socket error, means gone, and it calls abort() once then stops. Readable bytes are a
+    pipelined next request, not a disconnect. It is joined before the generation lock is
+    released, and its look is taken under `mu`, so no abort lands once the call returned; the
+    engine clears the flag at the entry of its next call anyway. Without a socket nothing
+    runs."""
+
+    def __init__(self, sock, abort):
+        self.sock = sock
+        self.abort = abort
+        self.gone = False
+        self.mu = threading.Lock()
+        self.live = False          # the call is in progress: an abort here means something
+        self.stop = threading.Event()
+        self.thread = None
+
+    def __enter__(self):
+        if self.sock is not None:
+            self.live = True
+            self.thread = threading.Thread(target=self._run, daemon=True)
+            self.thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        with self.mu:
+            self.live = False      # the call returned: no abort from here on
+        self.stop.set()            # ends the watcher, and its poll wait with it
+        if self.thread is not None:
+            self.thread.join()
+
+    def _gone(self):
+        with self.mu:
+            if not self.live:
+                return
+            self.gone = True
+            self.abort()
+
+    def _run(self):
+        while not self.stop.is_set():
+            try:
+                if select.select([self.sock], [], [], 0)[0] and self.sock.recv(1, socket.MSG_PEEK) == b"":
+                    return self._gone()
+            except (OSError, ValueError):        # reset, or the socket already closed
+                return self._gone()
+            self.stop.wait(WATCH_POLL)           # the poll interval, cut short when generate returns
+
 
 class Engine:
     """A libquartz model and its tokenizer. generate() streams decoded text pieces."""
@@ -198,8 +254,12 @@ class Engine:
     def detok(self, ids, special=True):
         return b"".join(self.piece(t, special) for t in ids).decode("utf-8", "replace")
 
+    def abort(self):
+        """qz_abort from the watcher thread: end the generate call in progress."""
+        self.L.qz_abort(self.ctx)
+
     def generate(self, prompt, max_new, on_text, stop_strings=(), want_ids=False, ignore_eos=False, sampling=None,
-                 images=(), special=False):
+                 images=(), special=False, watch=None):
         """Blocking. on_text(str) gets text deltas and stops on False; special keeps
         control tokens as text. Returns (text, ids, stats, finish_reason)."""
         dec = codecs.getincrementaldecoder("utf-8")(errors="replace")
@@ -252,9 +312,10 @@ class Engine:
         st = QzStats()
         with self.lock:
             ids = (ctypes.c_int * max(len(images), 1))(*[i[0] for i in images])
-            rc = self.L.qz_generate_mm(self.ctx, arr, len(prompt), ids, len(images), max_new, stops, len(eog),
-                                       EMIT_CB(cb), None, ctypes.byref(st),
-                                       ctypes.byref(sampling) if sampling is not None else None)
+            with watch or ClientWatch(None, self.abort):   # stopped and joined before the lock goes
+                rc = self.L.qz_generate_mm(self.ctx, arr, len(prompt), ids, len(images), max_new, stops, len(eog),
+                                           EMIT_CB(cb), None, ctypes.byref(st),
+                                           ctypes.byref(sampling) if sampling is not None else None)
         state["text"] += dec.decode(b"", final=True)
         flush(True)
         if rc != 0:
@@ -489,6 +550,7 @@ def tool_finish(finish, calls):
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    timeout = SEND_TIMEOUT                 # a send that blocks this long raises: the client stopped reading
     eng = None
     args = None
     model_id = "quartz"
@@ -502,11 +564,14 @@ class Handler(BaseHTTPRequestHandler):
 
     def _json(self, code, obj):
         body = json.dumps(obj).encode()
-        self.send_response(code)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        except OSError:                      # the client is gone: nothing left to tell it
+            self.close_connection = True
 
     def _err(self, code, msg):
         self._json(code, {"error": {"message": msg, "type": "invalid_request_error", "code": code}})
@@ -653,8 +718,10 @@ class Handler(BaseHTTPRequestHandler):
         if req.get("stream"):
             return self._stream(rid, created, chat, prompt, max_new, stop, want_ids, think_open, ign, sampling,
                                 req.get("tools") if chat else None, tr, imgs)
+        watch = ClientWatch(self.connection, self.eng.abort)
         text, ids, st, finish = self.eng.generate(prompt, max_new, lambda s: True, stop, want_ids or tr is not None, ign,
-                                                  sampling, imgs, chat and self.eng.dialect.special_pieces)
+                                                  sampling, imgs, chat and self.eng.dialect.special_pieces, watch=watch)
+        gone = watch.gone or st.stop == 2
         usage = {"prompt_tokens": len(prompt), "completion_tokens": st.n_gen,
                  "total_tokens": len(prompt) + st.n_gen}
         complete = finish == "stop"              # the model ended on its own, not cut at max_new
@@ -669,10 +736,13 @@ class Handler(BaseHTTPRequestHandler):
             choice = {"index": 0, "message": msg, "finish_reason": finish}
         else:
             choice = {"index": 0, "text": text, "finish_reason": finish}
-        self._summary(st, choice["finish_reason"])
+        self._summary(st, choice["finish_reason"], gone)
         self._trace(tr, chat, text, ids, st, choice["finish_reason"], think_open, req.get("tools"), max_new, complete)
         if finish == "error":
             return self._json(500, ENGINE_ERROR)
+        if gone:                                 # nothing goes to a client that left
+            self.close_connection = True
+            return
         out = {"id": rid, "object": obj, "created": created, "model": self.model_id,
                "choices": [choice], "usage": usage, "timings": self._timings(st)}
         if want_ids:
@@ -713,11 +783,12 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:                  # tracing never breaks a request
             log("trace failed: %r" % e)
 
-    def _summary(self, st, finish):
+    def _summary(self, st, finish, gone=False):
         t = self._timings(st)
+        why = "client gone" if gone else finish
         log("%d tok %.1f t/s %.2f/rnd %s | prompt %d, %d cached, %.1f s%s" % (
             t["predicted_n"], t["predicted_per_second"], t["tokens_per_cycle"], self.eng.drafter_name(st.dspine),
-            st.n_prompt, t["cache_n"], t["prompt_ms"] / 1000, "" if finish == "stop" else " | " + finish))
+            st.n_prompt, t["cache_n"], t["prompt_ms"] / 1000, "" if why == "stop" else " | " + why))
 
     def _timings(self, st):
         # llama-server's convention: prompt_n processed, cache_n taken from the prefix cache
@@ -735,8 +806,10 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Connection", "close")
         self.end_headers()
         obj = "chat.completion.chunk" if chat else "text_completion"
+        gone = False
 
         def send(choice, extra=None):
+            nonlocal gone
             d = {"id": rid, "object": obj, "created": created, "model": self.model_id, "choices": [choice]}
             if extra:
                 d.update(extra)
@@ -744,7 +817,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.write(b"data: " + json.dumps(d).encode() + b"\n\n")
                 self.wfile.flush()
                 return True
-            except (BrokenPipeError, ConnectionResetError):
+            except OSError:                      # gone: broken pipe, reset, or the send timeout
+                gone = True
                 return False
 
         if chat:
@@ -764,20 +838,25 @@ class Handler(BaseHTTPRequestHandler):
             def on_text(s):
                 return send({"index": 0, "text": s, "finish_reason": None})
 
+        watch = ClientWatch(self.connection, self.eng.abort)
         text, ids, st, finish = self.eng.generate(prompt, max_new, on_text, stop, want_ids or tr is not None, ign, sampling, imgs,
-                                                  chat and self.eng.dialect.special_pieces)
+                                                  chat and self.eng.dialect.special_pieces, watch=watch)
+        gone = gone or watch.gone or st.stop == 2
         complete = finish == "stop"              # the model ended on its own, not cut at max_new
         if chat:
             calls = ps.close(complete)
             finish = tool_finish(finish, calls)
-        self._summary(st, finish)
+        self._summary(st, finish, gone)
         self._trace(tr, chat, text, ids, st, finish, think_open, tools, max_new, complete)
+        if gone:                                 # nothing goes to a client that left
+            self.close_connection = True
+            return
         if finish == "error":                    # headers are out: send it as an SSE event
             try:
                 self.wfile.write(b"data: " + json.dumps(ENGINE_ERROR).encode() + b"\n\n")
                 self.wfile.write(b"data: [DONE]\n\n")
                 self.wfile.flush()
-            except (BrokenPipeError, ConnectionResetError):
+            except OSError:
                 pass
             self.close_connection = True
             return
@@ -791,7 +870,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             self.wfile.write(b"data: [DONE]\n\n")
             self.wfile.flush()
-        except (BrokenPipeError, ConnectionResetError):
+        except OSError:
             pass
         self.close_connection = True
 

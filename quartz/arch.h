@@ -22,7 +22,7 @@ struct qz_ctx {
     virtual int  generate(const int32_t * prompt, int n_prompt, const int * images, int n_images,
                           int max_new, const int32_t * stop, int n_stop, qz_emit_cb cb, void * user,
                           qz_stats * out, const qz_sampling_c * smp) = 0;
-    virtual void abort() = 0;   // any thread, stops the running generate at the next cycle
+    virtual void abort() = 0;   // any thread: ends the generate in progress, cleared at the next one
     virtual int    vision_attach(const char *) { return -1; }
     virtual int    image_add(const void *, size_t, int *, int *) { return -1; }
     virtual double image_last_ms() const { return 0.0; }

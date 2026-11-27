@@ -95,6 +95,7 @@ struct ink2_ctx : qz_ctx {
     // per position, for an image row its content hash mixed with the row. Uploads the
     // rows to both cards; false when a run does not match the images.
     bool image_rows(const int32_t * p, int P, const int * ids, int n_images, std::vector<int> & irow, std::vector<uint64_t> & keys) {
+        if (p[P - 1] == IMG_PAD) { fprintf(stderr, "inkling2: the prompt ends in an image row\n"); return false; }
         std::vector<const img *> im(n_images);
         size_t R = 0;
         for (int k = 0; k < n_images; k++) {
@@ -102,7 +103,6 @@ struct ink2_ctx : qz_ctx {
             if (!im[k]) { fprintf(stderr, "inkling2: image %d not in the cache\n", ids[k]); return false; }
             R += (size_t) im[k]->nx * im[k]->ny;
         }
-        if (p[P - 1] == IMG_PAD) return false;
         irow.assign(P, -1);
         int k = 0, row = 0;
         for (int q = 0; q < P;) {
@@ -130,7 +130,11 @@ struct ink2_ctx : qz_ctx {
                 if (img_dev[c]) (void) qz_dfree(img_dev[c]);
                 img_dev[c] = nullptr;
                 qz_mem_scope mem("images");
-                if (qz_dmalloc((void **) &img_dev[c], R * D * sizeof(float)) != hipSuccess) { img_cap = 0; return false; }
+                if (qz_dmalloc((void **) &img_dev[c], R * D * sizeof(float)) != hipSuccess) {
+                    fprintf(stderr, "inkling2: no device memory for %zu image rows\n", R);
+                    img_cap = 0;
+                    return false;
+                }
             }
             size_t off = 0;
             for (int j = 0; j < n_images; j++) {
@@ -167,15 +171,24 @@ struct ink2_ctx : qz_ctx {
         using clk = std::chrono::steady_clock;
         qz_stats st{};
         st.n_prompt = n_prompt;
-        auto fin = [&](int rc) { if (out) *out = st; abort_flag = false; QZ_XCK(qz_xck_poll(QZ_NC)); return rc; };
-        if (!prompt || n_prompt < 1 || n_images < 0 || (n_images && !images)) { st.stop = -1; return fin(-1); }
-        if (n_prompt + max_new > E.ctx) { fprintf(stderr, "inkling2: %d + %d tokens exceed the context %d\n", n_prompt, max_new, E.ctx); st.stop = -1; return fin(-1); }
+        abort_flag = false;      // qz_abort ends the call in progress: cleared here, and only here
+        auto fin = [&](int rc) { if (out) *out = st; QZ_XCK(qz_xck_poll(QZ_NC)); return rc; };
+        // the argument checks of capi.h, in its order and before anything else is touched
+        if (!prompt || n_prompt < 1) { fprintf(stderr, "inkling2: no prompt\n"); st.stop = -1; return fin(-1); }
+        if (n_images < 0) { fprintf(stderr, "inkling2: n_images %d < 0\n", n_images); st.stop = -1; return fin(-1); }
+        if (n_images > 0 && !images) { fprintf(stderr, "inkling2: %d images, no ids\n", n_images); st.stop = -1; return fin(-1); }
+        if (max_new < 0) { fprintf(stderr, "inkling2: max_new %d < 0\n", max_new); st.stop = -1; return fin(-1); }
         qz_sampling ms;
         qz_sampler sam;
         sam.ncard = QZ_NC;
         if (smp) {
-            if (!qz_sampling_from_c(smp, ms)) { st.stop = -1; return fin(-1); }
+            if (!qz_sampling_from_c(smp, ms)) { fprintf(stderr, "inkling2: the sampler chain is not supported\n"); st.stop = -1; return fin(-1); }
             sam.set(&ms);
+        }
+        if (n_prompt + max_new > max_ctx()) {
+            fprintf(stderr, "inkling2: %d + %d tokens exceed the context %d\n", n_prompt, max_new, max_ctx());
+            st.stop = -1;
+            return fin(-1);
         }
         auto pick = [&]() {
             if (!sam.smp) return E.greedy();
@@ -215,7 +228,10 @@ struct ink2_ctx : qz_ctx {
         }
         struct unset { ink2_pf & f; ~unset() { f.irow = nullptr; } } un{EPF};
         const int start = pc.prefill(prompt, n_prompt, keys, END_MESSAGE, PF_M, tail, h);
-        if (start < 0) { st.stop = abort_flag ? 2 : -1; return fin(0); }
+        if (start < 0) {   // an abort is not a failure: pc.prefill() dropped the cache
+            st.stop = abort_flag ? 2 : -1;
+            return fin(st.stop == 2 ? 0 : -1);
+        }
         st.n_cached = start;
         hi = std::max(hi, n_prompt - 1);
         if (did_last) {
@@ -226,7 +242,11 @@ struct ink2_ctx : qz_ctx {
             }
         } else {
             // The last row and its logits go through the same batched path when it did not fit the final chunk.
-            if (!EPF.prefill(prompt, n_prompt - 1, n_prompt, true)) { pc.drop(); st.stop = 2; return fin(0); }
+            if (!EPF.prefill(prompt, n_prompt - 1, n_prompt, true)) {
+                pc.drop();
+                st.stop = abort_flag ? 2 : -1;
+                return fin(st.stop == 2 ? 0 : -1);
+            }
         }
         st.prefill_cycles = n_prompt - start;
         const auto t1 = clk::now();

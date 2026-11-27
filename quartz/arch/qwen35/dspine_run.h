@@ -264,7 +264,6 @@ struct qz_dsrun {
         qz_gen_stats st;
         using clk = std::chrono::steady_clock;
         const auto t0 = clk::now();
-        eng.abort_flag = 0;
         auto push = [&](const int32_t * v, int n) {
             int k = 0;
             while (k < n && st.n_gen + k < max_new) {
