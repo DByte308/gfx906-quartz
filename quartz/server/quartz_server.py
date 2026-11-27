@@ -16,6 +16,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 import urllib.parse
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -52,6 +53,8 @@ EMIT_CB = ctypes.CFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.POINTER(ctypes
 # timeout, so a long prefill that writes nothing is not affected.
 SEND_TIMEOUT = 60
 WATCH_POLL = 0.2        # s between the disconnect watcher's looks at the request socket
+MAX_BODY = 64 << 20     # largest POST body: images travel base64 in it
+IMAGE_CACHE = 8         # images the engine keeps per arch (capi.h: the 8-entry LRU)
 
 
 class ClientWatch:
@@ -150,7 +153,9 @@ class Engine:
         self.arch = self.info.arch.decode()
         self.dialect = dialects.for_arch(self.arch)
         self.img_pad = self.info.img_pad
-        self.lock = threading.Lock()
+        # Reentrant: a request with images holds it from its encode to the end of its
+        # generate, so another request's encode cannot evict those images.
+        self.lock = threading.RLock()
         self._pb = ctypes.create_string_buffer(512)
         self.template = self._load_template()
 
@@ -530,16 +535,73 @@ def extract_images(messages):
             if not isinstance(u, str) or not u.startswith("data:") or "," not in u:
                 raise ValueError("images must be data: URLs (base64)")
             head, data = u.split(",", 1)
-            blobs.append(base64.b64decode(data) if head.endswith(";base64") else urllib.parse.unquote_to_bytes(data))
+            try:
+                blobs.append(base64.b64decode(data) if head.endswith(";base64")
+                             else urllib.parse.unquote_to_bytes(data))
+            except ValueError as e:
+                raise ValueError("image %d: %s" % (len(blobs), e))
     return blobs
 
 
+class BadRequest(Exception):
+    """A request the server refuses: the HTTP code to send and the message for the client."""
+
+    def __init__(self, msg, code=400):
+        super().__init__(msg)
+        self.code = code
+
+
+def json_type(v):
+    """A JSON value's kind, for an error message."""
+    if isinstance(v, dict):
+        return "an object"
+    if isinstance(v, list):
+        return "a list"
+    if isinstance(v, str):
+        return "a string"
+    if isinstance(v, bool):
+        return "a boolean"
+    if isinstance(v, (int, float)):
+        return "a number"
+    return "null"
+
+
+def req_num(req, key):
+    """The request's value for `key` as a number, or None when it is absent or null. A
+    bool, a string, NaN and inf are a 400 naming the field."""
+    v = req.get(key)
+    if v is None:
+        return None
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        raise BadRequest("%s must be a number" % key)
+    if v != v or v in (float("inf"), float("-inf")):
+        raise BadRequest("%s must be a finite number" % key)
+    return v
+
+
+def req_int(req, key):
+    """As req_num for an integer field: a float with a whole value is taken as one."""
+    v = req_num(req, key)
+    if v is None or isinstance(v, int):
+        return v
+    if v != int(v):
+        raise BadRequest("%s must be an integer" % key)
+    return int(v)
+
+
+def effort_off(v):
+    """Whether a reasoning_effort value means thinking off: the name none, or the number 0
+    (the two render the template's level 0)."""
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        return v == 0
+    return isinstance(v, str) and v.strip().lower() == "none"
+
+
 def model_id(eng):
-    """The /v1/models id: quartz for qwen35, else quartz-<general.name>."""
-    if eng.arch == "qwen35":
-        return "quartz"
+    """The /v1/models id, quartz-<general.name>, the same rule for every architecture."""
     name = eng.info.name.decode(errors="replace") or eng.arch
-    return "quartz-" + re.sub(r"[^a-z0-9.]+", "-", name.lower()).strip("-")
+    slug = re.sub(r"[^a-z0-9.]+", "-", name.lower()).strip("-")
+    return "quartz-" + (slug or eng.arch)
 
 
 def tool_finish(finish, calls):
@@ -554,6 +616,7 @@ class Handler(BaseHTTPRequestHandler):
     eng = None
     args = None
     model_id = "quartz"
+    sent_head = False                      # a response head is out: no second one
 
     def log_request(self, code="-", size="-"):     # only failed requests get an access line
         if isinstance(code, int) and code >= 400:
@@ -563,12 +626,16 @@ class Handler(BaseHTTPRequestHandler):
         log(fmt % a)
 
     def _json(self, code, obj):
+        if self.sent_head:                   # a stream is out: its head cannot be sent again
+            self.close_connection = True
+            return
         body = json.dumps(obj).encode()
         try:
             self.send_response(code)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
+            self.sent_head = True
             self.wfile.write(body)
         except OSError:                      # the client is gone: nothing left to tell it
             self.close_connection = True
@@ -577,6 +644,7 @@ class Handler(BaseHTTPRequestHandler):
         self._json(code, {"error": {"message": msg, "type": "invalid_request_error", "code": code}})
 
     def do_GET(self):
+        self.sent_head = False               # one handler instance serves a kept-alive connection's requests
         if self.path in ("/health", "/v1/health"):
             self._json(200, {"status": "ok", "cards": self.args.tp})
         elif self.path == "/v1/models":
@@ -586,36 +654,70 @@ class Handler(BaseHTTPRequestHandler):
             self._err(404, "not found")
 
     def do_POST(self):
+        self.sent_head = False               # as in do_GET: the response about to go out is this request's
         try:
-            n = int(self.headers.get("Content-Length", "0"))
-            req = json.loads(self.rfile.read(n) or b"{}")
-        except Exception as e:
-            return self._err(400, "bad json: %s" % e)
-        if self.path == "/v1/chat/completions":
-            return self._complete(req, chat=True)
-        if self.path == "/v1/completions":
-            return self._complete(req, chat=False)
-        self._err(404, "not found")
+            req = self._body()
+            if self.path == "/v1/chat/completions":
+                return self._complete(req, chat=True)
+            if self.path == "/v1/completions":
+                return self._complete(req, chat=False)
+            self._err(404, "not found")
+        except BadRequest as e:
+            self._err(e.code, str(e))
+        except Exception:                    # last resort: a 500, never a dropped connection
+            log("error: %s\n%s" % (self.requestline, traceback.format_exc()))
+            self._err(500, "the server could not handle the request (see its log)")
+
+    def _body(self):
+        """The request body as a JSON object. A framing error is answered without reading
+        the body, and the connection closes: where the next request starts is unknown."""
+        raw = self.headers.get("Content-Length")
+        if raw is None:
+            self.close_connection = True
+            raise BadRequest("Content-Length is required on a POST")
+        try:
+            n = int(raw)
+        except ValueError:
+            self.close_connection = True
+            raise BadRequest("Content-Length must be a number of bytes: %r" % raw)
+        if n < 0:
+            self.close_connection = True
+            raise BadRequest("Content-Length must be 0 or more: %d" % n)
+        if n > MAX_BODY:
+            self.close_connection = True
+            raise BadRequest("the body is %d bytes, over the %d byte limit" % (n, MAX_BODY), 413)
+        try:
+            data = self.rfile.read(n) if n else b""
+        except OSError as e:                 # the read timed out, or the peer went away
+            self.close_connection = True
+            raise BadRequest("the body could not be read: %s" % e)
+        if len(data) < n:
+            self.close_connection = True
+            raise BadRequest("the body ended after %d of %d bytes" % (len(data), n))
+        if not data.strip():
+            return {}
+        try:
+            req = json.loads(data)
+        except ValueError as e:
+            raise BadRequest("bad json: %s" % e)
+        if not isinstance(req, dict):
+            raise BadRequest("the body must be a JSON object, not %s" % json_type(req))
+        return req
 
     def _sampling(self, req):
-        """(QzSampling or None for greedy, error string or None, notes)"""
+        """(QzSampling or None for greedy, error string or None, notes). The numbers were
+        checked by _validate: a missing one takes the --temp / --top-k default."""
         a = self.args
-        def num(key, dflt, cast):
-            v = req.get(key)
-            return dflt if v is None else cast(v)
-        try:
-            temp = num("temperature", a.temp, float)
-            top_k = num("top_k", a.top_k, int)
-            top_p = num("top_p", a.top_p, float)
-            min_p = num("min_p", a.min_p, float)
-            seed = req.get("seed")
-        except (TypeError, ValueError) as e:
-            return None, "sampling params: %s" % e, []
+        temp = a.temp if req.get("temperature") is None else float(req["temperature"])
+        top_k = a.top_k if req.get("top_k") is None else int(req["top_k"])
+        top_p = a.top_p if req.get("top_p") is None else float(req["top_p"])
+        min_p = a.min_p if req.get("min_p") is None else float(req["min_p"])
+        seed = req.get("seed")
         notes = []
         for key, neutral in (("presence_penalty", 0), ("frequency_penalty", 0), ("repeat_penalty", 1),
                              ("typical_p", 1), ("dry_multiplier", 0), ("xtc_probability", 0)):
             v = req.get(key)
-            if v is not None and float(v) != neutral:
+            if v is not None and v != neutral:
                 notes.append("%s not applied" % key)
         for key in ("logit_bias", "grammar", "json_schema", "response_format"):
             if req.get(key):
@@ -632,22 +734,108 @@ class Handler(BaseHTTPRequestHandler):
             s.order[i] = o
         return s, None, notes
 
-    # reasoning_effort: chat_template_kwargs, else the request field, else
-    # --reasoning-effort. qwen35 maps to xhigh / medium / low, others pass it through.
+    # reasoning_effort: the names both templates take. qwen35 maps them onto xhigh / medium /
+    # low, Inkling onto its own scale; Inkling also takes a number.
+    _EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
     _EFFORT = {"none": "none", "minimal": "low", "low": "low", "medium": "medium", "high": "xhigh", "xhigh": "xhigh",
                "max": "xhigh"}
 
+    def _effort(self, v):
+        """A reasoning_effort the loaded model takes, as the template wants it: one of the
+        names above, or for Inkling a number in 0..0.99. Anything else is a 400 that lists
+        what this model accepts."""
+        if isinstance(v, str) and v.strip().lower() in self._EFFORTS:
+            return v.strip().lower()
+        if self.eng.arch != "qwen35" and not isinstance(v, bool) and isinstance(v, (int, float)) and 0 <= v <= 0.99:
+            return float(v)
+        names = ", ".join(self._EFFORTS)
+        if self.eng.arch == "qwen35":
+            raise BadRequest("reasoning_effort must be one of %s" % names)
+        raise BadRequest("reasoning_effort must be one of %s, or a number in 0..0.99" % names)
+
+    def _validate(self, req, chat):
+        """Refuse what the handler or a template would trip over, before anything is rendered
+        or tokenized: a rejected request never reaches the engine."""
+        if chat:
+            msgs = req.get("messages")
+            if msgs is None:
+                raise BadRequest("messages is required")
+            if not isinstance(msgs, list):
+                raise BadRequest("messages must be a list, not %s" % json_type(msgs))
+            if not msgs:
+                raise BadRequest("messages must not be empty")
+            for i, m in enumerate(msgs):
+                if not isinstance(m, dict):
+                    raise BadRequest("messages[%d] must be an object, not %s" % (i, json_type(m)))
+                if not isinstance(m.get("role"), str):
+                    raise BadRequest("messages[%d].role must be a string" % i)
+            if req.get("tools") is not None and not isinstance(req.get("tools"), list):
+                raise BadRequest("tools must be a list, not %s" % json_type(req.get("tools")))
+            kw = req.get("chat_template_kwargs")
+            if kw is not None and not isinstance(kw, dict):
+                raise BadRequest("chat_template_kwargs must be an object, not %s" % json_type(kw))
+            eff = req.get("reasoning_effort")
+            if eff is None and isinstance(kw, dict):
+                eff = kw.get("reasoning_effort")
+            if eff is not None:
+                self._effort(eff)
+        else:
+            self._prompt_ids(req.get("prompt", ""))
+        stop = req.get("stop")
+        if stop is not None and not (isinstance(stop, str) or (
+                isinstance(stop, list) and all(isinstance(s, str) for s in stop))):
+            raise BadRequest("stop must be a string or a list of strings")
+        for key in ("max_tokens", "max_completion_tokens"):
+            v = req_int(req, key)
+            if v is not None and v < 1:
+                raise BadRequest("%s must be at least 1" % key)
+        temp = req_num(req, "temperature")
+        if temp is not None and temp < 0:
+            raise BadRequest("temperature must be 0 or more")
+        top_p = req_num(req, "top_p")
+        if top_p is not None and not 0 < top_p <= 1:
+            raise BadRequest("top_p must be over 0 and at most 1")
+        min_p = req_num(req, "min_p")
+        if min_p is not None and not 0 <= min_p <= 1:
+            raise BadRequest("min_p must be between 0 and 1")
+        top_k = req_int(req, "top_k")
+        if top_k is not None and top_k < 0:
+            raise BadRequest("top_k must be 0 or more")
+        req_int(req, "seed")
+        for key in ("presence_penalty", "frequency_penalty", "repeat_penalty", "typical_p",
+                    "dry_multiplier", "xtc_probability"):
+            req_num(req, key)
+
+    def _prompt_ids(self, p):
+        """A completions prompt: text, a list of strings (the first is used), or token ids,
+        which must be integers in [0, vocab): the engine does not range-check them."""
+        if isinstance(p, str):
+            return
+        if not isinstance(p, list):
+            raise BadRequest("prompt must be a string or a list of token ids, not %s" % json_type(p))
+        if p and isinstance(p[0], str):
+            if not all(isinstance(x, str) for x in p):
+                raise BadRequest("prompt must be a list of strings or a list of token ids")
+            return
+        for i, x in enumerate(p):
+            if isinstance(x, bool) or not isinstance(x, int) or not 0 <= x < self.eng.info.n_vocab:
+                raise BadRequest("prompt[%d] is not a token id in [0, %d): %r" % (i, self.eng.info.n_vocab, x))
+
     def _template_kwargs(self, req):
         """(template kwargs, thinking off). Thinking is off with enable_thinking false or
-        reasoning_effort none: qwen35 gets enable_thinking false, other templates effort none."""
+        reasoning_effort none: qwen35 gets enable_thinking false, other templates effort none.
+        The request's value is one of _EFFORTS: qwen35 takes the mapped name, the other
+        templates their own levels."""
         kw = dict(req.get("chat_template_kwargs") or {})
         if "reasoning_effort" not in kw:
-            eff = self._EFFORT.get(str(req.get("reasoning_effort") or "").lower()) or self.args.reasoning_effort
-            if self.eng.arch != "qwen35" and req.get("reasoning_effort"):
-                eff = req["reasoning_effort"]      # other templates take their own levels (Inkling: none .. max)
-            if eff:
+            eff = self.args.reasoning_effort
+            if req.get("reasoning_effort") is not None:
+                eff = self._effort(req["reasoning_effort"])
+                if self.eng.arch == "qwen35":
+                    eff = self._EFFORT[eff]
+            if eff is not None:
                 kw["reasoning_effort"] = eff
-        off = kw.get("enable_thinking") is False or str(kw.get("reasoning_effort", "")).lower() == "none"
+        off = kw.get("enable_thinking") is False or effort_off(kw.get("reasoning_effort"))
         if off and self.eng.arch == "qwen35":
             kw.pop("reasoning_effort", None)
             kw["enable_thinking"] = False
@@ -656,18 +844,21 @@ class Handler(BaseHTTPRequestHandler):
         return kw, off
 
     def _complete(self, req, chat):
+        self._validate(req, chat)
         sampling, err, notes = self._sampling(req)
         if err:
             return self._err(400, err)
-        tr = None
         try:
             think_open = False
             text = None
-            imgs = []
+            blobs = []
             if chat:
                 blobs = extract_images(req.get("messages"))
                 if blobs and not self.eng.vision:
                     return self._err(400, "image input needs the server started with --mmproj")
+                if len(blobs) > IMAGE_CACHE:
+                    return self._err(400, "a request can carry at most %d images, the size of the engine's image cache"
+                                     % IMAGE_CACHE)
                 kw, no_think = self._template_kwargs(req)
                 text = self.eng.render(escape_specials(normalize_messages(req.get("messages", []))),
                                        escape_specials(req.get("tools")), kw)
@@ -676,22 +867,43 @@ class Handler(BaseHTTPRequestHandler):
                 think_open = self.eng.dialect.think_open(text)
                 prompt = self.eng.tokenize_chat(text)
                 text = text.replace(_ESC, "<|")
-                if blobs:
-                    imgs = self.eng.add_images(blobs)
-                    prompt = self.eng.expand_images(prompt, imgs)
             else:
                 p = req.get("prompt", "")
                 if isinstance(p, list) and p and isinstance(p[0], str):
                     p = p[0]
+                    notes.append("only the first prompt in the list is used")
                 prompt = [int(x) for x in p] if isinstance(p, list) else self.eng.tokenize(p)
-        except Exception as e:
+        except BadRequest:
+            raise
+        except Exception as e:                   # a template that refuses the request, mostly
             return self._err(400, "prompt: %s" % e)
+        # An image request keeps the lock from its encode to the end of its generate: another
+        # request's encode in between could evict these images from the 8-entry cache.
+        if blobs:
+            with self.eng.lock:
+                return self._answer(req, chat, prompt, text, think_open, blobs, sampling, notes)
+        return self._answer(req, chat, prompt, text, think_open, blobs, sampling, notes)
+
+    def _answer(self, req, chat, prompt, text, think_open, blobs, sampling, notes):
+        """The prompt is rendered: images in, then the answer, streamed or whole."""
+        tr = None
+        imgs = []
+        if blobs:
+            try:
+                imgs = self.eng.add_images(blobs)
+                prompt = self.eng.expand_images(prompt, imgs)
+            except ValueError as e:
+                return self._err(400, "prompt: %s" % e)
         if not prompt:
             return self._err(400, "empty prompt")
         if TRACE:
             tr = {"time": time.strftime("%Y-%m-%d %H:%M:%S"), "request": req, "rendered": text,
                   "think_open": think_open, "n_prompt": len(prompt)}
-        max_new = req.get("max_completion_tokens") or req.get("max_tokens") or (4096 if chat else 16)
+        max_new = req_int(req, "max_completion_tokens")     # checked by _validate: an int >= 1 or None
+        if max_new is None:
+            max_new = req_int(req, "max_tokens")
+        if max_new is None:
+            max_new = 4096 if chat else 16
         room = self.eng.max_ctx - len(prompt)
         if room < 1:
             return self._err(400, "prompt of %d tokens exceeds the engine context %d" % (len(prompt), self.eng.max_ctx))
@@ -717,7 +929,7 @@ class Handler(BaseHTTPRequestHandler):
         ign = bool(req.get("ignore_eos"))     # llama-server's option: decode past end-of-generation ids
         if req.get("stream"):
             return self._stream(rid, created, chat, prompt, max_new, stop, want_ids, think_open, ign, sampling,
-                                req.get("tools") if chat else None, tr, imgs)
+                                req.get("tools") if chat else None, tr, imgs, notes)
         watch = ClientWatch(self.connection, self.eng.abort)
         text, ids, st, finish = self.eng.generate(prompt, max_new, lambda s: True, stop, want_ids or tr is not None, ign,
                                                   sampling, imgs, chat and self.eng.dialect.special_pieces, watch=watch)
@@ -799,12 +1011,13 @@ class Handler(BaseHTTPRequestHandler):
                 "tokens_per_cycle": round(st.decode_tok / st.decode_cycles, 2) if st.decode_cycles else 0}
 
     def _stream(self, rid, created, chat, prompt, max_new, stop, want_ids, think_open=False, ign=False, sampling=None,
-                tools=None, tr=None, imgs=()):
+                tools=None, tr=None, imgs=(), notes=()):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-cache")
         self.send_header("Connection", "close")
         self.end_headers()
+        self.sent_head = True
         obj = "chat.completion.chunk" if chat else "text_completion"
         gone = False
 
@@ -866,6 +1079,8 @@ class Handler(BaseHTTPRequestHandler):
                            "total_tokens": len(prompt) + st.n_gen}, "timings": self._timings(st)}
         if want_ids:
             extra["tokens"] = ids
+        if notes:
+            extra["quartz_note"] = "; ".join(notes)
         send(last, extra)
         try:
             self.wfile.write(b"data: [DONE]\n\n")

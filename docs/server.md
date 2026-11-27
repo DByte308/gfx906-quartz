@@ -9,7 +9,7 @@ one generation at a time; concurrent requests wait.
 |:---|:---|:---|
 | `POST` | `/v1/chat/completions` | Chat, with tools, images and streaming |
 | `POST` | `/v1/completions` | Plain text, or a list of token ids as `prompt` |
-| `GET` | `/v1/models` | The loaded model: id `quartz` for Qwen, `quartz-<general.name>` otherwise |
+| `GET` | `/v1/models` | The loaded model, id `quartz-<general.name>` (slugged), the same rule for both architectures |
 | `GET` | `/health`, `/v1/health` | Liveness |
 
 ## Request fields
@@ -17,37 +17,78 @@ one generation at a time; concurrent requests wait.
 | Field | Notes |
 |:---|:---|
 | `messages`, `prompt` | Chat messages, or text / token ids for `/v1/completions` |
-| `max_tokens`, `max_completion_tokens` | Default 4096 for chat, 16 for completions; capped by the context |
+| `max_tokens`, `max_completion_tokens` | Default 4096 for chat, 16 for completions, also when null; `max_completion_tokens` wins when both are given; 0 or less is a 400. Capped by the context |
 | `temperature`, `top_k`, `top_p`, `min_p`, `seed` | Sampling. `temperature 0` or `top_k 1` is greedy; otherwise `top_k` must be 1..64 |
 | `stop` | String or list of strings |
 | `stream` | Server-sent events, OpenAI format |
-| `tools` | Rendered by the chat template; calls come back as `tool_calls` |
-| `reasoning_effort` | Qwen: `minimal` / `low` → `low`, `medium`, `high` / `xhigh` / `max` → `xhigh`. Other models: passed to the template unchanged (Inkling: `none` .. `max`). `none` turns thinking off: the answer opens directly. Default from `--reasoning-effort` |
-| `chat_template_kwargs` | Passed to the template, e.g. `{"enable_thinking": false}` (thinking off, on every model); a `reasoning_effort` here wins |
+| `tools` | Rendered by the chat template; calls come back as `tool_calls`, without `tools` the call text stays in `content` |
+| `reasoning_effort` | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, in any case, on both models. Qwen: `minimal`/`low` → `low`, `high`/`xhigh`/`max` → `xhigh`; Inkling takes the same names and also a number 0..0.99. `none` turns thinking off: the answer opens directly. Anything else is a 400 listing what the model takes. Default from `--reasoning-effort` |
+| `chat_template_kwargs` | Passed to the template, e.g. `{"enable_thinking": false}` (thinking off, on every model); a `reasoning_effort` here wins, and is checked like the field above |
 | `ignore_eos` | Keep generating past the end-of-answer token |
 | `return_tokens` | Add the generated token ids to the response as `tokens` |
 
 Accepted but not applied: `presence_penalty`, `frequency_penalty`,
 `repeat_penalty`, `typical_p`, `dry_multiplier`, `xtc_probability`,
 `logit_bias`, `grammar`, `json_schema`, `response_format`. A non-neutral value
-adds a `quartz_note` to the response.
+adds a `quartz_note` to the response, the last chunk when streaming.
+
+## Validation
+
+A request the server refuses gets HTTP 400 with a JSON `error` body naming the
+field, before anything is rendered or sent to the engine.
+
+| Rule | |
+|:---|:---|
+| `Content-Length` | Required on a `POST`; not a number, negative or over 64 MiB is refused without reading the body (413 for the size), and the connection closes |
+| Body | A JSON object: a list, a string, a number or null is a 400 |
+| Numbers | `max_tokens`, `max_completion_tokens`, `temperature`, `top_k`, `top_p`, `min_p`, `seed`, `presence_penalty`, `frequency_penalty`, `repeat_penalty`, `typical_p`, `dry_multiplier`, `xtc_probability`: finite numbers, integers where they are counts; NaN, inf and booleans are refused |
+| Ranges | `max_tokens` and `max_completion_tokens` at least 1, `temperature` >= 0, `0 < top_p <= 1`, `0 <= min_p <= 1`, `top_k` >= 0; `seed` any integer, negative for a random one |
+| `messages` | A non-empty list of objects, each with a string `role` |
+| `tools`, `chat_template_kwargs` | A list, an object |
+| `stop` | A string or a list of strings |
+| `prompt` | Text, a list of strings (the first one is used, noted in `quartz_note`), or token ids that are integers in `[0, vocab)` |
+| Template | A template that refuses the request (an unsupported content part, a system message that is not first, an effort it does not know) is a 400 carrying the template's message |
+
+Anything else that fails is a 500 with a short message and the traceback in the
+server log, not a dropped connection.
 
 ## Responses
 
 - Reasoning comes back in `reasoning_content`, separate from `content`.
-- Tool calls are parsed from the output into `tool_calls`, with
-  `finish_reason: "tool_calls"` when the model stopped on its own. An answer cut
+- Tool calls are parsed from the output into `tool_calls` when the request has
+  `tools`, with `finish_reason: "tool_calls"` when the model stopped on its own;
+  without `tools` the call text stays in `content`, on both models. An answer cut
   at `max_tokens` keeps `length` and returns only the calls that were closed; a
-  half-written call stays in `content`. Each architecture has its own parser
+  half-written call stays in `content`. Each architecture parses its own format
   (`quartz/server/dialects.py`).
-- Images must be base64 `data:` URLs and need `--mmproj`; otherwise HTTP 400.
+- Images must be base64 `data:` URLs and need `--mmproj`; otherwise HTTP 400. A
+  request carries at most 8 images, the size of the engine's image cache. Its
+  encode and its generate hold the generation lock together: another request's
+  encode cannot evict them, and more than 8 in one request is a 400.
 - `timings` follows llama-server: tokens from the prefix cache, prompt and
   decode counts, times and speeds.
-- Bad requests get HTTP 400. If the engine fails mid-answer, a normal request
-  gets HTTP 500 and a streaming one an `error` event before `[DONE]`. A device
-  error is more than that: the engine ends the process, so the request in flight
-  loses its connection, and the supervisor starts the server again
-  ([troubleshooting](troubleshooting.md)).
+- Bad requests get HTTP 400, a body over the limit 413. If the engine fails
+  mid-answer, a normal request gets HTTP 500 and a streaming one an `error` event
+  before `[DONE]`. A device error is more than that: the engine ends the process,
+  so the request in flight loses its connection, and the supervisor starts the
+  server again ([troubleshooting](troubleshooting.md)).
+
+## What stays per model
+
+Both architectures behave the same everywhere else. These come from the models
+themselves, and from their templates in the GGUF:
+
+- The template: Qwen's needs a user message, and a system message when there is
+  one comes first; it takes `reasoning_effort` as one of `xhigh` / `medium` /
+  `low`. Inkling's takes the same names, mapped onto its own scale, and any
+  number 0..0.99. A request a template refuses is a 400 with its message.
+- Thinking off: `enable_thinking: false` in Qwen's template, `reasoning_effort:
+  none` in Inkling's. The server sets whichever the template takes, so
+  `enable_thinking: false` and `reasoning_effort: none` work on both.
+- The generated text: `<tool_call>` blocks for Qwen, `<|content_...|>` blocks for
+  Inkling, each read by its own parser.
+- `--dspine` is DSpine/MTP rounds for Qwen and DSpark rounds for Inkling; the log
+  line names them (`dspine` or `mtp`, `dspark` or `plain`).
 
 ## Chat template
 

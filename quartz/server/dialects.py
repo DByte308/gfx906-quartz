@@ -227,14 +227,14 @@ class Inkling(Dialect):
     def parse(self, text, think_open, tools, complete=True):
         out = {"r": [], "c": [], "calls": []}
         s = _InklingStream(lambda x: out["r"].append(x) or True, lambda x: out["c"].append(x) or True,
-                           lambda x: out["calls"].extend(x) or True)
+                           lambda x: out["calls"].extend(x) or True, tools)
         s.feed(text)
         s.close(complete)
         r = "".join(out["r"]).strip()
         return (r if out["r"] else None), "".join(out["c"]).strip("\n"), out["calls"]
 
     def stream(self, think_open, tools, reasoning, content, calls):
-        return _InklingStream(reasoning, content, calls)
+        return _InklingStream(reasoning, content, calls, tools)
 
     def flags(self, text, think_open, content, calls):
         f = []
@@ -244,8 +244,9 @@ class Inkling(Dialect):
 
 
 class _InklingStream:
-    def __init__(self, reasoning, content, calls):
+    def __init__(self, reasoning, content, calls, tools=None):
         self.send_r, self.send_c, self.send_calls = reasoning, content, calls
+        self.tools = tools                       # without tools a call's text stays content
         self.mode, self.name, self.body, self.buf = "out", "", "", ""   # out | head | think | text | tool_* | skip
         self.calls = []
 
@@ -280,7 +281,8 @@ class _InklingStream:
                 self._end_tool()
             self.mode, self.name, self.body = "head", "", ""
         elif m in Inkling._KIND:
-            self.mode = Inkling._KIND[m]
+            kind = Inkling._KIND[m]
+            self.mode = kind if self.tools or not kind.startswith("tool") else "text"
         elif m == "<|end_message|>":
             if self.mode.startswith("tool"):
                 self._end_tool()
