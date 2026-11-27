@@ -824,18 +824,41 @@ def link_fallback(link, hung, tried_host, cards=2):
     return bool(hung) and not tried_host and link in (None, "", "auto") and cards == 2
 
 
+RUN_BACKOFF = 5          # seconds before a restart after ready, doubled on each quick death
+RUN_BACKOFF_MAX = 60
+RUN_LONG = 600           # a run at least this long clears that backoff and the count of deaths
+
+
+def run_restart(rc, secs, deaths, limit, stopped=False):
+    """(restart?, seconds to wait, deaths) for a server that had been ready and ended.
+
+    `deaths` counts the quick deaths in a row before this one, and `limit` how many of
+    them restart the server (`0`: none); the count returned includes this one. A run of
+    RUN_LONG seconds or more is not quick: the count and the backoff start over. A stop
+    or a clean exit keeps the server down."""
+    deaths = 1 if secs >= RUN_LONG else deaths + 1
+    if stopped or rc == 0 or limit <= 0 or deaths > limit:
+        return False, 0, deaths
+    return True, min(RUN_BACKOFF * 2 ** (deaths - 1), RUN_BACKOFF_MAX), deaths
+
+
 def supervise(args):
     """Run the server as a child and restart it when its start crashes or hangs, as
     HIP initialisation occasionally does. Errors the child reports itself, such as
     a refused model, are not retried, with one exception: a peer check that hangs leaves
     its kernel stuck on the cards, so in the default link mode the start is redone once
     with QZ_LINK=host. QZ_START_RETRIES (default 3) caps the attempts, QZ_START_TIMEOUT
-    (default 180 s) the wait for ready."""
+    (default 180 s) the wait for ready.
+
+    A child that dies after it was ready is started again, as run_restart() decides: the
+    engine calls exit(1) on a device error, and the server cannot carry on. QZ_RUN_RESTARTS
+    (default 5) caps those restarts, QZ_RUN_RESTARTS=0 turns them off."""
     tries = max(1, int(os.environ.get("QZ_START_RETRIES", "3")))
+    runs = max(0, int(os.environ.get("QZ_RUN_RESTARTS", "5")))
     wait = float(os.environ.get("QZ_START_TIMEOUT", "180"))
     stop = []
     host = False                           # a start has been asked for the host link
-    crashes = 0
+    crashes = deaths = 0                   # starts that crashed, runs that died after ready
 
     def on_signal(n, _frame):
         stop.append(n)                    # asked to quit: no restart
@@ -861,7 +884,26 @@ def supervise(args):
             pass
         os.close(rd)
         if ready:
-            sys.exit(child.wait())
+            crashes = 0                             # this start worked: a new run counts from scratch
+            t_ready = time.time()
+            rc = child.wait()
+            secs = time.time() - t_ready
+            if stop or rc == 0 or runs == 0:
+                sys.exit(rc)                        # asked to quit, a clean exit, or no restart asked for
+            again, delay, deaths = run_restart(rc, secs, deaths, runs)
+            if not again:
+                log("run: the server died %d times in a row after ready, giving up" % deaths)
+                sys.exit(1)
+            how = "code %d" % rc if rc >= 0 else "signal %s" % (
+                signal.Signals(-rc).name if -rc in signal.valid_signals() else -rc)
+            log("run: the server died after ready: %s after %.0f s, restarting in %.0f s (%d/%d)" % (
+                how, secs, delay, deaths, runs))
+            end = time.time() + delay
+            while not stop and time.time() < end:   # a SIGINT/SIGTERM cuts the wait short
+                time.sleep(min(1, end - time.time()))
+            if stop:
+                sys.exit(rc)                        # asked to quit while waiting: no restart
+            continue
         if timed_out:
             log("start: no ready after %.0f s, killing it" % wait)
             child.kill()

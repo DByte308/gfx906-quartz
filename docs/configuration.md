@@ -47,6 +47,7 @@ Every flag and environment variable, with its default.
 | `QZ_DS_ROWS` | unset | Inkling: `2`..`8` fixes the DSpark round's rows, the anchor and its drafts. Unset, each round picks its width from the recent acceptance and the measured round times |
 | `QZ_IMG_MIN_TOKENS`, `QZ_IMG_MAX_TOKENS` | `8`, `4096` | Fewest and most tokens an image resizes to; each token takes a context row. Inkling reads only the maximum |
 | `QZ_START_RETRIES` | `3` | Start attempts when the server crashes or hangs before it is ready; `0` runs without the supervisor. A peer check that hangs is its own case: one restart with `QZ_LINK=host`, in the default mode only |
+| `QZ_RUN_RESTARTS` | `5` | Restarts after the server dies once it is ready: a device error ends the process. Each wait is 5 s, doubled per consecutive quick death up to 60 s; a run of 10 minutes clears the count. `0` never restarts |
 | `QZ_START_TIMEOUT` | `180` | Seconds to wait for each start attempt |
 
 The server sets `QZ_DSPINE` and `QZ_MMPROJ` from `--dspine` and `--mmproj`, and

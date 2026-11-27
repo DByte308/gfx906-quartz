@@ -42,7 +42,10 @@ adds a `quartz_note` to the response.
 - `timings` follows llama-server: tokens from the prefix cache, prompt and
   decode counts, times and speeds.
 - Bad requests get HTTP 400. If the engine fails mid-answer, a normal request
-  gets HTTP 500 and a streaming one an `error` event before `[DONE]`.
+  gets HTTP 500 and a streaming one an `error` event before `[DONE]`. A device
+  error is more than that: the engine ends the process, so the request in flight
+  loses its connection, and the supervisor starts the server again
+  ([troubleshooting](troubleshooting.md)).
 
 ## Chat template
 

@@ -55,6 +55,19 @@ taken and the start-up summary repeats it (`… | link host (no P2P) | …`):
   with QZ_LINK=host, …` — the server's own line, after a start that gave up on a
   hanging peer check in `auto` mode. One restart, never a loop.
 
+## After ready
+
+The engine calls `exit(1)` on a device error, so the server's own supervisor
+starts the process again:
+
+- `run: the server died after ready: code 1 after 312 s, restarting in 5 s (1/5)`
+  — how it ended (`code N`, or `signal SIGSEGV`), how long it ran after ready,
+  and the wait before the next start. The wait doubles on each quick death, to
+  60 s; a run of 10 minutes clears it.
+- `run: the server died 6 times in a row after ready, giving up` — the restarts
+  ran out (`QZ_RUN_RESTARTS`, [configuration](configuration.md)): the supervisor
+  exits with code 1.
+
 ## While running
 
 | Symptom | Cause and fix |
