@@ -151,6 +151,9 @@ struct qz_trunk_args {
     int fcap_cap;                 // [5][fcap_cap][QZ_D], row = position % fcap_cap
     int rope_shift;               // rope = arena position + rope_shift. An image in the
                                   // prompt advances rope by max(nx, ny), not nx * ny
+#ifdef QZ_PROF
+    uint64_t * prof;              // [64] s_memrealtime tick accumulators (block 0)
+#endif
 };
 
 #include "qwen35_cycle.hip"

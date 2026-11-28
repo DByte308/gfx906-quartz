@@ -162,6 +162,8 @@ class Engine:
     def drafter_name(self, drafted):
         """Name of the decode mode for the log line."""
         if self.arch == "qwen35":
+            if os.environ.get("QZ_PLAIN") not in (None, "", "0"):
+                return "plain"
             return "dspine" if drafted else "mtp"
         return "dspark" if drafted else "plain"
 

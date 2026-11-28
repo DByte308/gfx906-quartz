@@ -69,6 +69,7 @@ struct q35_ctx : qz_ctx {
     size_t img_cap = 0;
 
     qz_dsrun ds;
+    bool plain = false;   // QZ_PLAIN: decode plain autoregressive (no MTP, no DSpine)
     // drafter switch, on with DSpine unless QZ_NO_SWITCH: DSpine or MTP, mid-answer
     struct {
         bool on = false;
@@ -148,6 +149,43 @@ static std::vector<uint64_t> qz_keys(const std::vector<int32_t> & p, const qz_mm
     return k;
 }
 
+// Flush cycle-captured features of positions a .. b-1 from pf.feat into DSpine's rings.
+static void qz_feat_fill(q35_ctx * c, int a, int b) {
+    const int fcap = c->pf.Mmax;
+    while (a < b) {
+        const int r0 = a % fcap, n = std::min(b - a, fcap - r0);
+        c->ds.fill_prefill(c->pf.feat + (size_t) r0 * QZ_D, fcap, a, n);
+        a += n;
+    }
+}
+
+// Run up to max_new plain autoregressive steps from (pos, anchor), updating pos and
+// anchor. When ds_on, captures target features into pf.feat and flushes them into
+// DSpine's rings so DSpine rounds can resume immediately via eng.sw_pc / eng.sw_pend.
+static int qz_plain_run(q35_ctx * c, int & pos, int32_t & anchor, int max_new,
+                        const std::vector<int32_t> & s, qz_emit_cb cb, void * user,
+                        qz_gen_stats * st, bool ds_on) {
+    qz_engine & e = c->eng;
+    int fl = pos;
+    std::function<bool(int, int)> prev_hook;
+    if (ds_on) {
+        prev_hook = std::move(e.sw_hook);
+        e.C[0].A.fcap = c->pf.feat;
+        e.C[0].A.fcap_cap = c->pf.Mmax;
+        e.sw_hook = [&](int p, int n) {
+            if (p + n - fl >= c->sw.flush) { qz_feat_fill(c, fl, p + n); fl = p + n; }
+            return prev_hook ? prev_hook(p, n) : false;
+        };
+    }
+    const int rc = e.decode_plain(pos, anchor, max_new, s, (qz_emit_fn) cb, user, st);
+    if (ds_on) {
+        if (rc == 0 && fl < pos) qz_feat_fill(c, fl, pos);
+        e.C[0].A.fcap = nullptr;
+        e.sw_hook = std::move(prev_hook);
+    }
+    return rc;
+}
+
 // decode from pos, the anchor, switching drafters. DSpine segments stage MTP entries,
 // MTP segments capture DSpine features. A switch recomputes the uncommitted rows.
 static int qz_switch_run(q35_ctx * c, int pos, int32_t anchor, int max_new, const std::vector<int32_t> & s,
@@ -174,13 +212,7 @@ static int qz_switch_run(q35_ctx * c, int pos, int32_t anchor, int max_new, cons
         w.p0 += (int) w.tok.size();
         w.tok.clear();
     };
-    auto feat_fill = [&](int a, int b) {   // cycle-captured features of positions a .. b-1
-        while (a < b) {
-            const int r0 = a % fcap, n = std::min(b - a, fcap - r0);
-            ds.fill_prefill(pf.feat + (size_t) r0 * QZ_D, fcap, a, n);
-            a += n;
-        }
-    };
+    auto feat_fill = [&](int a, int b) { qz_feat_fill(c, a, b); };
     double ds_tps = 0, mtp_est = 0;
     const bool sw_log = qz_sw_log_on();
     int seg_pos0 = pc, cur_probe = w.probe;
@@ -334,6 +366,23 @@ static int qz_run(q35_ctx * c, const std::vector<int32_t> & p, int max_new, cons
     if (!c->pf_ok || (P < c->pf_min && !mm)) {
         qz_cache_drop(c);   // the engine's own path resets the arena
         if (mm) { if (st) st->stop = -1; return -1; }   // image rows need the batched prefill
+        if (c->plain) {
+            const auto tp0 = std::chrono::steady_clock::now();
+            c->eng.reset_state();
+            int pf_cyc = 0;
+            for (int q = 0; q < P - 1; q++) {
+                if (c->eng.abort_flag) { if (st) { st->stop = 2; st->n_prompt = P; } return 0; }
+                int32_t dummy = 0;
+                if (c->eng.step_plain(q, p[q], dummy, false) != 0) { if (st) { st->stop = -1; st->n_prompt = P; } return -1; }
+                pf_cyc++;
+            }
+            const double p_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
+            int pos = P - 1;
+            int32_t anchor = p[P - 1];
+            const int rc = c->eng.decode_plain(pos, anchor, max_new, s, (qz_emit_fn) cb, user, st);
+            if (st) { st->prefill_ms = p_ms; st->prefill_cycles = pf_cyc; st->n_prompt = P; }
+            return rc;
+        }
         return c->eng.generate(p, max_new, s, (qz_emit_fn) cb, user, st);
     }
     const auto t0 = std::chrono::steady_clock::now();
@@ -370,14 +419,21 @@ static int qz_run(q35_ctx * c, const std::vector<int32_t> & p, int max_new, cons
     c->last_cached = start;
     const double pf_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     if (qz_rlog_on())
-        qz_rlog_req("qwen35", ds_on && c->sw.on ? "switch" : ds_on ? "dspine" : "mtp", p.data(), P);
+        qz_rlog_req("qwen35", c->plain ? "plain" : ds_on && c->sw.on ? "switch" : ds_on ? "dspine" : "mtp", p.data(), P);
     // greedy and sampled requests both run on DSpine. A sampled one drafts from the
     // drafter's calibrated q, with exact accept and residual.
-    const int rc = ds_on && c->sw.on
-        ? qz_switch_run(c, P - 1, p[P - 1], max_new, s, cb, user, st)
-        : ds_on
-        ? c->ds.generate(c->eng, P - 1, p[P - 1], max_new, s, (qz_emit_fn) cb, user, st)
-        : c->eng.generate(std::vector<int32_t>{ p[P - 1] }, max_new, s, (qz_emit_fn) cb, user, st, P - 1);
+    int rc = 0;
+    if (c->plain) {
+        int pos = P - 1;
+        int32_t anchor = p[P - 1];
+        rc = qz_plain_run(c, pos, anchor, max_new, s, cb, user, st, ds_on);
+    } else if (ds_on && c->sw.on) {
+        rc = qz_switch_run(c, P - 1, p[P - 1], max_new, s, cb, user, st);
+    } else if (ds_on) {
+        rc = c->ds.generate(c->eng, P - 1, p[P - 1], max_new, s, (qz_emit_fn) cb, user, st);
+    } else {
+        rc = c->eng.generate(std::vector<int32_t>{ p[P - 1] }, max_new, s, (qz_emit_fn) cb, user, st, P - 1);
+    }
     if (st) { st->prefill_ms += pf_ms; st->n_prompt = P; }
     if (qz_rlog_on()) qz_rlog_end(st ? st->n_gen : 0, st ? st->decode_ms : 0.0, st ? st->stop : 0);
     return rc;
@@ -607,8 +663,11 @@ static qz_ctx * create(const char * model, const qz_create_opts & o) {
             return nullptr;
         }
     }
+    const char * pl = getenv("QZ_PLAIN");
+    c->plain = pl && *pl && strcmp(pl, "0") != 0;
+    if (c->plain) fprintf(stderr, "quartz: plain decode on (QZ_PLAIN)\n");
     const char * no_sw = getenv("QZ_NO_SWITCH");
-    if (c->ds.on && !(no_sw && *no_sw && strcmp(no_sw, "0") != 0)) {
+    if (!c->plain && c->ds.on && !(no_sw && *no_sw && strcmp(no_sw, "0") != 0)) {
         auto & w = c->sw;
         if (const char * v = getenv("QZ_SW_MARGIN")) w.margin = (float) atof(v);
         if (const char * v = getenv("QZ_SW_PROBE")) w.probe = atoi(v);

@@ -172,14 +172,38 @@ __device__ __forceinline__ void qz_fl9c_flash(const __half * __restrict__ kv_k, 
 #undef FL9C_STORE_V
     }
     // one partial per query
-    #pragma unroll
-    for (int j = 0; j < QW; j++) {
-        if (j < nq) {
-            const int qi = w + 8 * j, t = qi / GQA, hl = qi % GQA;
-            const float l = qz_wsum(l_ln[j]);
-            const size_t slot = (size_t) (t * HQ + kvh * GQA + hl) * NS + sp;
-            *(float4 *) (pacc + slot * QZ_HD + d0) = make_float4(ac[j][0], ac[j][1], ac[j][2], ac[j][3]);
-            if (lane == 0) { pm[slot] = m_run[j]; pl[slot] = l; }
+    if constexpr (T == 1) {
+        if (tl0 < tl1) {
+            #pragma unroll
+            for (int j = 0; j < QW; j++) {
+                if (j < nq) {
+                    const int qi = w + 8 * j, t = qi / GQA, hl = qi % GQA;
+                    const float l = qz_wsum(l_ln[j]);
+                    const size_t slot = (size_t) (t * HQ + kvh * GQA + hl) * NS + sp;
+                    *(float4 *) (pacc + slot * QZ_HD + d0) = make_float4(ac[j][0], ac[j][1], ac[j][2], ac[j][3]);
+                    if (lane == 0) { pm[slot] = m_run[j]; pl[slot] = l; }
+                }
+            }
+        } else if (lane == 0) {
+            #pragma unroll
+            for (int j = 0; j < QW; j++) {
+                if (j < nq) {
+                    const int qi = w + 8 * j, t = qi / GQA, hl = qi % GQA;
+                    const size_t slot = (size_t) (t * HQ + kvh * GQA + hl) * NS + sp;
+                    pm[slot] = QZ_FBIG; pl[slot] = 0.f;
+                }
+            }
+        }
+    } else {
+        #pragma unroll
+        for (int j = 0; j < QW; j++) {
+            if (j < nq) {
+                const int qi = w + 8 * j, t = qi / GQA, hl = qi % GQA;
+                const float l = qz_wsum(l_ln[j]);
+                const size_t slot = (size_t) (t * HQ + kvh * GQA + hl) * NS + sp;
+                *(float4 *) (pacc + slot * QZ_HD + d0) = make_float4(ac[j][0], ac[j][1], ac[j][2], ac[j][3]);
+                if (lane == 0) { pm[slot] = m_run[j]; pl[slot] = l; }
+            }
         }
     }
     __syncthreads();                                      // buf / pw are the cycle's scratch again
@@ -192,23 +216,27 @@ __device__ __forceinline__ void qz_fl9c_reduce(const float * __restrict__ pm, co
                                                const float * __restrict__ pacc,
                                                const float * __restrict__ gate, int gate_stride, float * __restrict__ attn_out,
                                                unsigned char * __restrict__ gv_vals, float * __restrict__ gv_scal,
-                                               float * ws, int row_h, int tid) {
+                                               float * ws, int row_h, int tid, int ns_act = FL9_NS) {
     constexpr int NS = FL9_NS;
     const int h = row_h % HQ;
     const size_t base = (size_t) row_h * NS;
     if (tid < 64) {
-        const float mi = tid < NS ? pm[base + tid] : QZ_FBIG;
+        const float mi = tid < ns_act ? pm[base + tid] : QZ_FBIG;
         const float M = fl9_wmax(mi);
-        const float wgt = tid < NS && mi > QZ_FBIG ? __builtin_amdgcn_exp2f(mi - M) : 0.f;
+        const float wgt = tid < ns_act && mi > QZ_FBIG ? __builtin_amdgcn_exp2f(mi - M) : 0.f;
         if (tid < 32) ws[tid] = wgt;
-        const float L = qz_wsum(tid < NS ? wgt * pl[base + tid] : 0.f);
+        const float L = qz_wsum(tid < ns_act ? wgt * pl[base + tid] : 0.f);
         if (tid == 0) ws[32] = L > 0.f ? 1.f / L : 0.f;
     }
     __syncthreads();
     if (tid < QZ_HD) {
         float os = 0.f;
-        #pragma unroll 6
-        for (int s = 0; s < NS; s++) os += ws[s] * pacc[(base + s) * QZ_HD + tid];
+        if constexpr (T == 1) {
+            for (int s = 0; s < ns_act; s++) os += ws[s] * pacc[(base + s) * QZ_HD + tid];
+        } else {
+            #pragma unroll 6
+            for (int s = 0; s < NS; s++) os += ws[s] * pacc[(base + s) * QZ_HD + tid];
+        }
         os *= ws[32];
         attn_out[(size_t) h * QZ_HD + tid] = os;
         const float g = gate[(size_t) h * gate_stride + tid];

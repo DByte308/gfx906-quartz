@@ -44,6 +44,7 @@ Every flag and environment variable, with its default.
 | `QZ_SW_LOG` | unset | Anything but `0` logs one `sw_seg:` line per drafter segment while the switch is on: drafter, first position, tokens, rounds, ms, tok/s and why the segment ended. Both models |
 | `QZ_ROUND_LOG` | unset | Path of a JSONL file: a line per request, per decode round (drafter, rows, accepted, ms, tokens) and per answer end, for requests that run through the batched prefill (`quartz/core/round_log.h`). Nothing is written while it is unset |
 | `QZ_NO_SWITCH` | unset | Set to any value but `0`, it keeps the drafter for the whole answer (unset, empty and `0` leave the switch on). By default, with `--dspine`, Qwen switches between DSpine and MTP on measured tok/s, and Inkling between DSpark rounds and single steps on measured speed |
+| `QZ_PLAIN` | unset | Qwen: set to any value but `0`, decode runs plain autoregressive (one target forward per token via `qz_cycle<1>`, no MTP head and no DSpine draft/verify) for the whole answer; with `--dspine`, still keeps DSpine's feature context rings filled |
 | `QZ_SW_MARGIN`, `QZ_SW_PROBE`, `QZ_SW_WIN` | Qwen: `0.95`, `384`, `128`; Inkling: `0.82`, `64`, `24` | Qwen: leave DSpine when its tok/s over the last `win` tokens drops below `margin` times MTP's (the last measured MTP rate; before any, an estimate from DSpine's round time). Back to DSpine after `probe` MTP tokens, doubled up to 2048 when DSpine is left again soon after | Inkling: leave DSpark when its tok/s over `win` tokens drops below `margin` times the single step's (timed at the start and whenever the context has moved 2048 positions); back after `probe` single steps, same back-off |
 | `QZ_DS_ROWS` | unset | Inkling: `2`..`8` fixes the DSpark round's rows, the anchor and its drafts. Unset, each round picks its width from the recent acceptance and the measured round times |
 | `QZ_IMG_MIN_TOKENS`, `QZ_IMG_MAX_TOKENS` | `8`, `4096` | Fewest and most tokens an image resizes to; each token takes a context row. Inkling reads only the maximum |
@@ -64,8 +65,8 @@ One line per finished request:
 17:44:55 1402 tok 103.5 t/s 5.90/rnd dspine | prompt 28055, 26324 cached, 3.4 s
 ```
 
-Output tokens, decode speed, tokens per round, decode mode (`mtp` or `dspine`
-for Qwen, `plain` or `dspark` for Inkling), prompt tokens, tokens taken from the
+Output tokens, decode speed, tokens per round, decode mode (`mtp`, `dspine`, or
+`plain` for Qwen, `plain` or `dspark` for Inkling), prompt tokens, tokens taken from the
 prefix cache, prefill time, and the finish reason when it is not `stop`.
 
 On a machine with GPUs other than gfx906, a `devices:` line at start names the

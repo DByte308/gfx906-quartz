@@ -70,9 +70,13 @@ half mask leaves the barrier short of a CU and hangs; the alternating one does n
 
 ### Drafters
 
-Decode always drafts: the target verifies several proposed tokens in one pass
+By default decode drafts: the target verifies several proposed tokens in one pass
 and keeps those it agrees with, so the output equals plain decoding (exactly
-for greedy, in distribution for sampling).
+for greedy, in distribution for sampling). A plain autoregressive path
+(`qz_engine::decode_plain` / `qz_plain_run`, enabled with `QZ_PLAIN=1`) is also
+available: it runs `qz_cycle<1>` with no MTP launch, picking one token per step
+with the request's sampler while keeping DSpine's feature context filled when
+DSpine is loaded.
 
 | Drafter | What it is | Rows per round |
 |:---|:---|:---|

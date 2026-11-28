@@ -120,3 +120,107 @@ template <int T, int S> __device__ __forceinline__ void qz_gemv_rows_tk(
         const char * w_vals, const __half * w_scal, int ldw, int N, int r0, int lane, float (&acc)[T][S]) {
     qz_gemv_core<T, S>(a_vals, a_scal, lda, lda / 32, n_uh, w_vals, w_scal, ldw, ldw / 32, N, r0, lane, acc);
 }
+
+// ---- T=1 coalesced 16B/lane BIT-EXACT Q8_0 GEMV (gfx906) ----
+// Each 64-lane wave reads 1024 contiguous bytes (32 Q8_0 blocks = 16 full 64B cache lines)
+// per single buffer_load_dwordx4: even lane 2k loads the low 16B of block k, odd lane 2k+1
+// loads the high 16B. 1-cycle DPP quad_perm 0xB1 combines the exact int32 dot halves;
+// even/odd chunks accumulate into acc_lo/acc_hi and reduce across even lanes in the exact
+// baseline 64-lane FP tree order (bitwise identical to qz_gemv_core<1, S>).
+template <class P> __device__ __forceinline__ P qz_sptr(P p) {
+    const unsigned long long a = (unsigned long long) p;
+    const unsigned int lo = (unsigned int) __builtin_amdgcn_readfirstlane((unsigned int) a);
+    const unsigned int hi = (unsigned int) __builtin_amdgcn_readfirstlane((unsigned int) (a >> 32));
+    return (P) (((unsigned long long) hi << 32) | lo);
+}
+
+__device__ __forceinline__ float qz_wsum_even32_exact(float x) {
+    x += __shfl_xor(x, 32, 64);
+    x += __shfl_xor(x, 16, 64);
+    x += qz_dpp<0x128>(x);   // row_ror:8
+    x += qz_dpp<0x124>(x);   // row_ror:4
+    x += qz_dpp<0x4E>(x);    // quad_perm [2,3,0,1]
+    return x;
+}
+
+template <int K_C, int C0, int NG, int AUX>
+__device__ __forceinline__ void qz_coal16_grp(
+        const unsigned char * lq, const float * ls,
+        const __amdgpu_buffer_rsrc_t rv, const __amdgpu_buffer_rsrc_t rs,
+        int lane, int k32, float & acc_lo, float & acc_hi) {
+    constexpr int NU = K_C / 32;
+    constexpr int NC = (NU + 31) / 32;
+    qz_v4u w[NG];
+    unsigned short sh[NG];
+    #pragma unroll
+    for (int ci = 0; ci < NG; ci++) {
+        const int c = C0 + ci;
+        const unsigned int voff = (unsigned int)(c * 1024 + lane * 16);
+        const unsigned int soff = (unsigned int)((c * 32 + k32) * 2);
+        w[ci]  = __builtin_bit_cast(qz_v4u, __builtin_amdgcn_raw_buffer_load_b128(rv, voff, 0, AUX));
+        sh[ci] = __builtin_amdgcn_raw_buffer_load_b16(rs, soff, 0, AUX);
+    }
+    // Pin all NG loads ahead of the first DOT4 so LLVM keeps all NG chunks in flight
+    asm volatile ("" : "+v"(w[0].x) : "v"(w[NG - 1].w), "v"(sh[NG - 1]));
+    #pragma unroll
+    for (int ci = 0; ci < NG; ci++) {
+        const int c = C0 + ci;
+        const int byte_off = c * 1024 + lane * 16;
+        const int safe_off = (c < NC - 1 || (NU % 32 == 0)) ? byte_off : min(byte_off, K_C - 16);
+        const uint4 a = *(const uint4 *)(lq + safe_off);
+        const float sa = ls[c * 32 + k32];
+        int d = 0;
+        DOT4(d, w[ci].x, a.x);
+        DOT4(d, w[ci].y, a.y);
+        DOT4(d, w[ci].z, a.z);
+        DOT4(d, w[ci].w, a.w);
+        d += __builtin_amdgcn_update_dpp(0, d, 0xB1, 0xF, 0xF, true);
+        const float term = (float) d * __half2float(__ushort_as_half(sh[ci])) * sa;
+        if ((c & 1) == 0) acc_lo += term;
+        else              acc_hi += term;
+    }
+}
+
+// Single-row T=1 coalesced GEMV for compile-time K_C. Requires ls padded with 0.f up to
+// ((K_C/32 + 31) / 32) * 32 elements when (K_C/32) % 32 != 0. Result valid in lane 0.
+template <int K_C, int AUX = 3>
+__device__ __forceinline__ float qz_gemv_coal16_t1(
+        const unsigned char * lq, const float * ls,
+        const char * wv, const __half * ws, int N, int r, int lane) {
+    constexpr int NU = K_C / 32;
+    constexpr int NC = (NU + 31) / 32;
+    const int k32 = lane >> 1;
+    const int rb = __builtin_amdgcn_readfirstlane(min(r, N - 1));
+    const __amdgpu_buffer_rsrc_t rv = __builtin_amdgcn_make_buffer_rsrc(
+            (void *)(qz_sptr(wv) + (size_t) rb * K_C), (short) 0, K_C, 0x00027000);
+    const __amdgpu_buffer_rsrc_t rs = __builtin_amdgcn_make_buffer_rsrc(
+            (void *)(qz_sptr(ws) + (size_t) rb * NU), (short) 0, NU * 2, 0x00027000);
+    float acc_lo = 0.f, acc_hi = 0.f;
+    if constexpr (NC <= 5) {
+        qz_coal16_grp<K_C, 0, NC, AUX>(lq, ls, rv, rs, lane, k32, acc_lo, acc_hi);
+    } else if constexpr (NC == 9) {
+        qz_coal16_grp<K_C, 0, 3, AUX>(lq, ls, rv, rs, lane, k32, acc_lo, acc_hi);
+        qz_coal16_grp<K_C, 3, 3, AUX>(lq, ls, rv, rs, lane, k32, acc_lo, acc_hi);
+        qz_coal16_grp<K_C, 6, 3, AUX>(lq, ls, rv, rs, lane, k32, acc_lo, acc_hi);
+    } else {
+        static_assert(NC <= 5 || NC == 9, "unsupported K_C for qz_gemv_coal16_t1");
+    }
+    return qz_wsum_even32_exact(acc_lo + acc_hi);
+}
+
+// T=1 slice GEMV using 8-row slabs (1 row/wave, S=1) and coalesced 16B/lane loads.
+template <int K_C, int AUX = 3>
+__device__ __forceinline__ void qz_gemv_slice_t1_c16(
+        const unsigned char * a_vals, const float * a_scal,
+        const char * w_vals, const __half * w_scal, int N, float * y, int off = 0) {
+    const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 6), lane = threadIdx.x & 63;
+    const char * wv = qz_sptr(w_vals);
+    const __half * ws = qz_sptr(w_scal);
+    int g0 = (int) blockIdx.x - off;
+    while (g0 < 0) g0 += gridDim.x;
+    for (int g = g0; g * 8 < N; g += gridDim.x) {
+        const int r = g * 8 + wave;
+        const float acc = qz_gemv_coal16_t1<K_C, AUX>(a_vals, a_scal, wv, ws, N, r, lane);
+        if (lane == 0 && r < N) y[r] = acc;
+    }
+}
