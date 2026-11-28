@@ -641,13 +641,14 @@ static __global__ __launch_bounds__(256) void k_ds_fold_argmax(const float * bas
     for (int off = 32; off > 0; off >>= 1) { const unsigned long long o = __shfl_xor(key, off, 64); key = o > key ? o : key; }
     __shared__ unsigned long long sb[4];
     if ((threadIdx.x & 63) == 0) sb[threadIdx.x >> 6] = key;
-    if (SMP) {                                     // this block's (max, sumexp) of logit * invTq
+    if (sa.part) {                                 // this block's (max, sumexp) of logit * lse_invT
+        const float lse_invT = SMP ? sa.invTq : 1.f;
         __shared__ float sm[4], ss[4];
         float m = -INFINITY;
-        for (int e = 0; e < DS_FE; e++) if (v0 + e < nvalid) m = fmaxf(m, s[e] * sa.invTq);
+        for (int e = 0; e < DS_FE; e++) if (v0 + e < nvalid) m = fmaxf(m, s[e] * lse_invT);
         for (int off = 32; off > 0; off >>= 1) m = fmaxf(m, __shfl_xor(m, off, 64));
         float l = 0.f;
-        for (int e = 0; e < DS_FE; e++) if (v0 + e < nvalid) l += expf(s[e] * sa.invTq - m);
+        for (int e = 0; e < DS_FE; e++) if (v0 + e < nvalid) l += expf(s[e] * lse_invT - m);
         for (int off = 32; off > 0; off >>= 1) l += __shfl_xor(l, off, 64);
         if ((threadIdx.x & 63) == 0) { sm[threadIdx.x >> 6] = m; ss[threadIdx.x >> 6] = l; }
         __syncthreads();
@@ -789,6 +790,7 @@ struct ink2_dspark {
     float * lses[QZ_NC] = {};                      // device: [DS_BS][DS_LSEB][2] fold block partials
     float * lsem[QZ_NC] = {};                      // device: [DS_BS][2] merged per row, per card
     float * lseh[QZ_NC] = {};                      // pinned: [DS_BS][2]
+    float dprob[DS_BS - 1] = {};                   // host: per-row draft confidence (greedy softmax)
     int * qid_d[QZ_NC] = {};                       // device: [DS_BS][DS_QID] candidate ids
     int * qid_h = nullptr;                     // pinned: the same
     float * qs_d[QZ_NC] = {};                      // device: [DS_BS][DS_QID] drafter logits
@@ -1124,7 +1126,7 @@ struct ink2_dspark {
             dsamp sc[QZ_NC];
             for (int c = 0; c < QZ_NC; c++)
                 sc[c] = sa ? dsamp{ sa->invTq, sa->seed, sa->rnd, lses[c] + (size_t) r * DS_LSEB * 2, sa->cap }
-                           : dsamp{ 0.f, 0, 0, nullptr, 0.f };
+                           : dsamp{ 1.f, 0, 0, lses[c] + (size_t) r * DS_LSEB * 2, 0.f };
             k_ds_joint<<<3 * DS_R / 8, 512, 0, st>>>(jw, jb, state, w1, i, tok, hid + (size_t) r * D, g, joint, best[0], xbest[0],
                                                      fl[0], sq - 1, errd[0], out_d);
             ds_peers P;
@@ -1152,10 +1154,8 @@ struct ink2_dspark {
         for (int c = 0; c < QZ_NC; c++) {
             ICHECK(hipSetDevice(qz_dev_of(c)));
             hipStream_t cs = E->C[c].st;
-            if (sa) {
-                k_ds_lse_merge<<<nd, 64, 0, cs>>>(lses[c], nb[c], lsem[c]);
-                ICHECK(hipMemcpyAsync(lseh[c], lsem[c], (size_t) nd * 2 * sizeof(float), hipMemcpyDeviceToHost, cs));
-            }
+            k_ds_lse_merge<<<nd, 64, 0, cs>>>(lses[c], nb[c], lsem[c]);
+            ICHECK(hipMemcpyAsync(lseh[c], lsem[c], (size_t) nd * 2 * sizeof(float), hipMemcpyDeviceToHost, cs));
             if (c) ICHECK(hipMemcpyAsync(&out_h[7 + c], errd[c], sizeof(int), hipMemcpyDeviceToHost, cs));
         }
         for (int c = 0; c < QZ_NC; c++) { ICHECK(hipSetDevice(qz_dev_of(c))); ICHECK(hipStreamSynchronize(E->C[c].st)); }
@@ -1163,6 +1163,15 @@ struct ink2_dspark {
         for (int c = 0; c < QZ_NC; c++)
             if (out_h[7 + c]) { fprintf(stderr, "dspark: the Markov chain's cross-card wait timed out (step %u, card %d)\n", seq, c); exit(1); }
         for (int i = 0; i < nd; i++) out[i] = out_h[i];
+        if (!sa) {
+            for (int r = 0; r < nd; r++) {
+                float m = lseh[0][2 * r];
+                for (int c = 1; c < QZ_NC; c++) m = fmaxf(m, lseh[c][2 * r]);
+                float t = lseh[0][2 * r + 1] * expf(lseh[0][2 * r] - m);
+                for (int c = 1; c < QZ_NC; c++) t += lseh[c][2 * r + 1] * expf(lseh[c][2 * r] - m);
+                dprob[r] = t > 0.f ? 1.f / t : 0.f;
+            }
+        }
     }
     // ---- sampled rounds, after the verify
     // The drafter's logit of the target's candidate ids: ids is the host's [DS_BS][DS_QID]

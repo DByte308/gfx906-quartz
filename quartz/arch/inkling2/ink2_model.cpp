@@ -4,6 +4,9 @@
 #include "ink2_prelude.h"
 #include "core/prefix_cache.h"
 #include "core/spec_accept.h"
+#include "core/round_log.h"
+#include "core/switch.h"
+#include "core/draft_cal.h"
 
 #include <atomic>
 #include <algorithm>
@@ -275,21 +278,22 @@ struct ink2_ctx : qz_ctx {
         bool anchor = false;
         int32_t anc = 0;
         // Drafter switch, off with QZ_NO_SWITCH=1. The rounds' rate over the last sw_win
-        // tokens is compared with the plain step's rate. Below SW_MARGIN of it, decode
-        // runs SW_PROBE plain steps, then tries the rounds again; the probe doubles on
-        // a relapse within 4 windows, up to SW_CAP. The plain step is timed by SW_MEAS
-        // steps when no timing is within SW_REMEAS positions; the timing is kept across
-        // requests. Without one, rounds under sw_lo tokens count as slow. Both paths
-        // give the same tokens, and the plain path fills the drafter's context.
+        // (QZ_SW_WIN) tokens is compared with the plain step's rate. Below SW_MARGIN
+        // (QZ_SW_MARGIN) of it, decode runs SW_PROBE (QZ_SW_PROBE) plain steps, then tries
+        // the rounds again; the probe doubles on a relapse within 4 windows, up to SW_CAP.
+        // The plain step is timed by SW_MEAS steps when no timing is within SW_REMEAS
+        // positions; the timing is kept across requests. Both paths give the same tokens,
+        // and the plain path fills the drafter's context.
         static const bool sw_on = [] { const char * v = getenv("QZ_NO_SWITCH"); return !(v && *v && strcmp(v, "0") != 0); }();
-        static const float sw_lo = getenv("QZ_SW_LO") ? (float) atof(getenv("QZ_SW_LO")) : 2.2f;
         static const int sw_win = getenv("QZ_SW_WIN") ? atoi(getenv("QZ_SW_WIN")) : 24;
-        static double step_ms = 0.0;                            // plain step time (EMA) at step_pos
-        static int step_pos = -(1 << 30);
-        constexpr int SW_MEAS = 6, SW_REMEAS = 2048, SW_PROBE = 64, SW_CAP = 2048;
-        constexpr double SW_MARGIN = 0.82;                      // plain mode below 82% of the plain step's rate
+        static const int SW_PROBE = getenv("QZ_SW_PROBE") ? atoi(getenv("QZ_SW_PROBE")) : 64;
+        static const double SW_MARGIN = getenv("QZ_SW_MARGIN") ? atof(getenv("QZ_SW_MARGIN")) : 0.82;
+        static qz_depth_cache step_cache{0.0, -(1 << 30), 2048}; // plain step time (EMA) at pos
+        constexpr int SW_MEAS = 6, SW_REMEAS = 2048, SW_CAP = 2048;
         bool spec = true, meas = false;
-        int plain_left = 0, probe = SW_PROBE, seg = 0, nsw = 0, ntok_plain = 0;
+        int plain_left = 0, ntok_plain = 0;
+        qz_probe prb;
+        prb.reset(SW_PROBE, SW_CAP, 4);
         double meas_buf[SW_MEAS] = {};
         int meas_n = 0;
         // Adaptive verify width. A round of n rows (the anchor and n - 1 drafts) emits
@@ -334,15 +338,26 @@ struct ink2_ctx : qz_ctx {
             else               t8 = last_ms / RT_SEED[last_nr];
             return t8 * RT_SEED[n];
         };
+        float prev_S[DS_BS - 1] = {};
+        bool has_prev_S = false;
         auto pick_rows = [&]() -> int {
             if (rows_fixed >= 2) return rows_fixed > VR ? VR : rows_fixed;
             if (last_ms <= 0.0 && !rt_n[4] && !rt_n[VR]) return 4; // first round: measure T=4 tier
             const double a = a_est(), d = 1.0 - a;
             int bn = 2;
             double bv = -1.0;
-            for (int n = 2; n <= VR; n++) {
-                const double v = (1.0 - std::pow(a, n)) / d / t_est(n);
-                if (v > bv) { bv = v; bn = n; }
+            if (has_prev_S) {
+                double e = 1.0;
+                for (int n = 2; n <= VR; n++) {
+                    e += prev_S[n - 2];
+                    const double v = e / t_est(n);
+                    if (v > bv) { bv = v; bn = n; }
+                }
+            } else {
+                for (int n = 2; n <= VR; n++) {
+                    const double v = (1.0 - std::pow(a, n)) / d / t_est(n);
+                    if (v > bv) { bv = v; bn = n; }
+                }
             }
             if (nround >= probe_at) {
                 if (bn == 2) return 4;
@@ -364,9 +379,20 @@ struct ink2_ctx : qz_ctx {
             rq_h = (rq_h + 1) & 31;
             if (nround++ >= probe_at) probe_at = nround + 64;
         };
-        std::deque<std::pair<int, double>> wq;                  // (tokens, ms) per round in the window
-        int wtok = 0; double wms = 0.0;
+        qz_rate_win win;
         int last_kind = 0, last_n = 0;                          // previous iter: 1 plain, 2 round, 3 meas plain
+        const bool sw_log = qz_sw_log_on();
+        int seg_pos0 = pos, seg_t = 0, seg_r = 0;
+        const char * seg_name = "dspark";
+        auto seg_t0 = clk::now();
+        auto log_seg = [&](const char * reason) {
+            if (sw_log && dsr && sw_on && seg_t > 0) {
+                const double seg_ms = std::chrono::duration<double, std::milli>(clk::now() - seg_t0).count();
+                qz_sw_seg_log(seg_name, seg_pos0, seg_t, seg_r, seg_ms, reason);
+            }
+            seg_pos0 = pos; seg_t = 0; seg_r = 0; seg_t0 = clk::now();
+        };
+        if (qz_rlog_on()) qz_rlog_req("inkling2", dsr ? (sw_on ? "switch" : "dspark") : "plain", prompt, n_prompt);
         auto tlast = clk::now();
         while (st.n_gen < max_new) {
             if (sw_on && dsr && last_kind) {                    // the previous iteration's wall time
@@ -375,27 +401,27 @@ struct ink2_ctx : qz_ctx {
                     if (meas_n < SW_MEAS) meas_buf[meas_n++] = ms;
                     if (meas_n == SW_MEAS) {
                         std::sort(meas_buf + 1, meas_buf + SW_MEAS);
-                        step_ms = meas_buf[1 + (SW_MEAS - 1) / 2];
-                        step_pos = pos;
+                        step_cache.set(meas_buf[1 + (SW_MEAS - 1) / 2], pos);
                         meas_n = 0;
                     }
                 } else if (last_kind == 1) {
-                    step_ms = step_ms > 0 ? 0.8 * step_ms + 0.2 * std::min(ms, 1.5 * step_ms) : ms;
-                    step_pos = pos;
+                    step_cache.update_ema(ms, 0.2, pos, 1.5);
                 } else {
-                    wq.push_back({last_n, ms}); wtok += last_n; wms += ms; seg += last_n;
-                    while (wtok - wq.front().first >= sw_win) { wtok -= wq.front().first; wms -= wq.front().second; wq.pop_front(); }
-                    if (seg >= sw_win) {
-                        const double tpr = (double) wtok / (double) wq.size();
-                        const bool slow = step_ms > 0 ? wtok / wms < SW_MARGIN / step_ms : tpr < sw_lo;
+                    win.add(last_n, ms, sw_win);
+                    if (win.seg >= sw_win) {
+                        const bool slow = step_cache.val > 0 && win.tps() < SW_MARGIN * 1000.0 / step_cache.val;
                         if (slow) {
-                            probe = nsw && seg < 4 * sw_win ? std::min(2 * probe, SW_CAP) : SW_PROBE;
-                            plain_left = probe; spec = false; meas = false; nsw++;
+                            log_seg("rate");
+                            seg_name = "plain";
+                            plain_left = prb.next(win.seg, sw_win);
+                            spec = false; meas = false; prb.nsw++;
                         }
                     }
                 }
             }
-            if (sw_on && dsr && spec && std::abs(pos - step_pos) > SW_REMEAS && pos + VR <= E.ctx) {
+            if (sw_on && dsr && spec && step_cache.stale(pos) && pos + VR <= E.ctx) {
+                log_seg("meas");
+                seg_name = "meas";
                 spec = false; meas = true; plain_left = SW_MEAS; meas_n = 0; // time the plain step here
             }
             tlast = clk::now();
@@ -405,14 +431,22 @@ struct ink2_ctx : qz_ctx {
             if (emit(anc)) break;
             const int nr = std::min(pick_rows(), rows_cap), nd = nr - 1;
             if (!dsr || pos + nr > E.ctx || !spec) {
+                const auto ts0 = clk::now();
                 hi = std::max(hi, pos);
                 E.step(anc, pos++, true);
                 if (ds_on) DS.fill(DS.tap, 4 * D, pos - 1, 1);
+                if (qz_rlog_on()) {
+                    const double dt_ms = std::chrono::duration<double, std::milli>(clk::now() - ts0).count();
+                    qz_rlog_round(pos - 1, dsr && meas ? "meas" : "plain", 1, 1, dt_ms, &anc, 1);
+                }
+                seg_t++; seg_r++;
                 st.decode_cycles++; st.decode_tok++;
                 if (dsr && !spec) {
                     last_kind = meas ? 3 : 1; ntok_plain++;
                     if (--plain_left <= 0) {                    // back to the rounds; a timing keeps the window
-                        if (!meas) { seg = 0; wq.clear(); wtok = 0; wms = 0.0; nsw++; }
+                        log_seg(meas ? "meas" : "probe");
+                        seg_name = "dspark";
+                        if (!meas) { win.reset(); prb.nsw++; }
                         spec = true; meas = false;
                     }
                 }
@@ -466,6 +500,7 @@ struct ink2_ctx : qz_ctx {
                         if (dsa.cap > 0.f) x = (double) dsa.cap * tanh(x / dsa.cap);
                         qall[r][i] = exp(x * dsa.invTq - lse[r]);
                     }
+                for (int r = 0; r < nd; r++) DS.dprob[r] = (float) qall[r][dslot[r]];
                 std::uniform_real_distribution<double> u01(0.0, 1.0);
                 for (int r = 0; r < nd; r++) {
                     const qz_spec_out o = qz_spec_row(rid[r], rw[r], rn[r], dr[r], qall[r][dslot[r]], qall[r],
@@ -476,6 +511,10 @@ struct ink2_ctx : qz_ctx {
                 }
             }
             note_round(nr, n, n + (n < nd ? 1 : 0), std::chrono::duration<double, std::milli>(clk::now() - tr0).count());
+            qz_survivals(DS.dprob, nd, QZ_INK_CAL_A, QZ_INK_CAL_B, prev_S);
+            const float h_tail = (float) a_est();
+            for (int k = nd; k < DS_BS - 1; k++) prev_S[k] = prev_S[k - 1] * h_tail;
+            has_prev_S = true;
             DS.rounds++;
             DS.accepted += n;
             hi = std::max(hi, pos + nr - 1);          // the SWA ring rows the verify wrote
@@ -486,11 +525,20 @@ struct ink2_ctx : qz_ctx {
             if (end) break;
             E.commit(n + 1);
             DS.fill(E.vtap, 4 * D, pos, n + 1);
+            if (qz_rlog_on()) {
+                int32_t rtoks[DS_BS];
+                rtoks[0] = anc;
+                for (int i = 0; i < n; i++) rtoks[i + 1] = dr[i];
+                const double rnd_ms = std::chrono::duration<double, std::milli>(clk::now() - tr0).count();
+                qz_rlog_round(pos, "dspark", nr, n + 1, rnd_ms, rtoks, n + 1, DS.dprob, nd);
+            }
+            seg_t += n + 1; seg_r++;
             pos += n + 1;
             anc = g[n];
             anchor = true;
             last_kind = 2; last_n = n + 1;
         }
+        log_seg(st.stop == 2 ? "abort" : "end");
         if (dsr && DS.rounds > r0) {
             char b[160];                              // the rounds per width, as n<width>=<rounds>
             int o = 0;
@@ -500,8 +548,9 @@ struct ink2_ctx : qz_ctx {
                     (double) (DS.accepted - a0 + DS.rounds - r0) / (DS.rounds - r0), (double) (DS.accepted - a0) / (DS.rounds - r0), DS_BS - 1, b);
         }
         if (dsr && sw_on && ntok_plain)
-            fprintf(stderr, "switch: %d, %d tokens plain (%.2f ms/step)\n", nsw, ntok_plain, step_ms);
+            fprintf(stderr, "switch: %d, %d tokens plain (%.2f ms/step)\n", prb.nsw, ntok_plain, step_cache.val);
         st.decode_ms = std::chrono::duration<double, std::milli>(clk::now() - t1).count();
+        if (qz_rlog_on()) qz_rlog_end(st.n_gen, st.decode_ms, st.stop);
         return fin(0);
     }
 };
