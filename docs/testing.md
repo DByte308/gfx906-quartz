@@ -6,7 +6,11 @@ the previous one on the same prompts.
 ## Greedy A/B
 
 Greedy decoding is deterministic: two builds that compute the same thing
-produce the same token ids.
+produce the same token ids. For Inkling a greedy answer is the same with the
+DSpark rounds, at any width, and as single steps. For Qwen, pin the drafter
+first: `QZ_NO_SWITCH=1` keeps DSpine for the whole answer. Without it the switch
+point moves with the measured tok/s (the rate is kept across requests), and
+with it which positions fall in 12-row rounds (see below).
 
 1. Build the old version and keep its library:
    `cp build/bin/libquartz.so /tmp/libquartz-old.so`.
@@ -15,6 +19,7 @@ produce the same token ids.
    `temperature 0` and `"return_tokens": true`:
 
 ```bash
+export QZ_NO_SWITCH=1
 python3 quartz/server/quartz_server.py --model <target.gguf> --lib /tmp/libquartz-old.so
 python3 quartz/server/quartz_server.py --model <target.gguf>
 ```
@@ -55,7 +60,10 @@ thread's own flag), and every copy that started while the same card's copy to
 another peer was still running on another stream. Normal builds compile none of
 it.
 
+Send the server a few requests: the counts print at the end of each generate.
+
 ```bash
 make tp4 XCHECK=1
-QZ_TP=4 QZ_VIRT=2 LIB=build/tp4chk/libquartz.so python3 your_test.py 2>&1 | grep XCHECK
+QZ_VIRT=2 python3 quartz/server/quartz_server.py --tp 4 \
+  --lib build/tp4chk/libquartz.so --model <target.gguf> 2>&1 | grep XCHECK
 ```

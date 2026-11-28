@@ -89,8 +89,10 @@ with `--mmproj` on Qwen.
 ## Models
 
 Only the models in the README are supported. Target and draft must be Q8_0
-(the projector is F16): the kernels read no other weight format, and other
-quantisations are refused at load.
+(the projector is F16): the kernels read no other weight format. Inkling refuses
+another quantisation at load, since every tensor's shape and type is checked
+(`ink2_hparams.h`); Qwen checks no tensor, so there the loader only refuses a
+tensor it has to slice (`cannot slice <name> (type)`).
 
 - Qwen: the target must have the MTP block. Decode always drafts, with MTP or
   DSpine; there is no token-by-token path.

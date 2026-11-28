@@ -20,7 +20,7 @@
 </p>
 
 quartz is a small inference engine for **two-cards** gfx906 (MI50/MI60 32 GB) systems.<br>
-It runs a short list of models as **Q8_0** GGUF files only (other quantisations are refused).<br>
+It runs a short list of models as **Q8_0** GGUF files only (other quantisations are not supported).<br>
 It needs **two cards** (a 4-card mode, `make tp4` and `--tp 4`, is experimental). PCIe peer access (P2P)
 between them is recommended; without it they exchange through host memory and it is slower.
 
@@ -41,7 +41,7 @@ between them is recommended; without it they exchange through host memory and it
 
 | Feature | Details |
 |:---|:---|
-| **Speculative decode** | Drafted tokens are verified by the target in one pass. **MTP** drafts with the target's own MTP block, **DSpine** with a separate draft model. With DSpine loaded, decode switches between the two on acceptance rate |
+| **Speculative decode** | Drafted tokens are verified by the target in one pass. **MTP** drafts with the target's own MTP block, **DSpine** with a separate draft model. With DSpine loaded, decode switches between the two on measured tok/s |
 | **Persistent decode** | One kernel per card runs the whole model for each round |
 | **Batched prefill** | 2048-token chunks |
 | **Prefix cache** | Recurrent state snapshots in host memory |

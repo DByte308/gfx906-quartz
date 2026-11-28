@@ -80,8 +80,11 @@ for greedy, in distribution for sampling).
 | **DSpine** | A separate draft model that reads the target's features from 5 layers | 8, or 12 after a run of good rounds |
 
 DSpine is faster on code and structured text, MTP on prose. With `--dspine`,
-the drafter switch follows the tokens kept per round and moves between the two
-mid-answer (`arch/qwen35/qwen35_model.cpp`). Image prompts decode on MTP.
+the drafter switch moves between the two mid-answer on measured tok/s: DSpine
+gives way while its rate over the last 128 tokens is below 0.95 times MTP's
+(the last measured, kept across requests), and MTP after 384 tokens to
+re-measure DSpine, longer after a quick relapse (`arch/qwen35/qwen35_model.cpp`,
+[configuration](configuration.md)). Image prompts decode on MTP.
 
 ### Memory
 
@@ -96,7 +99,7 @@ link between them carries the exchange (`arch/qwen35/qwen35_preflight.h`,
 forward pass is in [inkling2.md](inkling2.md).
 
 - **Two cards.** Each card holds half the query and KV heads, half of every
-  expert's FFN rows and half the vocabulary head (`ink2_tp2.h`). Partial sums
+  expert's FFN rows and half the vocabulary head (`ink2_tp.h`). Partial sums
   cross over PCIe twice per layer application.
 - **Prefill** runs in 2048-token chunks with a grouped GEMM over the selected
   experts (`ink2_pf.h`).

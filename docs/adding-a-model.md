@@ -10,8 +10,8 @@ directory and a few table entries and leaves the others alone.
 
 | `general.architecture` | Directory | Model | Features |
 |---|---|---|---|
-| `qwen35` | `quartz/arch/qwen35/` | Qwen3.8-27B Q8_0 or a fine-tune, with the nextn block | TP2, MTP and DSpine, prefix cache, `qwen3vl` images |
-| `inkling2_loop` | `quartz/arch/inkling2/` | Inkling-2-Mini Q8_0 | TP2, DSpark, prefix cache, `inkling2v` images |
+| `qwen35` | `quartz/arch/qwen35/` | Qwen3.8-27B Q8_0 or a fine-tune, with the nextn block | TP2 (TP4 with `make tp4`), MTP and DSpine, prefix cache, `qwen3vl` images |
+| `inkling2_loop` | `quartz/arch/inkling2/` | Inkling-2-Mini Q8_0 | TP2 (TP4 with `make tp4`), DSpark, prefix cache, `inkling2v` images |
 
 ## Layout
 
@@ -24,7 +24,7 @@ directory and a few table entries and leaves the others alone.
 | `quartz/kernels/` | Device building blocks templated on the arch's widths: `dev.h` (address hints, int8 dot, DPP, wave sums, Q8 rounding), `gemv.h`, `xchg.h` (inbox exchange), `pf_gemm.h` (prefill GEMM and quant), `topk.h` | — |
 | `quartz/loader.{h,cpp}`, `quartz/gguf.h`, `quartz/gguf_lite.h`, `quartz/repack.h` | GGUF reading and the Q8_0 repack; the arch supplies the TP slice callback | — |
 | `quartz/mem.h`, `quartz/preflight.h` | Per-card memory ledger; the link check before the load | — |
-| `quartz/tokapi.cpp` | Byte-level BPE. `TOK_PRES[]` maps `tokenizer.ggml.pre` to its regexes | one row per new pre-tokenizer |
+| `quartz/tokapi.cpp` | Byte-level BPE. `TOK_PRES[]` maps `tokenizer.ggml.pre` to its regexes, or to its own splitter | one row per new pre-tokenizer |
 | `quartz/vision/` | Image encoders, one namespace per `clip.projector_type`; `common.h` and `resize.h` are shared | one encoder per projector |
 | `quartz/server/quartz_server.py` | The OpenAI server, arch-neutral | — |
 | `quartz/server/dialects.py` | Per-arch chat dialect: reasoning, content and tool-call parsing | one class per arch |
@@ -42,14 +42,23 @@ directory and a few table entries and leaves the others alone.
    `generate` and `abort`; the vision calls are optional. `info` fills every
    field of `qz_model_info`: `arch` (the GGUF string), `name`, `n_vocab`,
    `max_ctx`, `img_pad` (the image placeholder id, or -1), `vision` and `dspine`.
+   `generate` follows the contract block in `quartz/capi.h`: it writes `*out` on
+   every return, returns -1 exactly when `stop` is -1 (stops 0, 1, 2 and 3 return
+   0), runs the argument checks first, in the listed order and before it touches
+   a cache or the engine state, and keeps a drafter switch inside the call
+   (`stop` 4).
 3. **Register.** Declare `qz_ctx * qz_<arch>_create(const char *, const qz_create_opts &)`
    in `quartz/arch.h`, define it outside the namespace as a forwarder, and add
    it to `qz_archs[]` in `quartz/capi.cpp`. The Makefile picks up
    `quartz/arch/*/*.cpp` and `*.h`.
 4. **Weights.** Load with `qz_loader` and a `slice` callback for the arch's TP
-   split (see `qwen35_tp2.h`). Before loading, check each tensor's shape and
-   type with `qz_gguf::shape(name, {ne0, ne1, ...}, type)` (ggml order), and
-   read the hparams with `qz_gguf::u32`, `f32`, `flag` and `ints`.
+   split (`qwen35_tp.h`, `ink2_tp.h`), and read the hparams with
+   `qz_gguf::u32`, `f32`, `flag` and `ints` (`qwen35_spec.cpp`). Checking the
+   tensors is the arch's own: `ink2_hparams.h` runs `qz_gguf::shape(name,
+   {ne0, ne1, ...}, type)` (ggml order) over every tensor and refuses a file
+   with a tensor it does not know, while Qwen checks no tensor, so there a
+   wrong quantisation is caught only where the loader has to slice one
+   (`cannot slice <name> (type)`).
 5. **Memory check.** Estimate the per-card need from the GGUF and the context
    before the load, and refuse with the largest `--max-ctx` that fits (see
    `qwen35_preflight.h`). Call `qz_link_check()` after it.
@@ -61,9 +70,12 @@ directory and a few table entries and leaves the others alone.
    snapshot). Positional K/V is never copied: rows below a restored position
    are still valid. A ring-buffer KV (sliding window) must be a blob, or
    `valid` must reject snapshots whose rows the ring has overwritten.
-7. **Tokenizer.** For a new `tokenizer.ggml.pre`, add its regex list to
-   `TOK_PRES[]`, copied from llama.cpp's `llama-vocab.cpp`. Check it against
-   llama.cpp's `test-tokenizer-0` on a mixed-script text: the ids must match.
+7. **Tokenizer.** For a new `tokenizer.ggml.pre`, add a `TOK_PRES[]` row: its
+   regex list, copied from llama.cpp's `llama-vocab.cpp`, and the `no_bos` and
+   `gpt4o` flags. A lookahead regex that `std::regex` would recurse on needs an
+   iterative splitter of its own, the way `gpt4o_split()` is written. Check it
+   against llama.cpp's `test-tokenizer-0` on a mixed-script text: the ids must
+   match.
 8. **Server dialect.** Add a `Dialect` subclass to `quartz/server/dialects.py`
    and register it in `DIALECTS` under the GGUF arch string. Set
    `special_pieces = True` when the model's structure tokens are CONTROL

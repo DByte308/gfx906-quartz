@@ -33,9 +33,10 @@ These lines are normal: `memory per card: …` (the memory check's estimate),
 
 ## Cards
 
-- quartz needs exactly two gfx906 cards with 32 GB each. Peer access between them
-  makes it faster but is not required. 16 GB cards, a single card and three or
-  more cards are not supported.
+- quartz runs on two gfx906 cards with 32 GB each, or on four (experimental:
+  `make tp4`, `--tp 4`). With two cards peer access makes it faster but is not
+  required; with four every pair must have peer access, and `QZ_LINK=host` is
+  two cards only. 16 GB cards, a single card and three cards are not supported.
 - If peer access is expected but the start takes the host link, check the BIOS
   (Above 4G decoding / large BAR), the IOMMU (off, or `iommu=pt` on the kernel
   command line), and the slots (both cards on the same CPU).
@@ -75,4 +76,4 @@ starts the process again:
 | Image requests fail | Images need `--mmproj` and must be base64 `data:` URLs. |
 | The drafter is not used | `--dspine` is missing, or (Qwen) batched prefill is off for lack of memory; the start log says so. |
 | Decode on prose is slower with the drafter | Drafts are accepted less on prose. The drafter switch, on by default, moves away from the drafter when that happens; check that `QZ_NO_SWITCH` is not set. |
-| Two sampled runs of the same request and seed differ | With Inkling's DSpark, the rows per round and the drafter switch follow measured timing, and with them the sampler's stream. Greedy runs do not differ, and neither link mode changes this. `QZ_DS_ROWS=8 QZ_NO_SWITCH=1` pins it. |
+| Two runs of the same request and seed differ | The drafters follow measured timing. Sampled, on both models: the round width and the switch move the sampler's draws onto other rows; `QZ_NO_SWITCH=1` (Qwen) and `QZ_DS_ROWS=8 QZ_NO_SWITCH=1` (Inkling) pin them. Greedy: Inkling gives the same tokens with or without its drafter; Qwen's switch point (measured tok/s, the rate kept across requests) moves which positions land in 12-row DSpine rounds, which can differ from 8-row ones at a near tie, and `QZ_NO_SWITCH=1` pins it. No link mode changes any of this. |
