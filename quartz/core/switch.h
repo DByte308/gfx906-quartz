@@ -85,29 +85,35 @@ struct qz_depth_cache {
 };
 
 // Text regions that open and close on emitted strings (a model's trigger table): feed
-// the decoded bytes of each emitted token; in() is true between an open and its close.
+// the decoded bytes of each emitted token; in() is true between an open and its close,
+// and ev records the last edge (+1 opened, -1 closed) until the caller takes it. An entry
+// with an empty close has no region: its open is an event only.
 struct qz_regions {
     std::vector<std::pair<std::string, std::string>> trig;   // (open, close)
     std::string tail;                                        // bytes since the last open / close
     int open = -1;                                           // the active entry
-    void reset() { tail.clear(); open = -1; }
+    int ev = 0;
+    void reset() { tail.clear(); open = -1; ev = 0; }
     bool in() const { return open >= 0; }
+    int take() { const int x = ev; ev = 0; return x; }
     static bool ends(const std::string & s, const std::string & x) {
         return s.size() >= x.size() && s.compare(s.size() - x.size(), x.size(), x) == 0;
     }
-    bool feed(const char * s, size_t n) {   // true when the state changed
-        bool ch = false;
+    void feed(const char * s, size_t n) {
         for (size_t i = 0; i < n; i++) {
             tail.push_back(s[i]);
             if (tail.size() > 512) tail.erase(0, tail.size() - 256);
             if (open < 0) {
                 for (size_t k = 0; k < trig.size(); k++)
-                    if (ends(tail, trig[k].first)) { open = (int) k; tail.clear(); ch = true; break; }
+                    if (ends(tail, trig[k].first)) {
+                        ev = 1; tail.clear();
+                        open = trig[k].second.empty() ? -1 : (int) k;
+                        break;
+                    }
             } else if (ends(tail, trig[open].second)) {
-                open = -1; tail.clear(); ch = true;
+                open = -1; ev = -1; tail.clear();
             }
         }
-        return ch;
     }
 };
 

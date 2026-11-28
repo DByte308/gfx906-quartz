@@ -84,11 +84,11 @@ DSpine is loaded.
 | **DSpine** | A separate draft model that reads the target's features from 5 layers | 8, or 12 after a run of good rounds |
 
 DSpine is faster on code and structured text, MTP on prose. With `--dspine`,
-the drafter switch picks DSpine inside the regions of a trigger table and MTP
-elsewhere: the table (`arch/qwen35/qwen35_triggers.h`) lists open and close
-strings matched on the emitted text, such as a tool call's file content or a
-fenced code block, and the switch moves at the next round boundary. With the
-table off (`QZ_SW_TRIGGERS=0`) it switches on measured tok/s instead
+the drafter switch starts on MTP and moves to DSpine on the open strings of a
+trigger table (`arch/qwen35/qwen35_triggers.h`), such as a tool call's file content
+or a fenced code block. DSpine stays while its measured tok/s keeps up with MTP's,
+and goes back on the entry's close string; outside the triggers MTP probes DSpine
+rarely. With the table off (`QZ_SW_TRIGGERS=0`) it switches on measured tok/s alone
 ([configuration](configuration.md)). Image prompts decode on MTP.
 
 ### Memory

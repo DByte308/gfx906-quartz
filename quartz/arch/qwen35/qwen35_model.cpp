@@ -82,7 +82,8 @@ struct q35_ctx : qz_ctx {
         // last measured, kept across requests; before any, the other is run once to measure
         // it). Back to the primary after `probe` tokens, doubled on a quick relapse up to 2048.
         bool prim_ds = false;
-        bool trig = false;                // QZ_DS_TRIGGERS regions decide (qwen35_triggers.h)
+        bool trig = false;                // QZ_DS_TRIGGERS fire DSpine (qwen35_triggers.h)
+        int ds_probe = 1024;              // with the triggers: MTP tokens before a blind DSpine probe
         qz_regions rg;
         std::vector<std::string> piece;   // each token's decoded bytes, for the regions
         float margin = 0.95f;
@@ -223,7 +224,7 @@ static int qz_switch_run(q35_ctx * c, int pos, int32_t anchor, int max_new, cons
     auto feat_fill = [&](int a, int b) { qz_feat_fill(c, a, b); };
     double ds_tps = 0, mtp_est = 0;
     const bool sw_log = qz_sw_log_on();
-    int seg_pos0 = pc, cur_probe = w.probe;
+    int seg_pos0 = pc, cur_probe = w.trig ? w.ds_probe : w.probe;
     double seg_t0 = now_ms(), t_prev = seg_t0;
     const char * exit_reason = "end";
     // the regions see every emitted token before the round's hook runs
@@ -242,11 +243,21 @@ static int qz_switch_run(q35_ctx * c, int pos, int32_t anchor, int max_new, cons
         wuser = &ew;
     }
     auto decide = [&](int k, int p) -> bool {   // after a round of drafter k (0 DSpine, 1 MTP)
-        if (w.trig) {                            // brute force: DSpine inside a region, MTP outside
-            const bool want_ds = w.rg.in();
-            if ((k == 0) == want_ds) return false;
-            exit_reason = want_ds ? "trigger" : "close";
-            return true;
+        if (w.trig) {                            // an open fires DSpine, a close fires MTP
+            const int ev = w.rg.take();
+            if (k == 1 && ev > 0) { exit_reason = "trigger"; return true; }
+            if (k == 0 && ev < 0) { exit_reason = "close"; return true; }
+            if (k == 1) {                        // MTP: a blind probe now and then
+                if (win.seg >= w.win) w.tps[1].update_ema(win.tps(), 0.25, p);
+                if (cur_probe <= 0 || win.seg < cur_probe) return false;
+                exit_reason = "probe"; return true;
+            }
+            if (win.seg < w.win) return false;   // DSpine: the rate rule, as without triggers
+            ds_tps = win.tps();
+            w.tps[0].update_ema(ds_tps, 0.25, p);
+            mtp_est = w.tps[1].val;
+            if (mtp_est > 0 && ds_tps < w.margin * mtp_est) { exit_reason = "rate"; return true; }
+            return false;
         }
         if (win.seg < w.win) return false;
         const double r = win.tps();
@@ -344,7 +355,11 @@ static int qz_switch_run(q35_ctx * c, int pos, int32_t anchor, int max_new, cons
         }
         if (r < 0 || g.stop != 4) { tot.stop = g.stop; rc = r; break; }
         const auto t = clk::now();
-        if (on_ds == w.prim_ds) cur_probe = prb.next(win.seg, w.win);   // leaving the primary
+        if (w.trig) {   // the blind probe's back-off: doubled when DSpine is left by rate soon
+            if (on_ds && w.ds_probe > 0)
+                cur_probe = win.seg >= 4 * w.win ? w.ds_probe
+                          : (strcmp(exit_reason, "rate") == 0 ? std::min(2 * cur_probe, 8192) : cur_probe);
+        } else if (on_ds == w.prim_ds) cur_probe = prb.next(win.seg, w.win);   // leaving the primary
         if (on_ds) {   // to MTP: the round stands, and its rows commit into the target's state
             pc = ds.sw_pc; anchor = ds.sw_anchor;
             const auto ts = clk::now();
@@ -716,9 +731,12 @@ static qz_ctx * create(const char * model, const qz_create_opts & o) {
                     const int n = qz_tok_piece(tk, t, buf, sizeof(buf), 1);
                     if (n > 0) w.piece[t].assign(buf, n);
                 }
-                for (const qz_trigger & x : QZ_DS_TRIGGERS) w.rg.trig.emplace_back(x.open, x.close);
+                for (const qz_trigger & x : QZ_DS_TRIGGERS) w.rg.trig.emplace_back(x.open, x.close ? x.close : "");
                 w.trig = !w.rg.trig.empty();
-                fprintf(stderr, "quartz: drafter switch by triggers (%zu, qwen35_triggers.h)\n", w.rg.trig.size());
+                if (const char * v = getenv("QZ_SW_DSPROBE")) w.ds_probe = atoi(v);
+                fprintf(stderr, "quartz: drafter switch by triggers (%zu, qwen35_triggers.h): DSpine leaves below %.2f x MTP's"
+                        " tok/s over %d tokens, blind probe after %d..8192 MTP tokens\n",
+                        w.rg.trig.size(), w.margin, w.win, w.ds_probe);
             }
         }
         qz_mem_scope mem("drafter switch");
