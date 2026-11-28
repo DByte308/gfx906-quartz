@@ -56,7 +56,7 @@ struct qz_card {
     int * ctl_d = nullptr;
     int * ctl_h = nullptr;          // pinned host bounce buffer for async ctl D2H (card 0)
 #ifdef QZ_PROF
-    hipEvent_t prof_ev0 = nullptr, prof_ev1 = nullptr, prof_ev_mem = nullptr;
+    hipEvent_t prof_ev0 = nullptr, prof_ev1 = nullptr, prof_ev_mem = nullptr, prof_ev_mtp = nullptr;
 #endif
     std::vector<__half *> kvk, kvv;
     size_t arena_rows = 0;
@@ -408,6 +408,7 @@ inline int qz_engine::init(const char * path, int steps_, int slot_t_, int adapt
             CHECK(hipEventCreate(&K.prof_ev0));
             CHECK(hipEventCreate(&K.prof_ev_mem));
             CHECK(hipEventCreate(&K.prof_ev1));
+            CHECK(hipEventCreate(&K.prof_ev_mtp));
         }
 #endif
 
@@ -466,11 +467,10 @@ inline void qz_engine::launch_cyc(int T) {
         CHECK(hipSetDevice(qz_dev_of(c)));
         put(K);
 #ifdef QZ_PROF
-        if (c == 0) CHECK(hipEventRecord(K.prof_ev0, K.st));
-#endif
-        if (T != 1) CHECK(hipMemsetAsync(K.bst, 0, sizeof(qz_barrier_state), K.st));
-#ifdef QZ_PROF
-        if (c == 0) CHECK(hipEventRecord(K.prof_ev_mem, K.st));
+        if (c == 0) {
+            CHECK(hipEventRecord(K.prof_ev0, K.st));
+            CHECK(hipEventRecord(K.prof_ev_mem, K.st));
+        }
 #endif
         switch (T) {
             case 1: hipLaunchKernelGGL((qz_cycle<1>), dim3(grid), dim3(512), qz_cycle_smem<1>() + xstage, K.st, K.bst, K.A); break;
@@ -492,10 +492,12 @@ inline void qz_engine::launch_mtp(int T) {
         qz_card & K = C[c];
         CHECK(hipSetDevice(qz_dev_of(c)));
         put(K);
-        CHECK(hipMemsetAsync(K.bst_m, 0, sizeof(qz_barrier_state), K.st));
         if (T == 4) hipLaunchKernelGGL((qz_mtp<4>), dim3(grid), dim3(512), qz_cycle_smem<4>() + xstage, K.st, K.bst_m, K.A);
         else        hipLaunchKernelGGL((qz_mtp<3>), dim3(grid), dim3(512), qz_cycle_smem<3>() + xstage, K.st, K.bst_m, K.A);
         CHECK(hipGetLastError());
+#ifdef QZ_PROF
+        if (c == 0) CHECK(hipEventRecord(K.prof_ev_mtp, K.st));
+#endif
     }
     n_launch++;
     CHECK(hipSetDevice(qz_dev_of(0)));
@@ -517,6 +519,7 @@ inline void qz_engine::reset_state() {
         CHECK(hipMemset(K.ring_all, 0, (size_t) hp.n_recr * 2 * g2_RING_PAR * 4));
         CHECK(hipMemset(K.ctl_d, 0, 8 * sizeof(int)));
         CHECK(hipMemset(K.bst, 0, sizeof(qz_barrier_state)));
+        CHECK(hipMemset(K.bst_m, 0, sizeof(qz_barrier_state)));
         CHECK(hipMemset(K.kvk_m, 0, K.mtp_arena_rows * 2));
         CHECK(hipMemset(K.kvv_m, 0, K.mtp_arena_rows * 2));
         for (int a = 0; a < hp.n_attn; a++) {
@@ -776,7 +779,7 @@ inline int qz_engine::generate(const std::vector<int32_t> & prompt_in, int max_n
 #ifdef QZ_PROF
     CHECK(hipSetDevice(qz_dev_of(0)));
     CHECK(hipMemset(C[0].A.prof, 0, 64 * sizeof(uint64_t)));
-    double mp_launch = 0, mp_mem = 0, mp_kern = 0, mp_sync = 0, mp_xerr = 0, mp_ctl = 0;
+    double mp_launch = 0, mp_mem = 0, mp_kern = 0, mp_mtp = 0, mp_sync = 0, mp_xerr = 0, mp_ctl = 0;
 #endif
     // emit tokens of v while they fit under max_new, cut at the first stop id
     auto push = [&](const int32_t * v, int n) { return emit_tokens(v, n, max_new, stop, emit, user, st); };
@@ -809,22 +812,38 @@ inline int qz_engine::generate(const std::vector<int32_t> & prompt_in, int max_n
         if (sam.smp) sampled_verify(TT, true, pos);
         launch_mtp(slot_t ? TT : 4);
 #ifdef QZ_PROF
+        if (!sam.smp) CHECK(hipMemcpyAsync(C[0].ctl_h, C[0].ctl_d, 8 * sizeof(int), hipMemcpyDeviceToHost, C[0].st));
         const auto tc0 = clk::now();
-        for (int c = 0; c < QZ_NC; c++) { CHECK(hipSetDevice(qz_dev_of(c))); CHECK(hipStreamSynchronize(C[c].st)); }
-        CHECK(hipSetDevice(qz_dev_of(0)));
+        if (sam.smp) {
+            for (int c = 0; c < QZ_NC; c++) { CHECK(hipSetDevice(qz_dev_of(c))); CHECK(hipStreamSynchronize(C[c].st)); }
+            CHECK(hipSetDevice(qz_dev_of(0)));
+        } else {
+            CHECK(hipStreamSynchronize(C[0].st));
+        }
         const auto tc = clk::now();
-        for (int c = 0; c < QZ_NC; c++) qz_xerr_check(c, C[c].x.xerr, n_launch);
+        if ((st.decode_cycles & 15) == 15)
+            for (int c = 0; c < QZ_NC; c++) qz_xerr_check(c, C[c].x.xerr, n_launch);
         const auto td = clk::now();
-        CHECK(hipMemcpy(ctl, C[0].ctl_d, 8 * sizeof(int), hipMemcpyDeviceToHost));
+        if (sam.smp) CHECK(hipMemcpy(ctl, C[0].ctl_d, 8 * sizeof(int), hipMemcpyDeviceToHost));
+        else         memcpy(ctl, C[0].ctl_h, 8 * sizeof(int));
         const auto te = clk::now();
-        float em = 0, ek = 0;
+        float em = 0, ek = 0, emtp = 0;
         CHECK(hipEventElapsedTime(&em, C[0].prof_ev0, C[0].prof_ev_mem));
         CHECK(hipEventElapsedTime(&ek, C[0].prof_ev_mem, C[0].prof_ev1));
+        CHECK(hipEventElapsedTime(&emtp, C[0].prof_ev1, C[0].prof_ev_mtp));
         auto dms = [](auto x, auto y) { return std::chrono::duration<double, std::milli>(y - x).count(); };
-        mp_launch += dms(ta, tb); mp_mem += em; mp_kern += ek; mp_sync += dms(tc0, tc); mp_xerr += dms(tc, td); mp_ctl += dms(td, te);
+        mp_launch += dms(ta, tb); mp_mem += em; mp_kern += ek; mp_mtp += emtp; mp_sync += dms(tc0, tc); mp_xerr += dms(tc, td); mp_ctl += dms(td, te);
 #else
-        sync2();
-        CHECK(hipMemcpy(ctl, C[0].ctl_d, 8 * sizeof(int), hipMemcpyDeviceToHost));
+        if (sam.smp) {
+            sync2();
+            CHECK(hipMemcpy(ctl, C[0].ctl_d, 8 * sizeof(int), hipMemcpyDeviceToHost));
+        } else {
+            CHECK(hipMemcpyAsync(C[0].ctl_h, C[0].ctl_d, 8 * sizeof(int), hipMemcpyDeviceToHost, C[0].st));
+            CHECK(hipStreamSynchronize(C[0].st));
+            if ((st.decode_cycles & 15) == 15)
+                for (int c = 0; c < QZ_NC; c++) qz_xerr_check(c, C[c].x.xerr, n_launch);
+            memcpy(ctl, C[0].ctl_h, 8 * sizeof(int));
+        }
 #endif
         st.decode_cycles++;
         const int n_acc = ctl[0];
@@ -852,10 +871,13 @@ inline int qz_engine::generate(const std::vector<int32_t> & prompt_in, int max_n
         TT = t_next;
         pos += n_acc;
     }
+    if (!sam.smp && st.decode_cycles > 0) sync2();
     st.decode_ms = std::chrono::duration<double, std::milli>(clk::now() - t1).count();
 #ifdef QZ_PROF
-    if (st.decode_cycles > 0)
+    if (st.decode_cycles > 0) {
         qz_prof_dump("mtp cycle", C[0], st.decode_cycles, mp_launch, mp_mem, mp_kern, mp_sync, mp_xerr, mp_ctl, st.decode_ms);
+        fprintf(stderr, "  gpu_mtp=%.3f ms/step (cycle+mtp=%.3f ms/step)\n", mp_mtp / st.decode_cycles, (mp_kern + mp_mtp) / st.decode_cycles);
+    }
 #endif
     H_mtp = false;
     H.mtp_t = 0;

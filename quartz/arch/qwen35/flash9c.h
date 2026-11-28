@@ -171,30 +171,8 @@ __device__ __forceinline__ void qz_fl9c_flash(const __half * __restrict__ kv_k, 
 #undef FL9C_LOAD_V
 #undef FL9C_STORE_V
     }
-    // one partial per query
-    if constexpr (T == 1) {
-        if (tl0 < tl1) {
-            #pragma unroll
-            for (int j = 0; j < QW; j++) {
-                if (j < nq) {
-                    const int qi = w + 8 * j, t = qi / GQA, hl = qi % GQA;
-                    const float l = qz_wsum(l_ln[j]);
-                    const size_t slot = (size_t) (t * HQ + kvh * GQA + hl) * NS + sp;
-                    *(float4 *) (pacc + slot * QZ_HD + d0) = make_float4(ac[j][0], ac[j][1], ac[j][2], ac[j][3]);
-                    if (lane == 0) { pm[slot] = m_run[j]; pl[slot] = l; }
-                }
-            }
-        } else if (lane == 0) {
-            #pragma unroll
-            for (int j = 0; j < QW; j++) {
-                if (j < nq) {
-                    const int qi = w + 8 * j, t = qi / GQA, hl = qi % GQA;
-                    const size_t slot = (size_t) (t * HQ + kvh * GQA + hl) * NS + sp;
-                    pm[slot] = QZ_FBIG; pl[slot] = 0.f;
-                }
-            }
-        }
-    } else {
+    // one partial per query; empty splits (tl0 >= tl1) skip the pacc store
+    if (tl0 < tl1) {
         #pragma unroll
         for (int j = 0; j < QW; j++) {
             if (j < nq) {
@@ -203,6 +181,15 @@ __device__ __forceinline__ void qz_fl9c_flash(const __half * __restrict__ kv_k, 
                 const size_t slot = (size_t) (t * HQ + kvh * GQA + hl) * NS + sp;
                 *(float4 *) (pacc + slot * QZ_HD + d0) = make_float4(ac[j][0], ac[j][1], ac[j][2], ac[j][3]);
                 if (lane == 0) { pm[slot] = m_run[j]; pl[slot] = l; }
+            }
+        }
+    } else if (lane == 0) {
+        #pragma unroll
+        for (int j = 0; j < QW; j++) {
+            if (j < nq) {
+                const int qi = w + 8 * j, t = qi / GQA, hl = qi % GQA;
+                const size_t slot = (size_t) (t * HQ + kvh * GQA + hl) * NS + sp;
+                pm[slot] = QZ_FBIG; pl[slot] = 0.f;
             }
         }
     }
@@ -231,12 +218,7 @@ __device__ __forceinline__ void qz_fl9c_reduce(const float * __restrict__ pm, co
     __syncthreads();
     if (tid < QZ_HD) {
         float os = 0.f;
-        if constexpr (T == 1) {
-            for (int s = 0; s < ns_act; s++) os += ws[s] * pacc[(base + s) * QZ_HD + tid];
-        } else {
-            #pragma unroll 6
-            for (int s = 0; s < NS; s++) os += ws[s] * pacc[(base + s) * QZ_HD + tid];
-        }
+        for (int s = 0; s < ns_act; s++) os += ws[s] * pacc[(base + s) * QZ_HD + tid];
         os *= ws[32];
         attn_out[(size_t) h * QZ_HD + tid] = os;
         const float g = gate[(size_t) h * gate_stride + tid];
