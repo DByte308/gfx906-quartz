@@ -1,4 +1,4 @@
-// Engine spec for Qwen3.8-27B (Q8_0): one sequence, TP2 over two cards, persistent
+// Hyperparameters and engine spec for Qwen3.8-27B (Q8_0): one sequence, TP2 over two cards, persistent
 // kernel phases. Model-hardcoded by design.
 #pragma once
 

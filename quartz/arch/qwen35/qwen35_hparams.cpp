@@ -9,7 +9,7 @@
 
 namespace q35 {
 
-#include "qwen35_spec.h"
+#include "qwen35_hparams.h"
 
 #include <cstdio>
 #include <cstring>

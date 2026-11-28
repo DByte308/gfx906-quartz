@@ -18,7 +18,7 @@ inline double ink2_ctx_bytes(int ctx, int card, bool ds) {
 // 256 MB of headroom on top. Measured at ctx 262144: 20.6 GB per card, this estimate 20.9.
 constexpr double INK_PF_FIXED = 1.5e9, INK_PF_DS0 = 0.25e9, INK_PF_DS1 = 0.2e9, INK_PF_HEADROOM = 0.25e9;
 
-// each card's copies of the other cards' two prefill partial slots (ink2_pf.h PARTP),
+// each card's copies of the other cards' two prefill partial slots (ink2_prefill.h PARTP),
 // 2 x PF_M x D floats per other card, under either link
 inline double ink2_partp_bytes() { return 2.0 * (QZ_NC - 1) * PF_M * D * 4; }
 

@@ -32,7 +32,7 @@ directory and a few table entries and leaves the others alone.
 ## Steps
 
 1. **Directory and namespace.** Create `quartz/arch/<arch>/` with a prelude
-   header (see `qwen35/q35_prelude.h`) that includes every system and shared
+   header (see `qwen35/qwen35_prelude.h`) that includes every system and shared
    header at global scope. Each `.cpp` of the arch includes the prelude, opens
    `namespace <ns> {`, then includes the arch's own headers. Shared headers
    are never included inside the namespace. Two arches can then both define
@@ -53,7 +53,7 @@ directory and a few table entries and leaves the others alone.
    `quartz/arch/*/*.cpp` and `*.h`.
 4. **Weights.** Load with `qz_loader` and a `slice` callback for the arch's TP
    split (`qwen35_tp.h`, `ink2_tp.h`), and read the hparams with
-   `qz_gguf::u32`, `f32`, `flag` and `ints` (`qwen35_spec.cpp`). Checking the
+   `qz_gguf::u32`, `f32`, `flag` and `ints` (`qwen35_hparams.cpp`). Checking the
    tensors is the arch's own: `ink2_hparams.h` runs `qz_gguf::shape(name,
    {ne0, ne1, ...}, type)` (ggml order) over every tensor and refuses a file
    with a tensor it does not know, while Qwen checks no tensor, so there a

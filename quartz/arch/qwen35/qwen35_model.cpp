@@ -1,5 +1,5 @@
 // qwen35: the C API model (q35_ctx) over the engine, prefill, DSpine and vision.
-#include "q35_prelude.h"
+#include "qwen35_prelude.h"
 #include "core/round_log.h"
 #include "core/switch.h"
 
@@ -7,8 +7,8 @@ namespace q35 {
 
 #include "dspine_block.h"
 #include "core/devices.h"
-#include "engine.h"
-#include "prefill.h"
+#include "qwen35_engine.h"
+#include "qwen35_prefill.h"
 // the verify at two widths, MV_T 8 for the bit-exact production rows and 12 for the
 // copy-heavy rounds. One TU each, in its own namespace over shared 12-row replay rings.
 #undef D
@@ -25,7 +25,7 @@ namespace q35 {
 #undef BLKPOS
 #include <initializer_list>
 #include <type_traits>
-#include "flash9.h"
+#include "qwen35_flash9.h"
 namespace mv8 {
 #define MV_T 8
 #define MV_TR 12

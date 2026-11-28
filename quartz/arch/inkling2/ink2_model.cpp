@@ -1,5 +1,5 @@
 // inkling2_loop, the C API model (ink2_ctx). Prefill runs in batched chunks
-// (ink2_pf.h) from the deepest prefix-cache snapshot (quartz/core/prefix_cache.h).
+// (ink2_prefill.h) from the deepest prefix-cache snapshot (quartz/core/prefix_cache.h).
 // Decode is one step() per token.
 #include "ink2_prelude.h"
 #include "core/prefix_cache.h"
@@ -19,7 +19,7 @@ namespace ink2 {
 #include "ink2_kernels.h"
 #include "ink2_cycle.h"
 #include "ink2_engine.h"
-#include "ink2_pf.h"
+#include "ink2_prefill.h"
 #include "ink2_dspark.h"
 #include "ink2_preflight.h"
 

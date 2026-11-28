@@ -377,8 +377,8 @@ __global__ void __launch_bounds__(512) mv_phase_rope(qz_trunk_args A, int il, in
     }
 }
 
-#include "flash9.h"
-// the verify attention: flash9.h's split-K kernel and its reduce
+#include "qwen35_flash9.h"
+// the verify attention: qwen35_flash9.h's split-K kernel and its reduce
 inline void mv_fl9_init() {
     using Gm = qz_geo<MV_T>;
     CHECK(hipFuncSetAttribute((const void *) mv_fl9_k<Gm::HQ, Gm::HKV>, hipFuncAttributeMaxDynamicSharedMemorySize, FL9_LDS));

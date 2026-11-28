@@ -1,7 +1,7 @@
 // fl9c: fl9's split-K attention as a phase of the persistent T-row cycle. A block is
 // kvh * FL9_NS + split and produces one partial per query per split.
 #pragma once
-#include "flash9.h"
+#include "qwen35_flash9.h"
 
 template <int T> __host__ __device__ constexpr int qz_fl9c_qw() { return (T * 6 + 7) / 8; }
 

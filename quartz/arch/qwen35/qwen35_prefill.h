@@ -8,7 +8,7 @@
 #include "core/link.h"
 #include "core/nc.h"
 
-// Per-card geometry (QZ_NC cards). The PF_ prefix avoids the D, S, G macros engine.h defines.
+// Per-card geometry (QZ_NC cards). The PF_ prefix avoids the D, S, G macros qwen35_engine.h defines.
 constexpr int PF_D = QZ_D, PF_CCH = QZ_CCH / QZ_NC, PF_HK = QZ_HK / QZ_NC, PF_HV = QZ_HV / QZ_NC, PF_S = QZ_S,
               PF_G = QZ_G / QZ_NC, PF_AQ = QZ_AQ / QZ_NC, PF_AKV = QZ_AKV / QZ_NC, PF_HQ = QZ_HQ / QZ_NC,
               PF_HKV = QZ_HKV / QZ_NC, PF_HD = QZ_HD, PF_FF = QZ_FF / QZ_NC;

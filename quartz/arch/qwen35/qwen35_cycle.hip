@@ -1,7 +1,7 @@
 // T-row cycle kernel. One persistent launch runs T rows through the trunk and the head
 // and verifies on device. The recurrent state commits lazily through a replay ring.
 #pragma once
-#include "flash9c.h"
+#include "qwen35_flash9c.h"
 
 // Per-card geometry (tp2.h). TR is the row capacity of the replay ring.
 template <int TR = QZ_TMAX> struct qz_geo {
@@ -744,7 +744,7 @@ __device__ __forceinline__ void qz_norm_requant_row(
     __syncthreads();
 }
 
-#include "rowops.h"
+#include "qwen35_rowops.h"
 
 // Head row of q or k: f16 staging in aq, per-head RMS norm, rope at position pos over
 // the dim pairs (j, j+32) with j < 32. The roped row stays in aq.

@@ -7,7 +7,7 @@
 #include <random>
 #include "loader.h"
 #include "core/devices.h"
-#include "qwen35_spec.h"
+#include "qwen35_hparams.h"
 #include "qwen35_tp.h"
 #include "qwen35_device.hip"
 #include "kernels/topk.h"

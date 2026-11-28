@@ -9,7 +9,7 @@
 #include <sys/stat.h>
 
 #include "core/devices.h"
-#include "engine.h"
+#include "qwen35_engine.h"
 #include "loader.h"
 
 // Per-card ledger: DSpine takes 1.1 GB at any context plus 3.2 GB split over the cards (its
@@ -35,7 +35,7 @@ inline int qz_vram_check(const char * model, int max_ctx, int steps, size_t scra
     for (int c = 0; c < QZ_NC; c++) {
         qz_loader L;
         L.slice = qz_tp_slice;
-        qz_host_once(L, c, "token_embd.weight");   // in host memory (engine.h), on no card
+        qz_host_once(L, c, "token_embd.weight");   // in host memory (qwen35_engine.h), on no card
         if (!L.plan(g, c)) return 0;
         weights[c] = (double) L.need_bytes;
         size_t fr = 0, tot = 0;

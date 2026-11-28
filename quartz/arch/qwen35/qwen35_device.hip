@@ -35,7 +35,7 @@ struct qz_dn_lds {
 #define QZ_HKV  4
 #define QZ_HD   256
 
-#define QZ_FBIG (-3.4028235e38f)   // empty-partial max (flash9.h / flash9c.h)
+#define QZ_FBIG (-3.4028235e38f)   // empty-partial max (qwen35_flash9.h / qwen35_flash9c.h)
 typedef _Float16 qz_h2 __attribute__((ext_vector_type(2)));
 
 #define QZ_FF   17408      // ffn intermediate rows

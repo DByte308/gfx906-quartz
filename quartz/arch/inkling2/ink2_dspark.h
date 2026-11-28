@@ -16,7 +16,7 @@
 // The Markov steps run as one device-side chain with no host round trip. Card 0's joint
 // kernel waits for every other card's argmax through peer memory flags, and each other
 // card's fold waits for card 0's lat1 the same way. Only the round's tokens come back.
-// Included after ink2_engine.h / ink2_pf.h (same TU).
+// Included after ink2_engine.h / ink2_prefill.h (same TU).
 #include "core/link.h"           // qz_xcopy / qz_xdst: the partials and the feature planes
 
 constexpr int DS_BS = 8, DS_NL = 3, DS_R = 256, DS_FF = 9216, DS_Q = 3072, DS_KV = 1024, DS_NQ = 24, DS_NKV = 8;

@@ -60,10 +60,10 @@ half mask leaves the barrier short of a CU and hangs; the alternating one does n
    the cards; the recurrent state is saved in up to 8 snapshots in host
    memory, at chunk ends and at message boundaries.
 3. **Prefill.** The rest of the prompt runs as int8 GEMMs in 2048-token chunks
-   (`arch/qwen35/prefill.h`). Text prompts under 16 tokens go straight to decode.
+   (`arch/qwen35/qwen35_prefill.h`). Text prompts under 16 tokens go straight to decode.
 4. **Decode.** One persistent kernel per card runs the whole model for a few
    rows per round and checks the drafted tokens on the device
-   (`arch/qwen35/qwen35_cycle.hip`, `arch/qwen35/engine.h`). Its blocks
+   (`arch/qwen35/qwen35_cycle.hip`, `arch/qwen35/qwen35_engine.h`). Its blocks
    synchronize through a grid barrier, so all of them must be resident at once.
 5. **Images.** With `--mmproj`, images are encoded on both cards
    (`vision/qwen3vl.cpp`) and their rows replace the image placeholder tokens.
@@ -106,7 +106,7 @@ forward pass is in [inkling2.md](inkling2.md).
   expert's FFN rows and half the vocabulary head (`ink2_tp.h`). Partial sums
   cross over PCIe twice per layer application.
 - **Prefill** runs in 2048-token chunks with a grouped GEMM over the selected
-  experts (`ink2_pf.h`).
+  experts (`ink2_prefill.h`).
 - **Prefix cache.** Snapshots hold the conv histories. The sliding-window K/V
   rings are 8192 rows, longer than the 1024-row window, and a snapshot is used
   only while its window rows are still in the ring.
