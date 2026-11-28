@@ -92,6 +92,16 @@ struct qz_gen_stats {
 // emit callback: n new tokens; false stops the request
 typedef bool (*qz_emit_fn)(void * user, const int32_t * toks, int n);
 
+// Drafter switch, DSpine -> MTP: the state the decode loop starts from. pos is the
+// anchor's position (the first cycle's row 0), anchor its token, already emitted by the
+// round that switched, and ctl[2..] on the device hold MTP's drafts from the qz_mtp
+// launch that seeded them. TT is the first cycle's width.
+struct qz_resume {
+    int pos = 0;
+    int TT = 4;
+    int32_t anchor = 0;
+};
+
 class qz_engine {
 public:
     qz_card C[QZ_NC];
@@ -121,10 +131,12 @@ public:
     qz_sampler sam;
     int sampled_verify(int T, bool verify, int pos);   // after launch_cyc(T): ctl[0..2] from samples
     // Runs the prompt through the cycle, then MTP decode up to max_new tokens or a stop
-    // id. pos0 > 0 means prefill already left the state up to pos0. Returns 0 or -1.
+    // id. pos0 > 0 means prefill already left the state up to pos0. `res` starts the
+    // decode loop from a switch's state instead, with no prompt and no prefill. Returns
+    // 0 or -1.
     int generate(const std::vector<int32_t> & prompt, int max_new,
                  const std::vector<int32_t> & stop, qz_emit_fn emit, void * user,
-                 qz_gen_stats * out, int pos0 = 0);
+                 qz_gen_stats * out, int pos0 = 0, const qz_resume * res = nullptr);
     volatile int abort_flag = 0;          // set from another thread to end generate()
     // Drafter switch, called after each decode cycle with (pos, rows). True ends
     // generate() with stop 4; sw_pc / sw_pend = the rows and the next anchor.
@@ -481,23 +493,31 @@ inline void qz_engine::reset_state() {
 
 inline int qz_engine::generate(const std::vector<int32_t> & prompt_in, int max_new,
                                const std::vector<int32_t> & stop, qz_emit_fn emit, void * user,
-                               qz_gen_stats * out, int pos0) {
+                               qz_gen_stats * out, int pos0, const qz_resume * res) {
     qz_gen_stats st;
     // positions pos0 .. pos0 + size - 1; prompt[p] indexes absolute positions
     struct { const std::vector<int32_t> & v; int o; int32_t operator[](int p) const { return v[p - o]; } } prompt{prompt_in, pos0};
     const int P = pos0 + (int) prompt_in.size();
     st.n_prompt = (int) prompt_in.size();
-    if (prompt_in.empty() || pos0 < 0 || max_new < 0 || P + max_new > max_ctx()) { st.stop = -1; if (out) *out = st; return -1; }
+    if (max_new < 0 || (res ? res->pos + max_new > max_ctx()
+                            : (prompt_in.empty() || pos0 < 0 || P + max_new > max_ctx()))) {
+        st.stop = -1; if (out) *out = st; return -1;
+    }
     using clk = std::chrono::steady_clock;
     const auto t0 = clk::now();
     const int TF = slot_t ? slot_t : 3;          // forced chunk rows
-    int ctl[8];
-    if (pos0 == 0) reset_state();
+    int ctl[8] = {};
+    // resume: the trunk and MTP's K/V are already up to res->pos, and ctl holds MTP's
+    // drafts of the positions after the anchor
+    if (res) {
+        CHECK(hipSetDevice(qz_dev_of(0)));
+        CHECK(hipMemcpy(ctl, C[0].ctl_d, 8 * sizeof(int), hipMemcpyDeviceToHost));
+    } else if (pos0 == 0) reset_state();
     H_mtp = true;
     H.mtp_t = 0;
-    int pos = pos0;
+    int pos = res ? res->pos : pos0;
     // prefill: forced chunks; the last chunk's ctl[1] holds the token after the prompt
-    while (pos < P) {
+    while (!res && pos < P) {
         if (abort_flag) { st.stop = 2; break; }      // qz_abort: between chunks
         const int r = std::min(TF, P - pos);
         const bool last = pos + r == P;
@@ -522,7 +542,7 @@ inline int qz_engine::generate(const std::vector<int32_t> & prompt_in, int max_n
         if (ctl[0] != r || ctl[2] != pos + r) { st.stop = -1; break; }
         pos += r;
     }
-    st.prefill_ms = std::chrono::duration<double, std::milli>(clk::now() - t0).count();
+    st.prefill_ms = res ? 0.0 : std::chrono::duration<double, std::milli>(clk::now() - t0).count();
     if (st.stop == 2) { H_mtp = false; H.mtp_t = 0; if (out) *out = st; return 0; }
     if (st.stop < 0) { H_mtp = false; H.mtp_t = 0; if (out) *out = st; return -1; }
     const auto t1 = clk::now();
@@ -540,13 +560,20 @@ inline int qz_engine::generate(const std::vector<int32_t> & prompt_in, int max_n
         if (st.stop == 0 && st.n_gen >= max_new) st.stop = 0;
         return st.stop != 0 || st.n_gen >= max_new;
     };
-    int TT = slot_t ? slot_t : ctl[7];
+    int TT = res ? res->TT : (slot_t ? slot_t : ctl[7]);
     if (TT < 3 || TT > 4) TT = 3;
-    // the first generated token: the last chunk's bonus
-    bool done = max_new == 0 || push(&ctl[1], 1);
-    H.toks[0] = ctl[1];
+    bool done = max_new == 0;
+    if (res) {
+        H.toks[0] = res->anchor;      // the switching round emitted it already
+    } else {
+        // the first generated token: the last chunk's bonus
+        done = done || push(&ctl[1], 1);
+        if (qz_rlog_on() && max_new > 0) qz_rlog_round(pos, "mtp", 1, 1, 0.0, &ctl[1], 1);
+        H.toks[0] = ctl[1];
+    }
     for (int i = 1; i < TT; i++) H.toks[i] = ctl[2 + i];
     while (!done) {
+        const auto tr0 = clk::now();
         if (abort_flag) { st.stop = 2; break; }
         H.verify = 1;
         H.mtp_t = slot_t ? 0 : -(TT + 8 * adapt_slack);
@@ -565,6 +592,10 @@ inline int qz_engine::generate(const std::vector<int32_t> & prompt_in, int max_n
         acc[n_acc - 1] = ctl[1];
         st.decode_tok += n_acc;
         done = push(acc, n_acc);
+        if (qz_rlog_on()) {
+            const double dt_ms = std::chrono::duration<double, std::milli>(clk::now() - tr0).count();
+            qz_rlog_round(pos, "mtp", TT, n_acc, dt_ms, acc, n_acc);
+        }
         if (!done && sw_hook && sw_hook(pos, n_acc)) {
             sw_pc = pos;
             sw_pend.assign(H.toks, H.toks + n_acc);

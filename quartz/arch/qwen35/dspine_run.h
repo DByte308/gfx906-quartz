@@ -252,13 +252,46 @@ struct qz_dsrun {
         return W;
     }
 
-    // Drafter switch. forced holds the rows already emitted from pos0, the last one the
-    // anchor. sw_hook runs after each round with (pos, rows, W, toks, out); true ends
-    // generate() with stop 4, sw_pc / sw_pend as in qz_engine.
+    // Drafter switch. forced holds the rows MTP already emitted from pos0, the last one
+    // the anchor: they stand, and the round accepts on from the last of them. sw_hook runs
+    // after each round with (pos, rows, W, toks, out); true ends generate() with stop 4
+    // and the fields below set: sw_pc is where MTP's decode resumes (the anchor's
+    // position, its token sw_anchor, already emitted); sw_ln / sw_lW / sw_lpar describe
+    // the switching round and its replay ring parity, so the target's state can commit
+    // its rows (commit_rows).
     std::vector<int32_t> forced;
     std::function<bool(int, int, int, const int32_t *, const int *)> sw_hook;
-    int sw_pc = 0;
-    std::vector<int32_t> sw_pend;
+    int sw_pc = 0, sw_ln = 0, sw_lW = 0, sw_lpar = 0;
+    int32_t sw_anchor = 0;
+
+    // Commits the switching round's n rows into the target's conv window and recurrent
+    // state: the verify's replay ring already holds their qkv, conv, beta and alpha rows
+    // (slot `par`), which a round's own state commit replays. The MTP loop then starts at
+    // the anchor with a normal cycle instead of re-running the rows through the target.
+    void commit_rows(qz_engine & eng, int n, int par) {
+        if (n < 1) return;
+        const int lds = (int) sizeof(qz_dn_rows_lds<8, 12>);
+        for (int c = 0; c < QZ_NC; c++) {
+            mv8::mv_ctx & m = mv[c];
+            CHECK(hipSetDevice(qz_dev_of(c)));
+            for (int il = 0; il < (int) m.wh.size(); il++) {
+                const qz_trunk_w & W = m.wh[il];
+                if (!W.recr) continue;
+                const float * raw = W.ring + (size_t) par * qz_geo<12>::RING_PAR + qz_geo<12>::RING_QKV;
+                // the conv window: n rows of the round, replayed from its own slot; the
+                // conv output they carry stays as the round left it (fkv is scratch)
+                mv8::mv_qkv_conv<<<dim3((qz_geo<8>::CCH + 255) / 256), dim3(256), 0, m.st>>>(
+                    raw, qz_geo<8>::CCH, W.conv_state, W.conv1d, fkv[c], raw, n);
+                // the recurrent scan: replay from the round's slot (par ^ 1 reads `par`),
+                // which writes the state after its n rows mid-scan
+                mv8::mv_phase_dn<<<dim3(qz_geo<8>::HV), dim3(512), lds, m.st>>>(m.Ah, il, par ^ 1, n);
+                CHECK(hipGetLastError());
+            }
+            CHECK(hipStreamSynchronize(m.st));
+        }
+        CHECK(hipSetDevice(qz_dev_of(0)));
+    }
+
     int generate(qz_engine & eng, int pos0, int32_t anchor, int max_new, const std::vector<int32_t> & stop,
                  qz_emit_fn emit, void * user, qz_gen_stats * out) {
         qz_gen_stats st;
@@ -289,14 +322,14 @@ struct qz_dsrun {
         constexpr int wth = 8, wk = 3;
         int W = 8, nw12 = 0, streak = 0;
         bool done = max_new == 0;
-        bool fin = false;   // a switch's last round: at most 2 rows kept, so the next path redoes them in one go
         while (!done) {
+            const auto tr0 = clk::now();
             if (eng.abort_flag) { st.stop = 2; break; }
             if (pos + W > eng.steps) W = 8;
             if (pos + W > eng.steps) { st.stop = 0; break; }        // arena full: end like max_new
             nw12 += W > 8;
             const int nf = (int) forced.size();
-            if (nf) {
+            if (nf) {   // MTP -> DSpine: its rows stand, the round accepts on from the last
                 int32_t d[DS_T];
                 for (int i = 0; i < nf; i++) toks[i] = forced[i];
                 draft(forced[nf - 1], pos + nf - 1, d, invT, W);
@@ -319,6 +352,9 @@ struct qz_dsrun {
             CHECK(hipSetDevice(qz_dev_of(0)));
             int n_acc = ctl[0][0];
             if (n_acc < 1 || n_acc > W || ctl[0][2] != pos + n_acc || !same) { st.stop = -1; break; }
+            const int log_pos = nf ? pos + nf - 1 : pos;
+            const int log_n = nf ? n_acc - nf + 1 : n_acc;
+            const int32_t * log_toks = nf ? out_tok + nf - 1 : out_tok;
             if (nf) {   // forced rows stand; acceptance from the last one (a sampled run keeps a draft only if equal)
                 int n = nf - 1;
                 if (eng.sam.smp) {
@@ -336,28 +372,33 @@ struct qz_dsrun {
                 st.decode_cycles++;
                 st.decode_tok += n_acc - nf + 1;
                 done = push(out_tok + nf - 1, n_acc - nf + 1);
-            } else if (qmode) n_acc = sampled_q(eng, toks, out_tok, W);    // out_tok[0 .. n_acc-1] = the emitted tokens
-            else if (eng.sam.smp) n_acc = sampled(eng, toks, out_tok, W);
-            if (fin) n_acc = std::min(n_acc, 2);
-            if (!nf) {
+            } else {
+                if (qmode) n_acc = sampled_q(eng, toks, out_tok, W);    // out_tok[0 .. n_acc-1] = the emitted tokens
+                else if (eng.sam.smp) n_acc = sampled(eng, toks, out_tok, W);
                 st.decode_cycles++;
                 st.decode_tok += n_acc;
                 done = push(out_tok, n_acc);
             }
             fill_rows(pos, n_acc, W);
-            if (fin && !done) {
-                sw_pc = pos;
-                sw_pend.assign(toks, toks + n_acc);
-                sw_pend.push_back(out_tok[n_acc - 1]);
+            if (qz_rlog_on()) {
+                const int act_n = nf ? n_acc - nf + 1 : log_n;
+                const double dt_ms = std::chrono::duration<double, std::milli>(clk::now() - tr0).count();
+                qz_rlog_round(log_pos, "dspine", W, nf ? act_n : n_acc, dt_ms, log_toks, nf ? act_n : n_acc);
+            }
+            if (!done && sw_hook && sw_hook(pos, n_acc, W, toks, out_tok)) {
+                // the round stands whole: MTP resumes at the anchor it just emitted
+                const int act_n = nf ? n_acc - nf + 1 : n_acc;
+                sw_pc = log_pos + act_n;
+                sw_anchor = log_toks[act_n - 1];
+                sw_ln = n_acc; sw_lW = W; sw_lpar = cyc & 1;
                 st.stop = 4;
                 break;
             }
-            fin = !done && sw_hook && sw_hook(pos, n_acc, W, toks, out_tok);
             anchor = out_tok[n_acc - 1];
             n_rep = n_acc;
             pos += n_acc;
             streak = n_acc >= wth ? streak + 1 : 0;
-            W = streak >= wk && !fin ? 12 : 8;
+            W = streak >= wk ? 12 : 8;
             cyc++;
         }
         st.decode_ms = std::chrono::duration<double, std::milli>(clk::now() - t0).count();

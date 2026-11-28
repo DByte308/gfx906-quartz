@@ -1,5 +1,7 @@
 // qwen35: the C API model (q35_ctx) over the engine, prefill, DSpine and vision.
 #include "q35_prelude.h"
+#include "core/round_log.h"
+#include "core/switch.h"
 
 namespace q35 {
 
@@ -70,12 +72,13 @@ struct q35_ctx : qz_ctx {
     // drafter switch, on with DSpine unless QZ_NO_SWITCH: DSpine or MTP, mid-answer
     struct {
         bool on = false;
-        // by speed: leave DSpine when its tok/s over the window drops below margin x MTP's
-        // (the last measured, kept across requests; before any, a guess from DSpine's round
-        // time). Leave MTP after `probe` tokens to re-measure DSpine, or at hi tok/round.
-        float hi = 3.4f, margin = 0.95f;
+        // by speed: leave DSpine when its tok/s over the last `win` tokens drops below
+        // margin x MTP's (the last measured, kept across requests; before any, a guess from
+        // DSpine's round time). Back to DSpine after `probe` MTP tokens, doubled on a quick
+        // relapse up to 2048, to re-measure it.
+        float margin = 0.95f;
         int probe = 384;
-        double mtp_tps = 0;               // MTP tok/s, an average of the measured windows
+        qz_depth_cache mtp_tps{0.0, -(1 << 30), 0};   // MTP tok/s, an average of the measured windows
         int win = 128, flush = 512;       // window tokens, and MTP feature rows per DSpine ring fill
         int cap = 1024;                   // staged MTP entries per flush
         float * hn[QZ_NC] = {};               // staged entry inputs [cap + 12][QZ_D] per card
@@ -145,14 +148,6 @@ static std::vector<uint64_t> qz_keys(const std::vector<int32_t> & p, const qz_mm
     return k;
 }
 
-// per-round tokens over the last win tokens of a segment
-struct qz_win {
-    std::deque<int> r;
-    int sum = 0, seg = 0;
-    void add(int n, int win) { r.push_back(n); sum += n; seg += n; while (sum - r.front() >= win) { sum -= r.front(); r.pop_front(); } }
-    float avg() const { return (float) sum / (float) r.size(); }
-};
-
 // decode from pos, the anchor, switching drafters. DSpine segments stage MTP entries,
 // MTP segments capture DSpine features. A switch recomputes the uncommitted rows.
 static int qz_switch_run(q35_ctx * c, int pos, int32_t anchor, int max_new, const std::vector<int32_t> & s,
@@ -166,9 +161,12 @@ static int qz_switch_run(q35_ctx * c, int pos, int32_t anchor, int max_new, cons
     int left = max_new, rc = 0, pc = pos, fl = pos, nsw = 0;
     int seg_tok[2] = {}, seg_rnd[2] = {};   // [0] DSpine, [1] MTP
     double cu_ms[2] = {};   // catch-up into [0] DSpine, [1] MTP
+    auto now_ms = [&]() { return std::chrono::duration<double, std::milli>(clk::now().time_since_epoch()).count(); };
     bool on_ds = true;
     std::vector<int32_t> pend;
-    qz_win win;
+    qz_rate_win win;
+    qz_probe prb;
+    prb.reset(w.probe, 2048, 4);
     w.tok.clear();
     auto stage_flush = [&]() {
         if (w.tok.empty()) return;
@@ -183,17 +181,11 @@ static int qz_switch_run(q35_ctx * c, int pos, int32_t anchor, int max_new, cons
             a += n;
         }
     };
-    // tok/s over the segment's last w.win tokens, from (tokens so far, time) after each round
-    std::vector<std::pair<int, double>> pts;
-    auto now_ms = [&]() { return std::chrono::duration<double, std::milli>(clk::now().time_since_epoch()).count(); };
-    auto rate = [&]() {
-        const int need = pts.back().first - w.win;
-        size_t i = pts.size() - 1;
-        while (i > 0 && pts[i].first > need) i--;
-        const double dt = pts.back().second - pts[i].second;
-        return dt > 0 ? (pts.back().first - pts[i].first) * 1000.0 / dt : 0.0;
-    };
     double ds_tps = 0, mtp_est = 0;
+    const bool sw_log = qz_sw_log_on();
+    int seg_pos0 = pc, cur_probe = w.probe;
+    double seg_t0 = now_ms(), t_prev = seg_t0;
+    const char * exit_reason = "end";
     ds.sw_hook = [&](int p, int n, int W, const int32_t * toks, const int * out) {
         if (w.tok.empty()) w.p0 = p + 1;
         for (int i = 0; i < QZ_NC; i++) {   // entries p+1 .. p+n: the token there and row j's normed hidden
@@ -204,48 +196,103 @@ static int qz_switch_run(q35_ctx * c, int pos, int32_t anchor, int max_new, cons
         CHECK(hipSetDevice(qz_dev_of(0)));
         for (int j = 0; j < n; j++) w.tok.push_back(j + 1 < n ? toks[j + 1] : out[n - 1]);
         if ((int) w.tok.size() > w.cap - 12) stage_flush();
-        win.add(n, w.win);
+        const double t_now = now_ms();
+        const double dt_ms = t_now - t_prev;
+        win.add(n, dt_ms, w.win);
+        t_prev = t_now;
         seg_tok[0] += n; seg_rnd[0]++;
-        pts.push_back({pts.back().first + n, now_ms()});
         if (win.seg < w.win) return false;
-        ds_tps = rate();
+        ds_tps = win.tps();
         // MTP's speed: measured, or 2.5 tok/round at 0.8 of this segment's DSpine round
-        const double ds_ms = (pts.back().second - pts[0].second) / (pts.size() - 1);
-        mtp_est = w.mtp_tps > 0 ? w.mtp_tps : 2.5 * 1000.0 / (0.8 * ds_ms);
-        return ds_tps < w.margin * mtp_est;
+        const double ds_ms = win.avg_round_ms();
+        mtp_est = w.mtp_tps.val > 0 ? w.mtp_tps.val : 2.5 * 1000.0 / (0.8 * ds_ms);
+        if (ds_tps < w.margin * mtp_est) { exit_reason = "rate"; return true; }
+        return false;
     };
     e.sw_hook = [&](int p, int n) {
         if (p - fl >= w.flush) { feat_fill(fl, p); fl = p; }
-        win.add(n, w.win);
+        const double t_now = now_ms();
+        const double dt_ms = t_now - t_prev;
+        win.add(n, dt_ms, w.win);
+        t_prev = t_now;
         seg_tok[1] += n; seg_rnd[1]++;
-        pts.push_back({pts.back().first + n, now_ms()});
         if (win.seg < w.win) return false;
-        const double r = rate();
-        w.mtp_tps = w.mtp_tps > 0 ? 0.75 * w.mtp_tps + 0.25 * r : r;
-        return pts.back().first >= w.probe || win.avg() >= w.hi;
+        const double r = win.tps();
+        w.mtp_tps.update_ema(r, 0.25, p);
+        if (win.seg < cur_probe) return false;
+        exit_reason = "probe";
+        return true;
     };
     e.C[0].A.fcap = pf.feat;
     e.C[0].A.fcap_cap = fcap;
+    // DSpine -> MTP needs no target pass of its own. The staged entries already carry
+    // MTP's K/V through the anchor; one qz_mtp launch over the anchor row drafts the
+    // positions after it, and the switching round's rows go into the target's state
+    // (commit_rows) so the MTP decode loop starts at the anchor like any other cycle.
+    const int sw_TT = e.slot_t ? e.slot_t : 4;      // the resume cycle's rows, as the engine's
+    auto mtp_seed = [&]() {
+        const int k = ds.sw_ln, W = ds.sw_lW;
+        int32_t c3[8] = { 1, anchor, pc, 0, 0, 0, 0, 0 };   // one row: the anchor's
+        float * save[QZ_NC];
+        for (int i = 0; i < QZ_NC; i++) {
+            CHECK(hipSetDevice(qz_dev_of(i)));
+            save[i] = e.C[i].A.h_nextn;
+            float * h = W > 8 ? ds.mw[i].Ah.h_nextn : ds.mv[i].Ah.h_nextn;
+            e.C[i].A.h_nextn = h + (size_t) (k - 1) * QZ_D;   // the target's hidden at pc - 1
+            CHECK(hipMemcpyAsync(e.C[i].ctl_d, c3, sizeof(c3), hipMemcpyHostToDevice, e.C[i].st));
+        }
+        e.H.pos = pc - 1;                 // the catch-up writes position pc, the anchor
+        e.H.verify = 1; e.H.cycle = 0; e.H.mtp_t = 0;
+        e.H.toks[0] = anchor;
+        for (int t = 1; t < QZ_TMAX; t++) e.H.toks[t] = 0;
+        e.H_mtp = true;
+        e.launch_mtp(sw_TT);              // catch-up, then the drafts of pc+1 .. pc+TT-1
+        for (int i = 0; i < QZ_NC; i++) {
+            CHECK(hipSetDevice(qz_dev_of(i)));
+            // the cycle reads ctl[0] as its replay rows: the hand-off committed them
+            CHECK(hipMemsetD32Async((hipDeviceptr_t) e.C[i].ctl_d, 0, 1, e.C[i].st));
+            CHECK(hipStreamSynchronize(e.C[i].st));
+            e.C[i].A.h_nextn = save[i];
+        }
+        CHECK(hipSetDevice(qz_dev_of(0)));
+    };
     for (;;) {
         if (e.abort_flag) { tot.stop = 2; break; }      // qz_abort: before a segment
-        win = qz_win();
-        pts.assign(1, {0, now_ms()});
+        win.reset();
+        seg_pos0 = pc; seg_t0 = now_ms(); t_prev = seg_t0; exit_reason = "end";
         int r;
         if (on_ds) {
             r = ds.generate(e, pc, anchor, left, s, (qz_emit_fn) cb, user, &g);
         } else {
-            for (int i = 0; i < QZ_NC; i++) { CHECK(hipSetDevice(qz_dev_of(i))); CHECK(hipMemset(e.C[i].ctl_d, 0, 8 * sizeof(int))); }
-            CHECK(hipSetDevice(qz_dev_of(0)));
-            r = e.generate(pend, left, s, (qz_emit_fn) cb, user, &g, pc);   // <= 3 rows: one forced chunk, like a request's first
+            qz_resume rs;
+            rs.pos = pc; rs.anchor = anchor; rs.TT = sw_TT;   // a normal cycle at the anchor
+            r = e.generate(std::vector<int32_t>(), left, s, (qz_emit_fn) cb, user, &g, pc, &rs);
         }
         tot.n_gen += g.n_gen; tot.decode_ms += g.decode_ms + (on_ds ? 0 : g.prefill_ms);
         tot.decode_cycles += g.decode_cycles; tot.decode_tok += g.decode_tok; tot.wide_cycles += g.wide_cycles;
         left -= g.n_gen;
+        if (sw_log && win.seg > 0) {
+            const double seg_ms = now_ms() - seg_t0;
+            const char * er = (r < 0 || g.stop != 4) ? (g.stop == 2 ? "abort" : "end") : exit_reason;
+            qz_sw_seg_log(on_ds ? "dspine" : "mtp", seg_pos0, win.seg, win.rnds, seg_ms, er);
+        }
         if (r < 0 || g.stop != 4) { tot.stop = g.stop; rc = r; break; }
         const auto t = clk::now();
-        if (on_ds) {   // to MTP: entries up to the uncommitted rows, which are redone
-            pend = ds.sw_pend; pc = ds.sw_pc;
-            stage_flush();
+        if (on_ds) {   // to MTP: the round stands, and its rows commit into the target's state
+            cur_probe = prb.next(win.seg, w.win);
+            pc = ds.sw_pc; anchor = ds.sw_anchor;
+            const auto ts = clk::now();
+            stage_flush();                    // MTP's K/V for the staged entries, through the anchor
+            const auto tc = clk::now();
+            ds.commit_rows(e, ds.sw_ln, ds.sw_lpar);
+            const auto tg = clk::now();
+            mtp_seed();                       // the anchor row, then MTP's drafts in ctl[3..]
+            if (sw_log) {
+                const auto tz = clk::now();
+                auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+                fprintf(stderr, "  sw_out: stage %.1f commit %.1f seed %.1f ms (%d rows, W %d)\n",
+                        ms(ts, tc), ms(tc, tg), ms(tg, tz), ds.sw_ln, ds.sw_lW);
+            }
             fl = pc;
         } else {       // to DSpine: context to the anchor, then the uncommitted rows forced
             pend = e.sw_pend; pc = e.sw_pc;
@@ -254,6 +301,7 @@ static int qz_switch_run(q35_ctx * c, int pos, int32_t anchor, int max_new, cons
             anchor = pend[0];
             w.tok.clear();
         }
+        prb.nsw++;
         cu_ms[on_ds] += std::chrono::duration<double, std::milli>(clk::now() - t).count();
         on_ds = !on_ds;
         nsw++;
@@ -266,7 +314,7 @@ static int qz_switch_run(q35_ctx * c, int pos, int32_t anchor, int max_new, cons
     fprintf(stderr, "  switch: %d, catch-up %.1f ms to dspine, %.1f ms to mtp | dspine %d tok %.2f/rnd | mtp %d tok %.2f/rnd"
             " | last dspine %.1f t/s, mtp %.1f t/s (est %.1f)\n", nsw, cu_ms[0], cu_ms[1],
             seg_tok[0], seg_rnd[0] ? (double) seg_tok[0] / seg_rnd[0] : 0.0, seg_tok[1], seg_rnd[1] ? (double) seg_tok[1] / seg_rnd[1] : 0.0,
-            ds_tps, w.mtp_tps, mtp_est);
+            ds_tps, w.mtp_tps.val, mtp_est);
     if (st) *st = tot;
     return rc;
 }
@@ -321,6 +369,8 @@ static int qz_run(q35_ctx * c, const std::vector<int32_t> & p, int max_new, cons
     }
     c->last_cached = start;
     const double pf_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    if (qz_rlog_on())
+        qz_rlog_req("qwen35", ds_on && c->sw.on ? "switch" : ds_on ? "dspine" : "mtp", p.data(), P);
     // greedy and sampled requests both run on DSpine. A sampled one drafts from the
     // drafter's calibrated q, with exact accept and residual.
     const int rc = ds_on && c->sw.on
@@ -329,6 +379,7 @@ static int qz_run(q35_ctx * c, const std::vector<int32_t> & p, int max_new, cons
         ? c->ds.generate(c->eng, P - 1, p[P - 1], max_new, s, (qz_emit_fn) cb, user, st)
         : c->eng.generate(std::vector<int32_t>{ p[P - 1] }, max_new, s, (qz_emit_fn) cb, user, st, P - 1);
     if (st) { st->prefill_ms += pf_ms; st->n_prompt = P; }
+    if (qz_rlog_on()) qz_rlog_end(st ? st->n_gen : 0, st ? st->decode_ms : 0.0, st ? st->stop : 0);
     return rc;
 }
 
@@ -561,14 +612,13 @@ static qz_ctx * create(const char * model, const qz_create_opts & o) {
         auto & w = c->sw;
         if (const char * v = getenv("QZ_SW_MARGIN")) w.margin = (float) atof(v);
         if (const char * v = getenv("QZ_SW_PROBE")) w.probe = atoi(v);
-        if (const char * v = getenv("QZ_SW_HI")) w.hi = (float) atof(v);
         if (const char * v = getenv("QZ_SW_WIN")) w.win = atoi(v);
         qz_mem_scope mem("drafter switch");
         for (int i = 0; i < QZ_NC; i++) { CHECK(hipSetDevice(qz_dev_of(i))); CHECK(qz_dmalloc(&w.hn[i], (size_t) (w.cap + 12) * QZ_D * 4)); }
         CHECK(hipSetDevice(qz_dev_of(0)));
         w.on = true;
-        fprintf(stderr, "quartz: drafter switch on: by tok/s, leave DSpine below %.2f x MTP, MTP after %d tok or at %.2f tok/round, window %d\n",
-                w.margin, w.probe, w.hi, w.win);
+        fprintf(stderr, "quartz: drafter switch on: leave DSpine below %.2f x MTP's tok/s, back after %d..2048 MTP tokens, window %d\n",
+                w.margin, w.probe, w.win);
     }
     // per card: used and free, the ledger's tags, what the runtime holds beyond them
     qz_mem_report(stderr, QZ_NC);
