@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """OpenAI-compatible server for the quartz engine: chat, completions, SSE, tools, images.
-Run: python3 quartz/server/quartz_server.py --model <target.gguf> [--dspine <draft.gguf>] [--mmproj <projector.gguf>]"""
+Run: python3 quartz/server/quartz_server.py --model <target.gguf> [--drafter <draft.gguf>] [--mmproj <projector.gguf>]"""
 import argparse
 import base64
 import codecs
@@ -1117,7 +1117,7 @@ def preflight(args):
         sys.exit(2)
     if not os.path.isfile(args.lib):
         die("%s not found: run `%s` first (or pass --lib)" % (args.lib, "make" if args.tp == 2 else "make tp4"))
-    for flag, path in (("--model", args.model), ("--dspine", args.dspine), ("--mmproj", args.mmproj)):
+    for flag, path in (("--model", args.model), ("--drafter", args.drafter), ("--mmproj", args.mmproj)):
         if not path:
             continue
         try:
@@ -1262,7 +1262,8 @@ def main():
     ap.add_argument("--top-p", type=float, default=0.95, help="default top-p")
     ap.add_argument("--min-p", type=float, default=0.0, help="default min-p")
     ap.add_argument("--mmproj", default=None, help="vision projector GGUF (Qwen: qwen3vl_merger, Inkling: inkling2v): image input in chat")
-    ap.add_argument("--dspine", default=None, help="draft GGUF (Qwen: DSpine, Inkling: DSpark)")
+    ap.add_argument("--drafter", default=None, help="draft GGUF (Qwen: DSpine, Inkling: DSpark)")
+    ap.add_argument("--dspine", dest="drafter", help=argparse.SUPPRESS)   # the old name, kept for scripts
     ap.add_argument("--progress", type=float, default=0, metavar="SECONDS",
                     help="log decode progress every SECONDS (0: off)")
     ap.add_argument("--reasoning-effort", default="medium", choices=["xhigh", "medium", "low", "none", "template"],
@@ -1278,8 +1279,8 @@ def main():
     os.environ["QZ_TP"] = str(args.tp)           # read by the engine's device selection
     if args.reasoning_effort == "template":
         args.reasoning_effort = None
-    if args.dspine:                          # read by qz_create
-        os.environ["QZ_DSPINE"] = args.dspine
+    if args.drafter:                         # read by qz_create; QZ_DSPINE for libraries before QZ_DRAFTER
+        os.environ["QZ_DRAFTER"] = os.environ["QZ_DSPINE"] = args.drafter
     if args.mmproj:                          # read by qz_create's memory check
         os.environ["QZ_MMPROJ"] = args.mmproj
     # read by the HIP runtime at libquartz's first device touch: with P2P the uncached
@@ -1310,7 +1311,7 @@ def main():
     Handler.args = args
     Handler.model_id = model_id(Handler.eng)
     log("ready in %.1f s | ctx %d | %s%s%s%s | %s:%d%s" % (
-        time.time() - t0, Handler.eng.max_ctx, Handler.eng.drafter_name(bool(args.dspine)), " + vision" if args.mmproj else "",
+        time.time() - t0, Handler.eng.max_ctx, Handler.eng.drafter_name(bool(args.drafter)), " + vision" if args.mmproj else "",
         " | %d cards" % args.tp if args.tp != 2 else "",
         " | link " + start.link if start.link else "",
         args.host, args.port, " | trace " + TRACE if TRACE else ""))

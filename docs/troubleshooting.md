@@ -10,7 +10,7 @@ The server checks these first and exits with code 2.
 | Message | Cause and fix |
 |---|---|
 | ``… libquartz.so not found: run `make` first`` | The library is not built, or `--lib` points elsewhere. |
-| `--model … No such file or directory` | Wrong path to the GGUF (same for `--dspine`, `--mmproj`). |
+| `--model … No such file or directory` | Wrong path to the GGUF (same for `--drafter`, `--mmproj`). |
 | `… is not a GGUF file (is the download complete?)` | A partial or wrong download. Compare the size with the model page. |
 | `cannot listen on 127.0.0.1:8090 … Address already in use` | Another server is running. Stop it or pass `--port`. |
 
@@ -20,7 +20,7 @@ The server checks these first and exits with code 2.
 |---|---|
 | `error: engine load failed …` | The engine refused the setup; the lines above say why. Usually a Qwen target without the MTP block, an unsupported model, or not enough free memory. |
 | `RuntimeError: projector load failed: <path>` | `--mmproj` is not the model's projector (`qwen3vl_merger` for Qwen, `inkling2v` for Inkling), or there is no memory left for it. |
-| `card N (HIP n) has X of 34.3 GB free and this start needs about Y GB` | Not enough free VRAM. The next line gives the largest `--max-ctx` that fits and says whether another process holds memory. Lower `--max-ctx` or drop `--dspine`. `QZ_NO_PREFLIGHT=1` loads anyway. |
+| `card N (HIP n) has X of 34.3 GB free and this start needs about Y GB` | Not enough free VRAM. The next line gives the largest `--max-ctx` that fits and says whether another process holds memory. Lower `--max-ctx` or drop `--drafter`. `QZ_NO_PREFLIGHT=1` loads anyway. |
 | `HIP 0 and HIP 1 are not a usable pair (…); usable pairs: …` | With `QZ_LINK=p2p`: the two cards are not both gfx906 or have no peer access. Drop `QZ_LINK`, so the exchange goes through host memory, or pick a listed pair with `QZ_DEVICES=a,b`. |
 | `peer check: … did not finish` | Nothing was written across the link in 10 s, so the kernel may still be stuck and quartz stops. With `QZ_LINK` unset or `auto` the server restarts once with `QZ_LINK=host`; with `QZ_LINK=p2p` this is the end. Check the PCIe topology and the IOMMU. |
 | `peer check: … words arrived wrong` | Data written by one card into the other did not arrive intact. With `auto` the engine moves the exchange to host memory by itself and says so; `QZ_LINK=p2p` refuses. Check the PCIe topology, the IOMMU and peer-to-peer settings. |
@@ -74,6 +74,6 @@ starts the process again:
 | Symptom | Cause and fix |
 |---|---|
 | Image requests fail | Images need `--mmproj` and must be base64 `data:` URLs. |
-| The drafter is not used | `--dspine` is missing, or (Qwen) batched prefill is off for lack of memory; the start log says so. |
+| The drafter is not used | `--drafter` is missing, or (Qwen) batched prefill is off for lack of memory; the start log says so. |
 | Decode on prose is slower with the drafter | Drafts are accepted less on prose. The drafter switch, on by default, avoids that (Qwen runs DSpine only inside its triggers, and both models leave the drafter when it falls behind); check that `QZ_NO_SWITCH` is not set. |
 | Two runs of the same request and seed differ | The drafters follow measured timing. Sampled, on both models: the round width and the switch move the sampler's draws onto other rows; `QZ_NO_SWITCH=1` (Qwen) and `QZ_DS_ROWS=8 QZ_NO_SWITCH=1` (Inkling) pin them. Greedy: Inkling gives the same tokens with or without its drafter; Qwen's switch points (the triggers are fixed by the text, but the speed rule and the blind probe follow measured tok/s, kept across requests) move which positions land in 12-row DSpine rounds, which can differ from 8-row ones at a near tie, and `QZ_NO_SWITCH=1` pins it. No link mode changes any of this. |

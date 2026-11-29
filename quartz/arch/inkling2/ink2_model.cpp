@@ -34,7 +34,7 @@ struct ink2_ctx : qz_ctx {
     qz_pcache pc;
     float * shist[QZ_NC] = {}, * ehist[QZ_NC] = {};
     int hi = -1;
-    // DSpark drafter (QZ_DSPINE=<drafter gguf>) for speculative rounds. The anchor and
+    // DSpark drafter (QZ_DRAFTER=<drafter gguf>) for speculative rounds. The anchor and
     // the 7 drafts are the 8 rows of the verify kernel (ink2_verify.h).
     ink2_dspark DS;
     bool ds_on = false;
@@ -561,7 +561,7 @@ static qz_ctx * create(const char * path, const qz_create_opts & o) {
     if (!parse(g, hp) || !check_tensors(g)) { fprintf(stderr, "inkling2: %s is not a supported Inkling-2-Mini GGUF\n", path); return nullptr; }
     const int ctx = std::min(o.max_ctx > 0 ? o.max_ctx : 32768, 262144);
     // Check memory and the peer link both ways before the weights.
-    if (ink2_vram_check(g, ctx, qz_env_str("QZ_DSPINE")) || qz_link_check()) return nullptr;
+    if (ink2_vram_check(g, ctx, qz_env_str("QZ_DRAFTER")) || qz_link_check()) return nullptr;
     ink2_ctx * c = new ink2_ctx();
     c->name = g.str("general.name");
     c->E.hp = hp;
@@ -599,7 +599,7 @@ static qz_ctx * create(const char * path, const qz_create_opts & o) {
         for (int i = 0; i < QZ_NC; i++) ps[i] = c->E.C[i].st;
         c->pc.init({ hb }, 16, ps, QZ_NC);
     }
-    if (const char * dp = qz_env_str("QZ_DSPINE")) {   // QZ_DSPINE from the server, a DSpark GGUF
+    if (const char * dp = qz_env_str("QZ_DRAFTER")) {   // QZ_DRAFTER from the server, a DSpark GGUF
         c->DS.E = &c->E;
         if (!c->DS.load(dp, c->E.ctx)) { delete c; return nullptr; }
         ICHECK(hipSetDevice(qz_dev_of(0)));

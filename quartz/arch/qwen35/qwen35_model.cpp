@@ -690,7 +690,7 @@ static qz_ctx * create(const char * model, const qz_create_opts & o) {
     // the scratch the cycle's partials share with batched prefill and the DSpine verify
     const size_t scratch = std::max(qz_prefill::bytes(2048), mv12::mv_partial_bytes());
     // before the weights: memory for this context on both cards, then the peer link
-    if (qz_vram_check(model, max_ctx, steps, scratch, qz_env_str("QZ_DSPINE"), qz_env_str("QZ_MMPROJ")) || qz_link_check())
+    if (qz_vram_check(model, max_ctx, steps, scratch, qz_env_str("QZ_DRAFTER"), qz_env_str("QZ_MMPROJ")) || qz_link_check())
         return nullptr;
     q35_ctx * c = new q35_ctx();
     c->eng.scratch_min = scratch;
@@ -703,7 +703,7 @@ static qz_ctx * create(const char * model, const qz_create_opts & o) {
         if (g.open(model)) c->name = g.str("general.name");
     }
     qz_pf_setup(c);
-    if (const char * dsp = qz_env_str("QZ_DSPINE")) {
+    if (const char * dsp = qz_env_str("QZ_DRAFTER")) {
         if (!c->pf_ok) fprintf(stderr, "quartz: DSpine off: it needs the batched prefill\n");
         else if (c->pf.feat_init() || c->ds.init(c->eng, dsp)) {
             fprintf(stderr, "quartz: DSpine init failed (%s)\n", dsp);

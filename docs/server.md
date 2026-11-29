@@ -87,7 +87,7 @@ themselves, and from their templates in the GGUF:
   `enable_thinking: false` and `reasoning_effort: none` work on both.
 - The generated text: `<tool_call>` blocks for Qwen, `<|content_...|>` blocks for
   Inkling, each read by its own parser.
-- `--dspine` is DSpine/MTP rounds for Qwen and DSpark rounds for Inkling; the log
+- `--drafter` runs DSpine/MTP rounds for Qwen and DSpark rounds for Inkling; the log
   line names them (`dspine` or `mtp`, `dspark` or `plain`).
 
 ## Chat template

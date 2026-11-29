@@ -29,7 +29,7 @@ python3 quartz/server/quartz_server.py --model <target.gguf>
 
 Use a few prompts (one short, one of 1-2k tokens, and the same one again to hit
 the prefix cache), about 32 generated tokens each. Run each model the change
-touches, without and with `--dspine`; for Inkling, a greedy run gives the same
+touches, without and with `--drafter`; for Inkling, a greedy run gives the same
 tokens with the DSpark rounds and as single steps, so both runs must match each
 other too. A sampled run keeps the sampler's distribution rather than the token
 sequence, so the two runs of it are not comparable token for token.

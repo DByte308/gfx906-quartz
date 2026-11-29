@@ -18,7 +18,7 @@ Every flag and environment variable, with its default.
 | Flag | Default | Effect |
 |---|---|---|
 | `--model` | required | Target GGUF |
-| `--dspine` | unset | Draft GGUF: DSpine for Qwen, DSpark for Inkling |
+| `--drafter` | unset | Draft GGUF: DSpine for Qwen, DSpark for Inkling (`--dspine` is the old name, still accepted) |
 | `--mmproj` | unset | Vision projector (`qwen3vl_merger` for Qwen, `inkling2v` for Inkling); enables image input |
 | `--lib` | `build/bin/libquartz.so` | Engine library; with `--tp 4`, `build/tp4/libquartz.so` |
 | `--tp` | `2` (or `QZ_TP`) | Cards in tensor parallel: `2`, or `4` (experimental; needs `make tp4` and P2P on every pair, no `--mmproj`) |
@@ -41,7 +41,7 @@ variable is on for any value but `0`.
 | `QZ_LINK` | `auto` | How the two cards reach each other (four cards: P2P only): `auto` takes a peer pair when there is one and pinned host memory otherwise; `p2p` refuses unless the pair has peer access; `host` forces host memory and never enables peer access. Same kernels and same greedy output either way, slower over host memory |
 | `QZ_NO_PREFLIGHT` | off | Load even when the memory check says the context does not fit |
 | `QZ_EMB_VRAM` | off | Qwen: keep the token embedding and the DSpine codebook on every card. Off, they are one copy in pinned host memory that the cards read over PCIe (a few rows per step), which saves 1.6 GB per card |
-| `QZ_NO_SWITCH` | off | Keep the drafter for the whole answer. Without it, with `--dspine`, Qwen switches between DSpine and MTP by its trigger table, and Inkling between DSpark rounds and single steps on measured speed (below) |
+| `QZ_NO_SWITCH` | off | Keep the drafter for the whole answer. Without it, with `--drafter`, Qwen switches between DSpine and MTP by its trigger table, and Inkling between DSpark rounds and single steps on measured speed (below) |
 | `QZ_SW_MARGIN`, `QZ_SW_WIN` | Qwen: `0.95`, `128`; Inkling: `0.82`, `24` | The speed rule. Qwen: DSpine leaves when its tok/s over the last `win` tokens drops below `margin` times MTP's last measured rate (kept across requests). Inkling: DSpark leaves when its tok/s over `win` tokens drops below `margin` times the single step's (timed at the start and whenever the context has moved 2048 positions) |
 | `QZ_SW_DSPROBE` | `1024` | Qwen: MTP tokens before a blind DSpine probe outside the triggers; doubled up to 8192 each time DSpine is left by rate within 4 windows, reset after a longer DSpine stretch. `0`: no blind probes |
 | `QZ_SW_PROBE` | `64` | Inkling: single steps before DSpark is tried again, doubled up to 2048 when it is left again soon after |
@@ -63,11 +63,11 @@ Edit that file and rebuild to add or remove triggers.
 | `QZ_TRACE` | unset | Directory for one JSON file per request, read with `quartz/server/quartz_trace.py` |
 | `QZ_SW_LOG` | off | One `sw_seg:` line per drafter segment while the switch is on: drafter, first position, tokens, rounds, ms, tok/s, tokens per round, why it ended and the numbers behind it. Qwen adds an `sw_ev:` line for a trigger edge that moves nothing and an `sw_out:` line with the DSpine-to-MTP hand-off times. Both models |
 | `QZ_ROUND_LOG` | unset | Path of a JSONL file: a line per request, per decode round (drafter, rows, accepted, ms, tokens) and per answer end, for requests that run through the batched prefill (`quartz/core/round_log.h`) |
-| `QZ_PLAIN` | off | Qwen: decode plain autoregressive (one target forward per token, no MTP head and no DSpine draft/verify) for the whole answer, a reference for A/B runs; with `--dspine`, DSpine's feature context rings are still kept filled |
+| `QZ_PLAIN` | off | Qwen: decode plain autoregressive (one target forward per token, no MTP head and no DSpine draft/verify) for the whole answer, a reference for A/B runs; with `--drafter`, DSpine's feature context rings are still kept filled |
 | `QZ_DS_ROWS` | unset | Inkling: `2`..`8` fixes the DSpark round's rows, the anchor and its drafts. Unset, each round picks its width from the recent acceptance and the measured round times |
 | `QZ_VIRT` | `1` | `2` runs two cards per GPU, each on alternate CUs (CU-masked streams), so `QZ_TP=4` runs on two GPUs. Correct, not fast. Needs P2P |
 
-The server sets `QZ_DSPINE` and `QZ_MMPROJ` from `--dspine` and `--mmproj`, and
+The server sets `QZ_DRAFTER` and `QZ_MMPROJ` from `--drafter` and `--mmproj`, and
 `HSA_FORCE_FINE_GRAIN_PCIE=1` and `GPU_MAX_HW_QUEUES=8` unless they are set. The
 host link does not depend on them (its mailboxes ask for coherent pinned memory
 themselves); they are kept for the peer link.

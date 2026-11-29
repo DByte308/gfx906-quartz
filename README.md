@@ -64,7 +64,7 @@ between them is recommended; without it they exchange through host memory and it
 | Role | Model |
 |:---|:---|
 | **Target** | [Inkling-2-Mini Q8_0](https://huggingface.co/bartowski/thinkingmachines_Inkling-2-Mini-GGUF) (`inkling2_loop`) |
-| **DSpark drafter** *(optional)* | An Inkling-2-Mini DSpark draft as Q8_0 GGUF, passed with `--dspine` |
+| **DSpark drafter** *(optional)* | An Inkling-2-Mini DSpark draft as Q8_0 GGUF, passed with `--drafter` |
 | **Vision projector** *(optional)* | The Inkling-2-Mini `inkling2v` mmproj (F16), passed with `--mmproj` |
 
 | Feature | Details |
@@ -114,7 +114,7 @@ python3 quartz/server/quartz_server.py --model <target.gguf>
 # with drafter and vision
 python3 quartz/server/quartz_server.py \
   --model  <target.gguf> \
-  --dspine <draft.gguf> \
+  --drafter <draft.gguf> \
   --mmproj <projector.gguf>
 ```
 
@@ -133,7 +133,7 @@ The server logs to stderr. `QZ_TRACE` writes one JSON file per request:
 
 ```bash
 mkdir -p logs && QZ_TRACE=logs/trace python3 quartz/server/quartz_server.py \
-  --model <target.gguf> --dspine <draft.gguf> 2>&1 | tee logs/server.log
+  --model <target.gguf> --drafter <draft.gguf> 2>&1 | tee logs/server.log
 ```
 
 `python3 quartz/server/quartz_trace.py logs/trace` lists the requests;
