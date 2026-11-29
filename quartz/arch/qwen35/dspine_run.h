@@ -36,6 +36,8 @@ struct qz_dsrun {
     float2 * topk_d[QZ_NC] = {};    // sampled verify: [MVW][QZ_TOPK_NB][QZ_TOPK] per card
     float * u_d = nullptr, * q_d = nullptr;   // sampled drafts: [DS_T-1] uniforms, [DS_T-1][DS_TOPK] q
     std::mt19937 qrng;
+    unsigned ds_tok = 0;                // the exchange flag token, monotonic across rounds and generate() calls
+    bool xfailed = false;               // an exchange wait gave up (a peer died); the round is void
     float qd_h[(DS_T - 1) * DS_TOPK];
     int qc_h[(DS_T - 1) * DS_TOPK];
     unsigned int xtok = 0;
@@ -59,6 +61,12 @@ struct qz_dsrun {
         for (int c = 0; c < QZ_NC; c++) {
             if (qz_ds_ctx_load(cx[c], draft, qz_dev_of(c), c * DS_NKV / QZ_NC, DS_NKV / QZ_NC, c)) return 1;
             if (qz_ds_block_load(blk[c], cx[c], draft, emb(c), hh(c), c, c ? &blk[0] : nullptr)) return 1;
+        }
+        for (int c = 0; c < QZ_NC; c++) {          // the exchange flags: card c writes peer k's slot NC - 1 - k
+            qz_ds_block & d = blk[c];
+            for (int k = 1; k < QZ_NC; k++)
+                d.xs.px[k - 1] = blk[(c + k) % QZ_NC].xflag_mine + (size_t) (QZ_NC - 1 - k) * DS_XSITES;
+            d.xerr = d.ids_d + DS_T + 1;
         }
         for (int c = 0; c < QZ_NC; c++) {
             DS_CHECK(hipSetDevice(qz_dev_of(c)));
@@ -150,7 +158,8 @@ struct qz_dsrun {
     // the drafter: block pass on both cards, then the device chain -> drafts[0 .. DS_T-2]
     void draft(int anchor, int p0, int32_t * drafts, float invT = 0.f, int nt = DS_T) {
         const int wbase = window_base(p0);
-        qz_ds_block_round2(blk, cx, anchor, p0, wbase, nt);
+        const unsigned tok = ++ds_tok;   // monotonic: a stale flag from an earlier round never matches
+        qz_ds_block_round2(blk, cx, anchor, p0, wbase, tok, nt);
         DS_CHECK(hipSetDevice(qz_dev_of(0)));
         qz_ds_block & b = blk[0];
         ds_cand_sort<<<1, 64, 0, b.st>>>(b.cand);
@@ -169,6 +178,12 @@ struct qz_dsrun {
         int d[DS_T - 1];
         DS_CHECK(hipMemcpyAsync(d, drafts_d, (DS_T - 1) * 4, hipMemcpyDeviceToHost, b.st));
         DS_CHECK(hipStreamSynchronize(b.st));
+        int xe = 0;
+        DS_CHECK(hipMemcpy(&xe, b.xerr, 4, hipMemcpyDeviceToHost));   // the give-up marker, word after the token
+        if (xe) {
+            xfailed = true;                                          // a peer's exchange flag never came
+            return;
+        }
         for (int i = 0; i < DS_T - 1; i++) drafts[i] = d[i];
     }
 
@@ -335,10 +350,12 @@ struct qz_dsrun {
                 int32_t d[DS_T];
                 for (int i = 0; i < nf; i++) toks[i] = forced[i];
                 draft(forced[nf - 1], pos + nf - 1, d, invT, W);
+                if (xfailed) { st.stop = -1; break; }
                 for (int i = nf; i < W; i++) toks[i] = d[i - nf];
             } else {
                 toks[0] = anchor;
                 draft(anchor, pos, toks + 1, invT, W);
+                if (xfailed) { st.stop = -1; break; }
             }
             if (W > 8) mv12::mv_round(mw, pos, cyc, n_rep, 1, toks, xtok);
             else mv8::mv_round(mv, pos, cyc, n_rep, 1, toks, xtok);
