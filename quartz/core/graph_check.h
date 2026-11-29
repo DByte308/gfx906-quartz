@@ -321,7 +321,8 @@ ev_end:
         // peer copy: a cross-device hipMemcpyPeerAsync as a copy node. Refused keeps the
         // exchange as regular copies between graph segments; accepted lets one card's
         // graph ship its partials itself.
-        hipError_t pe = hipDeviceEnablePeerAccess(peer, 0);
+        // QZ_LINK=host never enables peer access, so the check skips the peer copy too
+        hipError_t pe = qz_link == QZ_LINK_P2P ? hipDeviceEnablePeerAccess(peer, 0) : hipErrorPeerAccessUnsupported;
         if (pe == hipErrorPeerAccessAlreadyEnabled) { (void) hipGetLastError(); pe = hipSuccess; }
         if (pe == hipSuccess && hipMalloc(&pd, nb) == hipSuccess) {
             unsigned tag = 0x5eed1234u;
@@ -357,7 +358,8 @@ ev_end:
                 (void) hipGetLastError();
             }
         } else {
-            fprintf(stderr, "quartz: graph check HIP %d: no peer access to HIP %d, the peer copy check is skipped\n", dev, peer);
+            if (qz_link == QZ_LINK_P2P)
+                fprintf(stderr, "quartz: graph check HIP %d: no peer access to HIP %d, the peer copy check is skipped\n", dev, peer);
             (void) hipGetLastError();
         }
         (void) hipSetDevice(dev);
