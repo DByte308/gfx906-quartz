@@ -806,13 +806,187 @@ template <int T> __host__ __device__ constexpr size_t qz_cycle_smem() {
     return qz_cycle_r0<T>() + 12 * 4 + (size_t) QZ_HD * 2 + 36 * 4 + (size_t) 8 * QZ_HD * 4 + (size_t) T * 64 * 4 + 64 * 4;
 }
 
+// ---- sampled MTP drafts: the head row's top-K, merged across cards ----
+// The tables below all live in the TP push stage (rw2), dead while the head runs:
+// [8][QZ_MTP_TOPK] per-wave running top-K, then the block's / the card's top-K, the
+// cross-card merged top-K and its softmax weights.
+static_assert((8 + 2) * QZ_MTP_TOPK * 8 + QZ_MTP_TOPK * 4 <= QZ_XSTAGE_BYTES,
+              "MTP top-K tables exceed the push stage");
+// the total order of (logit, id) candidates: the larger value wins, ties to the lower
+// id, so every card merges to the same list in any order
+__device__ __forceinline__ bool qz_tk_better(float av, int ai, float bv, int bi) {
+    return av > bv || (av == bv && ai < bi);
+}
+// insert (v, id) into the sorted list s[K], dropping what falls out
+__device__ __forceinline__ void qz_tk_insert(float2 * s, int K, float v, int id) {
+    if (!qz_tk_better(v, id, s[K - 1].x, __float_as_int(s[K - 1].y))) return;
+    int j = K - 1;
+    while (j > 0 && qz_tk_better(v, id, s[j - 1].x, __float_as_int(s[j - 1].y))) {
+        s[j] = s[j - 1];
+        j--;
+    }
+    s[j] = make_float2(v, __int_as_float(id));
+}
+// fold the peer's K pairs (src, 2 K floats) into the sorted list s[K]
+__device__ __forceinline__ void qz_tk_fold(float2 * s, int K, const float * src) {
+    for (int j = 0; j < K; j++) {
+        const float v = __builtin_nontemporal_load(src + 2 * j);
+        const int id = __float_as_int(__builtin_nontemporal_load(src + 2 * j + 1));
+        qz_tk_insert(s, K, v, id);
+    }
+}
+// the block's top-K of the candidates each thread holds NV of (sentinels for the rest),
+// retired in order into out[k], so out is sorted. part: the 8 wave bests, their ids at
+// part + 8, the retired winner at part[16] / part[17]. Every thread joins.
+template <int K, int NV>
+__device__ __forceinline__ void qz_tk_pick(float (&vv)[NV], int (&ii)[NV], float2 * out, float * part, int tid) {
+    const int wave = tid >> 6, lane = tid & 63;
+    int * pi = (int *) (part + 8);
+    for (int k = 0; k < K; k++) {
+        float bv = -3e30f;
+        int bi = 0x7fffffff;
+        #pragma unroll
+        for (int j = 0; j < NV; j++) if (qz_tk_better(vv[j], ii[j], bv, bi)) { bv = vv[j]; bi = ii[j]; }
+        #pragma unroll
+        for (int off = 32; off > 0; off >>= 1) {
+            const float ov = __shfl_xor(bv, off, 64);
+            const int oi = __shfl_xor(bi, off, 64);
+            if (qz_tk_better(ov, oi, bv, bi)) { bv = ov; bi = oi; }
+        }
+        if (lane == 0) { part[wave] = bv; pi[wave] = bi; }
+        __syncthreads();
+        if (tid == 0) {
+            float mv = part[0];
+            int mi = pi[0];
+            for (int w = 1; w < 8; w++) if (qz_tk_better(part[w], pi[w], mv, mi)) { mv = part[w]; mi = pi[w]; }
+            out[k] = make_float2(mv, __int_as_float(mi));
+            part[16] = mv;
+            part[17] = __int_as_float(mi);
+        }
+        __syncthreads();
+        const float wv = part[16];
+        const int wi = __float_as_int(part[17]);
+        #pragma unroll
+        for (int j = 0; j < NV; j++) if (vv[j] == wv && ii[j] == wi) { vv[j] = -3e30f; ii[j] = 0x7fffffff; }
+        __syncthreads();
+    }
+}
+
+// the sampled draft head: per-wave top-K over the GEMV rows, the block and card
+// top-K, the cross-card merge, then the softmax draw and the q table for the host
+template <int T>
+__device__ __forceinline__ void qz_mtp_head_sampled(
+        qz_barrier_state * bst, int & kb, qz_trunk_args & A, unsigned int & xs,
+        const unsigned char * av_am, const float * as_am, int am_step, int * am_out,
+        float * rw2, float * part, int tid) {
+    const int hn = A.hrows;
+    const int wave = tid >> 6, lane = tid & 63;
+    constexpr int KT = QZ_MTP_TOPK;
+    float2 * tkw = (float2 *) rw2;         // [8][KT]: one sorted list per wave
+    float2 * tkblk = tkw + 8 * KT;         // the block's, then the card's top-K
+    float2 * tkfin = tkblk + KT;           // the cross-card merged top-K
+    float * tkq = (float *)(tkfin + KT);   // its softmax weights
+    const char * hdv = qz_sptr(A.hd_vals);
+    const __half * hds = qz_sptr(A.hd_scal);
+    if (lane == 0)
+        for (int j = 0; j < KT; j++) tkw[wave * KT + j] = make_float2(-3e30f, __int_as_float(0x7fffffff));
+    for (int g = blockIdx.x; g * 8 < hn; g += gridDim.x) {
+        const int r = g * 8 + wave;
+        const float v = qz_gemv_coal16_t1<QZ_D, 3>(av_am, as_am, hdv, hds, hn, r, lane);
+        if (lane == 0 && r < hn) qz_tk_insert(tkw + wave * KT, KT, v, r + A.tp_card * hn);
+    }
+    __syncthreads();
+    {
+        float vv[1];
+        int ii[1];
+        vv[0] = -3e30f; ii[0] = 0x7fffffff;
+        if (tid < 8 * KT) { vv[0] = tkw[tid].x; ii[0] = __float_as_int(tkw[tid].y); }
+        qz_tk_pick<KT, 1>(vv, ii, tkblk, part, tid);
+    }
+    float2 * ys = (float2 *) A.y_part + (size_t) blockIdx.x * KT;
+    if (tid < KT) ys[tid] = tkblk[tid];
+    qz_grid_barrier(bst, ++kb);
+    const unsigned int tok = ++xs;
+    if (blockIdx.x == 0) {
+        {   // the card's top-K over the blocks' lists (the grid is at most 60)
+            float vv[2];
+            int ii[2];
+            const int nc = (int) gridDim.x * KT;
+            for (int j = 0; j < 2; j++) {
+                const int idx = tid + j * 512;
+                if (idx < nc) {
+                    const float2 e = ((const float2 *) A.y_part)[idx];
+                    vv[j] = e.x; ii[j] = __float_as_int(e.y);
+                } else { vv[j] = -3e30f; ii[j] = 0x7fffffff; }
+            }
+            qz_tk_pick<KT, 2>(vv, ii, tkblk, part, tid);
+        }
+        if (tid == 0) {
+            for (int j = 0; j < KT; j++) tkfin[j] = tkblk[j];
+#if QZ_NC == 2
+            float2 * dst = (float2 *) A.mtp_tk_px[0] + (size_t)(tok & 1) * KT;
+            for (int j = 0; j < KT; j++) {
+                QZ_XCK(qz_xck_store(A.tp_card, 1, XS_HM_MTP));
+                dst[j] = tkblk[j];
+            }
+            qz_xflag(A, tok);
+            qz_xwait(A, tok);
+            qz_tk_fold(tkfin, KT, A.mtp_tk_mine + (size_t)(tok & 1) * 2 * KT);
+#else
+            // two hops like the head merge: the pair partner, then the cross
+            const int kp = qz_xkpair(A);
+            float2 * d1 = (float2 *) A.mtp_tk_px[kp - 1] + (size_t)(tok & 1) * KT;
+            for (int j = 0; j < KT; j++) {
+                QZ_XCK(qz_xck_store(A.tp_card, kp, XS_HM_MTP));
+                d1[j] = tkblk[j];
+            }
+            qz_xflag_k(A, tok, kp, 0);
+            qz_xwait_slot(A, tok, (kp - 1) * QZ_XFS);
+            QZ_XCK(qz_xck_end(A.tp_card));
+            qz_tk_fold(tkfin, KT, A.mtp_tk_mine + (size_t)(kp - 1) * 4 * KT + (size_t)(tok & 1) * 2 * KT);
+            float2 * d2 = (float2 *) A.mtp_tk_px[1] + (size_t)(tok & 1) * KT;
+            for (int j = 0; j < KT; j++) {
+                QZ_XCK(qz_xck_store(A.tp_card, 2, XS_HM_MTP));
+                d2[j] = tkfin[j];
+            }
+            qz_xflag_k(A, tok, 2, 0);
+            qz_xwait_slot(A, tok, QZ_XFS);
+            QZ_XCK(qz_xck_end(A.tp_card));
+            qz_tk_fold(tkfin, KT, A.mtp_tk_mine + (size_t) 4 * KT + (size_t)(tok & 1) * 2 * KT);
+#endif
+            // softmax(logit / temp) over the merged top-K; the step's draw picks the
+            // draft, and the exact q rides out for the host's verify
+            const float lmax = tkfin[0].x;
+            float sum = 0.f;
+            int last = 0;
+            for (int j = 0; j < KT; j++) {
+                tkq[j] = expf((tkfin[j].x - lmax) * A.mtp_invT);
+                if (tkq[j] > 0.f) last = j;
+                sum += tkq[j];
+            }
+            const float tgt = sum * A.mtp_u[am_step];
+            int bj = last;                  // rounding past the walk's end
+            float run = 0.f;
+            for (int j = 0; j < KT; j++) {
+                run += tkq[j];
+                if (run >= tgt) { bj = j; break; }
+            }
+            float2 * qt = A.mtp_q + (size_t) am_step * KT;
+            for (int j = 0; j < KT; j++) qt[j] = make_float2(tkq[j] / sum, tkfin[j].y);
+            *am_out = __float_as_int(tkfin[bj].y);
+        }
+    }
+}
+
 // One MTP block pass over T rows at positions p0 + t, with token ptok[t] and hidden
-// ph + t * ph_str. HEAD runs the lm_head and folds row am_row's argmax into *am_out.
+// ph + t * ph_str. HEAD runs the lm_head and folds row am_row's draft into *am_out:
+// the argmax when A.mtp_invT is 0, else a draw from the cross-card top-QZ_MTP_TOPK's
+// temperature softmax (uniform A.mtp_u[am_step]), whose q lands in A.mtp_q[am_step].
 template <int T, bool HEAD>
 __device__ __forceinline__ void qz_mtp_pass(
         qz_barrier_state * bst, int & kb, qz_trunk_args & A, const qz_mtp_w * M,
         int p0, const int (&ptok)[T], const float * ph, int ph_str,
-        int am_row, int * am_out, unsigned int & xs) {
+        int am_row, int * am_out, int am_step, unsigned int & xs) {
     using Gm = qz_geo<>;
     extern __shared__ char lds_raw[];
     unsigned char * act_vals = (unsigned char *) lds_raw;                   // [T][D]
@@ -1120,14 +1294,20 @@ __device__ __forceinline__ void qz_mtp_pass(
     }
 
     if (HEAD) {
-        // Only row am_row produces a draft: fused coal16 T=1 GEMV + per-block local argmax
-        // (skips A.mtp_yhead writes and 124,160-element single-block scan completely!).
+        // Only row am_row produces a draft, from a fused coal16 T=1 GEMV over the head
+        // (no A.mtp_yhead row is materialized, no 124,160-element single-block scan).
         const int hn = A.hrows;
         const int wave = __builtin_amdgcn_readfirstlane(tid >> 6), lane = tid & 63;
         const unsigned char * av_am = act_vals + (size_t) am_row * QZ_D;
         const float * as_am = act_scales + (size_t) am_row * n_u;
         const char * hdv = qz_sptr(A.hd_vals);
         const __half * hds = qz_sptr(A.hd_scal);
+        if (A.mtp_invT > 0.f) {
+            // sampled draft: the top-K head in its own frame above, so this branch
+            // leaves the greedy path's registers below alone
+            qz_mtp_head_sampled<T>(bst, kb, A, xs, av_am, as_am, am_step, am_out, rw2, part, tid);
+        } else {
+        // greedy draft: per-block local argmax, then the cross-card fold below
         float bv = -3.4028235e38f;
         int bi = hn - 1;
         for (int g = blockIdx.x; g * 8 < hn; g += gridDim.x) {
@@ -1184,6 +1364,7 @@ __device__ __forceinline__ void qz_mtp_pass(
             qz_xhm2(A, tok, (size_t)(tok & 1) * QZ_TMAX * 2, 4 * QZ_TMAX, 1, r, 0, XS_HM_MTP, 0);
             *am_out = __float_as_int(r[1]);
 #endif
+        }
         }
     }
 }
@@ -1850,7 +2031,7 @@ template <int N> __device__ __forceinline__ void qz_mtp_catchup(
     int ptk[N];
     #pragma unroll
     for (int t = 0; t < N; t++) ptk[t] = t < N - 1 ? A.toks[t + 1] : bonus;
-    qz_mtp_pass<N, true>(bst, kb, A, A.mtp, A.pos + 1, ptk, A.h_nextn, QZ_D, N - 1, &A.ctl[3], xs);
+    qz_mtp_pass<N, true>(bst, kb, A, A.mtp, A.pos + 1, ptk, A.h_nextn, QZ_D, N - 1, &A.ctl[3], 0, xs);
 }
 
 template <int T>
@@ -1865,7 +2046,7 @@ qz_mtp(qz_barrier_state * bst, qz_trunk_args A) {
         int pzt[T];
         #pragma unroll
         for (int t = 0; t < T; t++) pzt[t] = A.toks[0];
-        qz_mtp_pass<T, false>(bst, kb, A, A.mtp, 0, pzt, nullptr, 0, 0, nullptr, xs);
+        qz_mtp_pass<T, false>(bst, kb, A, A.mtp, 0, pzt, nullptr, 0, 0, nullptr, 0, xs);
     }
     // catch-up over the accepted prefix only; n_acc comes from ctl[0] and is uniform
     if (n_acc == 1)      qz_mtp_catchup<1>(bst, kb, A, bonus, xs);
@@ -1885,7 +2066,7 @@ qz_mtp(qz_barrier_state * bst, qz_trunk_args A) {
                                       // behind that pass's final barrier
         const int pdt[1] = { A.ctl[2 + i] };
         qz_mtp_pass<1, true>(bst, kb, A, A.mtp, A.pos + n_acc + i, pdt,
-                             A.mtp_h + (size_t) hrow * QZ_D, 0, 0, &A.ctl[2 + i + 1], xs);
+                             A.mtp_h + (size_t) hrow * QZ_D, 0, 0, &A.ctl[2 + i + 1], i, xs);
         hrow = 0;
     }
     if (blockIdx.x == 0 && threadIdx.x == 0) *A.xseq = xs;

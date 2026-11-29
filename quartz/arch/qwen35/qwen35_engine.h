@@ -12,6 +12,7 @@
 #include "qwen35_device.hip"
 #include "kernels/topk.h"
 #include "core/sampler.h"
+#include "core/spec_accept.h"
 #include "core/cards.h"
 
 #include <cinttypes>
@@ -61,6 +62,8 @@ struct qz_card {
     std::vector<__half *> kvk, kvv;
     size_t arena_rows = 0;
     float2 * topk_d = nullptr;      // [QZ_TMAX][QZ_TOPK_NB][QZ_TOPK] sampled-verify candidates
+    float2 * mtp_q_d = nullptr;     // [QZ_TMAX - 1][QZ_MTP_TOPK] the drafts' (q, id bits)
+    float * mtp_tk_d = nullptr;     // [(QZ_NC - 1)][2][QZ_MTP_TOPK] inbox of the peers' top-K (qz_xalloc)
     std::vector<qz_trunk_w> wh;     // host copy of the per-layer weight and state pointers (prefill)
     qz_mtp_w mw = {};
     __half * kvk_m = nullptr, * kvv_m = nullptr;
@@ -132,8 +135,14 @@ public:
     // rope position is arena position + s; images move the rope behind the arena
     void set_rope_shift(int s) { for (auto & K : C) K.A.rope_shift = s; }
     // sampled decode for the next generate() calls; nullptr is greedy. Seeds the RNG.
-    void set_sampling(const qz_sampling * s) { sam.set(s); }
+    // The MTP draft uniforms come from their own stream (mtp_rng), as DSpine's qrng does.
+    void set_sampling(const qz_sampling * s) {
+        sam.set(s);
+        if (s && s->temp > 0.f) mtp_rng.seed(s->seed ^ 0x5bd1e995u);
+    }
     qz_sampler sam;
+    std::mt19937 mtp_rng;            // the sampled MTP drafts' per-step uniforms
+    float2 * mtp_q_h = nullptr;      // pinned: the last launch_mtp's (q, id) tables, card 0
     int sampled_verify(int T, bool verify, int pos);   // after launch_cyc(T): ctl[0..2] from samples
     // Runs the prompt through the cycle, then MTP decode up to max_new tokens or a stop
     // id. pos0 > 0 means prefill already left the state up to pos0. `res` starts the
@@ -291,8 +300,17 @@ inline int qz_engine::init(const char * path, int steps_, int slot_t_, int adapt
         fz((void **) &K.cs_all, (size_t) hp.n_recr * 3 * g2_CCH * 4);
         fz((void **) &K.ring_all, (size_t) hp.n_recr * 2 * g2_RING_PAR * 4);
         fz((void **) &K.ctl_d, 8 * sizeof(int));
-        if (c == 0) CHECK(hipHostMalloc(&K.ctl_h, 8 * sizeof(int)));
+        if (c == 0) {
+            CHECK(hipHostMalloc(&K.ctl_h, 8 * sizeof(int)));
+            CHECK(hipHostMalloc(&mtp_q_h, (size_t) (QZ_TMAX - 1) * QZ_MTP_TOPK * sizeof(float2)));
+        }
         fz((void **) &K.topk_d, (size_t) QZ_TMAX * QZ_TOPK_NB * QZ_TOPK * sizeof(float2));
+        // the sampled MTP drafts' q tables and cross-card top-K mailbox
+        fz((void **) &K.mtp_q_d, (size_t) (QZ_TMAX - 1) * QZ_MTP_TOPK * sizeof(float2));
+        CHECK(qz_xalloc((void **) &K.mtp_tk_d, (size_t) (QZ_NC - 1) * 4 * QZ_MTP_TOPK * 4, c, "mtp_tk"));
+        A.mtp_q = K.mtp_q_d;
+        A.mtp_tk_mine = K.mtp_tk_d;
+        A.mtp_invT = 0.f;
         K.arena_rows = (size_t) n_pages * g2_HKV * BLKPOS * HD;
         K.kvk.resize(hp.n_attn); K.kvv.resize(hp.n_attn);
         for (int a = 0; a < hp.n_attn; a++) {
@@ -437,6 +455,7 @@ inline int qz_engine::init(const char * path, int steps_, int slot_t_, int adapt
             C[c].A.xin_px[k - 1] = P.xin + sl * P.xin_slot;
             C[c].A.xhm_px[k - 1] = P.xhm + sl * P.xhm_slot;
             C[c].A.xflag_px[k - 1] = P.xflag + sl * P.xflag_slot;
+            C[c].A.mtp_tk_px[k - 1] = C[qz_xpeer(QZ_NC, c, k)].mtp_tk_d + (size_t) sl * (4 * QZ_MTP_TOPK);
         }
     {
         hipFuncAttributes fa;
@@ -459,6 +478,8 @@ inline void qz_engine::put(qz_card & K) {
     memcpy(A.toks, H.toks, sizeof(A.toks));
     A.pos = H.pos; A.cycle = H.cycle; A.verify = H.verify; A.mtp_t = H.mtp_t;
     A.mtp = H_mtp ? K.m_d : nullptr;
+    // qz_mtp's drafts: greedy argmax at temp <= 0, else the head top-K's softmax
+    A.mtp_invT = H_mtp && sam.smp && sam.smp->temp > 0.f ? 1.f / sam.smp->temp : 0.f;
 }
 
 inline void qz_engine::launch_cyc(int T) {
@@ -488,10 +509,20 @@ inline void qz_engine::launch_cyc(int T) {
 }
 
 inline void qz_engine::launch_mtp(int T) {
+    // sampled drafts: the per-step uniforms ride by value in K.A (the same draw on every
+    // card), and its q tables come back after it, ready for the next round's sampled_verify.
+    // No host round trip between the chained draft steps.
+    const bool qs = H_mtp && sam.smp && sam.smp->temp > 0.f;
+    float u[QZ_TMAX] = {};
+    if (qs) {
+        std::uniform_real_distribution<float> u01(0.f, 1.f);
+        for (int i = 0; i < T - 1; i++) u[i] = u01(mtp_rng);
+    }
     for (int c = 0; c < QZ_NC; c++) {
         qz_card & K = C[c];
         CHECK(hipSetDevice(qz_dev_of(c)));
         put(K);
+        memcpy(K.A.mtp_u, u, sizeof(u));
         if (T == 4) hipLaunchKernelGGL((qz_mtp<4>), dim3(grid), dim3(512), qz_cycle_smem<4>() + xstage, K.st, K.bst_m, K.A);
         else        hipLaunchKernelGGL((qz_mtp<3>), dim3(grid), dim3(512), qz_cycle_smem<3>() + xstage, K.st, K.bst_m, K.A);
         CHECK(hipGetLastError());
@@ -499,8 +530,11 @@ inline void qz_engine::launch_mtp(int T) {
         if (c == 0) CHECK(hipEventRecord(K.prof_ev_mtp, K.st));
 #endif
     }
-    n_launch++;
     CHECK(hipSetDevice(qz_dev_of(0)));
+    if (qs) CHECK(hipMemcpyAsync(mtp_q_h, C[0].mtp_q_d,
+                                 (size_t) (QZ_TMAX - 1) * QZ_MTP_TOPK * sizeof(float2),
+                                 hipMemcpyDeviceToHost, C[0].st));
+    n_launch++;
 }
 
 inline void qz_engine::sync2() {
@@ -901,10 +935,47 @@ inline int qz_engine::sampled_verify(int T, bool verify, int pos) {
     }
     int m = 0, x = 0;
     if (verify) {
-        for (;; m++) {
-            x = sam.sample_row(m);
-            if (m < T - 1 && x == H.toks[m + 1]) continue;
-            break;
+        if (sam.smp && sam.smp->temp > 0.f) {
+            // Leviathan et al.: the drafts were drawn from the previous round's qz_mtp,
+            // whose per-step proposal q (the head top-K's temperature softmax) is in
+            // mtp_q_h. Each draft holds with p(d) / q(d), else the residual draw;
+            // every draft holding leaves the bonus row to sample_row.
+            std::vector<float> w;
+            std::vector<int> ids;
+            std::vector<float> pw;
+            std::vector<double> qv;
+            std::uniform_real_distribution<double> u01(0.0, 1.0);
+            for (m = 0; m < T - 1; m++) {
+                const int d = H.toks[m + 1];
+                const int n = sam.row_chain(m, w);
+                ids.resize(n); pw.resize(n); qv.resize(n);
+                for (int i = 0; i < n; i++) {
+                    ids[i] = sam.cand[i].second;
+                    pw[i] = n == 1 ? 1.f : w[i];   // n == 1: a point mass, row_chain clears w
+                }
+                const float2 * qt = mtp_q_h + (size_t) m * QZ_MTP_TOPK;
+                auto q_of = [&](int id) -> double {
+                    for (int j = 0; j < QZ_MTP_TOPK; j++) {
+                        int ij;
+                        memcpy(&ij, &qt[j].y, 4);
+                        if (ij == id) return (double) qt[j].x;
+                    }
+                    return 0.0;                    // outside the proposal's candidates
+                };
+                for (int i = 0; i < n; i++) qv[i] = q_of(ids[i]);
+                const qz_spec_out o = qz_spec_row(ids.data(), pw.data(), n, d, q_of(d), qv.data(),
+                                                 u01(sam.rng), u01(sam.rng));
+                if (o.accepted) continue;
+                x = o.id;
+                break;
+            }
+            if (m == T - 1) x = sam.sample_row(m);   // the bonus row
+        } else {
+            for (;; m++) {
+                x = sam.sample_row(m);
+                if (m < T - 1 && x == H.toks[m + 1]) continue;
+                break;
+            }
         }
     } else {
         m = T - 1;

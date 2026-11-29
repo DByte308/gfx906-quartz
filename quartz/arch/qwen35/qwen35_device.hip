@@ -72,6 +72,7 @@ struct qz_trunk_w {
 };
 
 #define QZ_TMAX 4                 // max rows per cycle (qz_cycle<T>)
+#define QZ_MTP_TOPK 16            // sampled MTP drafts: candidates per draft step
 
 // MTP draft block (blk.64): one trunk attn layer plus the nextn extras. The lm_head
 // and the token embedding are shared with the trunk.
@@ -129,6 +130,15 @@ struct qz_trunk_args {
     unsigned char * cat_vals;     // eh_proj input planes [QZ_TMAX][2*QZ_D]
     float * cat_scal;             //                   scales [QZ_TMAX][2*QZ_D/32]
     float * mtp_yhead;            // MTP head rows [QZ_TMAX][n_vocab]
+    // Sampled MTP drafts (qz_mtp_pass, Leviathan et al.): with mtp_invT > 0 the head
+    // pass takes the cross-card merged top-QZ_MTP_TOPK of the draft row, samples it
+    // from its temperature softmax with the step's uniform draw and reports the exact
+    // proposal q to the host. Zero keeps the greedy argmax drafts.
+    float mtp_invT;               // 0: greedy drafts; else 1 / temp
+    float mtp_u[QZ_TMAX];         // per-step uniforms, the same on every card
+    float2 * mtp_q;               // [QZ_TMAX - 1][QZ_MTP_TOPK] out: (q, id bits) per draft step
+    float * mtp_tk_mine;          // [(NC-1) slots][2 parities][QZ_MTP_TOPK] inbox of the peers' top-K
+    float * mtp_tk_px[QZ_NC - 1]; // my slot in peer k's top-K inbox
     // TP: this card's exchange state, see kernels/xchg.h for the slots
     int tp_card;                  // 0 .. QZ_NC - 1
     int hrows;                    // local lm_head rows (n_vocab / QZ_NC)
