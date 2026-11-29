@@ -3,6 +3,7 @@
 #include <chrono>
 
 #include "core/devices.h"
+#include "core/graph_check.h"   // the start-up HIP graph check: the draft chain is the capture candidate
 #include "core/link.h"
 #include <random>
 #include <vector>
@@ -40,6 +41,7 @@ struct qz_dsrun {
     unsigned int xtok = 0;
 
     int init(qz_engine & eng, const char * draft) {
+        qz_graph_check();   // reports only: what the draft's capture can rely on, per device
         qz_mem_scope mem("dspine run");
         for (int c = 0; c < QZ_NC; c++)
             if (mv12::mv_init(mw[c], eng, c)) return 1;
