@@ -43,7 +43,11 @@ struct qz_dsrun {
     unsigned int xtok = 0;
 
     int init(qz_engine & eng, const char * draft) {
-        qz_graph_check();   // reports only: what the draft's capture can rely on, per device
+        // what the draft's capture can rely on, per device; the graphs need it all and
+        // the p2p copy path (the host link's staging rotates its slots, which no
+        // captured copy node can follow)
+        const int gc = qz_graph_check();
+        const bool graphs = gc == 0 && qz_link == QZ_LINK_P2P && !qz_env_on("QZ_NO_GRAPHS");
         qz_mem_scope mem("dspine run");
         for (int c = 0; c < QZ_NC; c++)
             if (mv12::mv_init(mw[c], eng, c)) return 1;
@@ -66,7 +70,31 @@ struct qz_dsrun {
             qz_ds_block & d = blk[c];
             for (int k = 1; k < QZ_NC; k++)
                 d.xs.px[k - 1] = blk[(c + k) % QZ_NC].xflag_mine + (size_t) (QZ_NC - 1 - k) * DS_XSITES;
-            d.xerr = d.ids_d + DS_T + 1;
+            d.xerr = d.ids_d + DS_ID_N;
+        }
+        if (graphs) {   // one warm-up round per variant (it also sets the gemv kernels'
+                        // shared-memory attribute, which a capture cannot), then capture
+            bool ok = true;
+            for (int v = 0; v < 2 && ok; v++) {
+                const int nt = v ? DS_T : 8;
+                const unsigned wt = ++ds_tok;   // one token per warm-up round, both cards
+                for (int c = 0; c < QZ_NC; c++) {
+                    qz_ds_block & d = blk[c];
+                    DS_CHECK(hipSetDevice(d.dev));
+                    qz_ds_warm_ids(d, wt);
+                    qz_ds_block_round2_card(c, d, cx[c], blk, 0, 0, 0, nt);
+                }
+                for (int c = 0; c < QZ_NC; c++) {
+                    DS_CHECK(hipSetDevice(blk[c].dev));
+                    DS_CHECK(hipStreamSynchronize(blk[c].st));
+                }
+                for (int c = 0; c < QZ_NC && ok; c++) {
+                    DS_CHECK(hipSetDevice(blk[c].dev));
+                    ok = qz_ds_graph_capture(blk[c].gr[v], c, blk[c], cx[c], blk, nt);
+                }
+            }
+            fprintf(stderr, "quartz: dspine draft %s\n",
+                    ok ? "captured: one graph replay per card and round (zero SetParams in steady state)" : "not captured: direct launches");
         }
         for (int c = 0; c < QZ_NC; c++) {
             DS_CHECK(hipSetDevice(qz_dev_of(c)));

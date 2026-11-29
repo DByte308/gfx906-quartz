@@ -24,11 +24,38 @@ constexpr int DS_NQL = DS_NQ / QZ_NC, DS_NKVL = DS_NKV / QZ_NC, DS_QL = DS_Q / Q
 constexpr int DS_NT = 256;                     // the drafter GEMV's block (4 waves, 4 rows each)
 constexpr float DS_EPS = 1e-6f, DS_THETA = 1e6f;
 constexpr long long DS_SPIN = 2000000000ll;    // clock64 ticks a cross-card wait may spin
+constexpr int DS_XSITES = 2 * DS_NL;           // DFlash exchange sites per round (2 per layer)
+
+// per-round metadata copied H2D once at the start of every draft round so captured graph
+// replays need zero SetParams calls in steady state (only k_ds_attn's gridDim.y updates
+// when nsp[l] changes)
+struct ds_rmeta {
+    int tok;                // anchor token id
+    int a;                  // anchor position
+    int lo[DS_NL];          // per-layer context start
+    int nsp[DS_NL];         // per-layer attention splits
+    int cks[DS_NL];         // per-layer attention chunk size
+    unsigned int xtok;      // monotonic DFlash exchange flag token
+    unsigned int seq0;      // Markov chain base seq (step i uses seq0 + i)
+    float invTq;            // sampled: 1/Tq
+    unsigned int seed;      // sampled: request seed
+    unsigned int rnd;       // sampled: round counter
+    float cap;              // sampled: logit softcap
+};
+
+// the DFlash exchange's peer flag pointers: px[k - 1] is peer k's array, slot NC - 1 - k
+struct ds_xsig { unsigned int * px[QZ_NC - 1]; };
 
 // ---- the Markov chain's cross-card handshake, over peer memory at system scope
 __device__ __forceinline__ void ds_flag(unsigned int * p, unsigned int seq) {
     __threadfence_system();
     __hip_atomic_store(p, seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+}
+__device__ __forceinline__ void ds_xsig_set(const ds_xsig & S, int site, unsigned int tok) {
+    __threadfence_system();
+    #pragma unroll
+    for (int k = 0; k < QZ_NC - 1; k++)
+        __hip_atomic_store(S.px[k] + site, tok, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
 }
 // wait for the peer's flag >= seq. Past DS_SPIN it sets err and returns.
 __device__ __forceinline__ void ds_wait(unsigned int * p, unsigned int seq, int * err) {
@@ -130,9 +157,20 @@ __device__ __forceinline__ float ds_psum(const ds_parts & P, size_t o) {
     else return (P.p[0][o] + P.p[1][o]) + (P.p[2][o] + P.p[3][o]);
 }
 // x += the cards' partials, then the row's int8 planes from RMSNorm(x) * w. One kernel
-// does the residual add and the quantization.
+// does the residual add and the quantization. When xf is set (P2P flag exchange), signals
+// this card's site flag and waits the peers' flags before reading P.
 static __global__ __launch_bounds__(256) void k_ds_add_quant(float * x, ds_parts P, const float * w, int K,
-                                                             unsigned char * q, float * qs, float eps) {
+                                                             unsigned char * q, float * qs, float eps,
+                                                             ds_xsig xs, int site, unsigned int * xf,
+                                                             const unsigned int * xtokp, int * err) {
+    if (xf) {
+        const unsigned int xtok = *xtokp;
+        if (blockIdx.x == 0 && threadIdx.x == 0) ds_xsig_set(xs, site, xtok);
+        if (threadIdx.x == 0)
+            #pragma unroll
+            for (int k = 0; k < QZ_NC - 1; k++) ds_wait(xf + k * DS_XSITES + site, xtok, err);
+        __syncthreads();
+    }
     __shared__ float red[16];
     float * xr = x + (size_t) blockIdx.x * K;
     float ss[1] = {0.f};
@@ -242,7 +280,7 @@ static __global__ __launch_bounds__(256) void k_ds_gemv_wide(const unsigned char
 // per (row, head) RMSNorm by w over 128 lanes, then NeoX rope at pos0 + row. x is
 // [rows][nh][128]; head blockIdx.x < nq reads q, the rest read k.
 static __global__ __launch_bounds__(128) void k_ds_hnorm_rope(float * xq, const float * wq, int nq, float * xk, const float * wk,
-                                                              int nk, int pos0, float eps) {
+                                                              int nk, int pos0, float eps, const int * posp = nullptr) {
     __shared__ float red[4], s[HD];
     const bool isq = (int) blockIdx.x < nq;
     float * x = isq ? xq : xk;
@@ -261,7 +299,7 @@ static __global__ __launch_bounds__(128) void k_ds_hnorm_rope(float * xq, const 
     __syncthreads();
     if (e < HD / 2) {
         const float inv = powf(DS_THETA, -2.f * e / HD);
-        const float ang = (float) (pos0 + (int) blockIdx.y) * inv;
+        const float ang = (float) ((posp ? *posp : pos0) + (int) blockIdx.y) * inv;
         float sn, cs;
         sincosf(ang, &sn, &cs);
         const float x0 = s[e], x1 = s[e + HD / 2];
@@ -397,9 +435,10 @@ __device__ __forceinline__ void ds_attn_tile(const float * qq, const float * sk,
     }
 }
 static __global__ __launch_bounds__(DS_ATT_T) void k_ds_attn(const float * q, const __half * ck, const __half * cv,
-                                                            const float * kb, const float * vb, int lo, int a, int nspl,
-                                                            int cks, float * part) {
+                                                            const float * kb, const float * vb, const ds_rmeta * rm,
+                                                            int layer_idx, float * part) {
     __shared__ float sk[DS_TILE * DS_TROW], sv[DS_TILE * DS_TROW];
+    const int lo = rm->lo[layer_idx], a = rm->a, nspl = rm->nsp[layer_idx], cks = rm->cks[layer_idx];
     const int kh = blockIdx.x, sp = blockIdx.y, tid = threadIdx.x;
     const int grp = tid >> 3, li = tid & 7;                  // query vector, its 16 dims
     const int r = grp % DS_BS, gq = grp / DS_BS, h = kh * DS_GQA + gq;
@@ -446,7 +485,9 @@ static __global__ __launch_bounds__(DS_ATT_T) void k_ds_attn(const float * q, co
     for (int k = 0; k < 16; k++) P[2 + li * 16 + k] = o[k];
 }
 // merge the nspl partials of q head blockIdx.x, row blockIdx.y, directly into int8 planes
-static __global__ __launch_bounds__(128) void k_ds_attn_merge_quant(const float * part, unsigned char * oq, float * os, int nspl) {
+static __global__ __launch_bounds__(128) void k_ds_attn_merge_quant(const float * part, unsigned char * oq, float * os,
+                                                                    const ds_rmeta * rm, int layer_idx) {
+    const int nspl = rm->nsp[layer_idx];
     const int h = blockIdx.x, r = blockIdx.y, d = threadIdx.x;
     const int kh = h / DS_GQA, grp = (h % DS_GQA) * DS_BS + r;
     const float * B = part + ((size_t) kh * DS_NSPL * DS_NQV + grp) * DS_PW;
@@ -473,9 +514,9 @@ static __global__ __launch_bounds__(128) void k_ds_attn_merge_quant(const float 
     const float v = O / L;
     quant32(v, oq + (size_t) r * DS_QL, os + (size_t) r * (DS_QL / 32), h * HD + d);
 }
-static __global__ __launch_bounds__(256) void k_ds_embed(const char * ev, const __half * es, int tok, const float * w, float eps,
-                                                         float * x, const float * mask) {
-    if (blockIdx.x == 0) d_embed(ev, es, tok, w, eps, x, threadIdx.x, true);
+static __global__ __launch_bounds__(256) void k_ds_embed(const char * ev, const __half * es, const ds_rmeta * rm,
+                                                         const float * w, float eps, float * x, const float * mask) {
+    if (blockIdx.x == 0) d_embed(ev, es, rm->tok, w, eps, x, threadIdx.x, true);
     else for (int i = threadIdx.x; i < D; i += 256) x[(size_t) blockIdx.x * D + i] = mask[i];
 }
 __device__ __forceinline__ float ds_bf16(uint16_t b) { return __uint_as_float((unsigned int) b << 16); }
@@ -493,14 +534,15 @@ __device__ __forceinline__ int ds_best_tok(const unsigned long long * best, cons
 // is the argmax all cards agreed on, read from best / xbest once every other card's flag
 // fl[k] arrives. Every block reads it, so no extra launch.
 static __global__ __launch_bounds__(512) void k_ds_joint(const uint16_t * W, const float * bias, const float * state,
-                                                         const uint16_t * w1, int step, int anc, const float * hid, const float * g,
+                                                         const uint16_t * w1, int step, const ds_rmeta * rm, const float * hid, const float * g,
                                                          float * joint, const unsigned long long * best,
-                                                         const unsigned long long * xbest, unsigned int * fl, unsigned int seq,
+                                                         const unsigned long long * xbest, unsigned int * fl,
                                                          int * err, int * out) {
     __shared__ int sprev;
     if (threadIdx.x == 0) {
-        int prev = anc;
+        int prev = rm->tok;
         if (step > 1) {
+            const unsigned int seq = rm->seq0 + (unsigned int) (step - 1);
             for (int k = 0; k < QZ_NC - 1; k++) ds_wait(fl + k, seq, err);
             prev = ds_best_tok(best, xbest);
         }
@@ -525,7 +567,9 @@ struct ds_peers { float * lat1[QZ_NC - 1]; unsigned int * fl[QZ_NC - 1]; };
 // gate, cand, latent: state = cand + gate * (state - cand) and lat1 = [tanh latent | 1],
 // also stored into every other card's lat1, then their flags.
 static __global__ __launch_bounds__(256) void k_ds_markov(const float * joint, float * state, float * lat1, ds_peers P,
-                                                         unsigned long long * best, unsigned long long * xbest, unsigned int seq) {
+                                                         unsigned long long * best, unsigned long long * xbest,
+                                                         const ds_rmeta * rm, int step) {
+    const unsigned int seq = rm->seq0 + (unsigned int) step;
     const int k = threadIdx.x;
     if (k == 0) {
         ((volatile unsigned long long *) best)[0] = 0;
@@ -594,15 +638,19 @@ constexpr int DS_FE = 4;
 template <bool WT, bool SMP>
 static __global__ __launch_bounds__(256) void k_ds_fold_argmax(const float * base, const __half * fold, int nhp, int nvalid,
                                                                const float * lat1, int id0, unsigned long long * best,
-                                                               unsigned int * fl, unsigned int seq, int * err,
-                                                               dsamp sa, unsigned int grow) {
+                                                               unsigned int * fl, const ds_rmeta * rm, int step, int * err,
+                                                               float * lse_part) {
     __shared__ float sl[DS_R + 1];
     if (WT) {
-        if (threadIdx.x == 0) ds_wait(fl, seq, err);
+        if (threadIdx.x == 0) ds_wait(fl, rm->seq0 + (unsigned int) step, err);
         __syncthreads();
     }
     for (int j = threadIdx.x; j <= DS_R; j += 256) sl[j] = lat1[j];
     __syncthreads();
+    const float invTq = SMP ? rm->invTq : 1.f;
+    const float cap = SMP ? rm->cap : 0.f;
+    const unsigned int seed = SMP ? rm->seed : 0u, rnd = SMP ? rm->rnd : 0u;
+    const unsigned int grow = SMP ? (unsigned int) (step - 1) : 0u;
     const int v0 = (blockIdx.x * 256 + threadIdx.x) * DS_FE;
     unsigned long long key = 0;
     float s[DS_FE];
@@ -623,14 +671,14 @@ static __global__ __launch_bounds__(256) void k_ds_fold_argmax(const float * bas
             s[3] += lj * __high2float(h23);
             p += nhp;
         }
-        if (SMP && sa.cap > 0.f)                   // q's logits through the target's softcap, as p's are
+        if (SMP && cap > 0.f)                      // q's logits through the target's softcap, as p's are
             #pragma unroll
-            for (int e = 0; e < DS_FE; e++) s[e] = sa.cap * tanhf(s[e] / sa.cap);
+            for (int e = 0; e < DS_FE; e++) s[e] = cap * tanhf(s[e] / cap);
         #pragma unroll
         for (int e = 0; e < DS_FE; e++)
             if (v0 + e < nvalid) {
                 float v = s[e];
-                if (SMP) v = v * sa.invTq + ds_gumbel(sa.seed, sa.rnd, grow, (unsigned int) (id0 + v0 + e));
+                if (SMP) v = v * invTq + ds_gumbel(seed, rnd, grow, (unsigned int) (id0 + v0 + e));
                 unsigned int u = __float_as_uint(v);
                 u = (u & 0x80000000u) ? ~u : (u | 0x80000000u);
                 const unsigned long long k = ((unsigned long long) u << 32) | (unsigned int) ~(unsigned int) (id0 + v0 + e);
@@ -641,8 +689,8 @@ static __global__ __launch_bounds__(256) void k_ds_fold_argmax(const float * bas
     for (int off = 32; off > 0; off >>= 1) { const unsigned long long o = __shfl_xor(key, off, 64); key = o > key ? o : key; }
     __shared__ unsigned long long sb[4];
     if ((threadIdx.x & 63) == 0) sb[threadIdx.x >> 6] = key;
-    if (sa.part) {                                 // this block's (max, sumexp) of logit * lse_invT
-        const float lse_invT = SMP ? sa.invTq : 1.f;
+    if (lse_part) {                                // this block's (max, sumexp) of logit * lse_invT
+        const float lse_invT = SMP ? invTq : 1.f;
         __shared__ float sm[4], ss[4];
         float m = -INFINITY;
         for (int e = 0; e < DS_FE; e++) if (v0 + e < nvalid) m = fmaxf(m, s[e] * lse_invT);
@@ -656,8 +704,8 @@ static __global__ __launch_bounds__(256) void k_ds_fold_argmax(const float * bas
             float bm = sm[0], bl = 0.f;
             for (int i = 1; i < 4; i++) bm = fmaxf(bm, sm[i]);
             for (int i = 0; i < 4; i++) bl += ss[i] * expf(sm[i] - bm);
-            sa.part[2 * blockIdx.x] = bm;
-            sa.part[2 * blockIdx.x + 1] = bl;
+            lse_part[2 * blockIdx.x] = bm;
+            lse_part[2 * blockIdx.x + 1] = bl;
         }
     }
     __syncthreads();
@@ -696,16 +744,17 @@ static __global__ __launch_bounds__(64) void k_ds_qids(const float * base, int N
 }
 // card j >= 1: hand this step's argmax to its slot on card 0 by a peer store and a flag, then free it
 static __global__ __launch_bounds__(64) void k_ds_best_push(unsigned long long * best, unsigned long long * xbest_peer,
-                                                            unsigned int * fl_peer, unsigned int seq) {
+                                                            unsigned int * fl_peer, const ds_rmeta * rm, int step) {
     if (threadIdx.x != 0) return;
     *(volatile unsigned long long *) xbest_peer = *best;
-    ds_flag(fl_peer, seq);
+    ds_flag(fl_peer, rm->seq0 + (unsigned int) step);
     *best = 0;
 }
 // the chain's last token, the argmax of its last step, once every other card's push has landed
 static __global__ __launch_bounds__(64) void k_ds_last(const unsigned long long * best, const unsigned long long * xbest,
-                                                       unsigned int * fl, unsigned int seq, int * err, int * out, int slot) {
+                                                       unsigned int * fl, const ds_rmeta * rm, int nd, int * err, int * out, int slot) {
     if (threadIdx.x != 0) return;
+    const unsigned int seq = rm->seq0 + (unsigned int) nd;
     for (int k = 0; k < QZ_NC - 1; k++) ds_wait(fl + k, seq, err);
     out[slot] = ds_best_tok(best, xbest);
     out[7] = *err;
@@ -716,7 +765,17 @@ static __global__ void k_ds_tohalf(const float * y, __half * o, int n, int strid
 }
 // hidden rows 1 .. 7: X += the partials as in k_ds_add_quant, then the Markov input, f32 and int8
 static __global__ __launch_bounds__(256) void k_ds_hidden(float * x, ds_parts P, const float * w, int K,
-                                                          unsigned char * q, float * qs, float * hf, float eps) {
+                                                          unsigned char * q, float * qs, float * hf, float eps,
+                                                          ds_xsig xs, int site, unsigned int * xf,
+                                                          const unsigned int * xtokp, int * err) {
+    if (xf) {
+        const unsigned int xtok = *xtokp;
+        if (blockIdx.x == 0 && threadIdx.x == 0) ds_xsig_set(xs, site, xtok);
+        if (threadIdx.x == 0)
+            #pragma unroll
+            for (int k = 0; k < QZ_NC - 1; k++) ds_wait(xf + k * DS_XSITES + site, xtok, err);
+        __syncthreads();
+    }
     __shared__ float red[16];
     float * xr = x + (size_t) (blockIdx.x + 1) * K;
     float ss[1] = {0.f};
@@ -743,6 +802,19 @@ static __global__ void k_ds_fold_rows(const uint16_t * how, const float * hob, i
 
 struct ink2_dspark {
     struct layer { qw q, k, v, kc, vc, o, gate, up, down; const float * an, * fn, * qn, * kn, * kcn, * dn; };
+    struct ds_gnode {
+        hipGraphNode_t node = nullptr;
+        hipKernelNodeParams p = {};
+        void * argv[12] = {};
+        unsigned long long val[12] = {};
+    };
+    struct ds_graph {
+        hipGraph_t g = nullptr;
+        hipGraphExec_t ex = nullptr;
+        ds_gnode attn[DS_NL];       // k_ds_attn nodes: gridDim.y patched only when nsp[l] changes
+        int nsp_cur[DS_NL] = {};
+        bool ok = false;
+    };
     // one card's share: weight slices, this card's kv-head context cache, block buffers
     struct card {
         qz_loader ld;
@@ -757,6 +829,10 @@ struct ink2_dspark {
         float * Q = nullptr, * Kb = nullptr, * Vb = nullptr, * O = nullptr, * G = nullptr, * U = nullptr;
         float * hid = nullptr, * part = nullptr;
         unsigned char * aq = nullptr; float * as = nullptr;
+        ds_rmeta * rmeta_h = nullptr, * rmeta_d = nullptr;   // per-round metadata (pinned H2D)
+        unsigned int * xflag_mine = nullptr;         // [(NC - 1) slots][DS_XSITES] DFlash exchange flags
+        ds_xsig xs = {};                             // peer flag pointers for DFlash exchange
+        ds_graph gr[DS_BS - 1][2];                   // captured chains per nd (1..7) and mode (0 greedy, 1 sampled)
         hipEvent_t ev = nullptr;
     };
     ink2_engine * E = nullptr;
@@ -765,7 +841,8 @@ struct ink2_dspark {
     const float * dsn = nullptr, * jb = nullptr;      // card 0
     const uint16_t * jw = nullptr, * w1 = nullptr;    // card 0
     int ctx = 0;
-    int xk = 0;                                // the partials' slot parity
+    int xk = 0;                                // the partials' slot parity (host link)
+    unsigned int xtok = 0;                     // monotonic DFlash exchange flag token (p2p)
     // card 0: the Markov chain
     float * g = nullptr;                       // the Markov context of the last committed row
     float * tap = nullptr;                     // decode features [4][D] (the cycle writes them)
@@ -819,6 +896,8 @@ struct ink2_dspark {
 
     bool load(const char * path, int ctx_) {
         ctx = ctx_;
+        const int gc = qz_graph_check();
+        const bool graphs = gc == 0 && qz_link == QZ_LINK_P2P && !qz_env_on("QZ_NO_GRAPHS");
         qz_gguf g_;
         if (!g_.open(path) || g_.str("general.architecture") != std::string("dflash")) {
             fprintf(stderr, "dspark: %s is not a dflash (DSpark) GGUF\n", path); return false;
@@ -870,8 +949,9 @@ struct ink2_dspark {
         }
         qz_mem_scope mem("dspark state");
         al(&g, D); al(&tap, 4 * D); al(&vtap, (size_t) VR * 4 * D); al(&joint, 3 * DS_R); al(&state, DS_R);
+        ICHECK(hipMemset(g, 0, D * sizeof(float)));
         ICHECK(qz_dmalloc((void **) &out_d, 8 * sizeof(int), "dspark"));
-        ICHECK(hipHostMalloc((void **) &out_h, (8 + QZ_NC) * sizeof(int), 0));
+        ICHECK(hipHostMalloc((void **) &out_h, (8 + QZ_NC) * sizeof(int), hipHostMallocPortable));
         ICHECK(hipMemset(out_d, 0, 8 * sizeof(int)));
         for (int c = 0; c < QZ_NC; c++) {
             card & k = K[c];
@@ -886,6 +966,11 @@ struct ink2_dspark {
             al(&k.O, DS_BS * DS_QL); al(&k.G, DS_BS * DS_FFL); al(&k.U, DS_BS * DS_FFL); al(&k.hid, DS_BS * D);
             al(&k.part, (size_t) DS_NKVL * DS_NSPL * DS_NQV * DS_PW);
             al(&k.aq, DS_BS * DS_FFL); al(&k.as, DS_BS * DS_FFL / 32);
+            al(&k.rmeta_d, 1);
+            ICHECK(hipMemset(k.rmeta_d, 0, sizeof(ds_rmeta)));
+            ICHECK(hipHostMalloc((void **) &k.rmeta_h, sizeof(ds_rmeta), hipHostMallocPortable | hipHostMallocCoherent));
+            memset(k.rmeta_h, 0, sizeof(ds_rmeta));
+            ICHECK(qz_xalloc((void **) &k.xflag_mine, (size_t) (QZ_NC - 1) * DS_XSITES * sizeof(unsigned int), c, "dspark"));
             ICHECK(hipEventCreateWithFlags(&k.ev, hipEventDisableTiming));
             const qw & H = E->C[c].head;
             nhp[c] = (H.N + 63) & ~63;             // 128-byte aligned fold rows
@@ -904,7 +989,7 @@ struct ink2_dspark {
             ICHECK(hipMemset(errd[c], 0, sizeof(int)));
             al(&lses[c], (size_t) DS_BS * DS_LSEB * 2);
             al(&lsem[c], DS_BS * 2);
-            ICHECK(hipHostMalloc((void **) &lseh[c], DS_BS * 2 * sizeof(float), 0));
+            ICHECK(hipHostMalloc((void **) &lseh[c], DS_BS * 2 * sizeof(float), hipHostMallocPortable));
             ICHECK(qz_dmalloc((void **) &qid_d[c], DS_BS * DS_QID * sizeof(int), "dspark"));
             ICHECK(qz_dmalloc((void **) &qs_d[c], DS_BS * DS_QID * sizeof(float), "dspark"));
             ICHECK(hipHostMalloc((void **) &qs_h[c], DS_BS * DS_QID * sizeof(float), 0));
@@ -922,6 +1007,35 @@ struct ink2_dspark {
             ICHECK(hipFuncSetAttribute((const void *) k_ds_gemv<8>, hipFuncAttributeMaxDynamicSharedMemorySize, 49152));
             ICHECK(hipDeviceSynchronize());
             (void) hipFree(rows); (void) hipFree(y);
+        }
+        for (int c = 0; c < QZ_NC; c++)
+            for (int j = 1; j < QZ_NC; j++)
+                K[c].xs.px[j - 1] = K[(c + j) % QZ_NC].xflag_mine + (size_t) (QZ_NC - 1 - j) * DS_XSITES;
+        if (graphs) {
+            bool ok = true;
+            const int nsp1[DS_NL] = { 1, 1, 1 };
+            for (int nd = 1; nd < DS_BS && ok; nd++) {
+                for (int v = 0; v < 2 && ok; v++) {
+                    const bool smp = v != 0;
+                    const dsamp wsa{ 1.f, 0u, 0u, nullptr, 0.f };
+                    int nsp_w[DS_NL];
+                    fill_rmeta(0, 0, smp ? &wsa : nullptr, nd, nsp_w);
+                    for (int c = 0; c < QZ_NC; c++) {
+                        ICHECK(hipSetDevice(qz_dev_of(c)));
+                        draft_card(c, nd, smp, nsp_w);
+                    }
+                    for (int c = 0; c < QZ_NC; c++) {
+                        ICHECK(hipSetDevice(qz_dev_of(c)));
+                        ICHECK(hipStreamSynchronize(E->C[c].st));
+                    }
+                    for (int c = 0; c < QZ_NC && ok; c++) {
+                        ICHECK(hipSetDevice(qz_dev_of(c)));
+                        ok = graph_capture(K[c].gr[nd - 1][v], c, nd, smp, nsp1);
+                    }
+                }
+            }
+            fprintf(stderr, "quartz: dspark draft %s\n",
+                    ok ? "captured: one graph replay per card and round (all nd=1..7, zero SetParams in steady state)" : "not captured: direct launches");
         }
         ICHECK(hipSetDevice(qz_dev_of(0)));
         E->dtap = tap; E->dtap_head = tap + 3 * D;
@@ -1065,103 +1179,271 @@ struct ink2_dspark {
         });
         ICHECK(hipSetDevice(qz_dev_of(0)));
     }
+    // fill the pinned per-round metadata on every card and return the per-layer nsp grid sizes
+    void fill_rmeta(int tok, int a, const dsamp * sa, int nd, int nsp_out[DS_NL]) {
+        ds_rmeta m{};
+        m.tok = tok;
+        m.a = a;
+        for (int l = 0; l < DS_NL; l++) {
+            const int lo = l == 1 ? 0 : std::max(0, a - WIN);
+            const int nc = a - lo;
+            const int cks = std::max(DS_TILE, ((nc + DS_NSPL - 1) / DS_NSPL + DS_TILE - 1) / DS_TILE * DS_TILE);
+            const int nsp = std::max(1, (nc + cks - 1) / cks);
+            m.lo[l] = lo; m.cks[l] = cks; m.nsp[l] = nsp;
+            nsp_out[l] = nsp;
+        }
+        m.xtok = ++xtok;
+        m.seq0 = seq;
+        seq += (unsigned int) nd;
+        if (sa) { m.invTq = sa->invTq; m.seed = sa->seed; m.rnd = sa->rnd; m.cap = sa->cap; }
+        else { m.invTq = 1.f; m.seed = 0u; m.rnd = 0u; m.cap = 0.f; }
+        for (int c = 0; c < QZ_NC; c++) *K[c].rmeta_h = m;
+    }
+
+    // one card's full draft chain (DFlash 3 layers + nd Markov steps + D2H outputs) on its own
+    // stream only, using token-flag exchanges (P2P). Current device must be card c's.
+    void draft_card(int c, int nd, bool smp, const int nsp_grid[DS_NL]) {
+        card & k = K[c];
+        const ink2_card & T = E->C[c];
+        hipStream_t st = T.st;
+        auto ship = [&](int site) {
+            for (int j = 1; j < QZ_NC; j++) {
+                const int p = (c + j) % QZ_NC;
+                ICHECK(qz_xcopy(K[p].Yp[site & 1][QZ_NC - 1 - j], p, nullptr, k.Y, c, st, (size_t) DS_BS * D * 4));
+            }
+        };
+        ICHECK(hipMemcpyAsync(k.rmeta_d, k.rmeta_h, sizeof(ds_rmeta), hipMemcpyHostToDevice, st));
+        k_ds_embed<<<DS_BS, 256, 0, st>>>(T.embd.v, T.embd.s, k.rmeta_d, T.embd_norm, E->hp.eps, k.X, k.mask);
+        k_ds_quant<<<DS_BS, 256, 0, st>>>(k.X, k.L[0].an, D, k.aq, k.as, nullptr, DS_EPS);
+        static_assert(DS_FFL % 256 == 0, "whole chunks");
+        for (int l = 0; l < DS_NL; l++) {
+            const layer & y = k.L[l];
+            gemv_batch8(st, k.aq, k.as, D, {{&y.q, k.Q}, {&y.k, k.Kb}, {&y.v, k.Vb}});
+            k_ds_hnorm_rope<<<dim3(DS_NQL + DS_NKVL, DS_BS), 128, 0, st>>>(k.Q, y.qn, DS_NQL, k.Kb, y.kn, DS_NKVL, 0, DS_EPS, &k.rmeta_d->a);
+            k_ds_attn<<<dim3(DS_NKVL, nsp_grid[l]), DS_ATT_T, 0, st>>>(k.Q, k.ck[l], k.cv[l], k.Kb, k.Vb, k.rmeta_d, l, k.part);
+            k_ds_attn_merge_quant<<<dim3(DS_NQL, DS_BS), 128, 0, st>>>(k.part, k.aq, k.as, k.rmeta_d, l);
+            gemv(st, k.aq, k.as, y.o, k.Y, 8);
+            ship(2 * l);
+            k_ds_add_quant<<<DS_BS, 256, 0, st>>>(k.X, parts(c, 0), y.fn, D, k.aq, k.as, DS_EPS,
+                                                  k.xs, 2 * l, k.xflag_mine, &k.rmeta_d->xtok, errd[c]);
+            gemv_batch8(st, k.aq, k.as, D, {{&y.gate, k.G}, {&y.up, k.U}});
+            k_ds_swiglu_quant<<<dim3(DS_FFL / 256, DS_BS), 256, 0, st>>>(k.G, k.U, DS_FFL, k.aq, k.as);
+            gemv(st, k.aq, k.as, y.down, k.Y, 8);
+            ship(2 * l + 1);
+            if (l + 1 < DS_NL)
+                k_ds_add_quant<<<DS_BS, 256, 0, st>>>(k.X, parts(c, 1), k.L[l + 1].an, D, k.aq, k.as, DS_EPS,
+                                                      k.xs, 2 * l + 1, k.xflag_mine, &k.rmeta_d->xtok, errd[c]);
+            else {
+                k_ds_hidden<<<nd, 256, 0, st>>>(k.X, parts(c, 1), k.onorm, D, hq[c], hs[c], k.hid, DS_EPS,
+                                                k.xs, 2 * l + 1, k.xflag_mine, &k.rmeta_d->xtok, errd[c]);
+                gemv(st, hq[c], hs[c], T.head, base[c], nd);
+            }
+        }
+        const int nbc = (T.nvalid + 256 * DS_FE - 1) / (256 * DS_FE);
+        if (c == 0) ICHECK(hipMemsetAsync(state, 0, DS_R * 4, st));
+        for (int i = 1; i <= nd; i++) {
+            const int r = i - 1;
+            if (c == 0) {
+                k_ds_joint<<<3 * DS_R / 8, 512, 0, st>>>(jw, jb, state, w1, i, k.rmeta_d, K[0].hid + (size_t) r * D, g, joint,
+                                                         best[0], xbest[0], fl[0], errd[0], out_d);
+                ds_peers P;
+                for (int j = 1; j < QZ_NC; j++) { P.lat1[j - 1] = lat1[j] + (size_t) r * (DS_R + 1); P.fl[j - 1] = fl[j]; }
+                k_ds_markov<<<1, 256, 0, st>>>(joint, state, lat1[0] + (size_t) r * (DS_R + 1), P, best[0], xbest[0], k.rmeta_d, i);
+            }
+            const float * Lc = lat1[c] + (size_t) r * (DS_R + 1), * Bc = base[c] + (size_t) r * T.head.N;
+            float * lp = lses[c] + (size_t) r * DS_LSEB * 2;
+            if (c == 0 && smp) k_ds_fold_argmax<false, true><<<nbc, 256, 0, st>>>(Bc, fold[c], nhp[c], T.nvalid, Lc, T.id0, best[c], fl[c], k.rmeta_d, i, errd[c], lp);
+            else if (c == 0) k_ds_fold_argmax<false, false><<<nbc, 256, 0, st>>>(Bc, fold[c], nhp[c], T.nvalid, Lc, T.id0, best[c], fl[c], k.rmeta_d, i, errd[c], lp);
+            else if (smp) k_ds_fold_argmax<true, true><<<nbc, 256, 0, st>>>(Bc, fold[c], nhp[c], T.nvalid, Lc, T.id0, best[c], fl[c], k.rmeta_d, i, errd[c], lp);
+            else k_ds_fold_argmax<true, false><<<nbc, 256, 0, st>>>(Bc, fold[c], nhp[c], T.nvalid, Lc, T.id0, best[c], fl[c], k.rmeta_d, i, errd[c], lp);
+            if (c) k_ds_best_push<<<1, 64, 0, st>>>(best[c], xbest[0] + (c - 1), fl[0] + (c - 1), k.rmeta_d, i);
+        }
+        if (c == 0) {
+            k_ds_last<<<1, 64, 0, st>>>(best[0], xbest[0], fl[0], k.rmeta_d, nd, errd[0], out_d, nd - 1);
+            ICHECK(hipMemcpyAsync(out_h, out_d, 8 * sizeof(int), hipMemcpyDeviceToHost, st));
+        }
+        k_ds_lse_merge<<<nd, 64, 0, st>>>(lses[c], nbc, lsem[c]);
+        ICHECK(hipMemcpyAsync(lseh[c], lsem[c], (size_t) nd * 2 * sizeof(float), hipMemcpyDeviceToHost, st));
+        if (c) ICHECK(hipMemcpyAsync(&out_h[7 + c], errd[c], sizeof(int), hipMemcpyDeviceToHost, st));
+    }
+
+    bool graph_capture(ds_graph & G, int c, int nd, bool smp, const int nsp_init[DS_NL]) {
+        hipStream_t st = E->C[c].st;
+        auto cleanup = [&]() {
+            if (G.ex) { (void) hipGraphExecDestroy(G.ex); G.ex = nullptr; }
+            if (G.g) { (void) hipGraphDestroy(G.g); G.g = nullptr; }
+            G.ok = false;
+        };
+        hipError_t e = hipStreamBeginCapture(st, hipStreamCaptureModeGlobal);
+        if (e != hipSuccess) {
+            fprintf(stderr, "dspark: card %d: capture begin failed: %s, staying on direct launches\n", c, hipGetErrorString(e));
+            return false;
+        }
+        draft_card(c, nd, smp, nsp_init);
+        e = hipStreamEndCapture(st, &G.g);
+        if (e != hipSuccess || !G.g) {
+            fprintf(stderr, "dspark: card %d: capture end failed: %s, staying on direct launches\n", c, hipGetErrorString(e));
+            hipGraph_t gx = nullptr;
+            (void) hipStreamEndCapture(st, &gx);
+            if (gx) (void) hipGraphDestroy(gx);
+            cleanup();
+            return false;
+        }
+        if (hipGraphInstantiateWithFlags(&G.ex, G.g, 0) != hipSuccess) {
+            fprintf(stderr, "dspark: card %d: instantiate failed: %s, staying on direct launches\n", c, hipGetErrorString(hipGetLastError()));
+            cleanup();
+            return false;
+        }
+        size_t nn = 0;
+        if (hipGraphGetNodes(G.g, nullptr, &nn) != hipSuccess) { cleanup(); return false; }
+        std::vector<hipGraphNode_t> nodes(nn);
+        if (hipGraphGetNodes(G.g, nodes.data(), &nn) != hipSuccess) { cleanup(); return false; }
+        int found = 0;
+        bool seen[DS_NL] = {};
+        for (size_t i = 0; i < nn; i++) {
+            hipGraphNodeType ty;
+            if (hipGraphNodeGetType(nodes[i], &ty) != hipSuccess || ty != hipGraphNodeTypeKernel) continue;
+            hipKernelNodeParams p = {};
+            void * kp[12];
+            p.kernelParams = kp;
+            if (hipGraphKernelNodeGetParams(nodes[i], &p) != hipSuccess) continue;
+            if (p.func != (void *) k_ds_attn) continue;
+            void ** ap = p.kernelParams;
+            int layer_idx = -1;
+            memcpy(&layer_idx, ap[6], sizeof(int));
+            if (layer_idx < 0 || layer_idx >= DS_NL || seen[layer_idx]) {
+                fprintf(stderr, "dspark: card %d: unexpected k_ds_attn layer %d in capture, staying on direct launches\n", c, layer_idx);
+                cleanup();
+                return false;
+            }
+            seen[layer_idx] = true;
+            ds_gnode & n = G.attn[layer_idx];
+            n.node = nodes[i];
+            n.p = p;
+            n.p.kernelParams = n.argv;
+            for (int a = 0; a < 8; a++) {
+                memcpy(&n.val[a], ap[a], sizeof(n.val[a]));
+                n.argv[a] = &n.val[a];
+            }
+            G.nsp_cur[layer_idx] = (int) n.p.gridDim.y;
+            found++;
+        }
+        if (found != DS_NL) {
+            fprintf(stderr, "dspark: card %d: capture found %d k_ds_attn nodes (want %d), staying on direct launches\n", c, found, DS_NL);
+            cleanup();
+            return false;
+        }
+        G.ok = true;
+        return true;
+    }
+
+    void graph_replay(ds_graph & G, hipStream_t st, const int nsp[DS_NL]) {
+        for (int l = 0; l < DS_NL; l++) {
+            if (nsp[l] != G.nsp_cur[l]) {
+                G.attn[l].p.gridDim.y = nsp[l];
+                ICHECK(hipGraphExecKernelNodeSetParams(G.ex, G.attn[l].node, &G.attn[l].p));
+                G.nsp_cur[l] = nsp[l];
+            }
+        }
+        ICHECK(hipGraphLaunch(G.ex, st));
+    }
+
     // The nd drafts (1 .. 7) after anchor tok at position a, context rows 0 .. a - 1 filled.
     // The 3 DFlash layers always run DS_BS rows; only the Markov chain stops early. With sa
     // each draft is drawn from q = softmax(logit * invTq) by Gumbel-max, keyed on the
     // request's seed and this round's counter; without it the chain is the greedy argmax.
     void draft(int tok, int a, int * out, const dsamp * sa, int nd) {
-        each([&](int c, card & k, hipStream_t st) {
-            const ink2_card & T = E->C[c];
-            k_ds_embed<<<DS_BS, 256, 0, st>>>(T.embd.v, T.embd.s, tok, T.embd_norm, E->hp.eps, k.X, k.mask);
-            k_ds_quant<<<DS_BS, 256, 0, st>>>(k.X, k.L[0].an, D, k.aq, k.as, nullptr, DS_EPS);
-        });
-        static_assert(DS_FFL % 256 == 0, "whole chunks");
-        for (int l = 0; l < DS_NL; l++) {
-            const int lo = l == 1 ? 0 : std::max(0, a - WIN);      // layers 0 / 2: sliding window
-            each([&](int, card & k, hipStream_t st) {
-                const layer & y = k.L[l];
-                gemv_batch8(st, k.aq, k.as, D, {{&y.q, k.Q}, {&y.k, k.Kb}, {&y.v, k.Vb}});
-                k_ds_hnorm_rope<<<dim3(DS_NQL + DS_NKVL, DS_BS), 128, 0, st>>>(k.Q, y.qn, DS_NQL, k.Kb, y.kn, DS_NKVL, a, DS_EPS);
-                // the cache keys split into nsp tile-aligned chunks, so the grid keeps
-                // DS_NKVL * nsp blocks busy at every context length
-                const int nc = a - lo, cks = std::max(DS_TILE, ((nc + DS_NSPL - 1) / DS_NSPL + DS_TILE - 1) / DS_TILE * DS_TILE);
-                const int nsp = std::max(1, (nc + cks - 1) / cks);
-                k_ds_attn<<<dim3(DS_NKVL, nsp), DS_ATT_T, 0, st>>>(k.Q, k.ck[l], k.cv[l], k.Kb, k.Vb, lo, a, nsp, cks, k.part);
-                k_ds_attn_merge_quant<<<dim3(DS_NQL, DS_BS), 128, 0, st>>>(k.part, k.aq, k.as, nsp);
-                gemv(st, k.aq, k.as, y.o, k.Y, 8);
-            });
-            int s = exchange();
-            each([&](int c, card & k, hipStream_t st) {
-                const layer & y = k.L[l];
-                k_ds_add_quant<<<DS_BS, 256, 0, st>>>(k.X, parts(c, s), y.fn, D, k.aq, k.as, DS_EPS);
-                gemv_batch8(st, k.aq, k.as, D, {{&y.gate, k.G}, {&y.up, k.U}});
-                k_ds_swiglu_quant<<<dim3(DS_FFL / 256, DS_BS), 256, 0, st>>>(k.G, k.U, DS_FFL, k.aq, k.as);
-                gemv(st, k.aq, k.as, y.down, k.Y, 8);
-            });
-            s = exchange();
-            // the residual add of the two partials is fused into the next quantization, the
-            // next layer's attention norm. After the last layer it takes hidden rows 1 .. nd
-            // instead: f32 into hid for card 0's Markov input, int8 for the base logits.
-            each([&](int c, card & k, hipStream_t st) {
-                if (l + 1 < DS_NL) k_ds_add_quant<<<DS_BS, 256, 0, st>>>(k.X, parts(c, s), k.L[l + 1].an, D, k.aq, k.as, DS_EPS);
-                else {
-                    k_ds_hidden<<<nd, 256, 0, st>>>(k.X, parts(c, s), k.onorm, D, hq[c], hs[c], k.hid, DS_EPS);
-                    gemv(st, hq[c], hs[c], E->C[c].head, base[c], nd);
-                }
-            });
-        }
-        ICHECK(hipSetDevice(qz_dev_of(0)));
-        hipStream_t st = E->C[0].st;
-        const float * hid = K[0].hid;
-        ICHECK(hipMemsetAsync(state, 0, DS_R * 4, st));
-        // the nd Markov steps, each chained to the other cards through lat1 and the argmax
-        // pushes. With sa the packed value is the Gumbel-max's z, so the drafts are drawn
-        // from q. The handshake's sequence number only ever counts up, so a shorter round
-        // leaves every card's flags consistent.
-        int nb[QZ_NC];
-        for (int c = 0; c < QZ_NC; c++) nb[c] = (E->C[c].nvalid + 256 * DS_FE - 1) / (256 * DS_FE);
-        for (int i = 1; i <= nd; i++) {
-            const unsigned int sq = ++seq;
-            const int r = i - 1;
-            dsamp sc[QZ_NC];
-            for (int c = 0; c < QZ_NC; c++)
-                sc[c] = sa ? dsamp{ sa->invTq, sa->seed, sa->rnd, lses[c] + (size_t) r * DS_LSEB * 2, sa->cap }
-                           : dsamp{ 1.f, 0, 0, lses[c] + (size_t) r * DS_LSEB * 2, 0.f };
-            k_ds_joint<<<3 * DS_R / 8, 512, 0, st>>>(jw, jb, state, w1, i, tok, hid + (size_t) r * D, g, joint, best[0], xbest[0],
-                                                     fl[0], sq - 1, errd[0], out_d);
-            ds_peers P;
-            for (int j = 1; j < QZ_NC; j++) { P.lat1[j - 1] = lat1[j] + (size_t) r * (DS_R + 1); P.fl[j - 1] = fl[j]; }
-            k_ds_markov<<<1, 256, 0, st>>>(joint, state, lat1[0] + (size_t) r * (DS_R + 1), P, best[0], xbest[0], sq);
+        int nsp[DS_NL];
+        fill_rmeta(tok, a, sa, nd, nsp);
+        const bool smp = sa != nullptr;
+        const int v = smp ? 1 : 0;
+        bool replay = nd >= 1 && nd < DS_BS;
+        for (int c = 0; c < QZ_NC; c++) replay = replay && K[c].gr[nd - 1][v].ok;
+        if (replay) {
             for (int c = 0; c < QZ_NC; c++) {
+                ICHECK(hipSetDevice(qz_dev_of(c)));
+                graph_replay(K[c].gr[nd - 1][v], E->C[c].st, nsp);
+            }
+        } else if (qz_link == QZ_LINK_P2P) {
+            for (int c = 0; c < QZ_NC; c++) {
+                ICHECK(hipSetDevice(qz_dev_of(c)));
+                draft_card(c, nd, smp, nsp);
+            }
+        } else {
+            // host link: keep layer-by-layer exchange() events so H2D staging stays ordered
+            each([&](int c, card & k, hipStream_t st) {
                 const ink2_card & T = E->C[c];
-                const float * Lc = lat1[c] + (size_t) r * (DS_R + 1), * Bc = base[c] + (size_t) r * T.head.N;
-                hipStream_t sc_st = T.st;
-                if (c) ICHECK(hipSetDevice(qz_dev_of(c)));
-                const unsigned int grow = sa ? (unsigned int) r : 0u;
-                // card 0 folds at once; the others wait for card 0's lat1 (WT)
-                if (c == 0 && sa) k_ds_fold_argmax<false, true><<<nb[c], 256, 0, sc_st>>>(Bc, fold[c], nhp[c], T.nvalid, Lc, T.id0, best[c], fl[c], sq, errd[c], sc[c], grow);
-                else if (c == 0) k_ds_fold_argmax<false, false><<<nb[c], 256, 0, sc_st>>>(Bc, fold[c], nhp[c], T.nvalid, Lc, T.id0, best[c], fl[c], sq, errd[c], sc[c], grow);
-                else if (sa) k_ds_fold_argmax<true, true><<<nb[c], 256, 0, sc_st>>>(Bc, fold[c], nhp[c], T.nvalid, Lc, T.id0, best[c], fl[c], sq, errd[c], sc[c], grow);
-                else k_ds_fold_argmax<true, false><<<nb[c], 256, 0, sc_st>>>(Bc, fold[c], nhp[c], T.nvalid, Lc, T.id0, best[c], fl[c], sq, errd[c], sc[c], grow);
-                if (c) k_ds_best_push<<<1, 64, 0, sc_st>>>(best[c], xbest[0] + (c - 1), fl[0] + (c - 1), sq);
+                ICHECK(hipMemcpyAsync(k.rmeta_d, k.rmeta_h, sizeof(ds_rmeta), hipMemcpyHostToDevice, st));
+                k_ds_embed<<<DS_BS, 256, 0, st>>>(T.embd.v, T.embd.s, k.rmeta_d, T.embd_norm, E->hp.eps, k.X, k.mask);
+                k_ds_quant<<<DS_BS, 256, 0, st>>>(k.X, k.L[0].an, D, k.aq, k.as, nullptr, DS_EPS);
+            });
+            for (int l = 0; l < DS_NL; l++) {
+                each([&](int, card & k, hipStream_t st) {
+                    const layer & y = k.L[l];
+                    gemv_batch8(st, k.aq, k.as, D, {{&y.q, k.Q}, {&y.k, k.Kb}, {&y.v, k.Vb}});
+                    k_ds_hnorm_rope<<<dim3(DS_NQL + DS_NKVL, DS_BS), 128, 0, st>>>(k.Q, y.qn, DS_NQL, k.Kb, y.kn, DS_NKVL, 0, DS_EPS, &k.rmeta_d->a);
+                    k_ds_attn<<<dim3(DS_NKVL, nsp[l]), DS_ATT_T, 0, st>>>(k.Q, k.ck[l], k.cv[l], k.Kb, k.Vb, k.rmeta_d, l, k.part);
+                    k_ds_attn_merge_quant<<<dim3(DS_NQL, DS_BS), 128, 0, st>>>(k.part, k.aq, k.as, k.rmeta_d, l);
+                    gemv(st, k.aq, k.as, y.o, k.Y, 8);
+                });
+                int s = exchange();
+                each([&](int c, card & k, hipStream_t st) {
+                    const layer & y = k.L[l];
+                    k_ds_add_quant<<<DS_BS, 256, 0, st>>>(k.X, parts(c, s), y.fn, D, k.aq, k.as, DS_EPS, k.xs, 0, nullptr, nullptr, nullptr);
+                    gemv_batch8(st, k.aq, k.as, D, {{&y.gate, k.G}, {&y.up, k.U}});
+                    k_ds_swiglu_quant<<<dim3(DS_FFL / 256, DS_BS), 256, 0, st>>>(k.G, k.U, DS_FFL, k.aq, k.as);
+                    gemv(st, k.aq, k.as, y.down, k.Y, 8);
+                });
+                s = exchange();
+                each([&](int c, card & k, hipStream_t st) {
+                    if (l + 1 < DS_NL)
+                        k_ds_add_quant<<<DS_BS, 256, 0, st>>>(k.X, parts(c, s), k.L[l + 1].an, D, k.aq, k.as, DS_EPS, k.xs, 0, nullptr, nullptr, nullptr);
+                    else {
+                        k_ds_hidden<<<nd, 256, 0, st>>>(k.X, parts(c, s), k.onorm, D, hq[c], hs[c], k.hid, DS_EPS, k.xs, 0, nullptr, nullptr, nullptr);
+                        gemv(st, hq[c], hs[c], E->C[c].head, base[c], nd);
+                    }
+                });
             }
             ICHECK(hipSetDevice(qz_dev_of(0)));
-        }
-        k_ds_last<<<1, 64, 0, st>>>(best[0], xbest[0], fl[0], seq, errd[0], out_d, nd - 1);
-        ICHECK(hipMemcpyAsync(out_h, out_d, 8 * sizeof(int), hipMemcpyDeviceToHost, st));
-        // each card's per-row (max, sum) of its share, and the other cards' wait errors, copied
-        // async before the single sync per card (card 0's error is out_h[7], from k_ds_last)
-        for (int c = 0; c < QZ_NC; c++) {
-            ICHECK(hipSetDevice(qz_dev_of(c)));
-            hipStream_t cs = E->C[c].st;
-            k_ds_lse_merge<<<nd, 64, 0, cs>>>(lses[c], nb[c], lsem[c]);
-            ICHECK(hipMemcpyAsync(lseh[c], lsem[c], (size_t) nd * 2 * sizeof(float), hipMemcpyDeviceToHost, cs));
-            if (c) ICHECK(hipMemcpyAsync(&out_h[7 + c], errd[c], sizeof(int), hipMemcpyDeviceToHost, cs));
+            hipStream_t st = E->C[0].st;
+            ICHECK(hipMemsetAsync(state, 0, DS_R * 4, st));
+            int nb[QZ_NC];
+            for (int c = 0; c < QZ_NC; c++) nb[c] = (E->C[c].nvalid + 256 * DS_FE - 1) / (256 * DS_FE);
+            for (int i = 1; i <= nd; i++) {
+                const int r = i - 1;
+                k_ds_joint<<<3 * DS_R / 8, 512, 0, st>>>(jw, jb, state, w1, i, K[0].rmeta_d, K[0].hid + (size_t) r * D, g, joint,
+                                                         best[0], xbest[0], fl[0], errd[0], out_d);
+                ds_peers P;
+                for (int j = 1; j < QZ_NC; j++) { P.lat1[j - 1] = lat1[j] + (size_t) r * (DS_R + 1); P.fl[j - 1] = fl[j]; }
+                k_ds_markov<<<1, 256, 0, st>>>(joint, state, lat1[0] + (size_t) r * (DS_R + 1), P, best[0], xbest[0], K[0].rmeta_d, i);
+                for (int c = 0; c < QZ_NC; c++) {
+                    const ink2_card & T = E->C[c];
+                    const float * Lc = lat1[c] + (size_t) r * (DS_R + 1), * Bc = base[c] + (size_t) r * T.head.N;
+                    hipStream_t sc_st = T.st;
+                    if (c) ICHECK(hipSetDevice(qz_dev_of(c)));
+                    float * lp = lses[c] + (size_t) r * DS_LSEB * 2;
+                    if (c == 0 && smp) k_ds_fold_argmax<false, true><<<nb[c], 256, 0, sc_st>>>(Bc, fold[c], nhp[c], T.nvalid, Lc, T.id0, best[c], fl[c], K[c].rmeta_d, i, errd[c], lp);
+                    else if (c == 0) k_ds_fold_argmax<false, false><<<nb[c], 256, 0, sc_st>>>(Bc, fold[c], nhp[c], T.nvalid, Lc, T.id0, best[c], fl[c], K[c].rmeta_d, i, errd[c], lp);
+                    else if (smp) k_ds_fold_argmax<true, true><<<nb[c], 256, 0, sc_st>>>(Bc, fold[c], nhp[c], T.nvalid, Lc, T.id0, best[c], fl[c], K[c].rmeta_d, i, errd[c], lp);
+                    else k_ds_fold_argmax<true, false><<<nb[c], 256, 0, sc_st>>>(Bc, fold[c], nhp[c], T.nvalid, Lc, T.id0, best[c], fl[c], K[c].rmeta_d, i, errd[c], lp);
+                    if (c) k_ds_best_push<<<1, 64, 0, sc_st>>>(best[c], xbest[0] + (c - 1), fl[0] + (c - 1), K[c].rmeta_d, i);
+                }
+                ICHECK(hipSetDevice(qz_dev_of(0)));
+            }
+            k_ds_last<<<1, 64, 0, st>>>(best[0], xbest[0], fl[0], K[0].rmeta_d, nd, errd[0], out_d, nd - 1);
+            ICHECK(hipMemcpyAsync(out_h, out_d, 8 * sizeof(int), hipMemcpyDeviceToHost, st));
+            for (int c = 0; c < QZ_NC; c++) {
+                ICHECK(hipSetDevice(qz_dev_of(c)));
+                hipStream_t cs = E->C[c].st;
+                k_ds_lse_merge<<<nd, 64, 0, cs>>>(lses[c], nb[c], lsem[c]);
+                ICHECK(hipMemcpyAsync(lseh[c], lsem[c], (size_t) nd * 2 * sizeof(float), hipMemcpyDeviceToHost, cs));
+                if (c) ICHECK(hipMemcpyAsync(&out_h[7 + c], errd[c], sizeof(int), hipMemcpyDeviceToHost, cs));
+            }
         }
         for (int c = 0; c < QZ_NC; c++) { ICHECK(hipSetDevice(qz_dev_of(c))); ICHECK(hipStreamSynchronize(E->C[c].st)); }
         ICHECK(hipSetDevice(qz_dev_of(0)));
         for (int c = 0; c < QZ_NC; c++)
-            if (out_h[7 + c]) { fprintf(stderr, "dspark: the Markov chain's cross-card wait timed out (step %u, card %d)\n", seq, c); exit(1); }
+            if (out_h[7 + c]) { fprintf(stderr, "dspark: the cross-card wait timed out (step %u, card %d)\n", seq, c); exit(1); }
         for (int i = 0; i < nd; i++) out[i] = out_h[i];
         if (!sa) {
             for (int r = 0; r < nd; r++) {

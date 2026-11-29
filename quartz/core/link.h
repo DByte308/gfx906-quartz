@@ -124,7 +124,10 @@ inline hipError_t qz_xcopy(void * dst, int dst_card, hipStream_t s_dst,
     (void) hipGetDevice(&dev0);
     hipError_t e = hipSuccess;
     if (qz_link == QZ_LINK_P2P) {
-        e = hipMemcpyPeerAsync(dst, dst_dev, src, src_dev, bytes, s_src);
+        // hipMemcpyPeerAsync is not captured by HIP stream capture on ROCm 7.14 (it runs
+        // eagerly and adds no graph node). With peer access enabled, hipMemcpyAsync(D2D)
+        // takes the same P2P path and captures cleanly as a copy node.
+        e = hipMemcpyAsync(dst, src, bytes, hipMemcpyDeviceToDevice, s_src);
         if (e != hipSuccess || !s_dst || s_dst == s_src) return e;
         // the destination stream is ordered behind the copy too, as it is under the host
         // staging: one event per source card, re-recorded per copy (single launch thread)

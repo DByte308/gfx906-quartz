@@ -92,20 +92,25 @@ refusal cannot contaminate anything.
 Consequence for the design: **each card's graph is captured from a single
 stream**, and any ordering that crosses streams stays outside the graphs.
 
-## Trial 4: cross-device nodes are accepted
+## Trial 4: cross-device nodes and the `hipMemcpyPeerAsync` caveat
 
 Two results that shape the exchange:
 
 - A wait on the **peer device's pending event** captures cleanly, and the
-  instantiated graph runs and waits correctly.
-- A **`hipMemcpyPeerAsync`** captures as a copy node, runs, and the words
-  arrive intact (verified against a fill pattern).
-
-So the per-card graphs do not have to be launch-isolated islands: card A's
-graph can record the "partials ready" event that card B's graph waits, and
-the outbound peer copies can sit inside the source card's graph. The
-exchange can stay event-based — it just cannot cross streams *within* a
-card's graph.
+  instantiated graph runs and waits correctly in isolation — **but not across
+  replayed rounds**: a wait node latches the peer's most recent record at
+  launch, so a card launched ahead of its peer passes on the previous round's
+  signal and reads a stale inbox. The draft exchange therefore uses per-site
+  monotonic token flags in uncached memory (`ds_xaddn` / `ds_xflag` /
+  `ds_top16_m`), with the round token riding the pinned `ids_h` H2D node.
+- **`hipMemcpyPeerAsync` is not captured** by ROCm 7.14's stream capture: it
+  executes eagerly during capture and adds no node to the graph, so replays
+  never copy. With peer access enabled, **`hipMemcpyAsync` with
+  `hipMemcpyDeviceToDevice`** takes the same P2P path, captures as a copy
+  node, and re-executes on every replay. `qz_xcopy` (`core/link.h`) uses
+  `hipMemcpyAsync(..., hipMemcpyDeviceToDevice, ...)` under P2P, and
+  `core/graph_check.h` verifies both that the node is captured (`nn == 1`)
+  and that rewriting the source buffer after capture arrives on replay.
 
 `hipSetDevice` inside a capture is *allowed* on this ROCm (CUDA refuses it).
 The implementation still captures per card — one graph per device — because
@@ -131,22 +136,54 @@ probe's, so the absolute saving scales down slightly; against a ~20 ms
 verify round the expected win is in the low single digits of percent, with
 the host-side part the larger share.
 
-## Design consequences
+## Implementation and verification
 
-What the trials leave for the capture implementation:
+`qz_ds_graph_capture` / `qz_ds_graph_replay` (`arch/qwen35/dspine_block.h`)
+capture one graph per card and `nt` variant (`nt = 8` and `nt = DS_T`) at
+`qz_dsrun::init` time, gated on `qz_graph_check() == 0`, `qz_link == QZ_LINK_P2P`,
+and `!QZ_NO_GRAPHS`:
 
-1. One graph per card, captured from one stream (per-device, single stream).
-2. The per-round scalars go in through `hipGraphExecKernelNodeSetParams`,
-   on cached argument arrays — the node handles are found once, by kernel
-   function pointer, right after capture.
-3. The exchange keeps its events and copies: within a card's stream as
-   nodes, across cards as event nodes the peer's graph waits — or as
-   regular ops between graph segment launches, whichever measures better.
-4. The sampled-uniforms H2D stays a pinned copy node; the host buffer is
-   rewritten between rounds and re-read at launch.
-5. Replay does not change the arithmetic — same kernels, same arguments,
-   same order — so the greedy A/B ([testing](testing.md#greedy-ab)) is the
-   acceptance test: the captured draft must produce identical token ids.
+1. One warm-up round per variant runs directly on zeroed state (this also
+   sets `ds_gemvR`'s 64 KB dynamic shared-memory attribute, which cannot run
+   inside capture).
+2. All per-round scalars (`anchor`, `tok`, `p0`, `S`, `wbase`, `aps`, `nsp`)
+   ride the pinned `ids_h` → `ids_d` H2D copy node at the start of every
+   round and are read on device (`ds_norm_rope`, `ds_attn_split3`,
+   `ds_attn_comb3`, `ds_code_b`, `ds_rows_l`).
+3. Each card captures `qz_ds_block_round2_card` on its own stream and
+   records only the `DS_FL` (5) `ds_attn_split3` nodes so their `gridDim.x`
+   can be updated via `hipGraphExecKernelNodeSetParams` on the rare round
+   where `nsp` changes.
+4. Steady-state replay writes the pinned `ids_h` metadata block and issues
+   one `hipGraphLaunch` per card (~3.5 µs, zero `SetParams` calls).
+5. `QZ_NO_GRAPHS=1` keeps the draft on direct launches for A/B comparison.
+
+Greedy A/B (Qwen 27B + DSpine, `QZ_NO_SWITCH=1`, short, 1984-token prefill,
+prefix-cache hit, and 256-token code generation — covering both `rows=8` and
+`rows=12` variants) produces bit-identical token sequences between captured
+replay and `QZ_NO_GRAPHS=1`, with median round time moving from 40.98 ms to
+40.64 ms (min 39.76 ms → 39.43 ms).
+
+### Inkling DSpark (`arch/inkling2/ink2_dspark.h`)
+
+The same zero-`SetParams` pattern is applied to Inkling's DSpark drafter
+(`ink2_dspark::draft`), which otherwise launches ~40–60 small kernels per
+card per round (3 DFlash layers + 1–7 Markov steps + D2H outputs):
+
+- The 6 DFlash `exchange()` sites use fused token flags in `k_ds_add_quant` /
+  `k_ds_hidden` under P2P (keeping the layer-by-layer event path for
+  `QZ_LINK_HOST`); the Markov loop already uses monotonic `seq` flags.
+- Per-round scalars (`tok`, `a`, `lo`/`nsp`/`cks`, `xtok`, `seq0`, and
+  sampling parameters `invTq`, `seed`, `rnd`, `cap`) ride a per-card pinned
+  `ds_rmeta` H2D copy node at the start of every round and are read on device.
+- `ink2_dspark::load` captures all 7 adaptive widths (`nd = 1..7`) for both
+  greedy and sampled modes (14 graphs per card), tracking only the 3
+  `k_ds_attn` nodes so their `gridDim.y` updates when `nsp[l]` changes.
+- Greedy A/B (Inkling-2-Mini + DSpark, `QZ_NO_SWITCH=1`, short, 2126-token
+  prefill, prefix-cache hit, and 256-token code generation) is bit-identical
+  between captured replay and `QZ_NO_GRAPHS=1`, with mean round time moving
+  from 17.15 ms to 16.96 ms (and `rows=2` median from 13.22 ms to 13.06 ms,
+  min 12.49 ms → 12.32 ms).
 
 The check's summary line at load time tells a host what it can rely on:
 

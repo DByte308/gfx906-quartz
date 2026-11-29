@@ -16,6 +16,19 @@
 #define DS_V 248320             // target vocab
 #define DS_TOPK 16              // candidates per row
 
+// pinned ids_h -> ids_d layout, copied H2D once at the start of every round:
+//   [0..DS_T-1] token ids (ids[0] = anchor, rest 248070)
+//   [DS_ID_TOK] monotonic exchange token
+//   [DS_ID_P0..DS_ID_NSP] per-round scalars read on device so graph replay needs no
+//   per-round SetParams (only ds_attn_split3's gridDim.x updates when nsp changes)
+#define DS_ID_TOK   (DS_T + 0)
+#define DS_ID_P0    (DS_T + 1)
+#define DS_ID_S     (DS_T + 2)
+#define DS_ID_WBASE (DS_T + 3)
+#define DS_ID_APS   (DS_T + 4)
+#define DS_ID_NSP   (DS_T + 5)
+#define DS_ID_N     (DS_T + 6)
+
 // ---- the draft's cross-card exchange: per-site token flags, no events ----
 // Events cannot carry the exchange inside a captured graph: a wait node latches the
 // peer's most recent record at launch, so a graph launched before the peer's graph
@@ -57,9 +70,9 @@ __global__ void __launch_bounds__(256) ds_deq_rows(const unsigned char * qv, con
            __half2float(__ushort_as_half(qs[(size_t) sr * (n / 32) + e / 32]));
 }
 
-// per-head RMSNorm then rope at position p0 + r, one 128-thread block per (row, head)
+// per-head RMSNorm then rope at position *p0p + r, one 128-thread block per (row, head)
 __global__ void __launch_bounds__(128) ds_norm_rope(float * x, const float * nw, const float * inv,
-                                                    int hcount, int nrows, int p0) {
+                                                    int hcount, int nrows, const int * p0p) {
     const int h = blockIdx.x % hcount, r = blockIdx.x / hcount;
     if (r >= nrows) return;
     __shared__ float red[4], qs[DS_HD], rinv;
@@ -75,7 +88,7 @@ __global__ void __launch_bounds__(128) ds_norm_rope(float * x, const float * nw,
     __syncthreads();
     qs[e] = v * rinv * nw[e];
     __syncthreads();
-    const int p = p0 + r;
+    const int p = *p0p + r;
     if (e < DS_HD / 2) {
         const float a = (float) p * inv[e];
         const float c = cosf(a), sn = sinf(a);
@@ -262,9 +275,10 @@ __global__ void __launch_bounds__(256) ds_bz_b(const float * raw, float * z, flo
     for (int i = threadIdx.x; i < n; i += 256) z[(size_t) r * n + i] = xr[i] * inv;
 }
 __global__ void __launch_bounds__(256) ds_code_b(float * proj, const unsigned char * cbv, const unsigned short * cbs,
-                                                 int anchor, int n) {
+                                                 const int * anchorp, int n) {
     const int r = blockIdx.x;
     if (r == 0) {
+        const int anchor = *anchorp;
         for (int i = threadIdx.x; i < n; i += 256)
             proj[i] = 32.f * (float) ((int8_t) cbv[(size_t) anchor * n + i]) *
                       __half2float(__ushort_as_half(cbs[(size_t) anchor * (n / 32) + i / 32]));
@@ -432,11 +446,12 @@ __global__ void ds_fold2(float * y, int n) {
 #define DS_A3_W 3                // waves per SIMD the register budget is fitted to
 #endif
 __global__ void __launch_bounds__(256, DS_A3_W) ds_attn_split3(const float * q, const float * kc, const float * vc,
-                                                      int n_ctx, const float * kb, const float * vb,
-                                                      int S, int wbase, int ps, float * part_o, float * part_ml,
+                                                      const float * kb, const float * vb, const int * meta,
+                                                      float * part_o, float * part_ml,
                                                       int nql = DS_NQ, int h0 = 0) {
     __shared__ float4 ks[DS_A3_TL][DS_HD / 4];
     __shared__ float4 vs[DS_A3_TL][DS_HD / 4];
+    const int n_ctx = meta[DS_ID_P0], S = meta[DS_ID_S], wbase = meta[DS_ID_WBASE], ps = meta[DS_ID_APS];
     const int sp = blockIdx.x, h = blockIdx.y, th = threadIdx.x;
     const int qi = th >> 3, g = th & 7;
     const int qt_raw = blockIdx.z * 8 + (qi >> 2), qt = min(qt_raw, DS_T - 1), qj = qi & 3, hq = h * 4 + qj;   // blockIdx.z: group of 8 rows; rows past DS_T mirror the last
@@ -555,9 +570,10 @@ __global__ void __launch_bounds__(256, DS_A3_W) ds_attn_split3(const float * q, 
     }
 }
 // merges ds_attn_split3's partials (a thread per split, then independent part_o loads)
-__global__ void __launch_bounds__(128) ds_attn_comb3(const float * part_o, const float * part_ml, float * o, int nsp,
-                                                     int nql = DS_NQ) {
+__global__ void __launch_bounds__(128) ds_attn_comb3(const float * part_o, const float * part_ml, float * o,
+                                                     const int * nspp, int nql = DS_NQ) {
     __shared__ float ws[128], red[2];
+    const int nsp = *nspp;
     const int qrow = blockIdx.x, e = threadIdx.x;
     const size_t st = (size_t) DS_T * nql;
     const float ms = e < nsp ? part_ml[((size_t) e * st + qrow) * 2] : -3e30f;
@@ -673,21 +689,45 @@ __global__ void __launch_bounds__(256) ds_chain_bas_l(const float * raw, const f
     if (lane == 0) bas[w] = b;
 }
 // this card's top-16 TG / TSV rows, and the anchor's TSV row when its id is in its half
-__global__ void __launch_bounds__(256) ds_rows_l(const float * TG, const float * TSV, const int * ids, int id0, int anchor,
-                                                 float * tg, float * tsv, float * tsva) {
+__global__ void __launch_bounds__(256) ds_rows_l(const float * TG, const float * TSV, const int * ids, int id0,
+                                                 const int * anchorp, float * tg, float * tsv, float * tsva) {
     const int w = blockIdx.x, t = threadIdx.x;
     if (w < (DS_T - 1) * DS_TOPK) {
         const size_t r = (size_t) (ids[w] - id0);
         for (int e = t; e < DS_R; e += 256) tg[(size_t) w * DS_R + e] = TG[r * DS_R + e];
         for (int e = t; e < 2 * DS_R; e += 256) tsv[(size_t) w * 2 * DS_R + e] = TSV[r * 2 * DS_R + e];
-    } else if (anchor >= id0 && anchor < id0 + DS_V / QZ_NC) {
-        const size_t r = (size_t) (anchor - id0);
-        for (int e = t; e < 2 * DS_R; e += 256) tsva[e] = TSV[r * 2 * DS_R + e];
+    } else {
+        const int anchor = *anchorp;
+        if (anchor >= id0 && anchor < id0 + DS_V / QZ_NC) {
+            const size_t r = (size_t) (anchor - id0);
+            for (int e = t; e < 2 * DS_R; e += 256) tsva[e] = TSV[r * 2 * DS_R + e];
+        }
     }
 }
 
 // ----------------------------------------------------------------- host ----
 // the block-pass state on one card; the context rings live in qz_ds_ctx
+// ---- the captured round ----
+// All per-round scalars (anchor, tok, p0, S, wbase, aps, nsp) ride the pinned ids_h -> ids_d
+// H2D copy at the start of every round and are read on device, so steady-state replay needs
+// zero hipGraphExecKernelNodeSetParams calls. Only the DS_FL ds_attn_split3 nodes are tracked,
+// so their gridDim.x updates on the rare round where nsp changes.
+struct ds_gnode {
+    hipGraphNode_t node = nullptr;
+    hipKernelNodeParams p = {};
+    void * argv[12] = {};
+    unsigned long long val[12] = {};
+};
+// one card's captured chain, one nt variant: the graph, its exec, and the split-attention nodes.
+// ok only when the capture, the instantiation and the node walk all succeeded
+struct qz_ds_graph {
+    hipGraph_t g = nullptr;
+    hipGraphExec_t ex = nullptr;
+    ds_gnode split[DS_FL];   // ds_attn_split3 nodes (gridDim.x patched only when nsp changes)
+    int nsp_cur = 0;         // current gridDim.x of the exec's split nodes
+    bool ok = false;
+};
+
 struct qz_ds_block {
     int dev = 0, card = 0;           // HIP ordinal, and the card index that picks this card's rows
     hipStream_t st = nullptr;
@@ -712,11 +752,12 @@ struct qz_ds_block {
     float * ptg[QZ_NC - 1] = {}, * ptsv[QZ_NC - 1] = {}, * ptsva[QZ_NC - 1] = {};   // card 0: the other cards'
 
     float * tg_s = nullptr, * tsv_s = nullptr, * tsva_s = nullptr;   // card 0: ds_rows_pick's staged rows
-    int * ids_h = nullptr;               // pinned: [DS_T] the round's ids, [1] the round's token (H2D each round)
-    int * ids_d = nullptr;               // [DS_T + 2]: the ids, the token, the give-up marker
+    int * ids_h = nullptr;               // pinned: [DS_ID_N] ids, token, and per-round scalars (H2D each round)
+    int * ids_d = nullptr;               // [DS_ID_N + 1]: the H2D metadata block, plus the give-up marker at DS_ID_N
     unsigned * xflag_mine = nullptr;    // [(NC - 1) slots][DS_XSITES] flags the peers set, per round's token
     ds_xsig xs = {};                    // the flag words this card sets in its peers
     int * xerr = nullptr;               // ids_d's tail: nonzero when an exchange wait gave up
+    qz_ds_graph gr[2];                  // the captured chain, per nt variant (0: 8 rows, 1: DS_T)
     float * x = nullptr;                               // emb rows / resid stream [T][H]
     float * t1 = nullptr, * t2 = nullptr;  // [T][H] scratch
     unsigned char * q1 = nullptr;                     // [T][H] values
@@ -970,9 +1011,9 @@ inline int qz_ds_block_load(qz_ds_block & d, qz_ds_ctx & cx, const char * draft,
     }
 
     auto fz = [&](void ** p, size_t b) { DS_CHECK(qz_dmalloc(p, b)); DS_CHECK(hipMemset(*p, 0, b)); };
-    fz((void **) &d.ids_d, (DS_T + 2) * 4);          // the round's ids, its token, the give-up marker
-    DS_CHECK(hipHostMalloc((void **) &d.ids_h, (DS_T + 1) * 4, hipHostMallocPortable | hipHostMallocCoherent));
-    memset(d.ids_h, 0, (DS_T + 1) * 4);
+    fz((void **) &d.ids_d, (DS_ID_N + 1) * 4);        // ids, token, round scalars, and the give-up marker
+    DS_CHECK(hipHostMalloc((void **) &d.ids_h, DS_ID_N * 4, hipHostMallocPortable | hipHostMallocCoherent));
+    memset(d.ids_h, 0, DS_ID_N * 4);
     DS_CHECK(qz_xalloc((void **) &d.xflag_mine, (size_t) (QZ_NC - 1) * DS_XSITES * 4, d.card, "ds xflags"));
     fz((void **) &d.x, (size_t) DS_T * DS_H * 4);
     fz((void **) &d.t1, (size_t) 2 * DS_T * DS_H * 4);       // [2][T][H], the second plane holds the down gemv's K-chunk partials
@@ -1072,9 +1113,9 @@ inline void qz_ds_block_round2_card(int c, qz_ds_block & d, qz_ds_ctx & cx, qz_d
             P.p[j] = k ? d.xin[site & 1][k - 1] : d.t1;
         }
         ds_xaddn<<<((size_t) DS_T * H + 255) / 256, 256, 0, s>>>(d.x, P, DS_T * H, d.xs, site,
-                                                                d.xflag_mine, (const unsigned *) (d.ids_d + DS_T), d.xerr);
+                                                                d.xflag_mine, (const unsigned *) (d.ids_d + DS_ID_TOK), d.xerr);
     };
-    DS_CHECK(hipMemcpyAsync(d.ids_d, d.ids_h, (DS_T + 1) * 4, hipMemcpyHostToDevice, s));
+    DS_CHECK(hipMemcpyAsync(d.ids_d, d.ids_h, DS_ID_N * 4, hipMemcpyHostToDevice, s));
     ds_deq_rows<<<((size_t) DS_T * H + 255) / 256, 256, 0, s>>>(d.emb_v, d.emb_s, d.ids_d, d.x, DS_T, H);
     ds_rms_b<<<DS_T, 256, 0, s>>>(d.x, d.anorm[0], d.t2, H, DS_EPS);
     ds_qrows<<<(DS_T * H / 32 + 7) / 8, 256, 0, s>>>(d.t2, d.q1, d.s1, DS_T, H);
@@ -1083,13 +1124,13 @@ inline void qz_ds_block_round2_card(int c, qz_ds_block & d, qz_ds_ctx & cx, qz_d
             { (const char *) d.q_v[l], (const __half *) d.q_s[l], QWl, d.xa, 0 },
             { (const char *) cx.k_v[l] + (size_t) c * KVl * lh, (const __half *) cx.k_s[l] + (size_t) c * KVl * (H / 32), KVl, d.kb, 0 },
             { (const char *) cx.v_v[l] + (size_t) c * KVl * lh, (const __half *) cx.v_s[l] + (size_t) c * KVl * (H / 32), KVl, d.vb, 0 } });
-        ds_norm_rope<<<DS_T * DS_NQ / QZ_NC, 128, 0, s>>>(d.xa, d.qnw[l], cx.inv, DS_NQ / QZ_NC, DS_T, p0);
-        ds_norm_rope<<<DS_T * DS_NKV / QZ_NC, 128, 0, s>>>(d.kb, cx.knw[l], cx.inv, DS_NKV / QZ_NC, DS_T, p0);
+        ds_norm_rope<<<DS_T * DS_NQ / QZ_NC, 128, 0, s>>>(d.xa, d.qnw[l], cx.inv, DS_NQ / QZ_NC, DS_T, d.ids_d + DS_ID_P0);
+        ds_norm_rope<<<DS_T * DS_NKV / QZ_NC, 128, 0, s>>>(d.kb, cx.knw[l], cx.inv, DS_NKV / QZ_NC, DS_T, d.ids_d + DS_ID_P0);
         const int aps = ds_a3_ps(S, DS_NKV / QZ_NC);
         const int nsp = (S + aps - 1) / aps;
-        ds_attn_split3<<<dim3(nsp, DS_NKV / QZ_NC, (nt + 7) / 8), 256, 0, s>>>(d.xa, cx.ring_k[l], cx.ring_v[l], p0, d.kb, d.vb,
-                                                             S, wbase, aps, d.at_o, d.at_ml, DS_NQ / QZ_NC, c * DS_NKV / QZ_NC);
-        ds_attn_comb3<<<DS_T * DS_NQ / QZ_NC, 128, 0, s>>>(d.at_o, d.at_ml, d.att, nsp, DS_NQ / QZ_NC);
+        ds_attn_split3<<<dim3(nsp, DS_NKV / QZ_NC, (nt + 7) / 8), 256, 0, s>>>(d.xa, cx.ring_k[l], cx.ring_v[l], d.kb, d.vb,
+                                                             d.ids_d, d.at_o, d.at_ml, DS_NQ / QZ_NC, c * DS_NKV / QZ_NC);
+        ds_attn_comb3<<<DS_T * DS_NQ / QZ_NC, 128, 0, s>>>(d.at_o, d.at_ml, d.att, d.ids_d + DS_ID_NSP, DS_NQ / QZ_NC);
         ds_qrows<<<(DS_T * QWl / 32 + 7) / 8, 256, 0, s>>>(d.att, d.qq2, d.qs2, DS_T, QWl);
         ds_gemvR_launch(nt, s, d.qq2, d.qs2, QWl, QWl, {
             { (const char *) d.o_v[l], (const __half *) d.o_s[l], H, d.t1, 0 } });
@@ -1113,7 +1154,7 @@ inline void qz_ds_block_round2_card(int c, qz_ds_block & d, qz_ds_ctx & cx, qz_d
         ds_bz_b<<<DS_T, 256, 0, s>>>(d.x, d.z, d.rmsb, H);
         if (nt <= 8) ds_fgemvK4<8><<<1024 / 4, 256, 0, s>>>(d.z, d.Rl[l], d.proj, DS_C, H);
         else ds_fgemvK4<DS_T><<<1024 / 4, 256, 0, s>>>(d.z, d.Rl[l], d.proj, DS_C, H);
-        ds_code_b<<<DS_T, 256, 0, s>>>(d.proj, d.cb_v, d.cb_s, anchor, DS_C);
+        ds_code_b<<<DS_T, 256, 0, s>>>(d.proj, d.cb_v, d.cb_s, d.ids_d, DS_C);
         if (nt <= 8) ds_fgemvK4<8><<<1536 / 4, 256, 0, s>>>(d.proj, d.P, d.packed, 3 * DS_R, DS_C);
         else ds_fgemvK4<DS_T><<<1536 / 4, 256, 0, s>>>(d.proj, d.P, d.packed, 3 * DS_R, DS_C);
         DS_CHECK(hipMemsetAsync(d.msg, 0, (size_t) DS_T * DS_R * 4, s));
@@ -1134,7 +1175,7 @@ inline void qz_ds_block_round2_card(int c, qz_ds_block & d, qz_ds_ctx & cx, qz_d
         d.tk_v, d.tk_i, d.tki, nch, d.tkv);
     ds_chain_bas_l<<<((DS_T - 1) * DS_TOPK + 3) / 4, 256, 0, s>>>(d.stash_raw, d.onorm, d.tki, c * V2,
                                                                   d.hh_v, d.hh_s, d.bas_l);
-    ds_rows_l<<<(DS_T - 1) * DS_TOPK + 1, 256, 0, s>>>(d.TG, d.TSV, d.tki, c * V2, anchor, d.tg_l, d.tsv_l, d.tsva_l);
+    ds_rows_l<<<(DS_T - 1) * DS_TOPK + 1, 256, 0, s>>>(d.TG, d.TSV, d.tki, c * V2, d.ids_d, d.tg_l, d.tsv_l, d.tsva_l);
     if (c) {
         const size_t nr = (size_t) (DS_T - 1) * DS_TOPK;
         hipStream_t dst = qz_xdst(D[0].st);   // the host link lands the H2D on card 0's stream
@@ -1143,31 +1184,264 @@ inline void qz_ds_block_round2_card(int c, qz_ds_block & d, qz_ds_ctx & cx, qz_d
         DS_CHECK(qz_xcopy(D[0].pbas[c - 1], 0, dst, d.bas_l, c, s, nr * 4));
         DS_CHECK(qz_xcopy(D[0].ptg[c - 1], 0, dst, d.tg_l, c, s, nr * DS_R * 4));
         DS_CHECK(qz_xcopy(D[0].ptsv[c - 1], 0, dst, d.tsv_l, c, s, nr * 2 * DS_R * 4));
-        if (anchor / V2 == c) DS_CHECK(qz_xcopy(D[0].ptsva[c - 1], 0, dst, d.tsva_l, c, s, 2 * DS_R * 4));
+        DS_CHECK(qz_xcopy(D[0].ptsva[c - 1], 0, dst, d.tsva_l, c, s, 2 * DS_R * 4));   // every round: ds_rows_pick picks the anchor's half on device
         // the copies are this card's last round work, so the head flag has its own kernel
-        hipLaunchKernelGGL(ds_xflag, dim3(1), dim3(64), 0, s, d.xs, DS_XSITES - 1, (const unsigned *) (d.ids_d + DS_T));
+        hipLaunchKernelGGL(ds_xflag, dim3(1), dim3(64), 0, s, d.xs, DS_XSITES - 1, (const unsigned *) (d.ids_d + DS_ID_TOK));
     } else {
         ds_top16_m<<<DS_T - 1, 256, 0, s>>>(ds_lists_of(d), d.cand, d.xflag_mine,
-                                           (const unsigned *) (d.ids_d + DS_T), d.xerr);
+                                           (const unsigned *) (d.ids_d + DS_ID_TOK), d.xerr);
     }
+}
+
+inline void qz_ds_graph_replay(qz_ds_graph & G, qz_ds_block & d, int nsp);
+
+// fill the pinned per-round ids + token + scalar metadata word (copied H2D once per round)
+inline void qz_ds_fill_ids(qz_ds_block & d, int anchor, int p0, int wbase, unsigned tok, int * nsp_out = nullptr) {
+    const int S = p0 - wbase + DS_T;
+    const int aps = ds_a3_ps(S, DS_NKV / QZ_NC);
+    const int nsp = (S + aps - 1) / aps;
+    d.ids_h[0] = anchor;
+    for (int t = 1; t < DS_T; t++) d.ids_h[t] = 248070;
+    d.ids_h[DS_ID_TOK] = (int) tok;
+    d.ids_h[DS_ID_P0] = p0;
+    d.ids_h[DS_ID_S] = S;
+    d.ids_h[DS_ID_WBASE] = wbase;
+    d.ids_h[DS_ID_APS] = aps;
+    d.ids_h[DS_ID_NSP] = nsp;
+    if (nsp_out) *nsp_out = nsp;
+}
+
+// host-link fallback: same kernels and token-flag exchange, interleaved across cards at
+// each exchange site so qz_xcopy's H2D staging on the peer's stream never queues ahead of
+// the peer's producer work for an earlier site.
+inline void qz_ds_block_round2_host(qz_ds_block * D, qz_ds_ctx * CX, int p0, int wbase, int nt) {
+    const int S = p0 - wbase + DS_T;
+    const int H = DS_H, FF2 = DS_FF / QZ_NC, QWl = DS_NQ / QZ_NC * DS_HD, KVl = DS_NKV / QZ_NC * DS_HD, V2 = DS_V / QZ_NC;
+    const size_t lh = H;
+    const int aps = ds_a3_ps(S, DS_NKV / QZ_NC);
+    const int nsp = (S + aps - 1) / aps;
+    auto ship = [&](int c, int site) {
+        qz_ds_block & d = D[c];
+        for (int k = 1; k < QZ_NC; k++) {
+            const int p = (c + k) % QZ_NC;
+            DS_CHECK(qz_xcopy(D[p].xin[site & 1][QZ_NC - 1 - k], p, qz_xdst(D[p].st), d.t1, c, d.st, (size_t) DS_T * H * 4));
+        }
+    };
+    auto addn = [&](int c, int site) {
+        qz_ds_block & d = D[c];
+        ds_parts P;
+        for (int j = 0; j < QZ_NC; j++) {
+            const int k = (j - c + QZ_NC) % QZ_NC;
+            P.p[j] = k ? d.xin[site & 1][k - 1] : d.t1;
+        }
+        ds_xaddn<<<((size_t) DS_T * H + 255) / 256, 256, 0, d.st>>>(d.x, P, DS_T * H, d.xs, site,
+                                                                   d.xflag_mine, (const unsigned *) (d.ids_d + DS_ID_TOK), d.xerr);
+    };
+    for (int c = 0; c < QZ_NC; c++) {
+        qz_ds_block & d = D[c]; hipStream_t s = d.st;
+        DS_CHECK(hipSetDevice(d.dev));
+        DS_CHECK(hipMemcpyAsync(d.ids_d, d.ids_h, DS_ID_N * 4, hipMemcpyHostToDevice, s));
+        ds_deq_rows<<<((size_t) DS_T * H + 255) / 256, 256, 0, s>>>(d.emb_v, d.emb_s, d.ids_d, d.x, DS_T, H);
+        ds_rms_b<<<DS_T, 256, 0, s>>>(d.x, d.anorm[0], d.t2, H, DS_EPS);
+        ds_qrows<<<(DS_T * H / 32 + 7) / 8, 256, 0, s>>>(d.t2, d.q1, d.s1, DS_T, H);
+    }
+    for (int l = 0; l < DS_FL; l++) {
+        for (int c = 0; c < QZ_NC; c++) {
+            qz_ds_block & d = D[c]; qz_ds_ctx & cx = CX[c]; hipStream_t s = d.st;
+            DS_CHECK(hipSetDevice(d.dev));
+            ds_gemvR_launch(nt, s, d.q1, d.s1, H, H, {
+                { (const char *) d.q_v[l], (const __half *) d.q_s[l], QWl, d.xa, 0 },
+                { (const char *) cx.k_v[l] + (size_t) c * KVl * lh, (const __half *) cx.k_s[l] + (size_t) c * KVl * (H / 32), KVl, d.kb, 0 },
+                { (const char *) cx.v_v[l] + (size_t) c * KVl * lh, (const __half *) cx.v_s[l] + (size_t) c * KVl * (H / 32), KVl, d.vb, 0 } });
+            ds_norm_rope<<<DS_T * DS_NQ / QZ_NC, 128, 0, s>>>(d.xa, d.qnw[l], cx.inv, DS_NQ / QZ_NC, DS_T, d.ids_d + DS_ID_P0);
+            ds_norm_rope<<<DS_T * DS_NKV / QZ_NC, 128, 0, s>>>(d.kb, cx.knw[l], cx.inv, DS_NKV / QZ_NC, DS_T, d.ids_d + DS_ID_P0);
+            ds_attn_split3<<<dim3(nsp, DS_NKV / QZ_NC, (nt + 7) / 8), 256, 0, s>>>(d.xa, cx.ring_k[l], cx.ring_v[l], d.kb, d.vb,
+                                                                 d.ids_d, d.at_o, d.at_ml, DS_NQ / QZ_NC, c * DS_NKV / QZ_NC);
+            ds_attn_comb3<<<DS_T * DS_NQ / QZ_NC, 128, 0, s>>>(d.at_o, d.at_ml, d.att, d.ids_d + DS_ID_NSP, DS_NQ / QZ_NC);
+            ds_qrows<<<(DS_T * QWl / 32 + 7) / 8, 256, 0, s>>>(d.att, d.qq2, d.qs2, DS_T, QWl);
+            ds_gemvR_launch(nt, s, d.qq2, d.qs2, QWl, QWl, {
+                { (const char *) d.o_v[l], (const __half *) d.o_s[l], H, d.t1, 0 } });
+        }
+        for (int c = 0; c < QZ_NC; c++) { DS_CHECK(hipSetDevice(D[c].dev)); ship(c, 2 * l); }
+        for (int c = 0; c < QZ_NC; c++) {
+            qz_ds_block & d = D[c]; hipStream_t s = d.st;
+            DS_CHECK(hipSetDevice(d.dev));
+            addn(c, 2 * l);
+            ds_rms_b<<<DS_T, 256, 0, s>>>(d.x, d.pnorm[l], d.t2, H, DS_EPS);
+            ds_qrows<<<(DS_T * H / 32 + 7) / 8, 256, 0, s>>>(d.t2, d.q1, d.s1, DS_T, H);
+            ds_gemvR_launch(nt, s, d.q1, d.s1, H, H, {
+                { (const char *) d.g_v[l], (const __half *) d.g_s[l], FF2, d.fg, 0 },
+                { (const char *) d.u_v[l], (const __half *) d.u_s[l], FF2, d.fu, 0 } });
+            ds_silu_mul<<<((size_t) DS_T * FF2 + 255) / 256, 256, 0, s>>>(d.fg, d.fu, DS_T * FF2);
+            ds_qrows<<<(DS_T * FF2 / 32 + 7) / 8, 256, 0, s>>>(d.fg, d.q3, d.s3, DS_T, FF2);
+            ds_gemvR_launch(nt, s, d.q3, d.s3, FF2, FF2, {
+                { (const char *) d.d_v[l], (const __half *) d.d_s[l], H, d.t1, 0 } },
+                2, (size_t) DS_T * H);
+            ds_fold2<<<(DS_T * H + 255) / 256, 256, 0, s>>>(d.t1, DS_T * H);
+        }
+        for (int c = 0; c < QZ_NC; c++) { DS_CHECK(hipSetDevice(D[c].dev)); ship(c, 2 * l + 1); }
+        for (int c = 0; c < QZ_NC; c++) {
+            qz_ds_block & d = D[c]; hipStream_t s = d.st;
+            DS_CHECK(hipSetDevice(d.dev));
+            addn(c, 2 * l + 1);
+            if (l + 1 == DS_FL)
+                DS_CHECK(hipMemcpyAsync(d.stash_raw, d.x, (size_t) DS_T * DS_H * 4, hipMemcpyDeviceToDevice, s));
+            ds_bz_b<<<DS_T, 256, 0, s>>>(d.x, d.z, d.rmsb, H);
+            if (nt <= 8) ds_fgemvK4<8><<<1024 / 4, 256, 0, s>>>(d.z, d.Rl[l], d.proj, DS_C, H);
+            else ds_fgemvK4<DS_T><<<1024 / 4, 256, 0, s>>>(d.z, d.Rl[l], d.proj, DS_C, H);
+            ds_code_b<<<DS_T, 256, 0, s>>>(d.proj, d.cb_v, d.cb_s, d.ids_d, DS_C);
+            if (nt <= 8) ds_fgemvK4<8><<<1536 / 4, 256, 0, s>>>(d.proj, d.P, d.packed, 3 * DS_R, DS_C);
+            else ds_fgemvK4<DS_T><<<1536 / 4, 256, 0, s>>>(d.proj, d.P, d.packed, 3 * DS_R, DS_C);
+            DS_CHECK(hipMemsetAsync(d.msg, 0, (size_t) DS_T * DS_R * 4, s));
+            ds_gate_msg<<<(DS_T * DS_R + 255) / 256, 256, 0, s>>>(d.packed, d.b_gate, d.msg, DS_T);
+            if (nt <= 8) ds_fgemvK4<8><<<5120 / 4, 256, 0, s>>>(d.msg, d.Wl[l], d.delta, H, DS_R);
+            else ds_fgemvK4<DS_T><<<5120 / 4, 256, 0, s>>>(d.msg, d.Wl[l], d.delta, H, DS_R);
+            ds_out_add<<<((size_t) DS_T * H + 255) / 256, 256, 0, s>>>(d.x, d.delta, d.rmsb, DS_T, H);
+            const float * nx = l + 1 < DS_FL ? d.anorm[l + 1] : d.onorm;
+            ds_rms_b<<<DS_T, 256, 0, s>>>(d.x, nx, d.t2, H, DS_EPS);
+            ds_qrows<<<(DS_T * H / 32 + 7) / 8, 256, 0, s>>>(d.t2, d.q1, d.s1, DS_T, H);
+        }
+    }
+    const int nch = (V2 + DS_TK_CH - 1) / DS_TK_CH;
+    for (int c = 0; c < QZ_NC; c++) {
+        qz_ds_block & d = D[c]; hipStream_t s = d.st;
+        DS_CHECK(hipSetDevice(d.dev));
+        ds_gemvR_launch(nt, s, d.q1, d.s1, H, H, { { (const char *) d.hh_v, (const __half *) d.hh_s, V2, d.logits, 0 } });
+        ds_top16_a<<<dim3(nch, DS_T - 1), 256, 0, s>>>(d.logits + V2, d.tk_v, d.tk_i, V2, nch, c * V2);
+        ds_top16_b<(((DS_V / QZ_NC + DS_TK_CH - 1) / DS_TK_CH) * DS_TOPK + 255) / 256><<<DS_T - 1, 256, 0, s>>>(
+            d.tk_v, d.tk_i, d.tki, nch, d.tkv);
+        ds_chain_bas_l<<<((DS_T - 1) * DS_TOPK + 3) / 4, 256, 0, s>>>(d.stash_raw, d.onorm, d.tki, c * V2,
+                                                                      d.hh_v, d.hh_s, d.bas_l);
+        ds_rows_l<<<(DS_T - 1) * DS_TOPK + 1, 256, 0, s>>>(d.TG, d.TSV, d.tki, c * V2, d.ids_d, d.tg_l, d.tsv_l, d.tsva_l);
+    }
+    const size_t nr = (size_t) (DS_T - 1) * DS_TOPK;
+    for (int c = 1; c < QZ_NC; c++) {
+        qz_ds_block & d = D[c]; hipStream_t s = d.st;
+        DS_CHECK(hipSetDevice(d.dev));
+        hipStream_t dst = qz_xdst(D[0].st);
+        DS_CHECK(qz_xcopy(D[0].ptkv[c - 1], 0, dst, d.tkv, c, s, nr * 4));
+        DS_CHECK(qz_xcopy(D[0].ptki[c - 1], 0, dst, d.tki, c, s, nr * 4));
+        DS_CHECK(qz_xcopy(D[0].pbas[c - 1], 0, dst, d.bas_l, c, s, nr * 4));
+        DS_CHECK(qz_xcopy(D[0].ptg[c - 1], 0, dst, d.tg_l, c, s, nr * DS_R * 4));
+        DS_CHECK(qz_xcopy(D[0].ptsv[c - 1], 0, dst, d.tsv_l, c, s, nr * 2 * DS_R * 4));
+        DS_CHECK(qz_xcopy(D[0].ptsva[c - 1], 0, dst, d.tsva_l, c, s, 2 * DS_R * 4));
+        hipLaunchKernelGGL(ds_xflag, dim3(1), dim3(64), 0, s, d.xs, DS_XSITES - 1, (const unsigned *) (d.ids_d + DS_ID_TOK));
+    }
+    DS_CHECK(hipSetDevice(D[0].dev));
+    ds_top16_m<<<DS_T - 1, 256, 0, D[0].st>>>(ds_lists_of(D[0]), D[0].cand, D[0].xflag_mine,
+                                             (const unsigned *) (D[0].ids_d + DS_ID_TOK), D[0].xerr);
 }
 
 // the N-card block round. Card c owns 1/NC of the heads, FFN rows and head rows; the
 // o / down partials are summed on every card and the chain inputs end on card 0.
-// tok is the round's exchange token (monotonic across rounds): the ids word carries it
-// to the device, so the kernels read it there and a captured replay needs no updates.
+// tok is the round's exchange token (monotonic across rounds): the pinned ids word carries
+// it and all per-round scalars to the device, so captured replays need no SetParams unless
+// ds_attn_split3's grid (nsp) changes.
 inline void qz_ds_block_round2(qz_ds_block * D, qz_ds_ctx * CX, int anchor, int p0, int wbase, unsigned tok,
                                int nt = DS_T) {
-    for (int c = 0; c < QZ_NC; c++) {   // the pinned ids and the token, then the card's chain
-        qz_ds_block & d = D[c];
-        d.ids_h[0] = anchor;
-        for (int t = 1; t < DS_T; t++) d.ids_h[t] = 248070;
-        d.ids_h[DS_T] = (int) tok;
+    int nsp = 1;
+    for (int c = 0; c < QZ_NC; c++) qz_ds_fill_ids(D[c], anchor, p0, wbase, tok, &nsp);
+    if (qz_link == QZ_LINK_HOST) {
+        qz_ds_block_round2_host(D, CX, p0, wbase, nt);
+        return;
     }
+    const int v = nt <= 8 ? 0 : 1;      // the captured variant, when every card has one
+    bool replay = true;
+    for (int c = 0; c < QZ_NC; c++) replay = replay && D[c].gr[v].ok;
     for (int c = 0; c < QZ_NC; c++) {
         DS_CHECK(hipSetDevice(D[c].dev));
-        qz_ds_block_round2_card(c, D[c], CX[c], D, anchor, p0, wbase, nt);
+        if (replay) qz_ds_graph_replay(D[c].gr[v], D[c], nsp);
+        else qz_ds_block_round2_card(c, D[c], CX[c], D, anchor, p0, wbase, nt);
     }
+}
+
+// the ids word for a warm-up round (anchor 0, position 0): the stream must be idle and
+// every card runs one, since the exchange's flags must answer each other
+inline void qz_ds_warm_ids(qz_ds_block & d, unsigned tok) {
+    qz_ds_fill_ids(d, 0, 0, 0, tok);
+}
+
+// capture one card's chain for nt rows: the body under stream capture (it does not
+// execute, so the arguments may be the warm-up's), then record the DS_FL split-attention
+// nodes (the only nodes whose gridDim.x can change across rounds). The stream must be
+// idle and the current device the card's. Returns G.ok.
+inline bool qz_ds_graph_capture(qz_ds_graph & G, int c, qz_ds_block & d, qz_ds_ctx & cx, qz_ds_block * D, int nt) {
+    auto cleanup = [&]() {
+        if (G.ex) { (void) hipGraphExecDestroy(G.ex); G.ex = nullptr; }
+        if (G.g) { (void) hipGraphDestroy(G.g); G.g = nullptr; }
+        G.nsp_cur = 0;
+        G.ok = false;
+    };
+    hipError_t e = hipStreamBeginCapture(d.st, hipStreamCaptureModeGlobal);
+    if (e != hipSuccess) {
+        fprintf(stderr, "qz_ds_block: card %d: capture begin failed: %s, the draft stays on direct launches\n", c, hipGetErrorString(e));
+        return false;
+    }
+    qz_ds_block_round2_card(c, d, cx, D, 0, 0, 0, nt);
+    e = hipStreamEndCapture(d.st, &G.g);
+    if (e != hipSuccess || !G.g) {
+        fprintf(stderr, "qz_ds_block: card %d: capture end failed: %s, the draft stays on direct launches\n", c, hipGetErrorString(e));
+        hipGraph_t gx = nullptr;
+        (void) hipStreamEndCapture(d.st, &gx);   // detach
+        if (gx) (void) hipGraphDestroy(gx);
+        cleanup();
+        return false;
+    }
+    if (hipGraphInstantiateWithFlags(&G.ex, G.g, 0) != hipSuccess) {
+        fprintf(stderr, "qz_ds_block: card %d: instantiate failed: %s, the draft stays on direct launches\n", c, hipGetErrorString(hipGetLastError()));
+        cleanup();
+        return false;
+    }
+    size_t nn = 0;
+    if (hipGraphGetNodes(G.g, nullptr, &nn) != hipSuccess) { cleanup(); return false; }
+    std::vector<hipGraphNode_t> nodes(nn);
+    if (hipGraphGetNodes(G.g, nodes.data(), &nn) != hipSuccess) { cleanup(); return false; }
+    int n_split = 0;
+    for (size_t i = 0; i < nn; i++) {
+        hipGraphNodeType ty;
+        if (hipGraphNodeGetType(nodes[i], &ty) != hipSuccess || ty != hipGraphNodeTypeKernel) continue;
+        hipKernelNodeParams p = {};
+        void * kp[12];
+        p.kernelParams = kp;
+        if (hipGraphKernelNodeGetParams(nodes[i], &p) != hipSuccess) continue;
+        if (p.func != (void *) ds_attn_split3) continue;
+        if (n_split >= DS_FL) {
+            fprintf(stderr, "qz_ds_block: card %d: too many split-attention nodes in capture, the draft stays on direct launches\n", c);
+            cleanup();
+            return false;
+        }
+        ds_gnode & n = G.split[n_split++];
+        n.node = nodes[i];
+        n.p = p;
+        n.p.kernelParams = n.argv;
+        void ** ap = p.kernelParams;   // the API's argument-pointer array, not the caller's
+        for (int a = 0; a < 10; a++) {
+            memcpy(&n.val[a], ap[a], sizeof(n.val[a]));
+            n.argv[a] = &n.val[a];
+        }
+    }
+    if (n_split != DS_FL) {
+        fprintf(stderr, "qz_ds_block: card %d: the capture found %d split-attention nodes (want %d), "
+                        "the draft stays on direct launches\n", c, n_split, DS_FL);
+        cleanup();
+        return false;
+    }
+    G.nsp_cur = (int) G.split[0].p.gridDim.x;
+    G.ok = true;
+    return true;
+}
+
+// replay one round on one card: zero SetParams in steady state (all scalars ride ids_h -> ids_d),
+// patching ds_attn_split3's gridDim.x only on the rare round where nsp changes.
+inline void qz_ds_graph_replay(qz_ds_graph & G, qz_ds_block & d, int nsp) {
+    if (nsp != G.nsp_cur) {
+        for (int i = 0; i < DS_FL; i++) {
+            G.split[i].p.gridDim.x = nsp;
+            DS_CHECK(hipGraphExecKernelNodeSetParams(G.ex, G.split[i].node, &G.split[i].p));
+        }
+        G.nsp_cur = nsp;
+    }
+    DS_CHECK(hipGraphLaunch(G.ex, d.st));
 }
 
 // ------------------------------------------------- the chain on device ----

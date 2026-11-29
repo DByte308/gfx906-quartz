@@ -318,14 +318,14 @@ ev_end:
         }
         (void) hipSetDevice(dev);
 
-        // peer copy: a cross-device hipMemcpyPeerAsync as a copy node. Refused keeps the
-        // exchange as regular copies between graph segments; accepted lets one card's
-        // graph ship its partials itself.
+        // peer copy: a cross-device hipMemcpyAsync(D2D) as a copy node (hipMemcpyPeerAsync
+        // is not captured by ROCm 7.14's stream capture). Verify the node was captured and
+        // actually re-copies updated source data on replay.
         // QZ_LINK=host never enables peer access, so the check skips the peer copy too
         hipError_t pe = qz_link == QZ_LINK_P2P ? hipDeviceEnablePeerAccess(peer, 0) : hipErrorPeerAccessUnsupported;
         if (pe == hipErrorPeerAccessAlreadyEnabled) { (void) hipGetLastError(); pe = hipSuccess; }
         if (pe == hipSuccess && hipMalloc(&pd, nb) == hipSuccess) {
-            unsigned tag = 0x5eed1234u;
+            unsigned tag = 0x5eed1234u, tag2 = 0x5eed5678u;
             bool staged = hipMemsetAsync(pd, 0, nb, st) == hipSuccess;
             if (staged) hipLaunchKernelGGL(qz_gc_tag, dim3(8), dim3(256), 0, st, pd, tag, n);
             staged = staged && qz_link_wait(st, "quartz: graph check", "the peer copy's input", "the device is stuck", tmo) == 0;
@@ -333,16 +333,22 @@ ev_end:
             if (staged) cap9 = hipStreamBeginCapture(st, hipStreamCaptureModeGlobal) == hipSuccess;
             if (staged && !cap9) fprintf(stderr, "quartz: graph check HIP %d: capture begin failed for the peer-copy check: %s\n", dev, hipGetErrorString(hipGetLastError()));
             if (cap9) {
-                hipError_t ee = hipMemcpyPeerAsync(pp, peer, pd, dev, nb, st);
+                hipError_t ee = hipMemcpyAsync(pp, pd, nb, hipMemcpyDeviceToDevice, st);
                 hipGraph_t g = nullptr;
                 hipError_t e2_ = hipStreamEndCapture(st, &g);
-                if (ee == hipSuccess && e2_ == hipSuccess && g) {
+                size_t nn9 = 0;
+                if (ee == hipSuccess && e2_ == hipSuccess && g && hipGraphGetNodes(g, nullptr, &nn9) == hipSuccess && nn9 == 1) {
                     g9 = g;
-                    if (hipGraphInstantiateWithFlags(&e9, g9, 0) == hipSuccess && hipGraphLaunch(e9, st) == hipSuccess &&
+                    // rewrite pd and zero pp AFTER capture so replay must execute the copy node
+                    hipLaunchKernelGGL(qz_gc_tag, dim3(8), dim3(256), 0, st, pd, tag2, n);
+                    bool prep = qz_link_wait(st, "quartz: graph check", "the peer copy's replay input", "the device is stuck", tmo) == 0 &&
+                                hipSetDevice(peer) == hipSuccess && hipMemset(pp, 0, nb) == hipSuccess &&
+                                hipStreamSynchronize(0) == hipSuccess && hipSetDevice(dev) == hipSuccess;
+                    if (prep && hipGraphInstantiateWithFlags(&e9, g9, 0) == hipSuccess && hipGraphLaunch(e9, st) == hipSuccess &&
                         qz_link_wait(st, "quartz: graph check", "the peer copy", "the device is stuck", tmo) == 0) {
                         if (hipSetDevice(peer) == hipSuccess && hipMemcpy(host.data(), pp, nb, hipMemcpyDeviceToHost) == hipSuccess) {
                             bool ok = true;
-                            for (int i = 0; i < n; i++) ok = ok && host[i] == tag + (unsigned) i;
+                            for (int i = 0; i < n; i++) ok = ok && host[i] == tag2 + (unsigned) i;
                             pcopy = ok;
                             if (!ok) fprintf(stderr, "quartz: graph check HIP %d: the peer copy node arrived with wrong values\n", dev);
                         }
@@ -352,8 +358,10 @@ ev_end:
                                         "(the exchange stays outside the graphs)\n", dev, hipGetErrorString(hipGetLastError()));
                     }
                 } else {
+                    if (g) (void) hipGraphDestroy(g);
                     fprintf(stderr, "quartz: graph check HIP %d: the peer copy is refused in capture: %s "
-                                    "(the exchange stays outside the graphs)\n", dev, hipGetErrorString(ee != hipSuccess ? ee : e2_));
+                                    "(the exchange stays outside the graphs)\n", dev,
+                            nn9 != 1 && ee == hipSuccess && e2_ == hipSuccess ? "captured 0 nodes" : hipGetErrorString(ee != hipSuccess ? ee : e2_));
                 }
                 (void) hipGetLastError();
             }
@@ -458,7 +466,7 @@ out:
         (void) hipStreamDestroy(st);
     }
     (void) hipSetDevice(save_dev);
-    const bool ok = cap && rep && upd && h2d;
+    const bool ok = cap && rep && upd && h2d && (peer < 0 || qz_link != QZ_LINK_P2P || pcopy);
     fprintf(stderr, "quartz: graph check HIP %d: %s (capture %s, replay %s, update %s, h2d %s, event nodes %s, external wait %s, "
                     "peer wait %s, peer copy %s)\n",
             dev, ok ? "ok" : "NOT ok", cap ? "yes" : "no", rep ? "yes" : "no", upd ? "yes" : "no", h2d ? "yes" : "no",

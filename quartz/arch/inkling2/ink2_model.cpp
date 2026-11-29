@@ -7,6 +7,7 @@
 #include "core/round_log.h"
 #include "core/switch.h"
 #include "core/draft_cal.h"
+#include "core/graph_check.h"
 
 #include <atomic>
 #include <algorithm>
