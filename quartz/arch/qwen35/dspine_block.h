@@ -1042,132 +1042,132 @@ inline ds_lists ds_lists_of(const qz_ds_block & b) {
     return L;
 }
 
+// one card's draft round chain, anchor to its top-16 lists (and the merge on card 0),
+// issued on the card's own stream only: the same launches, per card, as the interleaved
+// round always issued. The current device must be the card's; D reaches the peers'
+// inboxes, flags and staging, cx the rings. This is what a captured round replays: the
+// only per-round scalars are the anchor, p0 and wbase below, plus the exchange's token
+// which rides the pinned ids word (the wrapper writes it) and needs no node updates.
+// The exchange keeps the round's site numbering: layer l ships at sites 2l and 2l + 1,
+// the head merge at DS_XSITES - 1, with the inbox slot the site's parity (the rounds
+// always start at parity 0: ten sites per round flip it back).
+inline void qz_ds_block_round2_card(int c, qz_ds_block & d, qz_ds_ctx & cx, qz_ds_block * D,
+                                    int anchor, int p0, int wbase, int nt) {
+    const int S = p0 - wbase + DS_T;
+    const int H = DS_H, FF2 = DS_FF / QZ_NC, QWl = DS_NQ / QZ_NC * DS_HD, KVl = DS_NKV / QZ_NC * DS_HD, V2 = DS_V / QZ_NC;
+    const size_t lh = H;
+    hipStream_t s = d.st;
+    auto ship = [&](int site) {      // t1's partials into every peer's inbox slot
+        for (int k = 1; k < QZ_NC; k++) {
+            const int p = (c + k) % QZ_NC;
+            // a peer copy on this card's stream under p2p, a D2H and an H2D on the peer's
+            // stream under the host link (qz_xdst, so p2p is unchanged)
+            DS_CHECK(qz_xcopy(D[p].xin[site & 1][QZ_NC - 1 - k], p, qz_xdst(D[p].st), d.t1, c, s, (size_t) DS_T * H * 4));
+        }
+    };
+    auto addn = [&](int site) {     // the copies are stream-ordered before the kernel, so
+        ds_parts P;                  // it signals the site's flag before waiting the peers'
+        for (int j = 0; j < QZ_NC; j++) {
+            const int k = (j - c + QZ_NC) % QZ_NC;
+            P.p[j] = k ? d.xin[site & 1][k - 1] : d.t1;
+        }
+        ds_xaddn<<<((size_t) DS_T * H + 255) / 256, 256, 0, s>>>(d.x, P, DS_T * H, d.xs, site,
+                                                                d.xflag_mine, (const unsigned *) (d.ids_d + DS_T), d.xerr);
+    };
+    DS_CHECK(hipMemcpyAsync(d.ids_d, d.ids_h, (DS_T + 1) * 4, hipMemcpyHostToDevice, s));
+    ds_deq_rows<<<((size_t) DS_T * H + 255) / 256, 256, 0, s>>>(d.emb_v, d.emb_s, d.ids_d, d.x, DS_T, H);
+    ds_rms_b<<<DS_T, 256, 0, s>>>(d.x, d.anorm[0], d.t2, H, DS_EPS);
+    ds_qrows<<<(DS_T * H / 32 + 7) / 8, 256, 0, s>>>(d.t2, d.q1, d.s1, DS_T, H);
+    for (int l = 0; l < DS_FL; l++) {
+        ds_gemvR_launch(nt, s, d.q1, d.s1, H, H, {
+            { (const char *) d.q_v[l], (const __half *) d.q_s[l], QWl, d.xa, 0 },
+            { (const char *) cx.k_v[l] + (size_t) c * KVl * lh, (const __half *) cx.k_s[l] + (size_t) c * KVl * (H / 32), KVl, d.kb, 0 },
+            { (const char *) cx.v_v[l] + (size_t) c * KVl * lh, (const __half *) cx.v_s[l] + (size_t) c * KVl * (H / 32), KVl, d.vb, 0 } });
+        ds_norm_rope<<<DS_T * DS_NQ / QZ_NC, 128, 0, s>>>(d.xa, d.qnw[l], cx.inv, DS_NQ / QZ_NC, DS_T, p0);
+        ds_norm_rope<<<DS_T * DS_NKV / QZ_NC, 128, 0, s>>>(d.kb, cx.knw[l], cx.inv, DS_NKV / QZ_NC, DS_T, p0);
+        const int aps = ds_a3_ps(S, DS_NKV / QZ_NC);
+        const int nsp = (S + aps - 1) / aps;
+        ds_attn_split3<<<dim3(nsp, DS_NKV / QZ_NC, (nt + 7) / 8), 256, 0, s>>>(d.xa, cx.ring_k[l], cx.ring_v[l], p0, d.kb, d.vb,
+                                                             S, wbase, aps, d.at_o, d.at_ml, DS_NQ / QZ_NC, c * DS_NKV / QZ_NC);
+        ds_attn_comb3<<<DS_T * DS_NQ / QZ_NC, 128, 0, s>>>(d.at_o, d.at_ml, d.att, nsp, DS_NQ / QZ_NC);
+        ds_qrows<<<(DS_T * QWl / 32 + 7) / 8, 256, 0, s>>>(d.att, d.qq2, d.qs2, DS_T, QWl);
+        ds_gemvR_launch(nt, s, d.qq2, d.qs2, QWl, QWl, {
+            { (const char *) d.o_v[l], (const __half *) d.o_s[l], H, d.t1, 0 } });
+        ship(2 * l);
+        addn(2 * l);
+        ds_rms_b<<<DS_T, 256, 0, s>>>(d.x, d.pnorm[l], d.t2, H, DS_EPS);
+        ds_qrows<<<(DS_T * H / 32 + 7) / 8, 256, 0, s>>>(d.t2, d.q1, d.s1, DS_T, H);
+        ds_gemvR_launch(nt, s, d.q1, d.s1, H, H, {
+            { (const char *) d.g_v[l], (const __half *) d.g_s[l], FF2, d.fg, 0 },
+            { (const char *) d.u_v[l], (const __half *) d.u_s[l], FF2, d.fu, 0 } });
+        ds_silu_mul<<<((size_t) DS_T * FF2 + 255) / 256, 256, 0, s>>>(d.fg, d.fu, DS_T * FF2);
+        ds_qrows<<<(DS_T * FF2 / 32 + 7) / 8, 256, 0, s>>>(d.fg, d.q3, d.s3, DS_T, FF2);
+        ds_gemvR_launch(nt, s, d.q3, d.s3, FF2, FF2, {
+            { (const char *) d.d_v[l], (const __half *) d.d_s[l], H, d.t1, 0 } },
+            2, (size_t) DS_T * H);
+        ds_fold2<<<(DS_T * H + 255) / 256, 256, 0, s>>>(d.t1, DS_T * H);
+        ship(2 * l + 1);
+        addn(2 * l + 1);
+        if (l + 1 == DS_FL)
+            DS_CHECK(hipMemcpyAsync(d.stash_raw, d.x, (size_t) DS_T * DS_H * 4, hipMemcpyDeviceToDevice, s));
+        ds_bz_b<<<DS_T, 256, 0, s>>>(d.x, d.z, d.rmsb, H);
+        if (nt <= 8) ds_fgemvK4<8><<<1024 / 4, 256, 0, s>>>(d.z, d.Rl[l], d.proj, DS_C, H);
+        else ds_fgemvK4<DS_T><<<1024 / 4, 256, 0, s>>>(d.z, d.Rl[l], d.proj, DS_C, H);
+        ds_code_b<<<DS_T, 256, 0, s>>>(d.proj, d.cb_v, d.cb_s, anchor, DS_C);
+        if (nt <= 8) ds_fgemvK4<8><<<1536 / 4, 256, 0, s>>>(d.proj, d.P, d.packed, 3 * DS_R, DS_C);
+        else ds_fgemvK4<DS_T><<<1536 / 4, 256, 0, s>>>(d.proj, d.P, d.packed, 3 * DS_R, DS_C);
+        DS_CHECK(hipMemsetAsync(d.msg, 0, (size_t) DS_T * DS_R * 4, s));
+        ds_gate_msg<<<(DS_T * DS_R + 255) / 256, 256, 0, s>>>(d.packed, d.b_gate, d.msg, DS_T);
+        if (nt <= 8) ds_fgemvK4<8><<<5120 / 4, 256, 0, s>>>(d.msg, d.Wl[l], d.delta, H, DS_R);
+        else ds_fgemvK4<DS_T><<<5120 / 4, 256, 0, s>>>(d.msg, d.Wl[l], d.delta, H, DS_R);
+        ds_out_add<<<((size_t) DS_T * H + 255) / 256, 256, 0, s>>>(d.x, d.delta, d.rmsb, DS_T, H);
+        const float * nx = l + 1 < DS_FL ? d.anorm[l + 1] : d.onorm;
+        ds_rms_b<<<DS_T, 256, 0, s>>>(d.x, nx, d.t2, H, DS_EPS);
+        ds_qrows<<<(DS_T * H / 32 + 7) / 8, 256, 0, s>>>(d.t2, d.q1, d.s1, DS_T, H);
+    }
+    // the head half's top-16; the non-zero cards ship theirs to card 0's staging and
+    // raise the head flag, card 0 merges (its ds_top16_m waits the peers' flags)
+    const int nch = (V2 + DS_TK_CH - 1) / DS_TK_CH;
+    ds_gemvR_launch(nt, s, d.q1, d.s1, H, H, { { (const char *) d.hh_v, (const __half *) d.hh_s, V2, d.logits, 0 } });
+    ds_top16_a<<<dim3(nch, DS_T - 1), 256, 0, s>>>(d.logits + V2, d.tk_v, d.tk_i, V2, nch, c * V2);
+    ds_top16_b<(((DS_V / QZ_NC + DS_TK_CH - 1) / DS_TK_CH) * DS_TOPK + 255) / 256><<<DS_T - 1, 256, 0, s>>>(
+        d.tk_v, d.tk_i, d.tki, nch, d.tkv);
+    ds_chain_bas_l<<<((DS_T - 1) * DS_TOPK + 3) / 4, 256, 0, s>>>(d.stash_raw, d.onorm, d.tki, c * V2,
+                                                                  d.hh_v, d.hh_s, d.bas_l);
+    ds_rows_l<<<(DS_T - 1) * DS_TOPK + 1, 256, 0, s>>>(d.TG, d.TSV, d.tki, c * V2, anchor, d.tg_l, d.tsv_l, d.tsva_l);
+    if (c) {
+        const size_t nr = (size_t) (DS_T - 1) * DS_TOPK;
+        hipStream_t dst = qz_xdst(D[0].st);   // the host link lands the H2D on card 0's stream
+        DS_CHECK(qz_xcopy(D[0].ptkv[c - 1], 0, dst, d.tkv, c, s, nr * 4));
+        DS_CHECK(qz_xcopy(D[0].ptki[c - 1], 0, dst, d.tki, c, s, nr * 4));
+        DS_CHECK(qz_xcopy(D[0].pbas[c - 1], 0, dst, d.bas_l, c, s, nr * 4));
+        DS_CHECK(qz_xcopy(D[0].ptg[c - 1], 0, dst, d.tg_l, c, s, nr * DS_R * 4));
+        DS_CHECK(qz_xcopy(D[0].ptsv[c - 1], 0, dst, d.tsv_l, c, s, nr * 2 * DS_R * 4));
+        if (anchor / V2 == c) DS_CHECK(qz_xcopy(D[0].ptsva[c - 1], 0, dst, d.tsva_l, c, s, 2 * DS_R * 4));
+        // the copies are this card's last round work, so the head flag has its own kernel
+        hipLaunchKernelGGL(ds_xflag, dim3(1), dim3(64), 0, s, d.xs, DS_XSITES - 1, (const unsigned *) (d.ids_d + DS_T));
+    } else {
+        ds_top16_m<<<DS_T - 1, 256, 0, s>>>(ds_lists_of(d), d.cand, d.xflag_mine,
+                                           (const unsigned *) (d.ids_d + DS_T), d.xerr);
+    }
+}
+
 // the N-card block round. Card c owns 1/NC of the heads, FFN rows and head rows; the
 // o / down partials are summed on every card and the chain inputs end on card 0.
 // tok is the round's exchange token (monotonic across rounds): the ids word carries it
 // to the device, so the kernels read it there and a captured replay needs no updates.
 inline void qz_ds_block_round2(qz_ds_block * D, qz_ds_ctx * CX, int anchor, int p0, int wbase, unsigned tok,
                                int nt = DS_T) {
-    const int S = p0 - wbase + DS_T;
-    const int H = DS_H, FF2 = DS_FF / QZ_NC, QWl = DS_NQ / QZ_NC * DS_HD, KVl = DS_NKV / QZ_NC * DS_HD, V2 = DS_V / QZ_NC;
-    const size_t lh = H;
-    static int xk = 0;
-    auto each = [&](auto && fn) {
-        for (int c = 0; c < QZ_NC; c++) { DS_CHECK(hipSetDevice(D[c].dev)); fn(c, D[c], CX[c], D[c].st); }
-    };
-    auto exchange = [&](int site) {   // ship the partials in t1 to every peer, then x += the sum on each
-        each([&](int c, qz_ds_block & d, qz_ds_ctx &, hipStream_t s) {
-            // into peer k's inbox slot: a peer copy on this card's stream under p2p, a D2H
-            // and an H2D on the peer's stream under the host link (qz_xdst, so p2p is unchanged)
-            for (int k = 1; k < QZ_NC; k++) {
-                const int p = (c + k) % QZ_NC;
-                DS_CHECK(qz_xcopy(D[p].xin[xk][QZ_NC - 1 - k], p, qz_xdst(D[p].st), d.t1, c, s, (size_t) DS_T * H * 4));
-            }
-        });
-        each([&](int c, qz_ds_block & d, qz_ds_ctx &, hipStream_t s) {
-            // the copies are stream-ordered before this kernel, so it signals the site's
-            // flag (its own partial has landed in the peers) before waiting theirs
-            ds_parts P;
-            for (int j = 0; j < QZ_NC; j++) {
-                const int k = (j - c + QZ_NC) % QZ_NC;
-                P.p[j] = k ? d.xin[xk][k - 1] : d.t1;
-            }
-            ds_xaddn<<<((size_t) DS_T * H + 255) / 256, 256, 0, s>>>(d.x, P, DS_T * H, d.xs, site,
-                                                                    d.xflag_mine, (const unsigned *) (d.ids_d + DS_T), d.xerr);
-        });
-        xk ^= 1;
-    };
-    each([&](int, qz_ds_block & d, qz_ds_ctx &, hipStream_t s) {
+    for (int c = 0; c < QZ_NC; c++) {   // the pinned ids and the token, then the card's chain
+        qz_ds_block & d = D[c];
         d.ids_h[0] = anchor;
         for (int t = 1; t < DS_T; t++) d.ids_h[t] = 248070;
         d.ids_h[DS_T] = (int) tok;
-        DS_CHECK(hipMemcpyAsync(d.ids_d, d.ids_h, (DS_T + 1) * 4, hipMemcpyHostToDevice, s));
-        ds_deq_rows<<<((size_t) DS_T * H + 255) / 256, 256, 0, s>>>(d.emb_v, d.emb_s, d.ids_d, d.x, DS_T, H);
-        ds_rms_b<<<DS_T, 256, 0, s>>>(d.x, d.anorm[0], d.t2, H, DS_EPS);
-        ds_qrows<<<(DS_T * H / 32 + 7) / 8, 256, 0, s>>>(d.t2, d.q1, d.s1, DS_T, H);
-    });
-    for (int l = 0; l < DS_FL; l++) {
-        each([&](int c, qz_ds_block & d, qz_ds_ctx & cx, hipStream_t s) {
-            ds_gemvR_launch(nt, s, d.q1, d.s1, H, H, {
-                { (const char *) d.q_v[l], (const __half *) d.q_s[l], QWl, d.xa, 0 },
-                { (const char *) cx.k_v[l] + (size_t) c * KVl * lh, (const __half *) cx.k_s[l] + (size_t) c * KVl * (H / 32), KVl, d.kb, 0 },
-                { (const char *) cx.v_v[l] + (size_t) c * KVl * lh, (const __half *) cx.v_s[l] + (size_t) c * KVl * (H / 32), KVl, d.vb, 0 } });
-            ds_norm_rope<<<DS_T * DS_NQ / QZ_NC, 128, 0, s>>>(d.xa, d.qnw[l], cx.inv, DS_NQ / QZ_NC, DS_T, p0);
-            ds_norm_rope<<<DS_T * DS_NKV / QZ_NC, 128, 0, s>>>(d.kb, cx.knw[l], cx.inv, DS_NKV / QZ_NC, DS_T, p0);
-            const int aps = ds_a3_ps(S, DS_NKV / QZ_NC);
-            const int nsp = (S + aps - 1) / aps;
-            ds_attn_split3<<<dim3(nsp, DS_NKV / QZ_NC, (nt + 7) / 8), 256, 0, s>>>(d.xa, cx.ring_k[l], cx.ring_v[l], p0, d.kb, d.vb,
-                                                                 S, wbase, aps, d.at_o, d.at_ml, DS_NQ / QZ_NC, c * DS_NKV / QZ_NC);
-            ds_attn_comb3<<<DS_T * DS_NQ / QZ_NC, 128, 0, s>>>(d.at_o, d.at_ml, d.att, nsp, DS_NQ / QZ_NC);
-            ds_qrows<<<(DS_T * QWl / 32 + 7) / 8, 256, 0, s>>>(d.att, d.qq2, d.qs2, DS_T, QWl);
-            ds_gemvR_launch(nt, s, d.qq2, d.qs2, QWl, QWl, {
-                { (const char *) d.o_v[l], (const __half *) d.o_s[l], H, d.t1, 0 } });
-        });
-        exchange(2 * l);
-        each([&](int c, qz_ds_block & d, qz_ds_ctx &, hipStream_t s) {
-            ds_rms_b<<<DS_T, 256, 0, s>>>(d.x, d.pnorm[l], d.t2, H, DS_EPS);
-            ds_qrows<<<(DS_T * H / 32 + 7) / 8, 256, 0, s>>>(d.t2, d.q1, d.s1, DS_T, H);
-            ds_gemvR_launch(nt, s, d.q1, d.s1, H, H, {
-                { (const char *) d.g_v[l], (const __half *) d.g_s[l], FF2, d.fg, 0 },
-                { (const char *) d.u_v[l], (const __half *) d.u_s[l], FF2, d.fu, 0 } });
-            ds_silu_mul<<<((size_t) DS_T * FF2 + 255) / 256, 256, 0, s>>>(d.fg, d.fu, DS_T * FF2);
-            ds_qrows<<<(DS_T * FF2 / 32 + 7) / 8, 256, 0, s>>>(d.fg, d.q3, d.s3, DS_T, FF2);
-            ds_gemvR_launch(nt, s, d.q3, d.s3, FF2, FF2, {
-                { (const char *) d.d_v[l], (const __half *) d.d_s[l], H, d.t1, 0 } },
-                2, (size_t) DS_T * H);
-            ds_fold2<<<(DS_T * H + 255) / 256, 256, 0, s>>>(d.t1, DS_T * H);
-        });
-        exchange(2 * l + 1);
-        each([&](int, qz_ds_block & d, qz_ds_ctx &, hipStream_t s) {
-            if (l + 1 == DS_FL)
-                DS_CHECK(hipMemcpyAsync(d.stash_raw, d.x, (size_t) DS_T * DS_H * 4, hipMemcpyDeviceToDevice, s));
-            ds_bz_b<<<DS_T, 256, 0, s>>>(d.x, d.z, d.rmsb, H);
-            if (nt <= 8) ds_fgemvK4<8><<<1024 / 4, 256, 0, s>>>(d.z, d.Rl[l], d.proj, DS_C, H);
-            else ds_fgemvK4<DS_T><<<1024 / 4, 256, 0, s>>>(d.z, d.Rl[l], d.proj, DS_C, H);
-            ds_code_b<<<DS_T, 256, 0, s>>>(d.proj, d.cb_v, d.cb_s, anchor, DS_C);
-            if (nt <= 8) ds_fgemvK4<8><<<1536 / 4, 256, 0, s>>>(d.proj, d.P, d.packed, 3 * DS_R, DS_C);
-            else ds_fgemvK4<DS_T><<<1536 / 4, 256, 0, s>>>(d.proj, d.P, d.packed, 3 * DS_R, DS_C);
-            DS_CHECK(hipMemsetAsync(d.msg, 0, (size_t) DS_T * DS_R * 4, s));
-            ds_gate_msg<<<(DS_T * DS_R + 255) / 256, 256, 0, s>>>(d.packed, d.b_gate, d.msg, DS_T);
-            if (nt <= 8) ds_fgemvK4<8><<<5120 / 4, 256, 0, s>>>(d.msg, d.Wl[l], d.delta, H, DS_R);
-            else ds_fgemvK4<DS_T><<<5120 / 4, 256, 0, s>>>(d.msg, d.Wl[l], d.delta, H, DS_R);
-            ds_out_add<<<((size_t) DS_T * H + 255) / 256, 256, 0, s>>>(d.x, d.delta, d.rmsb, DS_T, H);
-            const float * nx = l + 1 < DS_FL ? d.anorm[l + 1] : d.onorm;
-            ds_rms_b<<<DS_T, 256, 0, s>>>(d.x, nx, d.t2, H, DS_EPS);
-            ds_qrows<<<(DS_T * H / 32 + 7) / 8, 256, 0, s>>>(d.t2, d.q1, d.s1, DS_T, H);
-        });
     }
-    // each card's head half gives its top-16; card 0 merges the two lists
-    const int nch = (V2 + DS_TK_CH - 1) / DS_TK_CH;
-    each([&](int c, qz_ds_block & d, qz_ds_ctx &, hipStream_t s) {
-        ds_gemvR_launch(nt, s, d.q1, d.s1, H, H, { { (const char *) d.hh_v, (const __half *) d.hh_s, V2, d.logits, 0 } });
-        ds_top16_a<<<dim3(nch, DS_T - 1), 256, 0, s>>>(d.logits + V2, d.tk_v, d.tk_i, V2, nch, c * V2);
-        ds_top16_b<(((DS_V / QZ_NC + DS_TK_CH - 1) / DS_TK_CH) * DS_TOPK + 255) / 256><<<DS_T - 1, 256, 0, s>>>(
-            d.tk_v, d.tk_i, d.tki, nch, d.tkv);
-        ds_chain_bas_l<<<((DS_T - 1) * DS_TOPK + 3) / 4, 256, 0, s>>>(d.stash_raw, d.onorm, d.tki, c * V2,
-                                                                      d.hh_v, d.hh_s, d.bas_l);
-        ds_rows_l<<<(DS_T - 1) * DS_TOPK + 1, 256, 0, s>>>(d.TG, d.TSV, d.tki, c * V2, anchor, d.tg_l, d.tsv_l, d.tsva_l);
-    });
-    // the other cards' top-16 lists into card 0's staging slot j - 1: six copies on card
-    // j's stream under p2p. Under the host link the H2D lands on card 0's stream
-    // (qz_xdst), which is where ds_top16_m reads them, so the events and waits hold.
-    const size_t nr = (size_t) (DS_T - 1) * DS_TOPK;
-    for (int j = 1; j < QZ_NC; j++) {
-        qz_ds_block & d = D[j];
-        hipStream_t dst = qz_xdst(D[0].st);
-        DS_CHECK(hipSetDevice(d.dev));
-        DS_CHECK(qz_xcopy(D[0].ptkv[j - 1], 0, dst, d.tkv, j, d.st, nr * 4));
-        DS_CHECK(qz_xcopy(D[0].ptki[j - 1], 0, dst, d.tki, j, d.st, nr * 4));
-        DS_CHECK(qz_xcopy(D[0].pbas[j - 1], 0, dst, d.bas_l, j, d.st, nr * 4));
-        DS_CHECK(qz_xcopy(D[0].ptg[j - 1], 0, dst, d.tg_l, j, d.st, nr * DS_R * 4));
-        DS_CHECK(qz_xcopy(D[0].ptsv[j - 1], 0, dst, d.tsv_l, j, d.st, nr * 2 * DS_R * 4));
-        if (anchor / V2 == j) DS_CHECK(qz_xcopy(D[0].ptsva[j - 1], 0, dst, d.tsva_l, j, d.st, 2 * DS_R * 4));
-        // the copies are this card's last round work, so the head flag has its own kernel
-        hipLaunchKernelGGL(ds_xflag, dim3(1), dim3(64), 0, d.st, d.xs, DS_XSITES - 1, (const unsigned *) (d.ids_d + DS_T));
+    for (int c = 0; c < QZ_NC; c++) {
+        DS_CHECK(hipSetDevice(D[c].dev));
+        qz_ds_block_round2_card(c, D[c], CX[c], D, anchor, p0, wbase, nt);
     }
-    DS_CHECK(hipSetDevice(D[0].dev));
-    ds_top16_m<<<DS_T - 1, 256, 0, D[0].st>>>(ds_lists_of(D[0]), D[0].cand, D[0].xflag_mine,
-                                              (const unsigned *) (D[0].ids_d + DS_T), D[0].xerr);
 }
 
 // ------------------------------------------------- the chain on device ----
