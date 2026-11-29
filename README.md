@@ -41,7 +41,7 @@ between them is recommended; without it they exchange through host memory and it
 
 | Feature | Details |
 |:---|:---|
-| **Speculative decode** | Drafted tokens are verified by the target in one pass. **MTP** drafts with the target's own MTP block, **DSpine** with a separate draft model. With DSpine loaded, decode switches between the two on measured tok/s |
+| **Speculative decode** | Drafted tokens are verified by the target in one pass. **MTP** drafts with the target's own MTP block, **DSpine** with a separate draft model. With DSpine loaded, decode runs DSpine inside code blocks and file writes (a trigger table) and MTP elsewhere |
 | **Persistent decode** | One kernel per card runs the whole model for each round |
 | **Batched prefill** | 2048-token chunks |
 | **Prefix cache** | Recurrent state snapshots in host memory |
