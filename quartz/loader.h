@@ -3,6 +3,7 @@
 #pragma once
 
 #include <hip/hip_runtime.h>
+#include "core/env.h"
 
 #include "mem.h"
 
@@ -73,7 +74,7 @@ public:
 // loader places it in host memory and the later cards' skip it. QZ_EMB_VRAM=1 turns it
 // off (every card loads its own copy). Returns whether it is on.
 inline bool qz_host_once(qz_loader & L, int card, const char * name) {
-    if (getenv("QZ_EMB_VRAM")) return false;
+    if (qz_env_on("QZ_EMB_VRAM")) return false;
     const std::string n = name;
     auto is = [n](const char * x) { return n == x; };
     if (card == 0) L.host = is;

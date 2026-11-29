@@ -2,6 +2,7 @@
 // card needs for the requested context with what it has free.
 #pragma once
 #include <hip/hip_runtime.h>
+#include "core/env.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -16,7 +17,7 @@
 // block layers, tables and buffers: 2.7 GB at two cards, 1.9 at four), budgeted with 0.45 GB
 // to spare; its codebook adds 0.27 GB when it is kept on each card (QZ_EMB_VRAM). The cycle buffers, the snapshot staging, the drafter switch
 // and the HIP runtime share about 1 GB. The batched prefill wants 256 MB left free.
-inline double qz_pf_dspine() { return 1.55e9 + 3.2e9 / QZ_NC + (getenv("QZ_EMB_VRAM") ? 0.27e9 : 0.0); }
+inline double qz_pf_dspine() { return 1.55e9 + 3.2e9 / QZ_NC + (qz_env_on("QZ_EMB_VRAM") ? 0.27e9 : 0.0); }
 constexpr double QZ_PF_FIXED = 1.0e9, QZ_PF_HEADROOM = 0.25e9;
 // With --mmproj both cards grow by 1.1-1.2 GB at load and one by another ~0.3 GB once
 // an image is encoded; the projector is 0.93 GB, so budget its file size + 1 GB.
@@ -93,7 +94,7 @@ inline int qz_vram_check(const char * model, int max_ctx, int steps, size_t scra
                 (total_b[bad] - free_b[bad]) / 1e9);
     if (fit >= 1024) fprintf(stderr, "        --max-ctx %d fits%s\n", fit, ds > 0 ? ", or drop --dspine for more context" : "");
     else fprintf(stderr, "        even --max-ctx 1024 does not fit%s\n", ds > 0 ? ": free the card or drop --dspine" : ": free the card");
-    if (getenv("QZ_NO_PREFLIGHT")) {
+    if (qz_env_on("QZ_NO_PREFLIGHT")) {
         fprintf(stderr, "quartz: QZ_NO_PREFLIGHT set: loading anyway\n");
         return 0;
     }

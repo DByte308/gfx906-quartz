@@ -3,13 +3,14 @@
 // Zero overhead when unset (one static bool check).
 
 #include <cstdint>
+#include "env.h"
 #include <cstdio>
 #include <cstdlib>
 
 inline FILE * qz_rlog_fp() {
     static FILE * fp = []() -> FILE * {
-        const char * p = std::getenv("QZ_ROUND_LOG");
-        if (!p || !*p) return nullptr;
+        const char * p = qz_env_str("QZ_ROUND_LOG");
+        if (!p) return nullptr;
         return std::fopen(p, "a");
     }();
     return fp;

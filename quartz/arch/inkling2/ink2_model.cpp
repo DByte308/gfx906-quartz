@@ -284,10 +284,10 @@ struct ink2_ctx : qz_ctx {
         // The plain step is timed by SW_MEAS steps when no timing is within SW_REMEAS
         // positions; the timing is kept across requests. Both paths give the same tokens,
         // and the plain path fills the drafter's context.
-        static const bool sw_on = [] { const char * v = getenv("QZ_NO_SWITCH"); return !(v && *v && strcmp(v, "0") != 0); }();
-        static const int sw_win = getenv("QZ_SW_WIN") ? atoi(getenv("QZ_SW_WIN")) : 24;
-        static const int SW_PROBE = getenv("QZ_SW_PROBE") ? atoi(getenv("QZ_SW_PROBE")) : 64;
-        static const double SW_MARGIN = getenv("QZ_SW_MARGIN") ? atof(getenv("QZ_SW_MARGIN")) : 0.82;
+        static const bool sw_on = !qz_env_on("QZ_NO_SWITCH");
+        static const int sw_win = qz_env_int("QZ_SW_WIN", 24);
+        static const int SW_PROBE = qz_env_int("QZ_SW_PROBE", 64);
+        static const double SW_MARGIN = qz_env_f("QZ_SW_MARGIN", 0.82);
         static qz_depth_cache step_cache{0.0, -(1 << 30), 2048}; // plain step time (EMA) at pos
         constexpr int SW_MEAS = 6, SW_REMEAS = 2048, SW_CAP = 2048;
         bool spec = true, meas = false;
@@ -305,8 +305,7 @@ struct ink2_ctx : qz_ctx {
         // T=2 / T=4 / T=8 verify kernel tiers) until n has samples; the table is kept across
         // requests and reset when pos moves more than SW_REMEAS. Every 64th round probes an
         // adjacent verify tier to refresh its estimate. QZ_DS_ROWS=2..8 fixes n (read per call).
-        const char * e_rows = getenv("QZ_DS_ROWS");
-        const int rows_fixed = e_rows && *e_rows ? atoi(e_rows) : 0;
+        const int rows_fixed = qz_env_int("QZ_DS_ROWS", 0);
         // the verify runs one chain group of CG blocks per row in a grid of ncu blocks, so a
         // card with fewer than VR * CG blocks (a virtual card: 30) caps the rows
         int rows_cap = VR;
@@ -562,7 +561,7 @@ static qz_ctx * create(const char * path, const qz_create_opts & o) {
     if (!parse(g, hp) || !check_tensors(g)) { fprintf(stderr, "inkling2: %s is not a supported Inkling-2-Mini GGUF\n", path); return nullptr; }
     const int ctx = std::min(o.max_ctx > 0 ? o.max_ctx : 32768, 262144);
     // Check memory and the peer link both ways before the weights.
-    if (ink2_vram_check(g, ctx, getenv("QZ_DSPINE")) || qz_link_check()) return nullptr;
+    if (ink2_vram_check(g, ctx, qz_env_str("QZ_DSPINE")) || qz_link_check()) return nullptr;
     ink2_ctx * c = new ink2_ctx();
     c->name = g.str("general.name");
     c->E.hp = hp;
@@ -600,7 +599,7 @@ static qz_ctx * create(const char * path, const qz_create_opts & o) {
         for (int i = 0; i < QZ_NC; i++) ps[i] = c->E.C[i].st;
         c->pc.init({ hb }, 16, ps, QZ_NC);
     }
-    if (const char * dp = getenv("QZ_DSPINE")) {   // QZ_DSPINE from the server, a DSpark GGUF
+    if (const char * dp = qz_env_str("QZ_DSPINE")) {   // QZ_DSPINE from the server, a DSpark GGUF
         c->DS.E = &c->E;
         if (!c->DS.load(dp, c->E.ctx)) { delete c; return nullptr; }
         ICHECK(hipSetDevice(qz_dev_of(0)));

@@ -8,9 +8,10 @@ the previous one on the same prompts.
 Greedy decoding is deterministic: two builds that compute the same thing
 produce the same token ids. For Inkling a greedy answer is the same with the
 DSpark rounds, at any width, and as single steps. For Qwen, pin the drafter
-first: `QZ_NO_SWITCH=1` keeps DSpine for the whole answer. Without it the switch
-point moves with the measured tok/s (the rate is kept across requests), and
-with it which positions fall in 12-row rounds (see below).
+first: `QZ_NO_SWITCH=1` keeps DSpine for the whole answer. Without it the trigger
+table moves decode at the same text every time, but the speed rule and the blind
+probe follow the measured tok/s (kept across requests), and with them which
+positions fall in 12-row rounds (see below).
 
 1. Build the old version and keep its library:
    `cp build/bin/libquartz.so /tmp/libquartz-old.so`.

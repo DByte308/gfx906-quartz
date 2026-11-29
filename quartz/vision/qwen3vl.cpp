@@ -399,8 +399,8 @@ qz_vision * qz_vision_load(const char * path) {
     qz_vision * v = new qz_vision;
     v->C[0].dev = dev;
     v->C[1].dev = dev1;
-    if (getenv("QZ_IMG_MIN_TOKENS")) v->min_tok = std::max(1, atoi(getenv("QZ_IMG_MIN_TOKENS")));
-    if (getenv("QZ_IMG_MAX_TOKENS")) v->max_tok = std::max(v->min_tok, atoi(getenv("QZ_IMG_MAX_TOKENS")));
+    v->min_tok = std::max(1, qz_env_int("QZ_IMG_MIN_TOKENS", v->min_tok));
+    v->max_tok = std::max(v->min_tok, qz_env_int("QZ_IMG_MAX_TOKENS", v->max_tok));
     v->np_max = v->max_tok * 4;
     auto fail = [&](const char * what) { fprintf(stderr, "quartz_vision: %s\n", what); qz_vision_free(v); return (qz_vision *) nullptr; };
     // The layer matrices are sliced from the file onto each card, not loaded whole.

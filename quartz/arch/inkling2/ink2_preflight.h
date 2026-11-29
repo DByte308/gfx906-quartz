@@ -26,7 +26,7 @@ inline double ink2_partp_bytes() { return 2.0 * (QZ_NC - 1) * PF_M * D * 4; }
 // file and its activations at the 4096-token image limit.
 constexpr double INK_PF_VIS = 1.15e9;
 inline double ink2_vis_bytes() {
-    const char * p = getenv("QZ_MMPROJ");
+    const char * p = qz_env_str("QZ_MMPROJ");
     if (!p) return 0;
     FILE * f = fopen(p, "rb");
     if (!f) return 0;
@@ -104,7 +104,7 @@ inline int ink2_vram_check(const qz_gguf & g, int ctx, const char * dspark) {
                 (total_b[bad] - free_b[bad]) / 1e9);
     if (fit >= 1024) fprintf(stderr, "        --max-ctx %d fits\n", fit);
     else fprintf(stderr, "        even --max-ctx 1024 does not fit: free the card\n");
-    if (getenv("QZ_NO_PREFLIGHT")) {
+    if (qz_env_on("QZ_NO_PREFLIGHT")) {
         fprintf(stderr, "inkling2: QZ_NO_PREFLIGHT set: loading anyway\n");
         return 0;
     }

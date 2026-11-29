@@ -802,7 +802,7 @@ inline int qz_ds_block_load(qz_ds_block & d, qz_ds_ctx & cx, const char * draft,
                !strcmp(s, "ffn_up.weight") || !strcmp(s, "ffn_down.weight") ||
                !strcmp(s, "dspine_read.weight") || !strcmp(s, "dspine_write.weight");
     };
-    static const bool cb_host = !getenv("QZ_EMB_VRAM");
+    static const bool cb_host = !qz_env_on("QZ_EMB_VRAM");
     static auto is_cb = [](const char * n) { return strcmp(n, "dspine_codebook.weight") == 0; };
     if (cb_host && first) d.ld.skip = [](const char * n) { return !need_blk(n) || is_cb(n); };
     else d.ld.skip = [](const char * n) { return !need_blk(n); };

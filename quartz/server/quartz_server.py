@@ -23,6 +23,24 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import dialects
 
+
+# Environment variables, read as the engine reads them (core/env.h): unset or empty is
+# the default, and an on/off variable is on for any value but 0.
+def env_str(name):
+    return os.environ.get(name) or None
+
+
+def env_on(name):
+    return env_str(name) not in (None, "0")
+
+
+def env_int(name, default):
+    v = env_str(name)
+    try:
+        return default if v is None else int(v)
+    except ValueError:
+        sys.exit("%s=%s: not a number" % (name, v))
+
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 
@@ -110,7 +128,7 @@ class ClientWatch:
 class Engine:
     """A libquartz model and its tokenizer. generate() streams decoded text pieces."""
 
-    def __init__(self, lib, model, max_ctx, slot_t, slack):
+    def __init__(self, lib, model, max_ctx):
         L = ctypes.CDLL(lib)
         L.qz_tok_open.restype = ctypes.c_void_p
         L.qz_tok_open.argtypes = [ctypes.c_char_p]
@@ -144,7 +162,7 @@ class Engine:
         buf = (ctypes.c_int32 * 64)()
         n = L.qz_tok_eog(self.tok, buf, 64)
         self.eog = list(buf[:n])
-        self.ctx = L.qz_create(model.encode(), max_ctx, slot_t, slack)
+        self.ctx = L.qz_create(model.encode(), max_ctx, 0, 1)   # Qwen MTP: adaptive rows, slack 1
         if not self.ctx:
             raise RuntimeError("engine load failed")
         self.max_ctx = L.qz_max_ctx(self.ctx)
@@ -162,7 +180,7 @@ class Engine:
     def drafter_name(self, drafted):
         """Name of the decode mode for the log line."""
         if self.arch == "qwen35":
-            if os.environ.get("QZ_PLAIN") not in (None, "", "0"):
+            if env_on("QZ_PLAIN"):
                 return "plain"
             return "dspine" if drafted else "mtp"
         return "dspark" if drafted else "plain"
@@ -338,7 +356,7 @@ class Engine:
 
 # QZ_TRACE=<dir>: one JSON file per request, with flags for answers that look cut
 # short. Read them with quartz/server/quartz_trace.py.
-TRACE = os.environ.get("QZ_TRACE")
+TRACE = env_str("QZ_TRACE")
 ENGINE_STOP = {0: "max_new/arena", 1: "eog", 2: "abort", 3: "client gone", -1: "error"}
 ENGINE_ERROR = {"error": {"message": "the engine failed during generation (see the server log)",
                           "type": "server_error", "code": 500}}
@@ -1158,9 +1176,9 @@ def supervise(args):
     A child that dies after it was ready is started again, as run_restart() decides: the
     engine calls exit(1) on a device error, and the server cannot carry on. QZ_RUN_RESTARTS
     (default 5) caps those restarts, QZ_RUN_RESTARTS=0 turns them off."""
-    tries = max(1, int(os.environ.get("QZ_START_RETRIES", "3")))
-    runs = max(0, int(os.environ.get("QZ_RUN_RESTARTS", "5")))
-    wait = float(os.environ.get("QZ_START_TIMEOUT", "180"))
+    tries = max(1, env_int("QZ_START_RETRIES", 3))
+    runs = max(0, env_int("QZ_RUN_RESTARTS", 5))
+    wait = float(env_int("QZ_START_TIMEOUT", 180))
     stop = []
     host = False                           # a start has been asked for the host link
     crashes = deaths = 0                   # starts that crashed, runs that died after ready
@@ -1215,7 +1233,7 @@ def supervise(args):
         rc = child.wait()
         if stop:
             sys.exit(rc)                            # asked to quit: no restart
-        if rc >= 0 and link_fallback(os.environ.get("QZ_LINK"), hang, host, int(os.environ.get("QZ_TP") or 2)):
+        if rc >= 0 and link_fallback(env_str("QZ_LINK"), hang, host, env_int("QZ_TP", 2)):
             log("start: the peer check hung, so the peer link cannot be used: restarting once "
                 "with QZ_LINK=host, the exchange over pinned host memory")
             host = True
@@ -1234,13 +1252,11 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--model", required=True, help="target GGUF (a supported architecture: docs/adding-a-model.md)")
     ap.add_argument("--lib", default=None, help="libquartz.so (default build/bin, or build/tp4 with --tp 4)")
-    ap.add_argument("--tp", type=int, default=int(os.environ.get("QZ_TP") or 2), choices=(2, 4),
+    ap.add_argument("--tp", type=int, default=env_int("QZ_TP", 2), choices=(2, 4),
                     help="cards in tensor parallel: 2, or 4 with a `make tp4` library (every GPU pair needs P2P)")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8090)
     ap.add_argument("--max-ctx", type=int, default=262144, help="context length, at least 1024")
-    ap.add_argument("--slot-t", type=int, default=0, help="rows per cycle: 3, 4, or 0 adaptive")
-    ap.add_argument("--slack", type=int, default=1, help="adaptive depth slack")
     ap.add_argument("--temp", type=float, default=1.0, help="default temperature (0 = greedy)")
     ap.add_argument("--top-k", type=int, default=20, help="default top-k (1..64 when sampling)")
     ap.add_argument("--top-p", type=float, default=0.95, help="default top-p")
@@ -1273,14 +1289,14 @@ def main():
     os.environ.setdefault("HSA_FORCE_FINE_GRAIN_PCIE", "1")
     os.environ.setdefault("GPU_MAX_HW_QUEUES", "8")
     preflight(args)
-    if "QZ_CHILD_READY_FD" not in os.environ and os.environ.get("QZ_START_RETRIES") != "0":
+    if "QZ_CHILD_READY_FD" not in os.environ and env_int("QZ_START_RETRIES", 3) != 0:
         supervise(args)
     select_devices()
     t0 = time.time()
     start = StartUp()
     stop_watch = watch_start(start)          # the engine's own start-up lines, read here
     try:
-        Handler.eng = Engine(args.lib, args.model, args.max_ctx, args.slot_t, args.slack)
+        Handler.eng = Engine(args.lib, args.model, args.max_ctx)
     except RuntimeError as e:
         log("error: %s (the lines above say why; usual causes: the target has no MTP block, "
             "the cards are not %d gfx906 with 32 GB free, or --max-ctx is too large)" % (e, args.tp))

@@ -256,7 +256,7 @@ qz_vision * qz_vision_load(const char * path) {
     qz_vision * v = new qz_vision;
     v->dev = qz_dev_of(0);
     v->eps = g.f32("clip.vision.attention.layer_norm_epsilon", 1e-5f);
-    if (getenv("QZ_IMG_MAX_TOKENS")) v->max_tok = std::max(1, atoi(getenv("QZ_IMG_MAX_TOKENS")));
+    v->max_tok = std::max(1, qz_env_int("QZ_IMG_MAX_TOKENS", v->max_tok));
     v->np_max = v->max_tok * V_MERGE * V_MERGE + 1;
     auto fail = [&](const char * what) { fprintf(stderr, "quartz_vision: %s\n", what); qz_vision_free(v); return (qz_vision *) nullptr; };
     {

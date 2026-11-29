@@ -14,6 +14,7 @@
 // p2p keeps the old behaviour: no peer pair is refused.
 #pragma once
 #include <hip/hip_runtime.h>
+#include "env.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -96,8 +97,8 @@ inline std::string qz_dev_why(const std::vector<hipDeviceProp_t> & p, int a, int
 
 // QZ_LINK: 0 auto, 1 p2p, 2 host, -1 for anything else
 inline int qz_dev_link_want() {
-    const char * v = getenv("QZ_LINK");
-    if (!v || !*v || !std::strcmp(v, "auto")) return 0;
+    const char * v = qz_env_str("QZ_LINK");
+    if (!v || !std::strcmp(v, "auto")) return 0;
     if (!std::strcmp(v, "p2p")) return 1;
     if (!std::strcmp(v, "host")) return 2;
     return -1;
@@ -116,9 +117,9 @@ inline int qz_dev_select_gpus();
 inline int qz_dev_select() {
     if (qz_dev_chosen) return 0;
     qz_dev_chosen = true;
-    const char * tp = getenv("QZ_TP"), * vi = getenv("QZ_VIRT");
-    qz_ncard = tp && *tp ? atoi(tp) : 2;
-    qz_virt = vi && *vi ? atoi(vi) : 1;
+    const char * tp = qz_env_str("QZ_TP"), * vi = qz_env_str("QZ_VIRT");
+    qz_ncard = qz_env_int("QZ_TP", 2);
+    qz_virt = qz_env_int("QZ_VIRT", 1);
     if ((qz_ncard != 2 && qz_ncard != 4) || (qz_virt != 1 && qz_virt != 2) || qz_ncard / qz_virt < 2) {
         fprintf(stderr, "quartz: QZ_TP=%s QZ_VIRT=%s: the cards are 2 or 4, on 2 or 4 GPUs (QZ_VIRT 1 or 2)\n",
                 tp ? tp : "2", vi ? vi : "1");
@@ -148,7 +149,7 @@ inline int qz_dev_select() {
 // four GPUs: QZ_DEVICES=a,b,c,d or 0,1,2,3, all gfx906, peer access between every pair
 inline int qz_dev_select4(const std::vector<hipDeviceProp_t> & p, int n) {
     int d[4] = { 0, 1, 2, 3 };
-    const char * spec = getenv("QZ_DEVICES");
+    const char * spec = qz_env_str("QZ_DEVICES");
     const int hi = n < qz_dev_max ? n - 1 : qz_dev_max - 1;
     if (spec && sscanf(spec, "%d,%d,%d,%d", &d[0], &d[1], &d[2], &d[3]) != 4) {
         fprintf(stderr, "quartz: QZ_DEVICES=%s: four cards need four ordinals\n", spec);
@@ -208,7 +209,7 @@ inline int qz_dev_select_gpus() {
     const bool want_p2p = lw == 1, want_host = lw == 2;   // neither: auto, decided by what the cards give
     qz_link_auto = lw == 0;
 
-    const char * spec = getenv("QZ_DEVICES");
+    const char * spec = qz_env_str("QZ_DEVICES");
     if (spec) {                                // explicit pair wins
         int a = -1, b = -1;
         const int hi = n < qz_dev_max ? n - 1 : qz_dev_max - 1;

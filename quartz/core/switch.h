@@ -3,6 +3,7 @@
 // depth-keyed timing cache across requests, and unified segment logging.
 
 #include <algorithm>
+#include "env.h"
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -93,7 +94,8 @@ struct qz_regions {
     std::string tail;                                        // bytes since the last open / close
     int open = -1;                                           // the active entry
     int ev = 0;
-    void reset() { tail.clear(); open = -1; ev = 0; }
+    int last = -1;                                           // the entry of the last edge
+    void reset() { tail.clear(); open = -1; ev = 0; last = -1; }
     bool in() const { return open >= 0; }
     int take() { const int x = ev; ev = 0; return x; }
     static bool ends(const std::string & s, const std::string & x) {
@@ -106,26 +108,25 @@ struct qz_regions {
             if (open < 0) {
                 for (size_t k = 0; k < trig.size(); k++)
                     if (ends(tail, trig[k].first)) {
-                        ev = 1; tail.clear();
+                        ev = 1; last = (int) k; tail.clear();
                         open = trig[k].second.empty() ? -1 : (int) k;
                         break;
                     }
             } else if (ends(tail, trig[open].second)) {
-                open = -1; ev = -1; tail.clear();
+                last = open; open = -1; ev = -1; tail.clear();
             }
         }
     }
 };
 
 inline bool qz_sw_log_on() {
-    static const bool on = [] {
-        const char * v = std::getenv("QZ_SW_LOG");
-        return v && *v && std::strcmp(v, "0") != 0;
-    }();
+    static const bool on = qz_env_on("QZ_SW_LOG");
     return on;
 }
 
-inline void qz_sw_seg_log(const char * drafter, int pos, int tok, int rnd, double ms, const char * exit_reason) {
-    std::fprintf(stderr, "  sw_seg: drafter=%s pos=%d tok=%d rnd=%d ms=%.1f tps=%.1f exit=%s\n",
-                 drafter, pos, tok, rnd, ms, ms > 0.0 ? tok * 1000.0 / ms : 0.0, exit_reason);
+inline void qz_sw_seg_log(const char * drafter, int pos, int tok, int rnd, double ms, const char * exit_reason,
+                          const char * detail = nullptr) {
+    std::fprintf(stderr, "  sw_seg: drafter=%s pos=%d tok=%d rnd=%d ms=%.1f tps=%.1f tok/rnd=%.2f exit=%s%s%s\n",
+                 drafter, pos, tok, rnd, ms, ms > 0.0 ? tok * 1000.0 / ms : 0.0, rnd > 0 ? (double) tok / rnd : 0.0,
+                 exit_reason, detail && *detail ? " " : "", detail ? detail : "");
 }

@@ -25,6 +25,7 @@
 
 #include "arch.h"
 #include "core/cards.h"
+#include "core/env.h"
 #include "core/nc.h"
 #include "core/prefix_cache.h"
 #include "core/sampler.h"
