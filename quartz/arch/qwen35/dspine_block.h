@@ -448,7 +448,7 @@ __global__ void ds_fold2(float * y, int n) {
 __global__ void __launch_bounds__(256, DS_A3_W) ds_attn_split3(const float * q, const float * kc, const float * vc,
                                                       const float * kb, const float * vb, const int * meta,
                                                       float * part_o, float * part_ml,
-                                                      int nql = DS_NQ, int h0 = 0) {
+                                                      int nql = DS_NQ, int hn = DS_NKV) {
     __shared__ float4 ks[DS_A3_TL][DS_HD / 4];
     __shared__ float4 vs[DS_A3_TL][DS_HD / 4];
     const int n_ctx = meta[DS_ID_P0], S = meta[DS_ID_S], wbase = meta[DS_ID_WBASE], ps = meta[DS_ID_APS];
@@ -474,10 +474,10 @@ __global__ void __launch_bounds__(256, DS_A3_W) ds_attn_split3(const float * q, 
                 const int nb = p - ncl;
                 const size_t off = (size_t) h * (DS_HD / 4) + e4;
                 if (nb >= 0) {
-                    kv = kb4[(size_t) nb * (nql / 4 * DS_HD / 4) + off];
-                    vv = vb4[(size_t) nb * (nql / 4 * DS_HD / 4) + off];
+                    kv = kb4[(size_t) nb * (hn * DS_HD / 4) + off];
+                    vv = vb4[(size_t) nb * (hn * DS_HD / 4) + off];
                 } else {
-                    const size_t sl = (size_t) ((wbase + p) % DS_RING) * (DS_NKV * DS_HD / 4) + (size_t) h0 * (DS_HD / 4);
+                    const size_t sl = (size_t) ((wbase + p) % DS_RING) * (hn * DS_HD / 4);
                     kv = kc4[sl + off];
                     vv = vc4[sl + off];
                 }
@@ -763,7 +763,7 @@ struct qz_ds_block {
     unsigned char * q1 = nullptr;                     // [T][H] values
     float * s1 = nullptr;                             // [T][H/32] scales
     float * xa = nullptr;                              // [T][4096] q after gemv, roped
-    float * kb = nullptr, * vb = nullptr;             // [T][NKV*HD] block k / v
+    float * kb = nullptr, * vb = nullptr;             // [T][hn*HD] block k / v
     float * sc = nullptr;                             // [T][NQ][DS_W + DS_T] scores
     float * att = nullptr;                             // [T][4096] attention out
     unsigned char * qq2 = nullptr;                    // [T][4096] values
@@ -1021,8 +1021,8 @@ inline int qz_ds_block_load(qz_ds_block & d, qz_ds_ctx & cx, const char * draft,
     fz((void **) &d.q1, (size_t) DS_T * DS_H);
     fz((void **) &d.s1, (size_t) DS_T * (DS_H / 32) * 4);
     fz((void **) &d.xa, (size_t) DS_T * (DS_NQ * DS_HD) * 4);
-    fz((void **) &d.kb, (size_t) DS_T * (DS_NKV * DS_HD) * 4);
-    fz((void **) &d.vb, (size_t) DS_T * (DS_NKV * DS_HD) * 4);
+    fz((void **) &d.kb, (size_t) DS_T * (DS_NKV / QZ_NC) * DS_HD * 4);
+    fz((void **) &d.vb, (size_t) DS_T * (DS_NKV / QZ_NC) * DS_HD * 4);
     fz((void **) &d.sc, (size_t) DS_T * DS_NQ * (DS_W + DS_T) * 4);
     fz((void **) &d.att, (size_t) DS_T * (DS_NQ * DS_HD) * 4);
     fz((void **) &d.qq2, (size_t) DS_T * (DS_NQ * DS_HD));
@@ -1129,7 +1129,7 @@ inline void qz_ds_block_round2_card(int c, qz_ds_block & d, qz_ds_ctx & cx, qz_d
         const int aps = ds_a3_ps(S, DS_NKV / QZ_NC);
         const int nsp = (S + aps - 1) / aps;
         ds_attn_split3<<<dim3(nsp, DS_NKV / QZ_NC, (nt + 7) / 8), 256, 0, s>>>(d.xa, cx.ring_k[l], cx.ring_v[l], d.kb, d.vb,
-                                                             d.ids_d, d.at_o, d.at_ml, DS_NQ / QZ_NC, c * DS_NKV / QZ_NC);
+                                                             d.ids_d, d.at_o, d.at_ml, DS_NQ / QZ_NC, DS_NKV / QZ_NC);
         ds_attn_comb3<<<DS_T * DS_NQ / QZ_NC, 128, 0, s>>>(d.at_o, d.at_ml, d.att, d.ids_d + DS_ID_NSP, DS_NQ / QZ_NC);
         ds_qrows<<<(DS_T * QWl / 32 + 7) / 8, 256, 0, s>>>(d.att, d.qq2, d.qs2, DS_T, QWl);
         ds_gemvR_launch(nt, s, d.qq2, d.qs2, QWl, QWl, {
@@ -1256,7 +1256,7 @@ inline void qz_ds_block_round2_host(qz_ds_block * D, qz_ds_ctx * CX, int p0, int
             ds_norm_rope<<<DS_T * DS_NQ / QZ_NC, 128, 0, s>>>(d.xa, d.qnw[l], cx.inv, DS_NQ / QZ_NC, DS_T, d.ids_d + DS_ID_P0);
             ds_norm_rope<<<DS_T * DS_NKV / QZ_NC, 128, 0, s>>>(d.kb, cx.knw[l], cx.inv, DS_NKV / QZ_NC, DS_T, d.ids_d + DS_ID_P0);
             ds_attn_split3<<<dim3(nsp, DS_NKV / QZ_NC, (nt + 7) / 8), 256, 0, s>>>(d.xa, cx.ring_k[l], cx.ring_v[l], d.kb, d.vb,
-                                                                 d.ids_d, d.at_o, d.at_ml, DS_NQ / QZ_NC, c * DS_NKV / QZ_NC);
+                                                                 d.ids_d, d.at_o, d.at_ml, DS_NQ / QZ_NC, DS_NKV / QZ_NC);
             ds_attn_comb3<<<DS_T * DS_NQ / QZ_NC, 128, 0, s>>>(d.at_o, d.at_ml, d.att, d.ids_d + DS_ID_NSP, DS_NQ / QZ_NC);
             ds_qrows<<<(DS_T * QWl / 32 + 7) / 8, 256, 0, s>>>(d.att, d.qq2, d.qs2, DS_T, QWl);
             ds_gemvR_launch(nt, s, d.qq2, d.qs2, QWl, QWl, {

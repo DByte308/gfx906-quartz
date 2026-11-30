@@ -160,11 +160,11 @@ struct qz_dsrun {
                     hipLaunchKernelGGL(pf_gemm<0>, dim3((nr + 63) / 64, nty), dim3(256), 0, d.st, fca[c], fcas[c], Mp,
                                        (const char *) d.k_v[l] + (size_t) d.h0 * DS_HD * DS_H,
                                        (const __half *) (d.k_s[l] + (size_t) d.h0 * DS_HD * (DS_H / 32)), DS_H, DS_H, fkv[c], nr, nr, 0, 0);
-                    ds_k_head_rows<<<dim3(d.hn, nb), 128, 0, d.st>>>(fkv[c], d.knw[l], d.inv, d.ring_k[l], d.h0, d.hn, p0 + b0);
+                    ds_k_head_rows<<<dim3(d.hn, nb), 128, 0, d.st>>>(fkv[c], d.knw[l], d.inv, d.ring_k[l], d.hn, p0 + b0);
                     hipLaunchKernelGGL(pf_gemm<0>, dim3((nr + 63) / 64, nty), dim3(256), 0, d.st, fca[c], fcas[c], Mp,
                                        (const char *) d.v_v[l] + (size_t) d.h0 * DS_HD * DS_H,
                                        (const __half *) (d.v_s[l] + (size_t) d.h0 * DS_HD * (DS_H / 32)), DS_H, DS_H, fkv[c], nr, nr, 0, 0);
-                    ds_ring_scatter<<<nb, 256, 0, d.st>>>(fkv[c], d.ring_v[l], nr, d.h0 * DS_HD, p0 + b0, nb);
+                    ds_ring_scatter<<<nb, 256, 0, d.st>>>(fkv[c], d.ring_v[l], nr, p0 + b0, nb);
                 }
                 DS_CHECK(hipGetLastError());
             }

@@ -13,11 +13,11 @@
 #include "qwen35_engine.h"
 #include "loader.h"
 
-// Per-card ledger: DSpine takes 1.1 GB at any context plus 3.2 GB split over the cards (its
-// block layers, tables and buffers: 2.7 GB at two cards, 1.9 at four), budgeted with 0.45 GB
-// to spare; its codebook adds 0.27 GB when it is kept on each card (QZ_EMB_VRAM). The cycle buffers, the snapshot staging, the drafter switch
+// Per-card ledger: DSpine takes 0.6 GB at any context plus 3.7 GB split over the cards (its
+// block layers, tables, buffers and rings: 2.45 GB at two cards, 1.5 at four), budgeted
+// with 0.45 GB to spare; its codebook adds 0.27 GB when it is kept on each card (QZ_EMB_VRAM). The cycle buffers, the snapshot staging, the drafter switch
 // and the HIP runtime share about 1 GB. The batched prefill wants 256 MB left free.
-inline double qz_pf_dspine() { return 1.55e9 + 3.2e9 / QZ_NC + (qz_env_on("QZ_EMB_VRAM") ? 0.27e9 : 0.0); }
+inline double qz_pf_dspine() { return 1.05e9 + 3.7e9 / QZ_NC + (qz_env_on("QZ_EMB_VRAM") ? 0.27e9 : 0.0); }
 constexpr double QZ_PF_FIXED = 1.0e9, QZ_PF_HEADROOM = 0.25e9;
 // With --mmproj both cards grow by 1.1-1.2 GB at load and one by another ~0.3 GB once
 // an image is encoded; the projector is 0.93 GB, so budget its file size + 1 GB.

@@ -87,13 +87,14 @@ __global__ void __launch_bounds__(64 * W) ds_gemvT(const unsigned char * a_vals,
     }
 }
 
-// k head norm, rope and ring store; one block of 128 per local head and row
+// k head norm, rope and ring store; one block of 128 per local head and row.
+// The ring rows hold this card's heads only: stride hn * DS_HD, columns h * DS_HD.
 __global__ void __launch_bounds__(128) ds_k_head_rows(const float * k, const float * knw, const float * inv,
-                                                       float * kring, int h0, int hn, int p0) {
+                                                       float * kring, int hn, int p0) {
     __shared__ float red[4], qs[DS_HD], rinv;
     const int h = blockIdx.x, r = blockIdx.y, e = threadIdx.x;
     const float * krow = k + (size_t) r * (hn * DS_HD) + (size_t) h * DS_HD;
-    float * kring_row = kring + (size_t) ((p0 + r) % DS_RING) * (DS_NKV * DS_HD);
+    float * kring_row = kring + (size_t) ((p0 + r) % DS_RING) * (hn * DS_HD);
     const float v = krow[e];
     float ss = v * v;
     #pragma unroll
@@ -108,18 +109,18 @@ __global__ void __launch_bounds__(128) ds_k_head_rows(const float * k, const flo
         const float a = (float) (p0 + r) * inv[e];
         const float c = cosf(a), sn = sinf(a);
         const float x0 = qs[e], x1 = qs[e + DS_HD / 2];
-        kring_row[(size_t) (h0 + h) * DS_HD + e]              = x0 * c - x1 * sn;
-        kring_row[(size_t) (h0 + h) * DS_HD + e + DS_HD / 2]  = x0 * sn + x1 * c;
+        kring_row[(size_t) h * DS_HD + e]                    = x0 * c - x1 * sn;
+        kring_row[(size_t) h * DS_HD + e + DS_HD / 2]        = x0 * sn + x1 * c;
     }
 }
 
-// scatter f32 rows ([rows][len]) into the ring [DS_RING][NKV*HD] at offset off.
+// scatter f32 rows ([rows][len]) into the ring [DS_RING][len] at row (p0 + r) % DS_RING.
 // One block per row, the wrap included.
 __global__ void __launch_bounds__(256) ds_ring_scatter(const float * src, float * ring,
-                                                       int len, int off, int p0, int rows) {
+                                                       int len, int p0, int rows) {
     const int r = blockIdx.x, t = threadIdx.x;
     const float * x = src + (size_t) r * len;
-    float * y = ring + (size_t) ((p0 + r) % DS_RING) * (DS_NKV * DS_HD) + off;
+    float * y = ring + (size_t) ((p0 + r) % DS_RING) * len;
     for (int i = t; i < len; i += 256) y[i] = x[i];
 }
 
@@ -135,7 +136,7 @@ struct qz_ds_ctx {
     const unsigned short * k_s[DS_FL] = {}, * v_s[DS_FL] = {};
     const float * knw[DS_FL] = {};                      // attn_k_norm [HD]
     const float * inv = nullptr;                        // rope inv_freq [HD/2]
-    float * ring_k[DS_FL] = {}, * ring_v[DS_FL] = {};   // [DS_RING][NKV*HD] f32
+    float * ring_k[DS_FL] = {}, * ring_v[DS_FL] = {};   // [DS_RING][hn*HD] f32
     int h0 = 0, hn = DS_NKV;                            // this device's kv heads
     // work buffers
     float * f32 = nullptr;                              // [5 * H]
@@ -151,7 +152,7 @@ struct qz_ds_ctx {
     float * bc = nullptr;                            // [DS_TR][H]
     unsigned char * b_cv = nullptr;                 // [DS_TR][H]
     float * b_cs = nullptr;                          // [DS_TR][H/32]
-    float * by = nullptr;                            // [DS_TR][NKV*HD]
+    float * by = nullptr;                            // [DS_TR][hn*HD]
     qz_loader ld;                                    // owns the device tensors
 };
 
@@ -211,7 +212,7 @@ inline int qz_ds_ctx_load(qz_ds_ctx & d, const char * draft, int dev, int h0 = 0
     fz((void **) &d.bc, (size_t) DS_TR * DS_H * 4);
     fz((void **) &d.b_cv, (size_t) DS_TR * DS_H);
     fz((void **) &d.b_cs, (size_t) DS_TR * DS_H / 32 * 4);
-    fz((void **) &d.by, (size_t) DS_TR * DS_NKV * DS_HD * 4);
+    fz((void **) &d.by, (size_t) DS_TR * d.hn * DS_HD * 4);
     std::vector<float> hinv(DS_HD / 2);
     for (int i = 0; i < DS_HD / 2; i++) hinv[i] = powf(1e7f, -(float) i / (DS_HD / 2));
     void * pi = nullptr;
@@ -219,12 +220,13 @@ inline int qz_ds_ctx_load(qz_ds_ctx & d, const char * draft, int dev, int h0 = 0
     d.inv = (const float *) pi;
     DS_CHECK(hipMemcpy(pi, hinv.data(), hinv.size() * 4, hipMemcpyHostToDevice));
     for (int l = 0; l < DS_FL; l++) {
-        fz((void **) &d.ring_k[l], (size_t) DS_RING * DS_NKV * DS_HD * 4);
-        fz((void **) &d.ring_v[l], (size_t) DS_RING * DS_NKV * DS_HD * 4);
+        fz((void **) &d.ring_k[l], (size_t) DS_RING * d.hn * DS_HD * 4);
+        fz((void **) &d.ring_v[l], (size_t) DS_RING * d.hn * DS_HD * 4);
     }
     DS_CHECK(qz_card_stream(card, &d.st));
-    printf("qz_ds_ctx: dev %d, draft context tensors %.2f GB, kv heads %d..%d\n",
-           dev, d.ld.need_bytes / 1e9, d.h0, d.h0 + d.hn - 1);
+    printf("qz_ds_ctx: dev %d, draft context tensors %.2f GB, kv heads %d..%d, rings %.0f MB\n",
+           dev, d.ld.need_bytes / 1e9, d.h0, d.h0 + d.hn - 1,
+           (double) (2 * DS_FL * DS_RING * d.hn * DS_HD * 4) / 1e6);
     return 0;
 }
 
@@ -242,10 +244,10 @@ inline void qz_ds_ctx_rows(qz_ds_ctx & d, const float * feat_rows, int p0, int n
         ds_gemvT<DS_TR, 3, 4><<<(nr / 3 + 1 + 3) / 4, 256, 0, s>>>(
             d.b_cv, d.b_cs, DS_H, (const char *) d.k_v[l] + (size_t) d.h0 * DS_HD * DS_H,
             (const __half *) (d.k_s[l] + (size_t) d.h0 * DS_HD * (DS_H / 32)), DS_H, nr, d.by);
-        ds_k_head_rows<<<dim3(d.hn, nrows), 128, 0, s>>>(d.by, d.knw[l], d.inv, d.ring_k[l], d.h0, d.hn, p0);
+        ds_k_head_rows<<<dim3(d.hn, nrows), 128, 0, s>>>(d.by, d.knw[l], d.inv, d.ring_k[l], d.hn, p0);
         ds_gemvT<DS_TR, 3, 4><<<(nr / 3 + 1 + 3) / 4, 256, 0, s>>>(
             d.b_cv, d.b_cs, DS_H, (const char *) d.v_v[l] + (size_t) d.h0 * DS_HD * DS_H,
             (const __half *) (d.v_s[l] + (size_t) d.h0 * DS_HD * (DS_H / 32)), DS_H, nr, d.by);
-        ds_ring_scatter<<<nrows, 256, 0, s>>>(d.by, d.ring_v[l], nr, d.h0 * DS_HD, p0, nrows);
+        ds_ring_scatter<<<nrows, 256, 0, s>>>(d.by, d.ring_v[l], nr, p0, nrows);
     }
 }
