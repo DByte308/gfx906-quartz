@@ -87,6 +87,10 @@ double qz_image_last_ms(const qz_ctx * c) { return c ? c->image_last_ms() : 0.0;
 
 void qz_abort(qz_ctx * c) { if (c) c->abort(); }
 
+void qz_set_owner(qz_ctx * c, const char * owner) {
+    if (c) c->owner_req = owner ? owner : "";
+}
+
 void qz_destroy(qz_ctx * c) { delete c; }   // device buffers are freed at process exit
 
 }

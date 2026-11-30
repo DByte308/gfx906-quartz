@@ -157,6 +157,44 @@ template <int T, int CAP = QZ_TMAX, int TR = QZ_TMAX> __device__ __forceinline__
     __syncthreads();
 }
 
+// The conv window and the recurrent state of a decode round's replay rows, committed
+// without a round of their own: the rows the last cycle left in ring slot `par` (the
+// lazy commit a following cycle's replay would flush). The commit_tail of a snapshot
+// at the end of decode runs these; the state then equals all fed rows.
+__global__ void __launch_bounds__(256) qz_cwin_commit(qz_trunk_args A, int il, int par, int n) {
+    using Gm = qz_geo<>;
+    const qz_trunk_w * W = &A.w[il];
+    const float * raw = W->ring + (size_t) par * Gm::RING_PAR + Gm::RING_QKV;
+    const int c = blockIdx.x * 256 + threadIdx.x;
+    if (c >= Gm::CCH) return;
+    float * cs = W->conv_state;
+    float c0_ = cs[c], c1_ = cs[Gm::CCH + c], c2_ = cs[2 * Gm::CCH + c];
+    for (int t = 0; t < n; t++) {
+        c0_ = c1_; c1_ = c2_; c2_ = raw[(size_t) t * Gm::CCH + c];
+    }
+    if (n > 0) {
+        cs[c] = c0_;
+        cs[Gm::CCH + c] = c1_;
+        cs[2 * Gm::CCH + c] = c2_;
+    }
+}
+
+__global__ void __launch_bounds__(512) qz_dn_commit(qz_trunk_args A, int il, int par, int n) {
+    using Gm = qz_geo<>;
+    extern __shared__ char lds_raw[];
+    const qz_trunk_w * W = &A.w[il];
+    if (blockIdx.x >= Gm::HV) return;
+    const int h = blockIdx.x;
+    const int j = threadIdx.x & (QZ_S - 1), r = threadIdx.x >> 7;
+    const float * rp = W->ring + (size_t) par * Gm::RING_PAR;          // the rows to commit
+    const float * rc = W->ring + (size_t)(par ^ 1) * Gm::RING_PAR;    // the scratch side
+    // one new row over the scratch slot's stale row 0: the state stores after the
+    // replay rows, and the row's outputs land in the cycle's scratch only
+    qz_dn_rows<1>(W->dn_state + ((size_t) h << 14) + (size_t) r * 32 * QZ_S + j, n,
+                  rp, rc, A.y_gate, W->dt_bias, W->ssm_a, W->ssm_norm_w,
+                  A.pl_vals, A.pl_scal, h, A.eps, (qz_dn_rows_lds<1> *) lds_raw, threadIdx.x);
+}
+
 // T=1 immediate-commit DeltaNet recurrence across 2*HV blocks (48 CUs on TP2, 24 on TP4):
 //   - Waves 0..3 fetch 64 columns x 128 rows of dn_state (nontemporal) WHILE waves 4,5,6
 //     prepare q, k, v, beta, dec in parallel with 1 __syncthreads() total.

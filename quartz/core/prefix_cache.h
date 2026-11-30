@@ -29,15 +29,34 @@ public:
     struct slot {
         int pos = -1;                  // state after prompt row pos - 1 (-1: empty)
         unsigned long use = 0;
+        unsigned long owner = 0;        // the request that took it (0c)
         std::vector<void *> host[QZ_NC_MAX];   // per card, one buffer per blob
     };
     std::vector<qz_blob> blobs;
     std::vector<slot> slots;
     std::vector<uint64_t> keys;        // the prompt keys the engine state was built from
     unsigned long clock = 0;
+    unsigned long owner = 0;           // the current request's owner tag (0c)
     int head = -1;                     // the first message's end: kept while prompts match it
     int ncard = 2;
     hipStream_t st[QZ_NC_MAX] = {};
+
+    // The owner tag of a request's snapshots (0c): the server's session id when it has
+    // one, else the prompt's keys through the end of the second message (the third
+    // `boundary` token). The first message alone is the system prompt every request of
+    // a session shares, so it cannot tell the requests apart.
+    static uint64_t owner_hash(const void * b, size_t n) {
+        uint64_t h = 1469598103934665603ull;
+        for (size_t i = 0; i < n; i++) { h ^= ((const unsigned char *) b)[i]; h *= 1099511628211ull; }
+        return h;
+    }
+    static uint64_t owner_of(const std::vector<uint64_t> & k, int32_t boundary) {
+        size_t end = k.size();
+        int n = 0;
+        for (size_t q = 0; q < k.size(); q++)
+            if ((int32_t) k[q] == boundary && ++n == 3) { end = q; break; }
+        return owner_hash(k.data(), end * sizeof(uint64_t));
+    }
 
     // n slots, every blob's host buffers allocated up front
     // nc cards, s[c] the stream of card c
@@ -64,7 +83,7 @@ public:
     }
     void forget_all() { for (auto & sn : slots) sn.pos = -1; }
     // the engine state no longer matches any snapshot
-    void drop() { forget_all(); keys.clear(); head = -1; }
+    void drop() { forget_all(); keys.clear(); head = -1; owner = 0; }
 
     // a slot for position pos: the one already there, a free one, or a victim (never `keep`)
     slot * pick(int pos, const slot * keep = nullptr) {
@@ -86,6 +105,7 @@ public:
         }
         chk(hipSetDevice(qz_dev_of(0)));
         best->pos = pos;
+        best->owner = owner;
         best->use = ++clock;
     }
     // Staged mid-chunk state into slot sn, picked before the chunk ran.
@@ -97,6 +117,7 @@ public:
         }
         chk(hipSetDevice(qz_dev_of(0)));
         sn->pos = pos;
+        sn->owner = owner;
         sn->use = ++clock;
     }
     // Slot into live state, async. The caller resets the rest and syncs.
@@ -121,6 +142,9 @@ public:
         // Optional: whether a snapshot at pos still fits the positional state, since a
         // ring-buffered window may have been overwritten.
         std::function<bool(int pos)> valid;
+        // Optional: the request was aborted (the chunk never started, the state is as
+        // the last chunk left it). The snapshots at or before the aborted chunk stay.
+        std::function<bool()> aborted;
     };
     // Prefill prompt rows up to P - 2 from the deepest matching snapshot, in chunks, with
     // a snapshot at each chunk end, at the end of the first message (the second `boundary`
@@ -147,7 +171,14 @@ public:
             int b = std::min(a + chunk, P - 1);
             if (head > a && head < b) b = head;
             slot * mid = cut > a && cut < b ? pick(cut, use) : nullptr;
-            if (h.chunk(a, b, mid ? cut - a : -1)) { drop(); return -1; }
+            if (h.chunk(a, b, mid ? cut - a : -1)) {
+                if (h.aborted && h.aborted()) {   // 0b: an abort is not a failure; the
+                    keys.resize(a + 1);          // rows past a were never written
+                    return -1;
+                }
+                drop();
+                return -1;
+            }
             if (mid) take_staged(mid, cut);   // stream order: before the next chunk rewrites the stage
             take(b, mid);
             if (prog) {
@@ -177,23 +208,43 @@ private:
         }
     }
     // Evict the snapshot whose loss costs least: the one with the smallest gap between its
-    // neighbours relative to the next position. Never the two newest, `keep` or the head.
-    // When no candidate is left, the least recently used.
+    // neighbours relative to the next position. Never the two newest, `keep`, the head, or
+    // the newest snapshot of each of the last few owners (0c, by recency of use): a request
+    // that comes back must find its own deepest snapshot even after a wave of others. When
+    // no candidate is left, the least recently used, the pinned ones only when all are.
     slot * victim(const slot * keep) {
         std::vector<slot *> live;
         for (auto & sn : slots) if (sn.pos >= 0) live.push_back(&sn);
         std::sort(live.begin(), live.end(), [](const slot * x, const slot * y) { return x->pos < y->pos; });
+        // the owners by recency of use, each with its newest snapshot
+        std::vector<std::pair<unsigned long, slot *>> own;
+        for (auto * sn : live) {
+            size_t j = 0;
+            while (j < own.size() && own[j].first != sn->owner) j++;
+            if (j == own.size()) own.push_back({ sn->owner, sn });
+            else if (sn->use > own[j].second->use) own[j].second = sn;
+        }
+        std::sort(own.begin(), own.end(), [](const auto & x, const auto & y) { return x.second->use > y.second->use; });
+        std::vector<slot *> pin;   // the newest of the last 4 owners
+        for (int i = 0; i < 4 && i < (int) own.size(); i++) pin.push_back(own[i].second);
+        auto pinned = [&](const slot * sn) {
+            return sn == keep || sn->pos == head ||
+                   std::find(pin.begin(), pin.end(), sn) != pin.end();
+        };
         slot * best = nullptr;
         double best_cost = 0;
         const int n = (int) live.size();
         for (int i = 0; i + 2 < n; i++) {
             slot * sn = live[i];
-            if (sn == keep || sn->pos == head) continue;
+            if (pinned(sn)) continue;
             const int prev = i > 0 ? live[i - 1]->pos : 0, next = live[i + 1]->pos;
             const double cost = (double) (next - prev) / next;
             if (!best || cost < best_cost) { best = sn; best_cost = cost; }
         }
-        if (!best) for (auto & sn : slots) if (&sn != keep && (!best || sn.use < best->use)) best = &sn;
+        if (!best) for (auto & sn : slots)
+            if (&sn != keep && !pinned(&sn) && (!best || sn.use < best->use)) best = &sn;
+        if (!best) for (auto & sn : slots)   // everything pinned: the least recently used
+            if (&sn != keep && (!best || sn.use < best->use)) best = &sn;
         return best;
     }
 };

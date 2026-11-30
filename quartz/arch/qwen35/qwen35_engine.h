@@ -109,6 +109,18 @@ struct qz_resume {
     int32_t anchor = 0;
 };
 
+// The tail of a decode: what its commit flush needs. A round's accepted rows reach
+// dn_all / cs_all lazily, replayed by the next round (qz_cycle reads ctl[0]), so the
+// rows of the last round sit in the replay ring when generate() returns. pos is the
+// round's first row, n its accepted count, par the ring slot they sit in; stop is the
+// stop id that cut the emit (0 none). src 0: no round ran; 1: the engine cycle's ring
+// (plain decode commits each row at once, n stays 0); 2: the DSpine verify's ring.
+struct qz_tail {
+    int src = 0, pos = 0, n = 0, par = 0, W = 0;
+    int32_t stop = 0;
+    void clear() { src = pos = n = par = W = 0; stop = 0; }
+};
+
 class qz_engine {
 public:
     qz_card C[QZ_NC];
@@ -160,11 +172,17 @@ public:
                      const std::vector<int32_t> & stop, qz_emit_fn emit, void * user,
                      qz_gen_stats * out);
     volatile int abort_flag = 0;          // set from another thread to end generate()
+    qz_tail tail;                        // the last decode round, for commit_tail (0e)
     // Drafter switch, called after each decode cycle with (pos, rows). True ends
     // generate() / decode_plain() with stop 4; sw_pc / sw_pend = the rows and the next anchor.
     std::function<bool(int, int)> sw_hook;
     int sw_pc = 0;
     std::vector<int32_t> sw_pend;
+
+    // Commits the n replay rows of ring slot `par` into the conv windows and the
+    // recurrent state of both cards: the flush of a decode's last lazy rows, without a
+    // round of its own. The state after it equals all rows fed so far.
+    void commit_ring(int par, int n);
 
 private:
     void put(qz_card & K);
@@ -565,6 +583,23 @@ inline void qz_engine::reset_state() {
     CHECK(hipSetDevice(qz_dev_of(0)));
 }
 
+inline void qz_engine::commit_ring(int par, int n) {
+    if (n < 1) return;
+    const int lds = (int) sizeof(qz_dn_rows_lds<1>);
+    for (int c = 0; c < QZ_NC; c++) {
+        qz_card & K = C[c];
+        CHECK(hipSetDevice(qz_dev_of(c)));
+        for (int il = 0; il < n_layer; il++) {
+            if (!K.wh[il].recr) continue;
+            qz_cwin_commit<<<(g2_CCH + 255) / 256, 256, 0, K.st>>>(K.A, il, par, n);
+            qz_dn_commit<<<dim3(g2_HV), dim3(512), lds, K.st>>>(K.A, il, par, n);
+        }
+        CHECK(hipGetLastError());
+        CHECK(hipStreamSynchronize(K.st));
+    }
+    CHECK(hipSetDevice(qz_dev_of(0)));
+}
+
 inline bool qz_engine::emit_tokens(const int32_t * v, int n, int max_new,
                                    const std::vector<int32_t> & stop, qz_emit_fn emit, void * user,
                                    qz_gen_stats & st) {
@@ -671,6 +706,8 @@ inline int qz_engine::decode_plain(int & pos, int32_t & anchor, int max_new,
     double p_launch = 0, p_mem = 0, p_kern = 0, p_sync = 0, p_xerr = 0, p_ctl = 0;
 #endif
     const auto t0 = clk::now();
+    tail.clear();
+    tail.src = 1;   // plain commits every fed row at once: nothing pending at the end
     sw_pend.clear();
     bool done = max_new == 0;
     while (!done) {
@@ -734,6 +771,7 @@ inline int qz_engine::decode_plain(int & pos, int32_t & anchor, int max_new,
         st.decode_cycles++;
         st.decode_tok++;
         done = emit_tokens(&next, 1, max_new, stop, emit, user, st);
+        if (st.stop == 1) tail.stop = next;   // the stop id, for the decode-end snapshot
         if (qz_rlog_on()) {
             const double dt_ms = std::chrono::duration<double, std::milli>(clk::now() - tr0).count();
             qz_rlog_round(pos, "plain", 1, 1, dt_ms, &next, 1);
@@ -769,6 +807,7 @@ inline int qz_engine::generate(const std::vector<int32_t> & prompt_in, int max_n
     }
     using clk = std::chrono::steady_clock;
     const auto t0 = clk::now();
+    tail.clear();
     const int TF = slot_t ? slot_t : 3;          // forced chunk rows
     int ctl[8] = {};
     // resume: the trunk and MTP's K/V are already up to res->pos, and ctl holds MTP's
@@ -882,11 +921,16 @@ inline int qz_engine::generate(const std::vector<int32_t> & prompt_in, int max_n
         st.decode_cycles++;
         const int n_acc = ctl[0];
         if (n_acc < 1 || n_acc > TT || ctl[2] != pos + n_acc) { st.stop = -1; break; }
+        // the round for commit_tail: its accepted rows sit in the replay ring until the
+        // next round replays them, and the next round may never come
+        tail.src = 1; tail.pos = pos; tail.n = n_acc; tail.par = H.cycle & 1;
+        const int nb = st.n_gen;
         int32_t acc[QZ_TMAX + 1];
         for (int t = 1; t < n_acc; t++) acc[t - 1] = H.toks[t];
         acc[n_acc - 1] = ctl[1];
         st.decode_tok += n_acc;
         done = push(acc, n_acc);
+        if (st.stop == 1) tail.stop = acc[st.n_gen - nb];   // the stop id, for the snapshot
         if (qz_rlog_on()) {
             const double dt_ms = std::chrono::duration<double, std::milli>(clk::now() - tr0).count();
             qz_rlog_round(pos, "mtp", TT, n_acc, dt_ms, acc, n_acc);

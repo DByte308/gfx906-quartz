@@ -6,6 +6,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string>
 
 struct qz_create_opts {
     int max_ctx = 0;       // prompt + generated tokens
@@ -14,6 +15,9 @@ struct qz_create_opts {
 };
 
 struct qz_ctx {
+    // the server's session id (x-session-id) for the next generate: when set, the
+    // prefix cache's owner tags come from it instead of the prompt (0c)
+    std::string owner_req;
     virtual ~qz_ctx() = default;
     virtual void info(qz_model_info * out) const = 0;
     virtual int  max_ctx() const = 0;

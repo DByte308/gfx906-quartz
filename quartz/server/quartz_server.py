@@ -145,6 +145,7 @@ class Engine:
                                   ctypes.POINTER(QzStats)]
         L.qz_generate_s.argtypes = L.qz_generate.argtypes + [ctypes.POINTER(QzSampling)]
         L.qz_abort.argtypes = [ctypes.c_void_p]
+        L.qz_set_owner.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
         L.qz_max_ctx.argtypes = [ctypes.c_void_p]
         L.qz_model_info_get.argtypes = [ctypes.c_void_p, ctypes.POINTER(QzInfo)]
         L.qz_vision_attach.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
@@ -284,9 +285,11 @@ class Engine:
         self.L.qz_abort(self.ctx)
 
     def generate(self, prompt, max_new, on_text, stop_strings=(), want_ids=False, ignore_eos=False, sampling=None,
-                 images=(), special=False, watch=None):
+                 images=(), special=False, watch=None, session=None):
         """Blocking. on_text(str) gets text deltas and stops on False; special keeps
-        control tokens as text. Returns (text, ids, stats, finish_reason)."""
+        control tokens as text. Returns (text, ids, stats, finish_reason). session is
+        the request's x-session-id, if any: it tags the prefix cache's snapshots so
+        concurrent sessions do not evict each other."""
         dec = codecs.getincrementaldecoder("utf-8")(errors="replace")
         hold = max((len(s) for s in stop_strings), default=1) - 1
         state = {"text": "", "sent": 0, "ids": [], "stopped": None, "gone": False}
@@ -337,6 +340,8 @@ class Engine:
         st = QzStats()
         with self.lock:
             ids = (ctypes.c_int * max(len(images), 1))(*[i[0] for i in images])
+            # under the lock: it tags the snapshots this generate takes
+            self.L.qz_set_owner(self.ctx, session.encode("utf-8", "replace") if session else None)
             with watch or ClientWatch(None, self.abort):   # stopped and joined before the lock goes
                 rc = self.L.qz_generate_mm(self.ctx, arr, len(prompt), ids, len(images), max_new, stops, len(eog),
                                            EMIT_CB(cb), None, ctypes.byref(st),
@@ -952,7 +957,8 @@ class Handler(BaseHTTPRequestHandler):
                                 req.get("tools") if chat else None, tr, imgs, notes)
         watch = ClientWatch(self.connection, self.eng.abort)
         text, ids, st, finish = self.eng.generate(prompt, max_new, lambda s: True, stop, want_ids or tr is not None, ign,
-                                                  sampling, imgs, chat and self.eng.dialect.special_pieces, watch=watch)
+                                                  sampling, imgs, chat and self.eng.dialect.special_pieces, watch=watch,
+                                                  session=self.headers.get("x-session-id"))
         gone = watch.gone or st.stop == 2
         usage = {"prompt_tokens": len(prompt), "completion_tokens": st.n_gen,
                  "total_tokens": len(prompt) + st.n_gen}
@@ -1073,7 +1079,8 @@ class Handler(BaseHTTPRequestHandler):
 
         watch = ClientWatch(self.connection, self.eng.abort)
         text, ids, st, finish = self.eng.generate(prompt, max_new, on_text, stop, want_ids or tr is not None, ign, sampling, imgs,
-                                                  chat and self.eng.dialect.special_pieces, watch=watch)
+                                                  chat and self.eng.dialect.special_pieces, watch=watch,
+                                                  session=self.headers.get("x-session-id"))
         gone = gone or watch.gone or st.stop == 2
         complete = finish == "stop"              # the model ended on its own, not cut at max_new
         if chat:

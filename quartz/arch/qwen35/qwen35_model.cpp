@@ -90,6 +90,7 @@ struct q35_ctx : qz_ctx {
         float * hn[QZ_NC] = {};               // staged entry inputs [cap + 12][QZ_D] per card
         std::vector<int32_t> tok;         // staged entry j: position p0 + j
         int p0 = 0;
+        bool last_ds = false;              // the drafter the answer ended on (commit_tail)
     } sw;
 
     ~q35_ctx() override;
@@ -138,7 +139,9 @@ static void qz_pf_setup(q35_ctx * c) {
         CHECK(hipSetDevice(qz_dev_of(0)));
         hipStream_t ps[QZ_NC];
         for (int i = 0; i < QZ_NC; i++) ps[i] = c->eng.C[i].st;
-        c->pc.init({ dn, cs }, 8, ps, QZ_NC);
+        // 12 slots (0c): the victim keeps the head plus the newest snapshot of each of
+        // the last 4 owners, so a parent needs room beyond a wave of children.
+        c->pc.init({ dn, cs }, 12, ps, QZ_NC);
     }
     CHECK(hipSetDevice(qz_dev_of(0)));
 }
@@ -389,6 +392,10 @@ static int qz_switch_run(q35_ctx * c, int pos, int32_t anchor, int max_new, cons
         if (e.abort_flag) { tot.stop = 2; break; }      // qz_abort: after the switch's catch-up
     }
     ds.forced.clear();
+    if (!on_ds && e.tail.src == 1 && fl < e.tail.pos + e.tail.n)
+        feat_fill(fl, e.tail.pos + e.tail.n);   // the trailing MTP segment's staged features
+    stage_flush();      // the staged MTP entries of a trailing DSpine segment
+    w.last_ds = on_ds;  // whose ring holds the pending rows for commit_tail
     ds.sw_hook = nullptr; e.sw_hook = nullptr;
     e.C[0].A.fcap = nullptr;
     qz_stamp(stderr);
@@ -398,6 +405,55 @@ static int qz_switch_run(q35_ctx * c, int pos, int32_t anchor, int max_new, cons
             ds_tps, w.tps[1].val, mtp_est);
     if (st) *st = tot;
     return rc;
+}
+
+// The engine-level commit_tail (0e): flush the last decode round's lazy state so the
+// live state equals all fed rows, then take the snapshot at the last row the request
+// can speak for, with keys extended by the emitted tokens (0a). tsrc: 1 the engine
+// cycle's ring (plain or MTP), 2 the DSpine verify's ring. gen holds the emitted
+// tokens, P the prompt length. The next turn's prompt then matches through the output,
+// and its prefill recomputes exactly one row of it.
+static void qz_commit_tail(q35_ctx * c, int tsrc, const std::vector<int32_t> & gen, int P) {
+    const qz_tail & t = tsrc == 2 ? c->ds.tail : c->eng.tail;
+    const int32_t stop = t.stop;
+    if (t.src == 0 || (gen.empty() && !stop)) return;
+    const int f = P + (int) gen.size() - (stop ? 0 : 1);   // the row of the last key's token
+    // the pending rows of the last round, into the live state: rows t.pos .. f - 1
+    if (t.n > 0) {
+        const int m = std::min(std::max(f - t.pos, 0), t.n);
+        if (m > 0) {
+            if (tsrc == 2) c->ds.commit_rows(c->eng, m, t.par);
+            else c->eng.commit_ring(t.par, m);
+        }
+    }
+    // The MTP layer's K/V entry at row f pairs the token there with the hidden of f - 1.
+    // The MTP path's round wrote it with a rejected draft (the bonus row), and the
+    // DSpine path never writes entries at all: its last round's hook (which stages them
+    // for a switch) does not run when the round ends the request. Plain decode leaves
+    // no hidden rows behind (the cycle writes h_nextn only with the MTP layer on), so
+    // its snapshot claims a row whose entry only a plain-decoding request reads.
+    if (tsrc == 2 || (tsrc == 1 && !c->plain)) {
+        const int ne = tsrc == 2 ? f - t.pos : 1;      // rows t.pos + 1 .. f
+        if (ne >= 1) {
+            std::vector<int32_t> toks;
+            const int ng = stop ? ne - 1 : ne;         // the emitted tail of gen
+            if (ng > (int) gen.size()) return;
+            toks.reserve(ne);
+            for (int j = (int) gen.size() - ng; j < (int) gen.size(); j++) toks.push_back(gen[j]);
+            if (stop) toks.push_back(stop);
+            float * hn[QZ_NC];
+            if (tsrc == 2)
+                for (int i = 0; i < QZ_NC; i++)
+                    hn[i] = (t.W > 8 ? c->ds.mw[i].Ah.h_nextn : c->ds.mv[i].Ah.h_nextn);
+            else
+                for (int i = 0; i < QZ_NC; i++)
+                    hn[i] = c->eng.C[i].A.h_nextn + (size_t) (f - 1 - t.pos) * QZ_D;
+            c->pf.mtp_rows(c->eng, toks.data(), hn, tsrc == 2 ? t.pos + 1 : f, ne);
+        }
+    }
+    for (int32_t g : gen) c->pc.keys.push_back((uint64_t) (uint32_t) g);
+    if (stop) c->pc.keys.push_back((uint64_t) (uint32_t) stop);
+    c->pc.take(f);
 }
 
 // prompt through the batched prefill and decode, or the engine's own path. rc as in
@@ -458,9 +514,15 @@ static int qz_run(q35_ctx * c, const std::vector<int32_t> & p, int max_new, cons
         return 0;
     };
     h.sync = [&] { c->eng.sync2(); };
+    h.aborted = [&] { return c->eng.abort_flag != 0; };   // 0b: an abort keeps the cache
     // message boundary: <|im_start|>
-    const int start = c->pc.prefill(p.data(), P, qz_keys(p, mm, row_hash), QZ_IM_START, 2048, c->tail, h);
-    if (start < 0) {   // an abort is not a failure: the cache was dropped, the state is stale
+    const std::vector<uint64_t> k = qz_keys(p, mm, row_hash);
+    // 0c: the owner of this request's snapshots, the server's session id or the prompt
+    // through the end of the second message
+    c->pc.owner = c->owner_req.empty() ? qz_pcache::owner_of(k, QZ_IM_START)
+                                       : qz_pcache::owner_hash(c->owner_req.data(), c->owner_req.size());
+    const int start = c->pc.prefill(p.data(), P, k, QZ_IM_START, 2048, c->tail, h);
+    if (start < 0) {   // an abort is not a failure: the cache keeps its snapshots, the live state is stale
         const bool ab = c->eng.abort_flag;
         if (st) st->stop = ab ? 2 : -1;
         return ab ? 0 : -1;
@@ -471,18 +533,31 @@ static int qz_run(q35_ctx * c, const std::vector<int32_t> & p, int max_new, cons
         qz_rlog_req("qwen35", c->plain ? "plain" : ds_on && c->sw.on ? "switch" : ds_on ? "dspine" : "mtp", p.data(), P);
     // greedy and sampled requests both run on DSpine. A sampled one drafts from the
     // drafter's calibrated q, with exact accept and residual.
-    int rc = 0;
+    // the emitted tokens, for the decode-end snapshot's keys
+    std::vector<int32_t> gen;
+    struct gen_wrap { qz_emit_cb cb; void * user; std::vector<int32_t> * gen; } gw{ cb, user, &gen };
+    const qz_emit_cb gcb = [](void * u, const int32_t * t, int n) -> bool {
+        gen_wrap * w = (gen_wrap *) u;
+        for (int i = 0; i < n; i++) w->gen->push_back(t[i]);
+        return w->cb ? w->cb(w->user, t, n) : true;
+    };
+    int rc = 0, tsrc = 0;   // whose replay ring holds the last round's pending rows
     if (c->plain) {
         int pos = P - 1;
         int32_t anchor = p[P - 1];
-        rc = qz_plain_run(c, pos, anchor, max_new, s, cb, user, st, ds_on);
+        rc = qz_plain_run(c, pos, anchor, max_new, s, gcb, &gw, st, ds_on);
+        tsrc = 1;
     } else if (ds_on && c->sw.on) {
-        rc = qz_switch_run(c, P - 1, p[P - 1], max_new, s, cb, user, st);
+        rc = qz_switch_run(c, P - 1, p[P - 1], max_new, s, gcb, &gw, st);
+        tsrc = c->sw.last_ds ? 2 : 1;
     } else if (ds_on) {
-        rc = c->ds.generate(c->eng, P - 1, p[P - 1], max_new, s, (qz_emit_fn) cb, user, st);
+        rc = c->ds.generate(c->eng, P - 1, p[P - 1], max_new, s, (qz_emit_fn) gcb, &gw, st);
+        tsrc = 2;
     } else {
-        rc = c->eng.generate(std::vector<int32_t>{ p[P - 1] }, max_new, s, (qz_emit_fn) cb, user, st, P - 1);
+        rc = c->eng.generate(std::vector<int32_t>{ p[P - 1] }, max_new, s, (qz_emit_fn) gcb, &gw, st, P - 1);
+        tsrc = 1;
     }
+    if (st && (st->stop == 0 || st->stop == 1)) qz_commit_tail(c, tsrc, gen, P);
     if (st) { st->prefill_ms += pf_ms; st->n_prompt = P; }
     if (qz_rlog_on()) qz_rlog_end(st ? st->n_gen : 0, st ? st->decode_ms : 0.0, st ? st->stop : 0);
     return rc;

@@ -308,6 +308,7 @@ struct qz_dsrun {
     std::function<bool(int, int, int, const int32_t *, const int *)> sw_hook;
     int sw_pc = 0, sw_ln = 0, sw_lW = 0, sw_lpar = 0;
     int32_t sw_anchor = 0;
+    qz_tail tail;   // the last round, for the decode-end commit_tail (0e)
 
     // Commits the switching round's n rows into the target's conv window and recurrent
     // state: the verify's replay ring already holds their qkv, conv, beta and alpha rows
@@ -347,7 +348,7 @@ struct qz_dsrun {
             while (k < n && st.n_gen + k < max_new) {
                 bool hit = false;
                 for (int32_t s : stop) if (v[k] == s) { hit = true; break; }
-                if (hit) { st.stop = 1; break; }
+                if (hit) { st.stop = 1; tail.stop = v[k]; break; }
                 k++;
             }
             if (k > 0 && emit && !emit(user, v, k)) st.stop = 3;
@@ -360,6 +361,7 @@ struct qz_dsrun {
         const float invT = qmode ? qscale / eng.sam.smp->temp : 0.f;
         if (qmode) qrng.seed(eng.sam.smp->seed ^ 0x5bd1e995u);
         int pos = pos0, n_rep = 0, cyc = 0;
+        tail.clear();
         int32_t toks[MVW > DS_T ? MVW : DS_T];
         int ctl[QZ_NC][8], out_tok[MVW];
         // verify 12 rows after wk rounds in a row accepted >= wth, else 8 rows. 12-row
@@ -416,12 +418,14 @@ struct qz_dsrun {
                 }
                 n_acc = n + 1;
                 forced.clear();
+                tail.src = 2; tail.pos = pos; tail.n = n_acc; tail.par = cyc & 1; tail.W = W;
                 st.decode_cycles++;
                 st.decode_tok += n_acc - nf + 1;
                 done = push(out_tok + nf - 1, n_acc - nf + 1);
             } else {
                 if (qmode) n_acc = sampled_q(eng, toks, out_tok, W);    // out_tok[0 .. n_acc-1] = the emitted tokens
                 else if (eng.sam.smp) n_acc = sampled(eng, toks, out_tok, W);
+                tail.src = 2; tail.pos = pos; tail.n = n_acc; tail.par = cyc & 1; tail.W = W;
                 st.decode_cycles++;
                 st.decode_tok += n_acc;
                 done = push(out_tok, n_acc);

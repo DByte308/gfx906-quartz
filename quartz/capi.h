@@ -50,6 +50,10 @@ int      qz_generate(qz_ctx * c, const int32_t * prompt, int n_prompt, int max_n
 // round, a prefill chunk, a drafter switch). It is cleared at the entry of the next generate,
 // so one that lands after the call returned changes nothing.
 void     qz_abort(qz_ctx * c);
+// the prefix cache's owner tag of the next generate's snapshots: a session id, or null
+// / empty to derive it from the prompt (its first two messages). It tells concurrent
+// sessions apart when their prompts share the system prompt.
+void     qz_set_owner(qz_ctx * c, const char * owner);
 
 typedef struct qz_sampling_c {
     float temp;

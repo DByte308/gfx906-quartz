@@ -224,6 +224,7 @@ struct ink2_ctx : qz_ctx {
         };
         h.sync = [&] { sync2(); };
         h.valid = [&](int s) { return hi < s - WIN + 1 + PF_RING; };
+        h.aborted = [&] { return abort_flag.load(); };   // 0b: an abort keeps the cache
         std::vector<uint64_t> keys(prompt, prompt + n_prompt);
         std::vector<int> irow;
         if (n_images || std::find(prompt, prompt + n_prompt, IMG_PAD) != prompt + n_prompt) {
@@ -231,8 +232,12 @@ struct ink2_ctx : qz_ctx {
             EPF.irow = irow.data(); for (int c = 0; c < QZ_NC; c++) EPF.img[c] = img_dev[c];
         }
         struct unset { ink2_pf & f; ~unset() { f.irow = nullptr; } } un{EPF};
+        // 0c: the owner of this request's snapshots, the server's session id or the
+        // prompt through the end of the second message
+        pc.owner = owner_req.empty() ? qz_pcache::owner_of(keys, END_MESSAGE)
+                                     : qz_pcache::owner_hash(owner_req.data(), owner_req.size());
         const int start = pc.prefill(prompt, n_prompt, keys, END_MESSAGE, PF_M, tail, h);
-        if (start < 0) {   // an abort is not a failure: pc.prefill() dropped the cache
+        if (start < 0) {   // an abort is not a failure: the cache kept what was written
             st.stop = abort_flag ? 2 : -1;
             return fin(st.stop == 2 ? 0 : -1);
         }
@@ -247,7 +252,7 @@ struct ink2_ctx : qz_ctx {
         } else {
             // The last row and its logits go through the same batched path when it did not fit the final chunk.
             if (!EPF.prefill(prompt, n_prompt - 1, n_prompt, true)) {
-                pc.drop();
+                if (!abort_flag) pc.drop();   // 0b: an abort keeps the cache
                 st.stop = abort_flag ? 2 : -1;
                 return fin(st.stop == 2 ? 0 : -1);
             }
@@ -260,11 +265,18 @@ struct ink2_ctx : qz_ctx {
         int dr[DS_BS - 1];
         float lgt[DS_BS * DS_QID], lse[DS_BS];    // the candidates' drafter logits, the rows' logsumexp
         const long r0 = DS.rounds, a0 = DS.accepted;
+        // the emitted tokens (the decode-end snapshot's keys, 0a), the stop id that cut
+        // the emit, and the round whose rows are computed but not in the conv history
+        std::vector<int32_t> gen;
+        int32_t stop_tok = 0;
+        int pend_pos = 0;
+        bool pend = false;
         // One token. Returns 0 to go on, 1 to end here (the token was emitted).
         auto emit = [&](int32_t t) {
-            for (int k = 0; k < n_stop; k++) if (stop[k] == t) { st.stop = 1; return 1; }
-            if (cb && !cb(user, &t, 1)) { st.n_gen++; st.stop = 3; return 1; }
+            for (int k = 0; k < n_stop; k++) if (stop[k] == t) { st.stop = 1; stop_tok = t; return 1; }
+            if (cb && !cb(user, &t, 1)) { st.n_gen++; gen.push_back(t); st.stop = 3; return 1; }
             st.n_gen++;
+            gen.push_back(t);
             if (st.n_gen >= max_new) return 1;
             if (abort_flag) { st.stop = 2; return 1; }
             return 0;
@@ -433,7 +445,8 @@ struct ink2_ctx : qz_ctx {
             if (!dsr || pos + nr > E.ctx || !spec) {
                 const auto ts0 = clk::now();
                 hi = std::max(hi, pos);
-                E.step(anc, pos++, true);
+                E.step(anc, pos++, true);   // the step writes the conv history itself
+                pend = false;
                 if (ds_on) DS.fill(DS.tap, 4 * D, pos - 1, 1);
                 if (qz_rlog_on()) {
                     const double dt_ms = std::chrono::duration<double, std::milli>(clk::now() - ts0).count();
@@ -522,9 +535,14 @@ struct ink2_ctx : qz_ctx {
             st.dspine = 1;
             bool end = false;
             for (int i = 0; i < n && !end; i++) end = emit(dr[i]) != 0;
-            if (end) break;
+            if (end) {   // the round's rows reach the conv history only through E.commit
+                pend = true;
+                pend_pos = pos;
+                break;
+            }
             E.commit(n + 1);
             DS.fill(E.vtap, 4 * D, pos, n + 1);
+            pend = false;
             if (qz_rlog_on()) {
                 int32_t rtoks[DS_BS];
                 rtoks[0] = anc;
@@ -539,6 +557,22 @@ struct ink2_ctx : qz_ctx {
             last_kind = 2; last_n = n + 1;
         }
         log_seg(st.stop == 2 ? "abort" : "end");
+        // 0e + 0a: the commit_tail. A round's rows reach the conv history lazily, so
+        // flush the pending ones, then take the snapshot at the last row the request
+        // can speak for, with keys extended by the emitted tokens (+ the stop id that
+        // cut the emit: the next turn's template echoes it). The drafter's context
+        // rows follow the same commit. The next turn's prefill then recomputes at
+        // most one row of the output.
+        if ((st.stop == 0 || st.stop == 1) && (!gen.empty() || stop_tok)) {
+            const int s = n_prompt + (int) gen.size() - (st.stop == 1 ? 0 : 1);
+            if (pend && s > pend_pos) {
+                E.commit(s - pend_pos);
+                if (ds_on) DS.fill(E.vtap, 4 * D, pend_pos, s - pend_pos);
+            }
+            for (int32_t t : gen) pc.keys.push_back((uint64_t) (uint32_t) t);
+            if (st.stop == 1) pc.keys.push_back((uint64_t) (uint32_t) stop_tok);
+            pc.take(s);
+        }
         if (dsr && DS.rounds > r0) {
             char b[160];                              // the rounds per width, as n<width>=<rounds>
             int o = 0;
