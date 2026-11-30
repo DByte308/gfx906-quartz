@@ -82,6 +82,9 @@ public:
         return use;
     }
     void forget_all() { for (auto & sn : slots) sn.pos = -1; }
+    // snapshots past pos describe a sequence the engine no longer holds: a swap
+    // replaced the arena rows past pos under a different keys ledger
+    void forget_past(int pos) { for (auto & sn : slots) if (sn.pos > pos) sn.pos = -1; }
     // the engine state no longer matches any snapshot
     void drop() { forget_all(); keys.clear(); head = -1; owner = 0; }
 

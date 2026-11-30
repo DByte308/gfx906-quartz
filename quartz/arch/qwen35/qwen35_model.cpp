@@ -73,6 +73,8 @@ struct q35_ctx : qz_ctx {
     size_t img_cap = 0;
 
     qz_dsrun ds;
+    qz_seq_store seq;             // saved sequences swapped to host (kv sessions phase 1)
+    bool live_ok = false;         // the live state sits at pc.keys' claim row (commit_tail ran)
     bool plain = false;   // QZ_PLAIN: decode plain autoregressive (no MTP, no DSpine)
     // drafter switch, on with DSpine unless QZ_NO_SWITCH: DSpine or MTP, mid-answer
     struct {
@@ -142,6 +144,51 @@ static void qz_pf_setup(q35_ctx * c) {
         // 12 slots (0c): the victim keeps the head plus the newest snapshot of each of
         // the last 4 owners, so a parent needs room beyond a wave of children.
         c->pc.init({ dn, cs }, 12, ps, QZ_NC);
+        // the sequence store's hooks: the 34 KV buffers of a card (16 trunk layers K
+        // and V, the MTP layer's pair), the fixed state (dn, cs) and the DSpine ring's
+        // validity tracker. A page is 64 positions of one buffer, contiguous from
+        // qz_kv_row(64 * p, hkv, 0) and spanning hkv * 64 * head_dim halfs.
+        const size_t qz_page_row = (size_t) g2_HKV * 64 * c->eng.hp.head_dim * 2;
+        qz_seq_store::hooks sh;
+        sh.kv_page_bytes = [qz_page_row](int) { return (size_t) 34 * qz_page_row; };
+        sh.kv_buffers = [](int) { return 34; };
+        sh.kv_copy = [c, qz_page_row](int i, int fp, int np, void * host, int dir, hipStream_t stm) {
+            qz_card & K = c->eng.C[i];
+            __half * buf[34];
+            for (int a = 0; a < (int) K.kvk.size(); a++) { buf[a] = K.kvk[a]; buf[16 + a] = K.kvv[a]; }
+            buf[32] = K.kvk_m;
+            buf[33] = K.kvv_m;
+            CHECK(hipSetDevice(qz_dev_of(i)));
+            for (int b = 0; b < 34; b++) {
+                char * dev = (char *) buf[b] + (size_t) fp * qz_page_row;
+                char * ho = (char *) host + (size_t) b * np * qz_page_row;
+                if (dir == qz_seq_store::D2H)
+                    CHECK(hipMemcpyAsync(ho, dev, (size_t) np * qz_page_row, hipMemcpyDeviceToHost, stm));
+                else
+                    CHECK(hipMemcpyAsync(dev, ho, (size_t) np * qz_page_row, hipMemcpyHostToDevice, stm));
+            }
+        };
+        sh.blob_bytes = [c](int) { return qz_dn_bytes(c->eng) + qz_cs_bytes(c->eng); };
+        sh.blob_copy = [c](int i, void * host, int dir, hipStream_t stm) {
+            qz_card & K = c->eng.C[i];
+            const size_t dn = qz_dn_bytes(c->eng), cs = qz_cs_bytes(c->eng);
+            char * hd = (char *) host, * hc = (char *) host + dn;
+            CHECK(hipSetDevice(qz_dev_of(i)));
+            if (dir == qz_seq_store::D2H) {
+                CHECK(hipMemcpyAsync(hd, K.dn_all, dn, hipMemcpyDeviceToHost, stm));
+                CHECK(hipMemcpyAsync(hc, K.cs_all, cs, hipMemcpyDeviceToHost, stm));
+            } else {
+                CHECK(hipMemcpyAsync(K.dn_all, hd, dn, hipMemcpyHostToDevice, stm));
+                CHECK(hipMemcpyAsync(K.cs_all, hc, cs, hipMemcpyHostToDevice, stm));
+            }
+        };
+        sh.invalidate_drafter = [c](int from) {
+            if (!c->ds.on) return;
+            for (int r = 0; r < DS_RING; r++)
+                if (c->ds.ring_pos[r] >= from) c->ds.ring_pos[r] = -1;
+        };
+        if (!c->seq.init(sh, QZ_NC, ps))
+            fprintf(stderr, "quartz: sequence store off (no host staging or QZ_KV_STORE=0)\n");
     }
     CHECK(hipSetDevice(qz_dev_of(0)));
 }
@@ -456,6 +503,95 @@ static void qz_commit_tail(q35_ctx * c, int tsrc, const std::vector<int32_t> & g
     c->pc.take(f);
 }
 
+// The phase 1 swap-out: the resident sequence (pc.keys, the previous request) is
+// saved whole into the host store before this request overwrites its rows from the
+// divergence down. Skipped when the store is off, the resident is empty or carries
+// image rows, or the new prompt keeps the resident's whole history (a continuation).
+static void qz_seq_swap_out(q35_ctx * c, const std::vector<uint64_t> & k) {
+    qz_pcache & pc = c->pc;
+    if (!c->seq.on || pc.keys.empty()) return;
+    for (uint64_t x : pc.keys)
+        if (x >> 63) return;                    // image rows are not stored (phase 1)
+    const int d = qz_seq_store::lcp(pc.keys, k);
+    if ((int) pc.keys.size() - 1 - d < 256) return;   // too little of its own to be worth
+    for (const auto & e : c->seq.entries)
+        if (e.keys == pc.keys) return;          // an identical entry is already stored
+    const int hint = c->live_ok ? qz_seq_store::HINT_DONE : qz_seq_store::HINT_ABORT;
+    if (c->live_ok) {
+        // the deepest prompt snapshot below the claim, the entry's second restore point
+        const qz_pcache::slot * s2 = nullptr;
+        const int claim = (int) pc.keys.size() - 1;
+        for (const auto & x : pc.slots)
+            if (x.pos >= d + 256 && x.pos < claim && (!s2 || x.pos > s2->pos)) s2 = &x;
+        c->seq.save_live(pc.keys, pc.owner, hint, d, s2, &pc.blobs);
+        return;
+    }
+    // an unclean end (abort, refused callback): the live state is mid-decode, so the
+    // deepest surviving snapshot is the state to keep and the keys stop at its row
+    qz_pcache::slot * sn = nullptr;
+    for (auto & x : pc.slots)
+        if (x.pos >= 0 && (!sn || x.pos > sn->pos)) sn = &x;
+    if (sn) c->seq.save_slot(pc.keys, pc.owner, hint, d, *sn, pc.blobs);
+}
+
+// The phase 1 swap-in: a store entry whose whole history is a prefix of this prompt
+// restores deeper than the resident snapshots can. The entry's rows past the
+// divergence with the resident go back into the arena, its blob into a pcache slot
+// at its claim row (pc.prefill's match then restores it like any snapshot, with the
+// same rings and control-word reset), and the drafter's ring rows past the
+// divergence are dropped so its window starts partial. True when the swap ran.
+static bool qz_seq_swap_in(q35_ctx * c, const std::vector<uint64_t> & k, int P) {
+    qz_pcache & pc = c->pc;
+    qz_seq_store & ss = c->seq;
+    if (!ss.on || ss.entries.empty()) return false;
+    for (uint64_t x : k)
+        if (x >> 63) return false;               // no image restore (phase 1)
+    // today's best: the deepest resident snapshot that matches this prompt. match
+    // also drops the snapshots this prompt invalidates, which pc.prefill would do
+    // anyway, and re-running it there changes nothing.
+    qz_pcache::slot * rs = pc.keys.empty() ? nullptr : pc.match(k, P);
+    const int s_res = rs ? rs->pos : -1;
+    // per entry the deepest restore point this prompt allows: the claim when the prompt
+    // extends the whole history, else the prompt snapshot pos2 when it extends keys[0..pos2]
+    qz_seq_store::entry * best = nullptr;
+    int bs = 0, bpos = -1;
+    bool b2 = false;
+    for (auto & e : ss.entries) {
+        const int L = qz_seq_store::lcp(e.keys, k);
+        int pos = -1;
+        bool second = false;
+        if (L == (int) e.keys.size()) pos = e.claim;
+        else if (e.pos2 >= 0 && L >= e.pos2 + 1) { pos = e.pos2; second = true; }
+        if (pos < 0) continue;
+        const int s = qz_seq_store::lcp(e.keys, pc.keys);   // rows the arena still holds
+        if ((s >> 6) < e.pg0) continue;   // the arena misses rows below the entry's first page
+        if (pos - s_res < 256) continue;                  // the swap must save rows
+        if (!best || pos > bpos) { best = &e; bs = s; bpos = pos; b2 = second; }
+    }
+    if (!best) return false;
+    const auto t0 = std::chrono::steady_clock::now();
+    size_t bytes = 0;
+    ss.load_pages(*best, bs, &bytes);
+    pc.keys.assign(best->keys.begin(), best->keys.begin() + bpos + 1);
+    pc.forget_past(bs);       // the resident's snapshots past the divergence died with its rows
+    qz_pcache::slot * sn = pc.pick(bpos);
+    const size_t dn = qz_dn_bytes(c->eng), cs = qz_cs_bytes(c->eng);
+    for (int i = 0; i < QZ_NC; i++) {
+        const char * b = (const char *) (b2 ? ss.entry_blob2(*best, i) : ss.entry_blob(*best, i));
+        memcpy(sn->host[i][0], b, dn);
+        memcpy(sn->host[i][1], b + dn, cs);
+    }
+    sn->pos = bpos;
+    sn->owner = best->owner;
+    sn->use = ++pc.clock;
+    ss.h.invalidate_drafter(bs);
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    qz_stamp(stderr);
+    fprintf(stderr, "kv: load %06lx rows %d..%d%s %.0f MB %.1f ms (resident match was %d)\n",
+            best->owner & 0xffffff, bs, bpos, b2 ? " (prompt snapshot)" : "", (bytes + (dn + cs) * QZ_NC) / 1e6, ms, s_res);
+    return true;
+}
+
 // prompt through the batched prefill and decode, or the engine's own path. rc as in
 // generate. mm and row_hash carry the prompt's images; null means text only.
 static int qz_run(q35_ctx * c, const std::vector<int32_t> & p, int max_new, const std::vector<int32_t> & s,
@@ -468,8 +604,15 @@ static int qz_run(q35_ctx * c, const std::vector<int32_t> & p, int max_new, cons
     if (P + max_new > c->max_ctx()) { if (st) st->stop = -1; return -1; }
     c->eng.set_rope_shift(mm ? mm->shift : 0);
     if (c->ds.on) c->ds.set_rope_shift(mm ? mm->shift : 0);
+    const std::vector<uint64_t> k = qz_keys(p, mm, row_hash);
+    // phase 1: the resident sequence's rows are about to be overwritten - swap it
+    // to host first (even when this request takes the engine's own path below and
+    // resets the arena), then swap the deepest stored history in if it beats the
+    // resident snapshots
+    qz_seq_swap_out(c, k);
     if (!c->pf_ok || (P < c->pf_min && !mm)) {
         qz_cache_drop(c);   // the engine's own path resets the arena
+        c->live_ok = false;
         if (mm) { if (st) st->stop = -1; return -1; }   // image rows need the batched prefill
         if (c->plain) {
             const auto tp0 = std::chrono::steady_clock::now();
@@ -516,14 +659,15 @@ static int qz_run(q35_ctx * c, const std::vector<int32_t> & p, int max_new, cons
     h.sync = [&] { c->eng.sync2(); };
     h.aborted = [&] { return c->eng.abort_flag != 0; };   // 0b: an abort keeps the cache
     // message boundary: <|im_start|>
-    const std::vector<uint64_t> k = qz_keys(p, mm, row_hash);
     // 0c: the owner of this request's snapshots, the server's session id or the prompt
     // through the end of the second message
     c->pc.owner = c->owner_req.empty() ? qz_pcache::owner_of(k, QZ_IM_START)
                                        : qz_pcache::owner_hash(c->owner_req.data(), c->owner_req.size());
+    qz_seq_swap_in(c, k, P);
     const int start = c->pc.prefill(p.data(), P, k, QZ_IM_START, 2048, c->tail, h);
     if (start < 0) {   // an abort is not a failure: the cache keeps its snapshots, the live state is stale
         const bool ab = c->eng.abort_flag;
+        c->live_ok = false;
         if (st) st->stop = ab ? 2 : -1;
         return ab ? 0 : -1;
     }
@@ -558,6 +702,7 @@ static int qz_run(q35_ctx * c, const std::vector<int32_t> & p, int max_new, cons
         tsrc = 1;
     }
     if (st && (st->stop == 0 || st->stop == 1)) qz_commit_tail(c, tsrc, gen, P);
+    c->live_ok = st && (st->stop == 0 || st->stop == 1);   // the live state sits at the claim row
     if (st) { st->prefill_ms += pf_ms; st->n_prompt = P; }
     if (qz_rlog_on()) qz_rlog_end(st ? st->n_gen : 0, st ? st->decode_ms : 0.0, st ? st->stop : 0);
     return rc;

@@ -29,6 +29,7 @@
 #include "core/nc.h"
 #include "core/prefix_cache.h"
 #include "core/sampler.h"
+#include "core/seq_store.h"
 #include "kernels/gemv.h"
 #include "kernels/dev.h"
 #include "kernels/pf_gemm.h"
