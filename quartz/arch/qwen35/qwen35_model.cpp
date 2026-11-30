@@ -548,7 +548,14 @@ static void qz_seq_swap_out(q35_ctx * c, const std::vector<uint64_t> & k) {
         const int claim = (int) pc.keys.size() - 1;
         for (const auto & x : pc.slots)
             if (x.pos >= d + 256 && x.pos < claim && (!s2 || x.pos > s2->pos)) s2 = &x;
-        c->seq.save_live(pc.keys, pc.owner, hint, d, s2, &pc.blobs);
+        // the third: the shallowest snapshot past the divergence at a message start, the
+        // end of the messages this request shares with its siblings when it is a subagent
+        // (the rows past it are its own task), where a new sibling restores
+        const qz_pcache::slot * s3 = nullptr;
+        for (const auto & x : pc.slots)
+            if (x.pos > d && x.pos < (s2 ? s2->pos : claim) && (int32_t) pc.keys[x.pos] == QZ_IM_START &&
+                (!s3 || x.pos < s3->pos)) s3 = &x;
+        c->seq.save_live(pc.keys, pc.owner, hint, d, s2, &pc.blobs, s3);
         return;
     }
     // an unclean end (abort, refused callback): the live state is mid-decode, so the
@@ -577,21 +584,21 @@ static bool qz_seq_swap_in(q35_ctx * c, const std::vector<uint64_t> & k, int P) 
     qz_pcache::slot * rs = pc.keys.empty() ? nullptr : pc.match(k, P);
     const int s_res = rs ? rs->pos : -1;
     // per entry the deepest restore point this prompt allows: the claim when the prompt
-    // extends the whole history, else the prompt snapshot pos2 when it extends keys[0..pos2]
+    // extends the whole history, else the prompt snapshot pos2 when it extends keys[0..pos2],
+    // else the siblings' head pos3 when it extends keys[0..pos3]
     qz_seq_store::entry * best = nullptr;
-    int bs = 0, bpos = -1;
-    bool b2 = false;
+    int bs = 0, bpos = -1, bw = 1;
     for (auto & e : ss.entries) {
         const int L = qz_seq_store::lcp(e.keys, k);
-        int pos = -1;
-        bool second = false;
+        int pos = -1, w = 1;
         if (L == (int) e.keys.size()) pos = e.claim;
-        else if (e.pos2 >= 0 && L >= e.pos2 + 1) { pos = e.pos2; second = true; }
+        else if (e.pos2 >= 0 && L >= e.pos2 + 1) { pos = e.pos2; w = 2; }
+        else if (e.pos3 >= 0 && L >= e.pos3 + 1) { pos = e.pos3; w = 3; }
         if (pos < 0) continue;
         const int s = qz_seq_store::lcp(e.keys, pc.keys);   // rows the arena still holds
         if (e.vpg.empty() && (s >> 6) < e.pg0) continue;   // the arena misses rows below the entry's first page
         if (pos - s_res < (e.vpg.empty() ? 256 : 64)) continue;   // the swap must save rows (a VRAM bind is a table swap)
-        if (!best || pos > bpos) { best = &e; bs = s; bpos = pos; b2 = second; }
+        if (!best || pos > bpos) { best = &e; bs = s; bpos = pos; bw = w; }
     }
     if (!best) return false;
     const auto t0 = std::chrono::steady_clock::now();
@@ -607,7 +614,8 @@ static bool qz_seq_swap_in(q35_ctx * c, const std::vector<uint64_t> & k, int P) 
     qz_pcache::slot * sn = pc.pick(bpos);
     const size_t dn = qz_dn_bytes(c->eng), cs = qz_cs_bytes(c->eng);
     for (int i = 0; i < QZ_NC; i++) {
-        const char * b = (const char *) (b2 ? ss.entry_blob2(*best, i) : ss.entry_blob(*best, i));
+        const char * b = (const char *) (bw == 3 ? ss.entry_blob3(*best, i) :
+                                         bw == 2 ? ss.entry_blob2(*best, i) : ss.entry_blob(*best, i));
         memcpy(sn->host[i][0], b, dn);
         memcpy(sn->host[i][1], b + dn, cs);
     }
@@ -618,7 +626,7 @@ static bool qz_seq_swap_in(q35_ctx * c, const std::vector<uint64_t> & k, int P) 
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     qz_stamp(stderr);
     fprintf(stderr, "kv: %s %06lx rows %d..%d%s %.0f MB %.1f ms (resident match was %d)\n",
-            vram ? "bind" : "load", best->owner & 0xffffff, bs, bpos, b2 ? " (prompt snapshot)" : "",
+            vram ? "bind" : "load", best->owner & 0xffffff, bs, bpos, bw == 3 ? " (shared head)" : bw == 2 ? " (prompt snapshot)" : "",
             (bytes + (dn + cs) * QZ_NC) / 1e6, ms, s_res);
     return true;
 }

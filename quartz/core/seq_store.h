@@ -84,6 +84,10 @@ public:
         // extends the prompt but not the generated output (a regenerate, a template that
         // drops old reasoning) restores there. It needs keys[0..pos2].
         int pos2 = -1;
+        // a third at pos3 (-1: none), the shallowest snapshot past the divergence it was
+        // saved at: the end of the messages its siblings share (an agent's subagents),
+        // where a new sibling restores on top of this entry's pages
+        int pos3 = -1;
         char * blk[QZ_NC_MAX] = {};   // per card: pages, then the blob
         // phase 2: kept in VRAM, physical page of every logical page 0 .. claim >> 6 (one
         // reference each); the host block then holds the blobs only. Empty: host form.
@@ -133,13 +137,14 @@ public:
     // pages in the entry's host block
     static int host_pages(const entry & e) { return e.vpg.empty() ? e.pg1 - e.pg0 + 1 : 0; }
     size_t block_bytes(int c, const entry & e) const {
-        return (size_t) host_pages(e) * h.kv_page_bytes(c) + 2 * h.blob_bytes(c);
+        return (size_t) host_pages(e) * h.kv_page_bytes(c) + 3 * h.blob_bytes(c);
     }
     // the entry's blob, after its pages, in its per-card block
     void * entry_blob(const entry & e, int c) const {
         return e.blk[c] + (size_t) host_pages(e) * h.kv_page_bytes(c);
     }
     void * entry_blob2(const entry & e, int c) const { return (char *) entry_blob(e, c) + h.blob_bytes(c); }
+    void * entry_blob3(const entry & e, int c) const { return (char *) entry_blob(e, c) + 2 * h.blob_bytes(c); }
 
     // ---- save: the resident sequence, its KV rows [d0, claim] and its state ----
     // With the page pool on, the entry takes a reference on the live pages 0 .. claim
@@ -147,7 +152,8 @@ public:
 
     // a clean end: the live state is at the claim row (commit_tail ran)
     bool save_live(const std::vector<uint64_t> & keys, uint64_t owner, int hint, int d0,
-                   const qz_pcache::slot * sn2 = nullptr, const std::vector<qz_blob> * blobs = nullptr) {
+                   const qz_pcache::slot * sn2 = nullptr, const std::vector<qz_blob> * blobs = nullptr,
+                   const qz_pcache::slot * sn3 = nullptr) {
         if (d0 < 0 || (int) keys.size() - 1 - d0 < min_rows) return false;
         const int claim = (int) keys.size() - 1;
         if (!alloc_entry(keys, owner, hint, d0, claim)) return false;
@@ -166,6 +172,14 @@ public:
                     off += (*blobs)[j].bytes;
                 }
                 e.pos2 = sn2->pos;
+            }
+            if (sn3 && blobs) {     // the siblings' shared head, host to host
+                size_t off = 0;
+                for (size_t j = 0; j < blobs->size(); j++) {
+                    memcpy((char *) entry_blob3(e, c) + off, sn3->host[c][j], (*blobs)[j].bytes);
+                    off += (*blobs)[j].bytes;
+                }
+                e.pos3 = sn3->pos;
             }
         }
         chk(hipSetDevice(qz_dev_of(0)));
@@ -534,7 +548,7 @@ private:
             chk(hipSetDevice(qz_dev_of(c)));
             copy_pages(c, e.vpg.data() + x.pg0, x.pg1 - x.pg0 + 1, nb[c], D2H);
             const size_t pb = (size_t) (x.pg1 - x.pg0 + 1) * h.kv_page_bytes(c);
-            memcpy(nb[c] + pb, entry_blob(e, c), 2 * h.blob_bytes(c));
+            memcpy(nb[c] + pb, entry_blob(e, c), 3 * h.blob_bytes(c));
             pool_free(e.blk[c], block_bytes(c, e));
             e.blk[c] = nb[c];
         }
