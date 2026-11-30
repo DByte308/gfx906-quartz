@@ -1257,9 +1257,11 @@ def main():
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8090)
     ap.add_argument("--max-ctx", type=int, default=262144, help="context length, at least 1024")
-    ap.add_argument("--temp", type=float, default=1.0, help="default temperature (0 = greedy)")
+    ap.add_argument("--temp", type=float, default=None,
+                    help="default temperature (0 = greedy); Inkling: 0.6, anything else: 1.0")
     ap.add_argument("--top-k", type=int, default=20, help="default top-k (1..64 when sampling)")
-    ap.add_argument("--top-p", type=float, default=0.95, help="default top-p")
+    ap.add_argument("--top-p", type=float, default=None,
+                    help="default top-p; Inkling: 1.0, anything else: 0.95")
     ap.add_argument("--min-p", type=float, default=0.0, help="default min-p")
     ap.add_argument("--mmproj", default=None, help="vision projector GGUF (Qwen: qwen3vl_merger, Inkling: inkling2v): image input in chat")
     ap.add_argument("--drafter", default=None, help="draft GGUF (Qwen: DSpine, Inkling: DSpark)")
@@ -1308,6 +1310,12 @@ def main():
         stop_watch()
     if args.mmproj:
         Handler.eng.attach_vision(args.mmproj)
+    # Inkling's recommended sampling, applied when the request names nothing. An explicit
+    # --temp/--top-p (or a per-request value) always wins.
+    if args.temp is None:
+        args.temp = 0.6 if Handler.eng.arch == "inkling2_loop" else 1.0
+    if args.top_p is None:
+        args.top_p = 1.0 if Handler.eng.arch == "inkling2_loop" else 0.95
     Handler.args = args
     Handler.model_id = model_id(Handler.eng)
     log("ready in %.1f s | ctx %d | %s%s%s%s | %s:%d%s" % (

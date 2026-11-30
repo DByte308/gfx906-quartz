@@ -24,8 +24,8 @@ Every flag and environment variable, with its default.
 | `--tp` | `2` (or `QZ_TP`) | Cards in tensor parallel: `2`, or `4` (experimental; needs `make tp4` and P2P on every pair, no `--mmproj`) |
 | `--host`, `--port` | `127.0.0.1`, `8090` | Bind address; no authentication |
 | `--max-ctx` | `262144` | Context length, at least 1024. Memory per context is in [requirements](requirements.md#memory) |
-| `--temp` | `1.0` | Default temperature; 0 is greedy |
-| `--top-k`, `--top-p`, `--min-p` | `20`, `0.95`, `0` | Default sampling; top-k 1..64 |
+| `--temp` | `1.0` (Inkling: `0.6`) | Default temperature; 0 is greedy |
+| `--top-k`, `--top-p`, `--min-p` | `20`, `0.95` (Inkling: `1.0`), `0` | Default sampling; top-k 1..64 |
 | `--reasoning-effort` | `medium` | Default reasoning effort: `xhigh`, `medium`, `low`, `none` (thinking off: the answer opens directly), or `template` for the template's own default |
 | `--progress` | `0` | Log decode progress every N seconds |
 
