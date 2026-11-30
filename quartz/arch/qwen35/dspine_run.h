@@ -436,6 +436,7 @@ struct qz_dsrun {
                 const double dt_ms = std::chrono::duration<double, std::milli>(clk::now() - tr0).count();
                 qz_rlog_round(log_pos, "dspine", W, nf ? act_n : n_acc, dt_ms, log_toks, nf ? act_n : n_acc);
             }
+            if (!done && eng.kv_grow && !eng.kv_grow(pos + n_acc)) { st.stop = -1; break; }
             if (!done && sw_hook && sw_hook(pos, n_acc, W, toks, out_tok)) {
                 // the round stands whole: MTP resumes at the anchor it just emitted
                 const int act_n = nf ? n_acc - nf + 1 : n_acc;

@@ -151,22 +151,39 @@ static void qz_pf_setup(q35_ctx * c) {
         qz_seq_store::hooks sh;
         sh.kv_page_bytes = [qz_page_row](int) { return (size_t) 34 * qz_page_row; };
         sh.kv_buffers = [](int) { return 1; };   // a page is one contiguous block of the pool
-        sh.kv_copy = [c, qz_page_row](int i, int fp, int np, void * host, int dir, hipStream_t stm) {
+        sh.kv_copy = [c, qz_page_row](int i, const int * phys, int np, void * host, int dir, hipStream_t stm) {
             qz_card & K = c->eng.C[i];
             const size_t pb = (size_t) QZ_KV_SUB * qz_page_row;
             CHECK(hipSetDevice(qz_dev_of(i)));
-            // logical pages fp .. fp + np - 1 through the page table, a run of consecutive
-            // physical pages per copy
+            // a run of consecutive physical pages per copy
             for (int j = 0; j < np;) {
-                const int ph = c->eng.ptab_h[fp + j] / QZ_KV_SUB;
+                const int ph = phys[j];
                 int n = 1;
-                while (j + n < np && c->eng.ptab_h[fp + j + n] / QZ_KV_SUB == ph + n) n++;
+                while (j + n < np && phys[j + n] == ph + n) n++;
                 char * dev = (char *) K.kv_pool + (size_t) ph * pb;
                 char * ho = (char *) host + (size_t) j * pb;
                 if (dir == qz_seq_store::D2H) CHECK(hipMemcpyAsync(ho, dev, (size_t) n * pb, hipMemcpyDeviceToHost, stm));
                 else                          CHECK(hipMemcpyAsync(dev, ho, (size_t) n * pb, hipMemcpyHostToDevice, stm));
                 j += n;
             }
+        };
+        sh.page_dup = [c, qz_page_row](int i, int src, int dst, hipStream_t stm) {
+            qz_card & K = c->eng.C[i];
+            const size_t pb = (size_t) QZ_KV_SUB * qz_page_row;
+            CHECK(hipMemcpyAsync((char *) K.kv_pool + (size_t) dst * pb, (char *) K.kv_pool + (size_t) src * pb,
+                                 pb, hipMemcpyDeviceToDevice, stm));
+        };
+        sh.bind = [c](const std::vector<int> & tab) {
+            // unmapped pages point at the pool's last page, which nothing holds
+            qz_engine & e = c->eng;
+            const int trash = e.C[0].pool_pages - 1;
+            for (size_t i = 0; i < tab.size(); i++) e.ptab_h[i] = (tab[i] >= 0 ? tab[i] : trash) * QZ_KV_SUB;
+            for (int i = 0; i < QZ_NC; i++) {
+                CHECK(hipSetDevice(qz_dev_of(i)));
+                CHECK(hipDeviceSynchronize());   // no kernel reads the table while it changes
+                CHECK(hipMemcpy(e.C[i].ptab_d, e.ptab_h.data(), tab.size() * sizeof(int), hipMemcpyHostToDevice));
+            }
+            CHECK(hipSetDevice(qz_dev_of(0)));
         };
         sh.blob_bytes = [c](int) { return qz_dn_bytes(c->eng) + qz_cs_bytes(c->eng); };
         sh.blob_copy = [c](int i, void * host, int dir, hipStream_t stm) {
@@ -189,6 +206,14 @@ static void qz_pf_setup(q35_ctx * c) {
         };
         if (!c->seq.init(sh, QZ_NC, ps))
             fprintf(stderr, "quartz: sequence store off (no host staging or QZ_KV_STORE=0)\n");
+        else if (qz_env_int("QZ_KV_POOL", 1)) {   // phase 2: the page pool (QZ_KV_POOL=0: phase 1 only)
+            const int n = c->eng.C[0].pool_pages - 1;   // the last page is the unmapped rows' sink
+            // QZ_KV_POOL_PAGES caps the pages handed out (tests of the page-out path)
+            const int cap = qz_env_int("QZ_KV_POOL_PAGES", n);
+            c->seq.init_pool(std::max(1, std::min(n, cap)), n);
+            c->seq.live_keys = &c->pc.keys;
+            c->eng.kv_keep = true;   // the pool holds parked sequences: a reset must not zero it
+        }
     }
     CHECK(hipSetDevice(qz_dev_of(0)));
 }
@@ -564,14 +589,19 @@ static bool qz_seq_swap_in(q35_ctx * c, const std::vector<uint64_t> & k, int P) 
         else if (e.pos2 >= 0 && L >= e.pos2 + 1) { pos = e.pos2; second = true; }
         if (pos < 0) continue;
         const int s = qz_seq_store::lcp(e.keys, pc.keys);   // rows the arena still holds
-        if ((s >> 6) < e.pg0) continue;   // the arena misses rows below the entry's first page
-        if (pos - s_res < 256) continue;                  // the swap must save rows
+        if (e.vpg.empty() && (s >> 6) < e.pg0) continue;   // the arena misses rows below the entry's first page
+        if (pos - s_res < (e.vpg.empty() ? 256 : 64)) continue;   // the swap must save rows (a VRAM bind is a table swap)
         if (!best || pos > bpos) { best = &e; bs = s; bpos = pos; b2 = second; }
     }
     if (!best) return false;
     const auto t0 = std::chrono::steady_clock::now();
     size_t bytes = 0;
-    ss.load_pages(*best, bs, &bytes);
+    const bool vram = !best->vpg.empty();
+    // a page-out during the load sees the live table as holding rows below bs only
+    ss.live_rows = std::min(ss.live_rows, bs);
+    if (vram) ss.bind_entry(*best, bpos >> 6);
+    else ss.load_pages(*best, bs, &bytes);
+    ss.live_rows = bpos + 1;
     pc.keys.assign(best->keys.begin(), best->keys.begin() + bpos + 1);
     pc.forget_past(bs);       // the resident's snapshots past the divergence died with its rows
     qz_pcache::slot * sn = pc.pick(bpos);
@@ -587,8 +617,9 @@ static bool qz_seq_swap_in(q35_ctx * c, const std::vector<uint64_t> & k, int P) 
     ss.h.invalidate_drafter(bs);
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     qz_stamp(stderr);
-    fprintf(stderr, "kv: load %06lx rows %d..%d%s %.0f MB %.1f ms (resident match was %d)\n",
-            best->owner & 0xffffff, bs, bpos, b2 ? " (prompt snapshot)" : "", (bytes + (dn + cs) * QZ_NC) / 1e6, ms, s_res);
+    fprintf(stderr, "kv: %s %06lx rows %d..%d%s %.0f MB %.1f ms (resident match was %d)\n",
+            vram ? "bind" : "load", best->owner & 0xffffff, bs, bpos, b2 ? " (prompt snapshot)" : "",
+            (bytes + (dn + cs) * QZ_NC) / 1e6, ms, s_res);
     return true;
 }
 
@@ -605,6 +636,24 @@ static int qz_run(q35_ctx * c, const std::vector<int32_t> & p, int max_new, cons
     c->eng.set_rope_shift(mm ? mm->shift : 0);
     if (c->ds.on) c->ds.set_rope_shift(mm ? mm->shift : 0);
     const std::vector<uint64_t> k = qz_keys(p, mm, row_hash);
+    qz_seq_store & ss = c->seq;
+    ss.live_rows = (int) c->pc.keys.size();
+    // phase 2: the rows this request writes go on pages private to the live table: the
+    // prompt and a first stretch of the decode up front, the rest as the decode reaches
+    // it (clients ask for the whole context as max_new, and an up-front map of it would
+    // page every parked sequence out)
+    const int wmax = std::min(P + max_new + 128, c->max_ctx()) - 1;   // plus the drafts' overshoot
+    int wend = std::min(P + 1024, wmax);
+    struct grow_guard { qz_engine & e; ~grow_guard() { e.kv_grow = nullptr; } } gg{ c->eng };
+    if (ss.npg)
+        c->eng.kv_grow = [&](int pos) {
+            if (pos + 512 < wend || wend >= wmax) return true;
+            const int to = std::min(wend + 2048, wmax);
+            if (!ss.ensure(wend + 1, to)) return false;
+            ss.commit();
+            wend = to;
+            return true;
+        };
     // phase 1: the resident sequence's rows are about to be overwritten - swap it
     // to host first (even when this request takes the engine's own path below and
     // resets the arena), then swap the deepest stored history in if it beats the
@@ -614,6 +663,12 @@ static int qz_run(q35_ctx * c, const std::vector<int32_t> & p, int max_new, cons
         qz_cache_drop(c);   // the engine's own path resets the arena
         c->live_ok = false;
         if (mm) { if (st) st->stop = -1; return -1; }   // image rows need the batched prefill
+        if (ss.npg) {
+            ss.release_live(0);
+            ss.live_rows = 0;
+            if (!ss.ensure(0, wend)) { if (st) st->stop = -1; return -1; }
+            ss.commit();
+        }
         if (c->plain) {
             const auto tp0 = std::chrono::steady_clock::now();
             c->eng.reset_state();
@@ -648,7 +703,14 @@ static int qz_run(q35_ctx * c, const std::vector<int32_t> & p, int max_new, cons
         }
         c->eng.sync2();
     };
+    bool mapped = false;   // the request's rows are on private pages (ensure ran)
     h.chunk = [&](int a, int b, int mid) {
+        if (!mapped) {
+            ss.live_rows = a;
+            if (!ss.ensure(a, wend)) return -1;
+            ss.commit();
+            mapped = true;
+        }
         float * md[QZ_NC] = {}, * mc[QZ_NC] = {};
         if (mid >= 0)
             for (int i = 0; i < QZ_NC; i++) { md[i] = c->sdn[i]; mc[i] = c->scs[i]; }
@@ -672,6 +734,11 @@ static int qz_run(q35_ctx * c, const std::vector<int32_t> & p, int max_new, cons
         return ab ? 0 : -1;
     }
     c->last_cached = start;
+    if (!mapped) {   // the whole prompt was cached: the decode writes from P - 1 on
+        ss.live_rows = P - 1;
+        if (!ss.ensure(P - 1, wend)) { c->live_ok = false; c->pc.drop(); if (st) st->stop = -1; return -1; }
+        ss.commit();
+    }
     const double pf_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     if (qz_rlog_on())
         qz_rlog_req("qwen35", c->plain ? "plain" : ds_on && c->sw.on ? "switch" : ds_on ? "dspine" : "mtp", p.data(), P);

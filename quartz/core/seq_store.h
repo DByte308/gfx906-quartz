@@ -1,10 +1,19 @@
-// Sequence store (kv sessions phase 1): whole sequences swapped out to host memory
-// before another request's prefill overwrites their KV rows, and swapped back in when
-// a later request extends a stored history. The engine keeps one resident sequence;
-// the store is what makes the others survive. Core owns every byte of host memory:
-// an unpinned pool (mmap, huge pages) for the entries and a pinned DMA staging ring
-// per card; the arch only names its device buffers through the hooks below. No ABI
-// change, no kernel change.
+// Sequence store (kv sessions phases 1-2): sequences kept aside when another request
+// takes the engine, and put back when a later request extends a stored history.
+//
+// Phase 2: the arch's KV is a pool of physical 64-position pages behind a page table
+// (the live table, `tab`). Every holder of a page counts in its refcount: the live
+// table and each entry kept in VRAM. Parking the live sequence is then free: its entry
+// takes a reference on the live pages and only the fixed-size state (the blob) goes to
+// host. Before the engine writes rows, `ensure` gives the live table private pages
+// there (a shared page is copied when it holds rows below the first written one).
+// Binding a VRAM entry is a table swap. When the pool runs dry the least recently used
+// VRAM entry pages out to host in the phase 1 form: its pages from the divergence with
+// the live sequence on, the head trusted to stay resident (the restore checks it).
+//
+// Core owns every byte of host memory: an unpinned pool (mmap, huge pages) for the
+// entries and a pinned DMA staging ring per card; the arch only names its device
+// buffers through the hooks below. No ABI change.
 #pragma once
 
 #include <hip/hip_runtime.h>
@@ -20,6 +29,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <list>
 #include <string>
 #include <vector>
 
@@ -37,12 +47,16 @@ public:
     struct hooks {
         // bytes of one 64-position page across every layer buffer, per card
         std::function<size_t(int)> kv_page_bytes;
-        // layer buffers per card (qwen35: 16 trunk K + 16 V + the MTP pair = 34)
+        // layer buffers per card, the host block's [buffer][page] split (qwen35: 1, a
+        // physical page is one contiguous block of every layer)
         std::function<int(int)> kv_buffers;
-        // pages [first_page, first_page + n) between the arena and host: one
-        // contiguous hipMemcpyAsync per layer buffer, host laid out [buffer][page]
-        // of this call's n pages (core provides the pinned staging half)
-        std::function<void(int, int, int, void *, int, hipStream_t)> kv_copy;
+        // physical pages ph[0 .. n) between the pool and host, host laid out
+        // [buffer][page] of this call's n pages (core provides the pinned staging half)
+        std::function<void(int, const int *, int, void *, int, hipStream_t)> kv_copy;
+        // physical page src copied into dst on card c (every layer buffer)
+        std::function<void(int, int, int, hipStream_t)> page_dup;
+        // the live table into the engine's page table (-1: unmapped), cards idle after
+        std::function<void(const std::vector<int> &)> bind;
         // bytes of the arch's fixed-size state at the claim row, per card
         std::function<size_t(int)> blob_bytes;
         // that state between the live buffers and host, host laid out as blob_copy
@@ -71,12 +85,15 @@ public:
         // drops old reasoning) restores there. It needs keys[0..pos2].
         int pos2 = -1;
         char * blk[QZ_NC_MAX] = {};   // per card: pages, then the blob
+        // phase 2: kept in VRAM, physical page of every logical page 0 .. claim >> 6 (one
+        // reference each); the host block then holds the blobs only. Empty: host form.
+        std::vector<int> vpg;
     };
 
     hooks h;
     bool on = false;
     int ncard = 2;
-    std::vector<entry> entries;
+    std::list<entry> entries;      // a list: eviction must not move the other entries
 
     bool init(const hooks & hk, int nc, const hipStream_t * streams) {
         h = hk;
@@ -113,16 +130,20 @@ public:
         return q;
     }
     size_t page_bytes(int c) const { return h.kv_page_bytes(c); }
+    // pages in the entry's host block
+    static int host_pages(const entry & e) { return e.vpg.empty() ? e.pg1 - e.pg0 + 1 : 0; }
     size_t block_bytes(int c, const entry & e) const {
-        return (size_t) (e.pg1 - e.pg0 + 1) * h.kv_page_bytes(c) + 2 * h.blob_bytes(c);
+        return (size_t) host_pages(e) * h.kv_page_bytes(c) + 2 * h.blob_bytes(c);
     }
     // the entry's blob, after its pages, in its per-card block
     void * entry_blob(const entry & e, int c) const {
-        return e.blk[c] + (size_t) (e.pg1 - e.pg0 + 1) * h.kv_page_bytes(c);
+        return e.blk[c] + (size_t) host_pages(e) * h.kv_page_bytes(c);
     }
     void * entry_blob2(const entry & e, int c) const { return (char *) entry_blob(e, c) + h.blob_bytes(c); }
 
     // ---- save: the resident sequence, its KV rows [d0, claim] and its state ----
+    // With the page pool on, the entry takes a reference on the live pages 0 .. claim
+    // instead (no page copy); d0 only decides whether it is worth keeping.
 
     // a clean end: the live state is at the claim row (commit_tail ran)
     bool save_live(const std::vector<uint64_t> & keys, uint64_t owner, int hint, int d0,
@@ -131,11 +152,10 @@ public:
         const int claim = (int) keys.size() - 1;
         if (!alloc_entry(keys, owner, hint, d0, claim)) return false;
         const auto t0 = std::chrono::steady_clock::now();
-        size_t bytes = 0;
+        entry & e = pending();
         for (int c = 0; c < ncard; c++) {
             chk(hipSetDevice(qz_dev_of(c)));
-            entry & e = pending();
-            copy_pages(c, e.pg0, e.pg1 - e.pg0 + 1, e.blk[c], e.pg0, e.pg1 - e.pg0 + 1, D2H);
+            if (e.vpg.empty()) copy_pages(c, phys_of(e.pg0, e.pg1), host_pages(e), e.blk[c], D2H);
             h.blob_copy(c, blob_st[c], D2H, st[c]);
             chk(hipStreamSynchronize(st[c]));
             memcpy(entry_blob(e, c), blob_st[c], h.blob_bytes(c));
@@ -147,10 +167,9 @@ public:
                 }
                 e.pos2 = sn2->pos;
             }
-            bytes += (size_t) (e.pg1 - e.pg0 + 1) * h.kv_page_bytes(c) + h.blob_bytes(c);
         }
         chk(hipSetDevice(qz_dev_of(0)));
-        insert(pending(), bytes, t0, d0);
+        insert(pending(), t0, d0);
         return true;
     }
     // an unclean end (abort, refused callback): the live state is mid-decode, so the
@@ -163,34 +182,35 @@ public:
         entry & e = pending();
         e.keys.resize(claim + 1);
         const auto t0 = std::chrono::steady_clock::now();
-        size_t bytes = 0;
         for (int c = 0; c < ncard; c++) {
             chk(hipSetDevice(qz_dev_of(c)));
-            copy_pages(c, e.pg0, e.pg1 - e.pg0 + 1, e.blk[c], e.pg0, e.pg1 - e.pg0 + 1, D2H);
-            chk(hipSetDevice(qz_dev_of(c)));
+            if (e.vpg.empty()) copy_pages(c, phys_of(e.pg0, e.pg1), host_pages(e), e.blk[c], D2H);
             size_t off = 0;
             for (size_t j = 0; j < blobs.size(); j++) {
                 memcpy((char *) entry_blob(e, c) + off, sn.host[c][j], blobs[j].bytes);
                 off += blobs[j].bytes;
             }
-            bytes += block_bytes(c, e);
         }
         chk(hipSetDevice(qz_dev_of(0)));
-        insert(pending(), bytes, t0, d0);
+        insert(pending(), t0, d0);
         return true;
     }
 
-    // ---- restore: rows [from, claim] of a stored entry back into the arena ----
-    // `from` must lie at or past the entry's first page. The blob is not touched
-    // here: the caller copies it into a pcache slot (host to host) and lets
-    // pc.prefill's match restore it with the usual reset.
+    // ---- restore: rows [from, claim] of a host-form entry back into the arena ----
+    // `from` must lie at or past the entry's first page. The live table gets fresh
+    // pages from `from`'s page on (the old ones may be shared with VRAM entries). The
+    // blob is not touched here: the caller copies it into a pcache slot (host to host)
+    // and lets pc.prefill's match restore it with the usual reset.
     double load_pages(entry & e, int from, size_t * bytes_out = nullptr) {
         const auto t0 = std::chrono::steady_clock::now();
         const int pa = from >> 6, np = e.pg1 - pa + 1;
         size_t bytes = 0;
+        if (npg)
+            for (int lp = pa; lp <= e.pg1; lp++) fresh(lp, &e);
         for (int c = 0; c < ncard; c++) {
             chk(hipSetDevice(qz_dev_of(c)));
-            copy_pages(c, pa, np, e.blk[c], e.pg0, e.pg1 - e.pg0 + 1, H2D);
+            copy_pages(c, phys_of(pa, e.pg1), np, e.blk[c] + (size_t) (pa - e.pg0) * h.kv_page_bytes(c) / h.kv_buffers(c),
+                       H2D, e.pg1 - e.pg0 + 1);
             bytes += (size_t) np * h.kv_page_bytes(c);
         }
         chk(hipSetDevice(qz_dev_of(0)));
@@ -198,14 +218,87 @@ public:
         if (bytes_out) *bytes_out = bytes;
         return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     }
+    // a VRAM entry's pages 0 .. lp1 become the live table (references, no copy); the
+    // old live pages are released
+    void bind_entry(entry & e, int lp1) {
+        release_live(0);
+        for (int lp = 0; lp <= lp1; lp++) { tab[lp] = e.vpg[lp]; ref[e.vpg[lp]]++; }
+        dirty = true;
+        e.last_use = now_s();
+    }
+
+    // ---- the VRAM page pool (phase 2) ----
+    int npg = 0;                  // physical pages under management (0: pool off, identity table)
+    std::vector<int> ref;         // per physical page: its holders (live table, VRAM entries)
+    std::vector<int> freel;       // pages nobody holds, popped from the back
+    std::vector<int> tab;         // the live table: logical page -> physical (-1: unmapped)
+    bool dirty = false;           // tab changed since the last commit
+    const std::vector<uint64_t> * live_keys = nullptr;   // the live sequence's keys
+    int live_rows = 0;            // rows of live_keys the live table really holds
+
+    // npg physical pages, n_logical table entries. The table starts empty: the first
+    // request maps pages in order, as the identity table had them.
+    void init_pool(int pages, int n_logical) {
+        npg = pages;
+        ref.assign(npg, 0);
+        freel.clear();
+        for (int p = npg - 1; p >= 0; p--) freel.push_back(p);
+        tab.assign(n_logical, -1);
+        dirty = true;
+    }
+    // the live table's physical pages from logical page a (through b), the identity
+    // when the pool is off
+    const int * phys_of(int a, int b) {
+        if (npg) return tab.data() + a;
+        while ((int) ident.size() <= b) ident.push_back((int) ident.size());
+        return ident.data() + a;
+    }
+    std::vector<int> ident;
+    // drop the live table's pages from logical page lp on
+    void release_live(int lp) {
+        for (int i = std::max(lp, 0); i < (int) tab.size(); i++)
+            if (tab[i] >= 0) { unref(tab[i]); tab[i] = -1; dirty = true; }
+    }
+    // Rows r0 .. r1 of the live table writable: every page there private to it. A shared
+    // page is copied when it holds live rows below r0 (r0's own page); the others get a
+    // fresh page, their old rows are about to be rewritten. False: out of pages.
+    bool ensure(int r0, int r1) {
+        if (!npg) return true;
+        r1 = std::min(r1, (int) tab.size() * 64 - 1);
+        for (int lp = r0 >> 6; lp <= r1 >> 6; lp++) {
+            const int p = tab[lp];
+            if (p >= 0 && ref[p] == 1) continue;
+            const bool keep = p >= 0 && lp == r0 >> 6 && (r0 & 63);
+            if (keep) {
+                const int q = palloc(nullptr);
+                if (q < 0) return false;
+                for (int c = 0; c < ncard; c++) {
+                    chk(hipSetDevice(qz_dev_of(c)));
+                    h.page_dup(c, p, q, st[c]);
+                }
+                for (int c = 0; c < ncard; c++) chk(hipStreamSynchronize(st[c]));
+                chk(hipSetDevice(qz_dev_of(0)));
+                unref(p);
+                tab[lp] = q;
+                dirty = true;
+            } else if (!fresh(lp, nullptr)) return false;
+        }
+        return true;
+    }
+    // the live table into the engine, when it changed
+    void commit() {
+        if (!npg || !dirty) return;
+        h.bind(tab);
+        dirty = false;
+    }
 
     // the entry being restored is never an eviction victim
-    void evict_for(size_t need, const entry * keep) {
+    void evict_for(size_t need, const entry * keep, const entry * keep2 = nullptr) {
         while (live + need > budget && !entries.empty()) {
             entry * best = nullptr;
             double best_key = 0;
             for (auto & e : entries) {
-                if (&e == keep) continue;
+                if (&e == keep || &e == keep2) continue;
                 // done entries go first once they have been idle a while, then the
                 // least recently used; an aborted or continuing request is likely back
                 double key;
@@ -224,6 +317,7 @@ public:
                 e.owner & 0xffffff, e.pg0 * 64, e.claim, entry_mb(e), e.hint, now_s() - e.last_use);
         for (int c = 0; c < ncard; c++)
             if (e.blk[c]) { pool_free(e.blk[c], block_bytes(c, e)); e.blk[c] = nullptr; }
+        for (int p : e.vpg) unref(p);
         entries.erase(std::find_if(entries.begin(), entries.end(),
                                   [&](const entry & x) { return &x == &e; }));
     }
@@ -288,6 +382,12 @@ private:
         held.claim = claim;
         held.pg0 = d0 >> 6;
         held.pg1 = claim >> 6;
+        if (npg) {   // phase 2: a reference on the live pages, the block holds the blobs
+            if (held.pg1 >= (int) tab.size()) return false;
+            held.pg0 = 0;
+            held.vpg.assign(tab.begin(), tab.begin() + held.pg1 + 1);
+            for (int p : held.vpg) if (p < 0) return false;
+        }
         size_t need = 0;
         for (int c = 0; c < ncard; c++) need += block_bytes(c, held);
         evict_for(need, nullptr);
@@ -305,53 +405,60 @@ private:
             }
             live += block_bytes(c, held);
         }
+        for (int p : held.vpg) ref[p]++;   // only now: a failed entry holds nothing
         return true;
     }
-    void insert(entry & e, size_t bytes, std::chrono::steady_clock::time_point t0, int d0) {
-        (void) bytes;
+    void insert(entry & e, std::chrono::steady_clock::time_point t0, int d0) {
         const double mb = entry_mb(e);
         // the same owner's newer sequence replaces its older entry in place
-        for (size_t i = 0; i < entries.size(); i++)
-            if (entries[i].owner == e.owner) {
-                evict(entries[i]);
+        for (auto & x : entries)
+            if (x.owner == e.owner) {
+                evict(x);
                 break;
             }
         entries.push_back(std::move(e));
         held = entry{};
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         qz_stamp(stderr);
-        fprintf(stderr, "kv: save %06lx rows %d..%d %.0f MB %.1f ms\n",
-                entries.back().owner & 0xffffff, d0, entries.back().claim, mb, ms);
+        if (entries.back().vpg.empty())
+            fprintf(stderr, "kv: save %06lx rows %d..%d %.0f MB %.1f ms\n",
+                    entries.back().owner & 0xffffff, d0, entries.back().claim, mb, ms);
+        else
+            fprintf(stderr, "kv: park %06lx rows 0..%d in VRAM (own from %d), blobs %.0f MB %.1f ms, %zu pages free\n",
+                    entries.back().owner & 0xffffff, entries.back().claim, d0, mb, ms, freel.size());
     }
 
-    // Pages between the arena and an entry's block, chunked through the staging
+    // Pages between the pool and an entry's block, chunked through the staging
     // halves: the DMA of chunk j runs while the CPU moves chunk j - 1, so the copy
     // goes at the PCIe rate (the pool is not pinned, so every DMA passes a half).
-    // Block layout per card: buffer b's pages [blk_pg0, blk_pg0 + blk_np) at
-    // blk + b * blk_np * sub; the staging half the same, for this call's pages.
-    void copy_pages(int c, int fp, int n, char * blk, int blk_pg0, int blk_np, int dir) {
+    // ph[0 .. n) the physical pages; the block holds buffer b's pages at
+    // blk + b * blk_np * sub (blk_np: the block's pages per buffer, n by default),
+    // the staging half the same for this call's pages.
+    void copy_pages(int c, const int * ph, int n, char * blk, int dir, int blk_np = -1) {
+        if (n <= 0) return;
+        if (blk_np < 0) blk_np = n;
         const size_t pb = h.kv_page_bytes(c), sub = pb / h.kv_buffers(c);
         const int nb = h.kv_buffers(c);
         const int per = (int) std::max<size_t>(1, half_bytes / pb);
         const int chunks = (n + per - 1) / per;
-        // the CPU side of chunk (f .. f + m - 1) through half `cur`
+        // the CPU side of chunk (call pages f .. f + m - 1) through half `cur`
         auto cpu = [&](int f, int m, int cur) {
             for (int b = 0; b < nb; b++) {
                 char * ho = half[c][cur] + (size_t) b * m * sub;
-                char * po = blk + (size_t) b * blk_np * sub + (size_t) (f - blk_pg0) * sub;
+                char * po = blk + (size_t) b * blk_np * sub + (size_t) f * sub;
                 if (dir == H2D) memcpy(ho, po, (size_t) m * sub);
                 else            memcpy(po, ho, (size_t) m * sub);
             }
         };
         for (int j = 0; j < chunks; j++) {
-            const int m = std::min(per, n - j * per), f = fp + j * per, cur = j & 1;
+            const int m = std::min(per, n - j * per), f = j * per, cur = j & 1;
             if (dir == H2D) {           // the CPU fills the half while the previous DMA runs
                 if (j >= 2) chk(hipEventSynchronize(ev[c][cur]));   // its half's last reader
                 cpu(f, m, cur);
-                h.kv_copy(c, f, m, half[c][cur], dir, st[c]);
+                h.kv_copy(c, ph + f, m, half[c][cur], dir, st[c]);
                 chk(hipEventRecord(ev[c][cur], st[c]));
             } else {                     // the GPU fills the half while the CPU drains the previous one
-                h.kv_copy(c, f, m, half[c][cur], dir, st[c]);
+                h.kv_copy(c, ph + f, m, half[c][cur], dir, st[c]);
                 chk(hipEventRecord(ev[c][cur], st[c]));
                 if (j >= 1) {
                     const int mp = std::min(per, n - (j - 1) * per);
@@ -361,6 +468,81 @@ private:
             }
         }
         chk(hipEventSynchronize(ev[c][(chunks - 1) & 1]));   // the last DMA decides completion
-        if (dir == D2H) cpu(fp + (chunks - 1) * per, std::min(per, n - (chunks - 1) * per), (chunks - 1) & 1);
+        if (dir == D2H) cpu((chunks - 1) * per, std::min(per, n - (chunks - 1) * per), (chunks - 1) & 1);
+    }
+
+    // ---- page pool internals ----
+    void unref(int p) {
+        if (--ref[p] == 0) freel.push_back(p);
+    }
+    // a free physical page with one reference, paging VRAM entries out to host (least
+    // recently used first) until one frees; never `keep`. -1: none left.
+    int palloc(const entry * keep) {
+        while (freel.empty()) {
+            entry * v = nullptr;
+            for (auto & e : entries)
+                if (!e.vpg.empty() && &e != keep && (!v || e.last_use < v->last_use)) v = &e;
+            if (!v) {
+                qz_stamp(stderr);
+                fprintf(stderr, "kv: out of VRAM pages\n");
+                return -1;
+            }
+            page_out(*v, keep);
+        }
+        const int p = freel.back();
+        freel.pop_back();
+        ref[p] = 1;
+        return p;
+    }
+    // logical page lp of the live table onto a fresh page (old rows not kept)
+    bool fresh(int lp, const entry * keep) {
+        const int q = palloc(keep);
+        if (q < 0) return false;
+        if (tab[lp] >= 0) unref(tab[lp]);
+        tab[lp] = q;
+        dirty = true;
+        return true;
+    }
+    // A VRAM entry to the phase 1 host form: its pages from the divergence with the
+    // live sequence on (the rows below are the live table's), or dropped when the
+    // host pool has no room.
+    void page_out(entry & e, const entry * keep) {
+        const auto t0 = std::chrono::steady_clock::now();
+        int d = live_keys ? std::min(lcp(e.keys, *live_keys), live_rows) : 0;
+        d = std::min(d, e.claim);
+        entry x;
+        x.pg0 = d >> 6;
+        x.pg1 = e.pg1;
+        size_t need = 0;
+        for (int c = 0; c < ncard; c++) need += block_bytes(c, x);
+        // the blobs move from the old block, which is freed after
+        evict_for(need, keep, &e);
+        bool ok = live + need <= budget;
+        char * nb[QZ_NC_MAX] = {};
+        for (int c = 0; ok && c < ncard; c++) {
+            nb[c] = (char *) pool_alloc(block_bytes(c, x));
+            if (!nb[c]) ok = false; else live += block_bytes(c, x);
+        }
+        if (!ok) {
+            for (int c = 0; c < ncard; c++) if (nb[c]) pool_free(nb[c], block_bytes(c, x));
+            evict(e);
+            return;
+        }
+        for (int c = 0; c < ncard; c++) {
+            chk(hipSetDevice(qz_dev_of(c)));
+            copy_pages(c, e.vpg.data() + x.pg0, x.pg1 - x.pg0 + 1, nb[c], D2H);
+            const size_t pb = (size_t) (x.pg1 - x.pg0 + 1) * h.kv_page_bytes(c);
+            memcpy(nb[c] + pb, entry_blob(e, c), 2 * h.blob_bytes(c));
+            pool_free(e.blk[c], block_bytes(c, e));
+            e.blk[c] = nb[c];
+        }
+        chk(hipSetDevice(qz_dev_of(0)));
+        for (int p : e.vpg) unref(p);
+        e.vpg.clear();
+        e.pg0 = x.pg0;
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        qz_stamp(stderr);
+        fprintf(stderr, "kv: page out %06lx rows %d..%d to host %.0f MB %.1f ms, %zu pages free\n",
+                e.owner & 0xffffff, x.pg0 * 64, e.claim, entry_mb(e), ms, freel.size());
     }
 };
