@@ -226,6 +226,7 @@ static int qz_switch_run(q35_ctx * c, int pos, int32_t anchor, int max_new, cons
     struct emit_wrap { qz_emit_cb cb; void * user; q35_ctx * c; };
     emit_wrap ew{ cb, user, c };
     w.rg.reset();
+    w.rg.feed("\n", 1);   // byte 0 of the generation counts as start-of-line, for the \n``` fence
     const qz_emit_cb wcb = [](void * u, const int32_t * t, int n) -> bool {
         auto * x = (emit_wrap *) u;
         auto & pc_ = x->c->sw.piece;

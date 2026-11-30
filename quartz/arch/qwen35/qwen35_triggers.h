@@ -19,5 +19,6 @@ static const qz_trigger QZ_DS_TRIGGERS[] = {
     { "<parameter=edits>",   "</parameter>" },   // pi edit: old/new text, mostly copied from context
     { "<parameter=newText>", "</parameter>" },   // edit tools with separate old/new parameters
     { "<parameter=oldText>", "</parameter>" },
-    { "```",                 "```" },            // a fenced code block in the answer or thinking
+    { "\n```",               "\n```" },          // a fenced code block in the answer or thinking;
+                                                  // line-anchored: a mid-line ``` in prose must not flip the fence state
 };
