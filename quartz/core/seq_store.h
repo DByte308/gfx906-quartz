@@ -410,12 +410,14 @@ private:
     }
     void insert(entry & e, std::chrono::steady_clock::time_point t0, int d0) {
         const double mb = entry_mb(e);
-        // the same owner's newer sequence replaces its older entry in place
-        for (auto & x : entries)
-            if (x.owner == e.owner) {
-                evict(x);
-                break;
-            }
+        // a later turn of a stored history replaces it: the new keys run through the old
+        // entry's whole history. Not the owner tag: an agent's subagents often share the
+        // first messages the tag hashes, and each must keep its own entry.
+        for (auto it = entries.begin(); it != entries.end();) {
+            auto nx = std::next(it);
+            if (lcp(it->keys, e.keys) == (int) it->keys.size()) evict(*it);
+            it = nx;
+        }
         entries.push_back(std::move(e));
         held = entry{};
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
