@@ -67,6 +67,10 @@ struct qz_card {
     std::vector<qz_trunk_w> wh;     // host copy of the per-layer weight and state pointers (prefill)
     qz_mtp_w mw = {};
     __half * kvk_m = nullptr, * kvv_m = nullptr;
+    __half * kv_pool = nullptr;     // [pool_pages][QZ_KV_SUB][sub_rows] f16, the buffers point into it
+    int pool_pages = 0;
+    size_t sub_rows = 0;            // f16 per buffer per page: hkv * 64 * 256
+    int * ptab_d = nullptr;         // this card's qz_ptab (the bound sequence's page table)
     size_t mtp_arena_rows = 0;
     qz_xbufs x;                     // exchange buffers (core/cards.h)
     // Shared scratch for the cycle, verify and prefill buffers, never live together
@@ -124,6 +128,7 @@ struct qz_tail {
 class qz_engine {
 public:
     qz_card C[QZ_NC];
+    std::vector<int> ptab_h;        // host copy of the bound page table (the same on every card)
     qz_trunk_args H = {};      // per-call fields; everything else is per card
     bool H_mtp = false;
     int cyc = 0;               // cycle parity counter for qz_cycle's replay ring
@@ -204,7 +209,8 @@ private:
 inline int qz_kv_pages(int steps) { return (steps + QZ_TMAX + 63) / 64 + 1; }
 inline int qz_kv_pages_mtp(int steps) { return (steps + 2 * QZ_TMAX + 63) / 64 + 1; }
 inline size_t qz_kv_bytes(int steps, int n_attn = 16) {
-    return ((size_t) n_attn * qz_kv_pages(steps) + qz_kv_pages_mtp(steps)) * g2_HKV * BLKPOS * HD * 2 * 2;
+    (void) n_attn;   // the pool holds every layer buffer in each page (QZ_KV_SUB)
+    return (size_t) qz_kv_pages_mtp(steps) * QZ_KV_SUB * g2_HKV * BLKPOS * HD * 2;
 }
 
 inline int qz_engine::init(const char * path, int steps_, int slot_t_, int adapt_slack_) {
@@ -329,18 +335,30 @@ inline int qz_engine::init(const char * path, int steps_, int slot_t_, int adapt
         A.mtp_q = K.mtp_q_d;
         A.mtp_tk_mine = K.mtp_tk_d;
         A.mtp_invT = 0.f;
-        K.arena_rows = (size_t) n_pages * g2_HKV * BLKPOS * HD;
+        // one KV pool of physical pages (qwen35_hparams.h): buffer b of a page sits at
+        // subpage b, K of attention layer a at a, V at 16 + a, the MTP pair at 32, 33
+        (void) n_pages;
+        K.pool_pages = n_pages_m;
+        K.sub_rows = (size_t) g2_HKV * BLKPOS * HD;
+        K.arena_rows = K.mtp_arena_rows = (size_t) K.pool_pages * K.sub_rows;   // per buffer, as before
+        if (K.pool_pages > QZ_PTAB_MAX) { fprintf(stderr, "engine: %d KV pages, the page table holds %d\n", K.pool_pages, QZ_PTAB_MAX); return 1; }
+        {
+            qz_mem_scope mem_kv("kv");
+            fz((void **) &K.kv_pool, (size_t) K.pool_pages * QZ_KV_SUB * K.sub_rows * 2);
+        }
         K.kvk.resize(hp.n_attn); K.kvv.resize(hp.n_attn);
         for (int a = 0; a < hp.n_attn; a++) {
-            qz_mem_scope mem_kv("kv");
-            fz((void **) &K.kvk[a], K.arena_rows * 2);
-            fz((void **) &K.kvv[a], K.arena_rows * 2);
+            K.kvk[a] = K.kv_pool + (size_t) a * K.sub_rows;
+            K.kvv[a] = K.kv_pool + (size_t) (16 + a) * K.sub_rows;
         }
-        K.mtp_arena_rows = (size_t) n_pages_m * g2_HKV * BLKPOS * HD;
-        {
-            qz_mem_scope mem_kvm("kv mtp");
-            fz((void **) &K.kvk_m, K.mtp_arena_rows * 2);
-            fz((void **) &K.kvv_m, K.mtp_arena_rows * 2);
+        K.kvk_m = K.kv_pool + (size_t) 32 * K.sub_rows;
+        K.kvv_m = K.kv_pool + (size_t) 33 * K.sub_rows;
+        {   // the identity page table: logical page i is physical page i
+            std::vector<int> id(QZ_PTAB_MAX);
+            for (int i = 0; i < QZ_PTAB_MAX; i++) id[i] = i * QZ_KV_SUB;
+            CHECK(hipGetSymbolAddress((void **) &K.ptab_d, HIP_SYMBOL(qz_ptab)));
+            CHECK(hipMemcpy(K.ptab_d, id.data(), id.size() * sizeof(int), hipMemcpyHostToDevice));
+            if (c == 0) ptab_h = id;
         }
         // exchange: inbox data, checksums, head-merge pairs, flag on its own line
         CHECK(K.x.alloc(QZ_TMAX, D, c, QZ_NC - 1));
@@ -572,12 +590,7 @@ inline void qz_engine::reset_state() {
         CHECK(hipMemset(K.ctl_d, 0, 8 * sizeof(int)));
         CHECK(hipMemset(K.bst, 0, sizeof(qz_barrier_state)));
         CHECK(hipMemset(K.bst_m, 0, sizeof(qz_barrier_state)));
-        CHECK(hipMemset(K.kvk_m, 0, K.mtp_arena_rows * 2));
-        CHECK(hipMemset(K.kvv_m, 0, K.mtp_arena_rows * 2));
-        for (int a = 0; a < hp.n_attn; a++) {
-            CHECK(hipMemset(K.kvk[a], 0, K.arena_rows * 2));
-            CHECK(hipMemset(K.kvv[a], 0, K.arena_rows * 2));
-        }
+        CHECK(hipMemset(K.kv_pool, 0, (size_t) K.pool_pages * QZ_KV_SUB * K.sub_rows * 2));
         CHECK(hipDeviceSynchronize());
     }
     CHECK(hipSetDevice(qz_dev_of(0)));

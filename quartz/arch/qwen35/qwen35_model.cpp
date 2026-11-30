@@ -144,28 +144,28 @@ static void qz_pf_setup(q35_ctx * c) {
         // 12 slots (0c): the victim keeps the head plus the newest snapshot of each of
         // the last 4 owners, so a parent needs room beyond a wave of children.
         c->pc.init({ dn, cs }, 12, ps, QZ_NC);
-        // the sequence store's hooks: the 34 KV buffers of a card (16 trunk layers K
-        // and V, the MTP layer's pair), the fixed state (dn, cs) and the DSpine ring's
-        // validity tracker. A page is 64 positions of one buffer, contiguous from
-        // qz_kv_row(64 * p, hkv, 0) and spanning hkv * 64 * head_dim halfs.
+        // the sequence store's hooks: the KV pool's pages (all 34 layer buffers of 64
+        // positions, one contiguous block per physical page), the fixed state (dn, cs)
+        // and the DSpine ring's validity tracker.
         const size_t qz_page_row = (size_t) g2_HKV * 64 * c->eng.hp.head_dim * 2;
         qz_seq_store::hooks sh;
         sh.kv_page_bytes = [qz_page_row](int) { return (size_t) 34 * qz_page_row; };
-        sh.kv_buffers = [](int) { return 34; };
+        sh.kv_buffers = [](int) { return 1; };   // a page is one contiguous block of the pool
         sh.kv_copy = [c, qz_page_row](int i, int fp, int np, void * host, int dir, hipStream_t stm) {
             qz_card & K = c->eng.C[i];
-            __half * buf[34];
-            for (int a = 0; a < (int) K.kvk.size(); a++) { buf[a] = K.kvk[a]; buf[16 + a] = K.kvv[a]; }
-            buf[32] = K.kvk_m;
-            buf[33] = K.kvv_m;
+            const size_t pb = (size_t) QZ_KV_SUB * qz_page_row;
             CHECK(hipSetDevice(qz_dev_of(i)));
-            for (int b = 0; b < 34; b++) {
-                char * dev = (char *) buf[b] + (size_t) fp * qz_page_row;
-                char * ho = (char *) host + (size_t) b * np * qz_page_row;
-                if (dir == qz_seq_store::D2H)
-                    CHECK(hipMemcpyAsync(ho, dev, (size_t) np * qz_page_row, hipMemcpyDeviceToHost, stm));
-                else
-                    CHECK(hipMemcpyAsync(dev, ho, (size_t) np * qz_page_row, hipMemcpyHostToDevice, stm));
+            // logical pages fp .. fp + np - 1 through the page table, a run of consecutive
+            // physical pages per copy
+            for (int j = 0; j < np;) {
+                const int ph = c->eng.ptab_h[fp + j] / QZ_KV_SUB;
+                int n = 1;
+                while (j + n < np && c->eng.ptab_h[fp + j + n] / QZ_KV_SUB == ph + n) n++;
+                char * dev = (char *) K.kv_pool + (size_t) ph * pb;
+                char * ho = (char *) host + (size_t) j * pb;
+                if (dir == qz_seq_store::D2H) CHECK(hipMemcpyAsync(ho, dev, (size_t) n * pb, hipMemcpyDeviceToHost, stm));
+                else                          CHECK(hipMemcpyAsync(dev, ho, (size_t) n * pb, hipMemcpyHostToDevice, stm));
+                j += n;
             }
         };
         sh.blob_bytes = [c](int) { return qz_dn_bytes(c->eng) + qz_cs_bytes(c->eng); };

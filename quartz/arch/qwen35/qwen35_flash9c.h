@@ -47,7 +47,8 @@ __device__ __forceinline__ void qz_fl9c_flash(const __half * __restrict__ kv_k, 
         const int plim = pos + T;                         // rows >= plim are not written yet
         fl9_v4 rk0, rk1, rk2, rk3, rv0, rv1, rv2, rv3;
 #define FL9C_LOAD_K(tl_) do {                                                                  \
-            const __half * src_ = kv_k + qz_kv_row(min((tl_) * FL9_TP + kp, plim - 1), HKV, kvh) + kc * 8; \
+            const size_t pg_ = qz_kv_pg(min((tl_) * FL9_TP, plim - 1));   /* the tile's page */  \
+            const __half * src_ = kv_k + qz_kv_row_at(pg_, min((tl_) * FL9_TP + kp, plim - 1), HKV, kvh) + kc * 8; \
             rk0 = *(const fl9_v4 *) (src_); rk1 = *(const fl9_v4 *) (src_ + 64);                \
             rk2 = *(const fl9_v4 *) (src_ + 128); rk3 = *(const fl9_v4 *) (src_ + 192); } while (0)
 #define FL9C_STORE_K() do {                                                                     \
@@ -56,8 +57,9 @@ __device__ __forceinline__ void qz_fl9c_flash(const __half * __restrict__ kv_k, 
             *(fl9_v4 *) (dst_ + (((kc + 16) ^ x_) * 8)) = rk2; *(fl9_v4 *) (dst_ + (((kc + 24) ^ x_) * 8)) = rk3; } while (0)
 #define FL9C_LOAD_V(tl_) do {                                                                  \
             const int p_ = (tl_) * FL9_TP + 2 * vk;                                               \
-            const __half * s0_ = kv_v + qz_kv_row(min(p_, plim - 1), HKV, kvh) + vc * 8;          \
-            const __half * s1_ = kv_v + qz_kv_row(min(p_ + 1, plim - 1), HKV, kvh) + vc * 8;      \
+            const size_t pg_ = qz_kv_pg(min((tl_) * FL9_TP, plim - 1));   /* the tile's page */  \
+            const __half * s0_ = kv_v + qz_kv_row_at(pg_, min(p_, plim - 1), HKV, kvh) + vc * 8;  \
+            const __half * s1_ = kv_v + qz_kv_row_at(pg_, min(p_ + 1, plim - 1), HKV, kvh) + vc * 8; \
             rv0 = *(const fl9_v4 *) (s0_); rv1 = *(const fl9_v4 *) (s1_);                         \
             rv2 = *(const fl9_v4 *) (s0_ + 128); rv3 = *(const fl9_v4 *) (s1_ + 128); } while (0)
 #define FL9C_STORE_V(tl_) do {                                                                  \

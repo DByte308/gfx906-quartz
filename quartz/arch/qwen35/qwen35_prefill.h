@@ -316,17 +316,19 @@ __global__ void __launch_bounds__(PF2_NW * 64, 1) pf_flash2(
     static_assert(NT == 8 * 64, "V load: 8 key pairs x 64 lanes");
     uint2 ve = make_uint2(0, 0), vo = make_uint2(0, 0);
     auto load = [&](int kt) {
+        // keys kt .. kt + 15 sit in one 64-position page: its table entry once
+        const size_t pg = qz_kv_pg(kt);
 #pragma unroll
         for (int u = 0; u < LPT; u++) {
             const int idx = t + u * NT, kp = kt + (idx >> 5), lc = (idx & 31) * 8;
             nk[u] = make_uint4(0, 0, 0, 0);
-            if (kp <= kmax) nk[u] = *(const uint4 *) (kv_k + qz_kv_row(kp, PF_HKV, kh) + lc);
+            if (kp <= kmax) nk[u] = *(const uint4 *) (kv_k + qz_kv_row_at(pg, kp, PF_HKV, kh) + lc);
         }
-        {   // keys kt .. kt + 15 sit in one 64-position page of qz_kv_row
+        {
             const int ke = kt + 2 * (t >> 6), dd = (t & 63) * 4;
             ve = vo = make_uint2(0, 0);
-            if (ke <= kmax)     ve = *(const uint2 *) (kv_v + qz_kv_row(ke, PF_HKV, kh) + dd);
-            if (ke + 1 <= kmax) vo = *(const uint2 *) (kv_v + qz_kv_row(ke + 1, PF_HKV, kh) + dd);
+            if (ke <= kmax)     ve = *(const uint2 *) (kv_v + qz_kv_row_at(pg, ke, PF_HKV, kh) + dd);
+            if (ke + 1 <= kmax) vo = *(const uint2 *) (kv_v + qz_kv_row_at(pg, ke + 1, PF_HKV, kh) + dd);
         }
     };
     auto storeK = [&]() {

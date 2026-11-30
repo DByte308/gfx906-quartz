@@ -2,19 +2,51 @@
 // kernel phases. Model-hardcoded by design.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
 
 #include "gguf.h"
 
-// Attention cache layout: f16 element offset of position p, kv head kh of hkv per
-// card, head dim 256, in pages of 64 positions per head, [page][hkv][64][256].
+// Attention cache layout: one KV pool per card of physical pages, each 64 positions of
+// all 34 layer buffers (16 trunk K, 16 trunk V, the MTP layer's K and V), every buffer
+// [hkv][64][256] f16 inside the page. A layer buffer's pointer is the pool plus its
+// subpage offset, and the page table maps a sequence's logical page (p >> 6) to its
+// physical page, stored pre-multiplied by the 34 subpages: the f16 offset of position p,
+// kv head kh is then (ptab[p >> 6] * hkv + kh) * 64 * 256 + (p & 63) * 256 from the
+// buffer's pointer.
+#define QZ_KV_SUB 34
+#define QZ_PTAB_MAX 4352          // logical pages: 262144 positions plus the overhang
+#if defined(__HIPCC__)
+static __constant__ int qz_ptab[QZ_PTAB_MAX];   // the bound sequence's page table, per card
+__host__ __device__
+#endif
+static inline size_t qz_kv_row(int p, int hkv, int kh) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    const size_t pg = (size_t) qz_ptab[p >> 6];
+#else
+    const size_t pg = (size_t) (p >> 6) * QZ_KV_SUB;   // host: the identity table
+#endif
+    return (pg * hkv + kh) * (64 * 256) + (size_t) (p & 63) * 256;
+}
+// The same split in two, for loops whose positions share one page: the page's table
+// entry once (from a uniform position), then the rows inside it.
 #if defined(__HIPCC__)
 __host__ __device__
 #endif
-static inline constexpr size_t qz_kv_row(int p, int hkv, int kh) {
-    return ((size_t) (p >> 6) * hkv + kh) * (64 * 256) + (size_t) (p & 63) * 256;
+static inline __attribute__((always_inline)) size_t qz_kv_pg(int p) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    return (size_t) qz_ptab[p >> 6];
+#else
+    return (size_t) (p >> 6) * QZ_KV_SUB;
+#endif
+}
+#if defined(__HIPCC__)
+__host__ __device__
+#endif
+static inline size_t qz_kv_row_at(size_t pg, int p, int hkv, int kh) {
+    return (pg * hkv + kh) * (64 * 256) + (size_t) (p & 63) * 256;
 }
 
 // Layer classes in the trunk. Attention layers are (i+1) % attn_interval == 0, the
