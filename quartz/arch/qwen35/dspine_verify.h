@@ -249,7 +249,7 @@ inline void mv_gemv8P_launch(hipStream_t st, const unsigned char * a, const floa
         constexpr int RPG = MV_RS * (64 / MV_RL);
         G = {}; b = 0;
         for (const ds_seg & x : segs) { G.s[G.n] = x; G.s[G.n].b0 = b; b += (x.N + RPG - 1) / RPG; G.n++; }
-        ds_gemvR<MV_T, MV_RS, MV_RW, MV_RL><<<dim3(60), dim3(64 * MV_RW), 65536, st>>>(a, as, K, K, G, b, 1, 0);
+        ds_gemvR_go<MV_T, MV_RS, MV_RW, MV_RL>(st, a, as, K, K, G, b, 1, 0);
     } else
         mv_gemv8P<MV_PS, MV_PW><<<dim3(60), dim3(64 * MV_PW), (size_t) MV_T * 32 * std::min(K / 32, MV_PU), st>>>(a, as, K, G, b);
 }
@@ -262,8 +262,7 @@ inline void mv_gemv_down_launch(hipStream_t st, const unsigned char * a, const f
     constexpr int RPG = MV_RS * (64 / MV_RL);
     ds_segs G = {};
     G.s[0] = { w, ws, N, y, 0 }; G.n = 1;
-    ds_gemvR<MV_T, MV_RS, MV_RW, MV_RL><<<dim3(60), dim3(64 * MV_RW), 65536, st>>>(a, as, K, K, G, (N + RPG - 1) / RPG, MV_DKC,
-                                                                          (size_t) MV_T * N);
+    ds_gemvR_go<MV_T, MV_RS, MV_RW, MV_RL>(st, a, as, K, K, G, (N + RPG - 1) / RPG, MV_DKC, (size_t) MV_T * N);
 }
 inline void mv_gemv8_launch(hipStream_t st, const unsigned char * a, const float * as, int K,
                             const char * w, const __half * ws, int N, float * y) {
@@ -716,7 +715,7 @@ inline int mv_init(mv_ctx & m, qz_engine & eng, int c, float * ring_share = null
         if (e_ != hipSuccess) { fprintf(stderr, "mv attr %d (size %d): %s\n", i, ls[i], hipGetErrorString(e_)); return 1; }
     }
     CHECK(hipFuncSetAttribute((const void *) mv_gemv8P<MV_PS, MV_PW>, hipFuncAttributeMaxDynamicSharedMemorySize, 65536));
-    if (MV_T > 8 && MV_T <= 12) CHECK(hipFuncSetAttribute((const void *) ds_gemvR<MV_T, MV_RS, MV_RW, MV_RL>, hipFuncAttributeMaxDynamicSharedMemorySize, 65536));
+    // (the 12-row GEMV's max-LDS attributes: ds_gemvR_go1 sets them per instantiation on first use)
     mv_fl9_init();
     return 0;
 }

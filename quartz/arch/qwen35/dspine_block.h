@@ -307,7 +307,13 @@ struct ds_segs { ds_seg s[4]; int n; };
 #ifndef DS_RL
 #define DS_RL 32
 #endif
-template <int T, int S, int NW, int LG>
+// FL: the launch knows K / nkc, so it picks the full-staging specialization (all activation
+// units in LDS: no global fallback, no st branch) whenever the staging math says they fit.
+#ifndef DS_PF
+#define DS_PF 4
+#endif
+// NU > 0 (with FL): the units per K chunk as a constant, so the LDS row offsets are immediates.
+template <int T, int S, int NW, int LG, bool FL, int NU = 0>
 __global__ void __launch_bounds__(64 * NW) ds_gemvR(const unsigned char * a_vals, const float * a_scal, int K, int ldw,
                                                     ds_segs G, int ngr, int nkc, size_t ystr) {
     constexpr int NQ = 64 / LG;
@@ -316,9 +322,9 @@ __global__ void __launch_bounds__(64 * NW) ds_gemvR(const unsigned char * a_vals
     const int qd = lane / LG, ql = lane % LG;
     const int nb = gridDim.x / nkc, kc = blockIdx.x / nb, bl = blockIdx.x % nb;
     const int au = K / 32, lsw = ldw / 32;
-    const int u0 = kc * au / nkc, n_u = (kc + 1) * au / nkc - u0;
+    const int u0 = kc * au / nkc, n_u = NU ? NU : (kc + 1) * au / nkc - u0;
     const int scb = (T * n_u * 2 + 15) & ~15;
-    const int nst = min(n_u, (65536 - scb) / (T * 32));
+    const int nst = NU ? NU : min(n_u, (65536 - scb) / (T * 32));
     __half * lsc = (__half *) (lsa + (size_t) T * 2 * nst);
     for (int i = tid; i < T * nst * 2; i += 64 * NW) {
         const int t = i / (nst * 2), r = i % (nst * 2);
@@ -345,39 +351,75 @@ __global__ void __launch_bounds__(64 * NW) ds_gemvR(const unsigned char * a_vals
         for (int t = 0; t < T; t++)
             #pragma unroll
             for (int s = 0; s < S; s++) acc[t][s] = 0.f;
-        const char * wr[S]; const __half * wsr[S];
+        // weights through per-segment buffer descriptors (SGPR base) with 32-bit offsets:
+        // the per-lane 64-bit address chains cost more VALU than the loads themselves
+        const __amdgpu_buffer_rsrc_t rw = __builtin_amdgcn_make_buffer_rsrc((void *) w_vals, (short) 0, N * ldw, 0x00027000);
+        const __amdgpu_buffer_rsrc_t rs = __builtin_amdgcn_make_buffer_rsrc((void *) w_scal, (short) 0, N * lsw * 2, 0x00027000);
+        unsigned woff[S], soff[S];
         #pragma unroll
         for (int s = 0; s < S; s++) {
             const int r = min(r0 + s, N - 1);
-            wr[s] = w_vals + (size_t) r * ldw + u0 * 32; wsr[s] = w_scal + (size_t) r * lsw + u0;
+            woff[s] = (unsigned) r * (unsigned) ldw + (unsigned) (u0 * 32);
+            soff[s] = (unsigned) r * (unsigned) lsw * 2u + (unsigned) (u0 * 2);
         }
         struct WB { qz_v4u w0[S], w1[S]; unsigned short sh[S]; };
         auto ld = [&](int u, WB & b) {
             #pragma unroll
             for (int s = 0; s < S; s++) {
-                b.w0[s] = __builtin_nontemporal_load((const qz_v4u *)(wr[s] + u * 32));
-                b.w1[s] = __builtin_nontemporal_load((const qz_v4u *)(wr[s] + u * 32 + 16));
-                b.sh[s] = __builtin_nontemporal_load((const unsigned short *) (wsr[s] + u));
+                b.w0[s] = __builtin_bit_cast(qz_v4u, __builtin_amdgcn_raw_buffer_load_b128(rw, woff[s] + u * 32, 0, 0));
+                b.w1[s] = __builtin_bit_cast(qz_v4u, __builtin_amdgcn_raw_buffer_load_b128(rw, woff[s] + u * 32 + 16, 0, 0));
+                b.sh[s] = __builtin_amdgcn_raw_buffer_load_b16(rs, soff[s] + u * 2, 0, 0);
             }
         };
         auto comp = [&](int u, const WB & b) {
             float sw[S];
             #pragma unroll
             for (int s = 0; s < S; s++) sw[s] = __half2float(__ushort_as_half(b.sh[s]));
-            const bool st = u < nst;
+            // the unit's T activation scales: T / 4 8-byte reads instead of T 2-byte ones
+            float sav[T];
+            if constexpr (T % 4 == 0) {
+                const uint2 * sp = (const uint2 *) (lsc + (size_t) u * T);
+                #pragma unroll
+                for (int k = 0; k < T / 4; k++) {
+                    const uint2 v = sp[k];
+                    sav[4 * k + 0] = __half2float(__ushort_as_half((unsigned short) (v.x & 0xffff)));
+                    sav[4 * k + 1] = __half2float(__ushort_as_half((unsigned short) (v.x >> 16)));
+                    sav[4 * k + 2] = __half2float(__ushort_as_half((unsigned short) (v.y & 0xffff)));
+                    sav[4 * k + 3] = __half2float(__ushort_as_half((unsigned short) (v.y >> 16)));
+                }
+            } else {
+                #pragma unroll
+                for (int t = 0; t < T; t++) sav[t] = __half2float(lsc[u * T + t]);
+            }
+            // NU: the rows' activations through a ring of DS_PF slots, row t + DS_PF - 1 read before row t's math
+            constexpr int PF = NU ? DS_PF : 1;
+            uint4 ra0[PF], ra1[PF];
+            if constexpr (NU > 0) {
+                #pragma unroll
+                for (int t = 0; t < PF - 1; t++) { ra0[t] = lsa[((size_t) t * 2) * NU + u]; ra1[t] = lsa[((size_t) t * 2 + 1) * NU + u]; }
+            }
             #pragma unroll
             for (int t = 0; t < T; t++) {
                 uint4 a0, a1;
-                if (st) { a0 = lsa[((size_t) t * 2) * nst + u]; a1 = lsa[((size_t) t * 2 + 1) * nst + u]; }
-                else {
+                if constexpr (NU > 0) {
+                    if (t + PF - 1 < T) {
+                        const int tn = t + PF - 1;
+                        ra0[tn % PF] = lsa[((size_t) tn * 2) * NU + u]; ra1[tn % PF] = lsa[((size_t) tn * 2 + 1) * NU + u];
+                    }
+                    a0 = ra0[t % PF]; a1 = ra1[t % PF];
+                } else if constexpr (FL) {                   // full staging: every unit's activations are in LDS
+                    a0 = lsa[((size_t) t * 2) * nst + u]; a1 = lsa[((size_t) t * 2 + 1) * nst + u];
+                } else if (u < nst) {
+                    a0 = lsa[((size_t) t * 2) * nst + u]; a1 = lsa[((size_t) t * 2 + 1) * nst + u];
+                } else {
                     a0 = __builtin_bit_cast(uint4, __builtin_amdgcn_raw_buffer_load_b128(ra, t * K + (u0 + u) * 32, 0, 0));
                     a1 = __builtin_bit_cast(uint4, __builtin_amdgcn_raw_buffer_load_b128(ra, t * K + (u0 + u) * 32 + 16, 0, 0));
                 }
-                const float sa = __half2float(lsc[u * T + t]);
+                const float sa = sav[t];
                 #pragma unroll
                 for (int s = 0; s < S; s++) {
-                    int d = 0;
-                    DOT4(d, b.w0[s].x, a0.x); DOT4(d, b.w0[s].y, a0.y); DOT4(d, b.w0[s].z, a0.z); DOT4(d, b.w0[s].w, a0.w);
+                    int d;
+                    DOT4Z(d, b.w0[s].x, a0.x); DOT4(d, b.w0[s].y, a0.y); DOT4(d, b.w0[s].z, a0.z); DOT4(d, b.w0[s].w, a0.w);
                     DOT4(d, b.w1[s].x, a1.x); DOT4(d, b.w1[s].y, a1.y); DOT4(d, b.w1[s].z, a1.z); DOT4(d, b.w1[s].w, a1.w);
                     acc[t][s] += (float) d * sw[s] * sa;
                 }
@@ -397,21 +439,79 @@ __global__ void __launch_bounds__(64 * NW) ds_gemvR(const unsigned char * a_vals
             comp(u, B);
             u = un;
         }
+        // 32-lane tree as qz_wsum_dpp: one ds_bpermute (xor 16, crossing DPP rows) then the
+        // in-row levels as DPP, which is bit-equal to the xor butterfly without its LDS traffic
         #pragma unroll
         for (int t = 0; t < T; t++)
             #pragma unroll
-            for (int s = 0; s < S; s++)
-                #pragma unroll
-                for (int off = LG / 2; off > 0; off >>= 1) acc[t][s] += __shfl_xor(acc[t][s], off, LG);
+            for (int s = 0; s < S; s++) {
+                float x = acc[t][s];
+                if constexpr (LG == 32) {
+                    x += __shfl_xor(x, 16, 32);
+                    x += qz_dpp<0x128>(x);   // row_ror:8 = xor 8
+                    x += qz_dpp<0x124>(x);   // row_ror:4 = xor 4
+                    x += qz_dpp<0x4E>(x);    // quad_perm [2,3,0,1] = xor 2
+                    x += qz_dpp<0xB1>(x);    // quad_perm [1,0,3,2] = xor 1
+                } else {
+                    #pragma unroll
+                    for (int off = LG / 2; off > 0; off >>= 1) x += __shfl_xor(x, off, LG);
+                }
+                acc[t][s] = x;
+            }
         if (ql == 0)
             #pragma unroll
             for (int t = 0; t < T; t++)
                 #pragma unroll
-                for (int s = 0; s < S; s++)
-                    if (r0 + s < N) y[(size_t) t * N + r0 + s] = acc[t][s];
+                for (int s = 0; s < S; s += 2)
+                    if (r0 + s < N) {
+                        if (s + 1 < S && r0 + s + 1 < N)   // the s pair is adjacent in y: one dwordx2 store
+                            *(float2 *) (y + (size_t) t * N + r0 + s) = { acc[t][s], acc[t][s + 1] };
+                        else
+                            y[(size_t) t * N + r0 + s] = acc[t][s];
+                    }
     }
 }
-// launch: segments {w, ws, N, y}; K is the activation width, ldw the weight row stride
+// launch: segments {w, ws, N, y}; K is the activation width, ldw the weight row stride.
+// FL pick: the staging math is known on the host, so launches whose every K chunk stages
+// all of its units in LDS take the specialization without the global fallback.
+template <int T>
+inline bool ds_gemvR_full(int K, int nkc) {
+    const int au = K / 32;
+    for (int c = 0; c < nkc; c++) {
+        const int u0 = c * au / nkc, n_u = (c + 1) * au / nkc - u0;
+        const int scb = (T * n_u * 2 + 15) & ~15;
+        if (min(n_u, (65536 - scb) / (T * 32)) < n_u) return false;
+    }
+    return true;
+}
+// launch with the best specialization: NU-constant full staging for the known unit counts (verify 160 / 96 / 136,
+// drafter 64), the runtime full-staging one, else the general kernel. The max-LDS attribute is set once per
+// instantiation and device.
+template <int T, int S, int NW, int LG, bool FL, int NU>
+inline void ds_gemvR_go1(hipStream_t st, const unsigned char * a, const float * as, int K, int ldw, const ds_segs & G, int ngr,
+                         int nkc, size_t ystr) {
+    static bool attr[16] = {};
+    int dev = 0;
+    DS_CHECK(hipGetDevice(&dev));
+    if (!attr[dev]) {
+        DS_CHECK(hipFuncSetAttribute((const void *) ds_gemvR<T, S, NW, LG, FL, NU>, hipFuncAttributeMaxDynamicSharedMemorySize, 65536));
+        attr[dev] = true;
+    }
+    ds_gemvR<T, S, NW, LG, FL, NU><<<dim3(60), dim3(64 * NW), 65536, st>>>(a, as, K, ldw, G, ngr, nkc, ystr);
+}
+template <int T, int S, int NW, int LG>
+inline void ds_gemvR_go(hipStream_t st, const unsigned char * a, const float * as, int K, int ldw, const ds_segs & G, int ngr,
+                        int nkc, size_t ystr) {
+    if (!ds_gemvR_full<T>(K, nkc)) { ds_gemvR_go1<T, S, NW, LG, false, 0>(st, a, as, K, ldw, G, ngr, nkc, ystr); return; }
+    const int au = K / 32, nu = au % nkc ? 0 : au / nkc;
+    switch (nu) {
+        case 160: ds_gemvR_go1<T, S, NW, LG, true, 160>(st, a, as, K, ldw, G, ngr, nkc, ystr); break;
+        case 136: ds_gemvR_go1<T, S, NW, LG, true, 136>(st, a, as, K, ldw, G, ngr, nkc, ystr); break;
+        case 96:  ds_gemvR_go1<T, S, NW, LG, true, 96>(st, a, as, K, ldw, G, ngr, nkc, ystr); break;
+        case 64:  ds_gemvR_go1<T, S, NW, LG, true, 64>(st, a, as, K, ldw, G, ngr, nkc, ystr); break;
+        default:  ds_gemvR_go1<T, S, NW, LG, true, 0>(st, a, as, K, ldw, G, ngr, nkc, ystr); break;
+    }
+}
 template <int T>
 inline void ds_gemvR_launchT(hipStream_t st, const unsigned char * a, const float * as, int K, int ldw,
                              std::initializer_list<ds_seg> segs, int nkc, size_t ystr) {
@@ -419,11 +519,7 @@ inline void ds_gemvR_launchT(hipStream_t st, const unsigned char * a, const floa
     ds_segs G = {};
     int b = 0;
     for (const ds_seg & x : segs) { G.s[G.n] = x; G.s[G.n].b0 = b; b += (x.N + RPG - 1) / RPG; G.n++; }
-    static bool attr[16] = {};
-    int dev = 0;
-    DS_CHECK(hipGetDevice(&dev));
-    if (!attr[dev]) { DS_CHECK(hipFuncSetAttribute((const void *) ds_gemvR<T, DS_RS, DS_RW, DS_RL>, hipFuncAttributeMaxDynamicSharedMemorySize, 65536)); attr[dev] = true; }
-    ds_gemvR<T, DS_RS, DS_RW, DS_RL><<<dim3(60), dim3(64 * DS_RW), 65536, st>>>(a, as, K, ldw, G, b, nkc, ystr);
+    ds_gemvR_go<T, DS_RS, DS_RW, DS_RL>(st, a, as, K, ldw, G, b, nkc, ystr);
 }
 // nt: the round's live rows, 8 or DS_T. Rows past nt are stale and never read (causal).
 inline void ds_gemvR_launch(int nt, hipStream_t st, const unsigned char * a, const float * as, int K, int ldw,

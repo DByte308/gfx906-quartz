@@ -12,6 +12,7 @@ typedef const qz_v4u __attribute__((address_space(1))) qz_gu4;
 typedef const unsigned short __attribute__((address_space(1))) qz_gh;
 
 #define DOT4(d, wv, av) asm ("v_dot4_i32_i8 %0, %1, %2, %0" : "+v"(d) : "v"(wv), "v"(av))
+#define DOT4Z(d, wv, av) asm ("v_dot4_i32_i8 %0, %1, %2, 0" : "=v"(d) : "v"(wv), "v"(av))   // d = dot (the chain's first: no zeroing mov)
 
 // a pointer the compiler cannot prove global, because it came from a table or a
 // struct: assert it, so loads and stores compile to global_*. flat_* counts in
