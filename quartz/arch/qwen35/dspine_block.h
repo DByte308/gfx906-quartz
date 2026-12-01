@@ -323,16 +323,22 @@ __global__ void __launch_bounds__(64 * NW) ds_gemvR(const unsigned char * a_vals
     const int nb = gridDim.x / nkc, kc = blockIdx.x / nb, bl = blockIdx.x % nb;
     const int au = K / 32, lsw = ldw / 32;
     const int u0 = kc * au / nkc, n_u = NU ? NU : (kc + 1) * au / nkc - u0;
-    const int scb = (T * n_u * 2 + 15) & ~15;
+    // the activation scales: f32 at <= 8 rows (exact), f16 above (12 rows x 160 units of f32 scales do not
+    // fit beside the activations; f16 costs ~2e-4 relative per output)
+    constexpr bool F32 = T <= 8;
+    constexpr int SCE = F32 ? 4 : 2;
+    const int scb = (T * n_u * SCE + 15) & ~15;
     const int nst = NU ? NU : min(n_u, (65536 - scb) / (T * 32));
     __half * lsc = (__half *) (lsa + (size_t) T * 2 * nst);
+    float * lsf = (float *) lsc;
     for (int i = tid; i < T * nst * 2; i += 64 * NW) {
         const int t = i / (nst * 2), r = i % (nst * 2);
         lsa[((size_t) t * 2 + (r & 1)) * nst + (r >> 1)] = *(const uint4 *)(a_vals + (size_t) t * K + u0 * 32 + r * 16);
     }
     for (int i = tid; i < T * n_u; i += 64 * NW) {
         const int t = i / n_u, u = i % n_u;
-        lsc[u * T + t] = __float2half(a_scal[(size_t) t * au + u0 + u]);
+        if constexpr (F32) lsf[u * T + t] = a_scal[(size_t) t * au + u0 + u];
+        else lsc[u * T + t] = __float2half(a_scal[(size_t) t * au + u0 + u]);
     }
     __syncthreads();
     const __amdgpu_buffer_rsrc_t ra = __builtin_amdgcn_make_buffer_rsrc((void *) a_vals, (short) 0, T * K, 0x00027000);
@@ -377,7 +383,17 @@ __global__ void __launch_bounds__(64 * NW) ds_gemvR(const unsigned char * a_vals
             for (int s = 0; s < S; s++) sw[s] = __half2float(__ushort_as_half(b.sh[s]));
             // the unit's T activation scales: T / 4 8-byte reads instead of T 2-byte ones
             float sav[T];
-            if constexpr (T % 4 == 0) {
+            if constexpr (F32 && T % 4 == 0) {
+                const float4 * sp = (const float4 *) (lsf + (size_t) u * T);
+                #pragma unroll
+                for (int k = 0; k < T / 4; k++) {
+                    const float4 v = sp[k];
+                    sav[4 * k] = v.x; sav[4 * k + 1] = v.y; sav[4 * k + 2] = v.z; sav[4 * k + 3] = v.w;
+                }
+            } else if constexpr (F32) {
+                #pragma unroll
+                for (int t = 0; t < T; t++) sav[t] = lsf[u * T + t];
+            } else if constexpr (T % 4 == 0) {
                 const uint2 * sp = (const uint2 *) (lsc + (size_t) u * T);
                 #pragma unroll
                 for (int k = 0; k < T / 4; k++) {
@@ -479,7 +495,7 @@ inline bool ds_gemvR_full(int K, int nkc) {
     const int au = K / 32;
     for (int c = 0; c < nkc; c++) {
         const int u0 = c * au / nkc, n_u = (c + 1) * au / nkc - u0;
-        const int scb = (T * n_u * 2 + 15) & ~15;
+        const int scb = (T * n_u * (T <= 8 ? 4 : 2) + 15) & ~15;
         if (min(n_u, (65536 - scb) / (T * 32)) < n_u) return false;
     }
     return true;

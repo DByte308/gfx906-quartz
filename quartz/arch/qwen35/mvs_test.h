@@ -98,7 +98,7 @@ static int mvs_decode_t(q35_ctx * c, NS_CTX * mvc, NS_CARD * kc, int S, int n_ne
     int par = 0, rounds = 0;
     double tdr = 0, tvf = 0, tfl = 0;
     const auto t0 = clk::now();
-    int rc = 0;
+    int rc = 0, nround = 0;
     for (;;) {
         bool all = true;
         for (int s = 0; s < S; s++) all = all && got[s] >= n_new;
@@ -141,6 +141,24 @@ static int mvs_decode_t(q35_ctx * c, NS_CTX * mvc, NS_CARD * kc, int S, int n_ne
             fprintf(stderr, "mvs dump: stream 0 token %d (row %d): top %d %.6f, second %d %.6f, margin %.6f\n",
                     dk, row, b1, lg[b1], b2, lg[b2], lg[b1] - lg[b2]);
         }
+        if (const char * lp = getenv("QZ_MVS_LDUMP"); lp && nround < 24) {
+            // every stream's anchor row (row 0): its position + the full logits over both cards, appended to lp
+            const int hr = c->eng.hrows;
+            std::vector<float> lg((size_t) QZ_NC * hr);
+            FILE * fp = fopen(lp, nround ? "ab" : "wb");
+            for (int s = 0; s < S; s++) {
+                for (int i = 0; i < QZ_NC; i++) {
+                    CHECK(hipSetDevice(qz_dev_of(i)));
+                    CHECK(hipMemcpy(lg.data() + (size_t) i * hr, mvc[i].Ah.y_head + (size_t) s * R * hr, (size_t) hr * 4, hipMemcpyDeviceToHost));
+                }
+                const int hd[2] = { s, pos[s] };
+                fwrite(hd, 4, 2, fp);
+                fwrite(lg.data(), 4, lg.size(), fp);
+            }
+            fclose(fp);
+            CHECK(hipSetDevice(qz_dev_of(0)));
+        }
+        nround++;
         for (int s = 0; s < S; s++) {
             const int n = ctl[4 * s];
             if (n < 1 || n > R || ctl[4 * s + 2] != pos[s] + n) { rc = -6; break; }

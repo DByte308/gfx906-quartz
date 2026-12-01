@@ -123,6 +123,12 @@ __global__ void __launch_bounds__(512) mv_phase_dn(qz_trunk_args A, int il, int 
 
 // ------------------------------------------------------- verify GEMVs ----
 // T-row GEMVs: mv_gemv8P for T = 8, ds_gemvR for T = 12 (dspine_block.h), up to 4 planes
+// MV_GR: the verify GEMVs through ds_gemvR (12-row kernel); at 8 rows 1.22x over mv_gemv8P, a different
+// summation order (MV_R8=0: mv_gemv8P, bit-equal to the old 8-row verify)
+#ifndef MV_R8
+#define MV_R8 1
+#endif
+#define MV_GR ((MV_T > 8 || (MV_R8 && MV_T == 8)) && MV_T <= 12)
 #ifndef MV_RL
 #define MV_RL 32
 #endif
@@ -238,14 +244,14 @@ __global__ void __launch_bounds__(64 * NW) mv_gemv8P(const unsigned char * a_val
 
 
 // mv_gemv8P stages MV_PU units per row in LDS, the rest (max 64 per lane) from global
-static_assert(MV_T > 8 || (QZ_D / 32 <= MV_PU + 64 && QZ_G / 64 <= MV_PU + 64 && QZ_FF / 64 <= MV_PU + 64),
+static_assert(MV_GR || (QZ_D / 32 <= MV_PU + 64 && QZ_G / 64 <= MV_PU + 64 && QZ_FF / 64 <= MV_PU + 64),
               "verify GEMV: a K too wide for mv_gemv8P");
 inline void mv_gemv8P_launch(hipStream_t st, const unsigned char * a, const float * as, int K,
                              std::initializer_list<ds_seg> segs) {
     ds_segs G = {};
     int b = 0;
     for (const ds_seg & x : segs) { G.s[G.n] = x; G.s[G.n].b0 = b; b += (x.N + MV_PS - 1) / MV_PS; G.n++; }
-    if constexpr (MV_T > 8 && MV_T <= 12) {
+    if constexpr (MV_GR) {
         constexpr int RPG = MV_RS * (64 / MV_RL);
         G = {}; b = 0;
         for (const ds_seg & x : segs) { G.s[G.n] = x; G.s[G.n].b0 = b; b += (x.N + RPG - 1) / RPG; G.n++; }
@@ -384,7 +390,7 @@ __global__ void __launch_bounds__(512) mv_xfin(qz_trunk_args A, unsigned int tok
                 const int t = i >> 3, q = i & 7;
                 const size_t o = (size_t) t * QZ_D + g * 32 + q * 4;
                 float4 v = *(const float4 *)(A.y_part + o);
-                if (MV_T > 8 && MV_T <= 12 && down) {
+                if (MV_GR && down) {
                     #pragma unroll
                     for (int c = 1; c < MV_DKC; c++) {
                         const float4 w = *(const float4 *)(A.y_part + (size_t) c * MV_T * QZ_D + o);
@@ -620,7 +626,7 @@ inline void mv_xrow_g8(mv_ctx & m, int il, int down, unsigned int tok) {
     using Gm = qz_geo<MV_T>;
     const qz_trunk_w & W = m.wh[il];
     const qz_trunk_args & A = m.Ah;
-    if (down && MV_T > 8 && MV_T <= 12) mv_gemv_down_launch(m.st, A.ffn_q, A.ffn_sc, Gm::FF, W.fd_vals, W.fd_scal, QZ_D, A.y_part);
+    if (down && MV_GR) mv_gemv_down_launch(m.st, A.ffn_q, A.ffn_sc, Gm::FF, W.fd_vals, W.fd_scal, QZ_D, A.y_part);
     else if (down) mv_gemv8_launch(m.st, A.ffn_q, A.ffn_sc, Gm::FF, W.fd_vals, W.fd_scal, QZ_D, A.y_part);
     else mv_gemv8_launch(m.st, A.pl_vals, A.pl_scal, Gm::G, W.out_vals, W.out_scal, QZ_D, A.y_part);
     // the next norm rides on the exchange: phase_g after the core one, the next layer's phase_a after down
