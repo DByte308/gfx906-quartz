@@ -294,7 +294,90 @@ __global__ void __launch_bounds__(256) mv_qkv_conv(const float * y_qkv, int N, f
     }
 }
 
-__global__ void __launch_bounds__(512) mv_xfin(qz_trunk_args A, unsigned int tok, int down) {
+// A grid barrier for one launch of gridDim.x co-resident blocks that resets itself, so a graph
+// can replay it: the arrivals count up, the last one zeroes the count and bumps gen.
+struct mv_gbar_st { unsigned int cnt, gen; };
+__device__ __forceinline__ void mv_gbar(mv_gbar_st * s) {
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        const unsigned int g0 = *(volatile unsigned int *) &s->gen;
+        __threadfence();
+        if (atomicAdd(&s->cnt, 1u) == gridDim.x - 1) {
+            s->cnt = 0;
+            __threadfence();
+            atomicAdd(&s->gen, 1u);
+        } else {
+            while (*(volatile unsigned int *) &s->gen == g0) { }
+            __threadfence();
+        }
+    }
+    __syncthreads();
+    __builtin_amdgcn_buffer_wbinvl1();        // the other blocks' stores, not stale L1 lines
+}
+
+// mv_phase_a (il > 0) / mv_phase_g as a tail of mv_xfin: the same per-row math, rows x MV_NSL
+// slices spread over the grid. Every unit is requanted from the same xn and rs as in the phase
+// kernels (any slice split gives the same bits), each half-wave taking every 16th unit of its slice.
+#define MV_NSL (60 / MV_T)     // one (row, slice) per block of the 60: 7 at 8 rows, 5 at 12
+template <bool PA> __device__ __forceinline__ void mv_norm_tail(const qz_trunk_args & A, int il, char * lds_raw) {
+    float * xn = (float *) lds_raw;                              // [QZ_D]
+    float * red = (float *)(lds_raw + QZ_D * 4);                // [9]
+    const int tid = threadIdx.x, n_u = QZ_D / 32;
+    const qz_trunk_w * W = &A.w[il];
+    float * xin = A.x_rows + (size_t) ((il + 1) & 1) * MV_T * QZ_D;
+    const float * xprev = A.x_rows + (size_t) (il & 1) * MV_T * QZ_D;
+    for (int it = blockIdx.x; it < MV_T * MV_NSL; it += gridDim.x) {
+        const int t = it / MV_NSL, s = it % MV_NSL;
+        float ss = 0.f;
+        __syncthreads();
+        float xr[QZ_D / 512];
+        #pragma unroll
+        for (int k = 0; k < QZ_D / 512; k++) {
+            const int i = tid + 512 * k;
+            xr[k] = PA ? xprev[(size_t) t * QZ_D + i] + A.y_ffn[(size_t) t * QZ_D + i]
+                       : xin[(size_t) t * QZ_D + i] + A.y_core[(size_t) t * QZ_D + i];
+        }
+        #pragma unroll
+        for (int k = 0; k < QZ_D / 512; k++) {
+            const int i = tid + 512 * k;
+            xn[i] = xr[k];
+            ss = fmaf(xr[k], xr[k], ss);
+            if (PA && s == 0) xin[(size_t) t * QZ_D + i] = xr[k];
+        }
+        // qz_norm_requant_slice with (blockIdx.x, gridDim.x) = (s, MV_NSL)
+        #pragma unroll
+        for (int off = 32; off > 0; off >>= 1) ss += __shfl_down(ss, off, 64);
+        const int wave = tid >> 6, lane = tid & 63;
+        if (lane == 0) red[wave] = ss;
+        __syncthreads();
+        if (tid == 0) {
+            float ms = 0.f;
+            for (int w = 0; w < 8; w++) ms += red[w];
+            red[8] = 1.f / sqrtf(ms / QZ_D + A.eps);
+        }
+        __syncthreads();
+        const float rs = red[8];
+        const float * nw = PA ? W->attn_norm : W->post_norm;
+        unsigned char * gq = A.nq_vals + (size_t) t * QZ_D;
+        float * gs = A.nq_scal + (size_t) t * n_u;
+        const int l = tid & 31;
+        for (int u = s + MV_NSL * (tid >> 5); u < n_u; u += MV_NSL * 16) {
+            const int i = u * 32 + l;
+            const float x = xn[i] * rs * nw[i];
+            const float amax = qz_amax32(fabsf(x));
+            const float d = amax / 127.f;
+            const float id = qz_q8_inv(d);
+            int q = qz_q8_code(x, id);
+            gq[i] = (unsigned char) q;
+            if (l == 0) gs[u] = qz_q8_scale(d);
+        }
+        __syncthreads();
+    }
+}
+
+// tail: 0 none, 1 mv_phase_g(il), 2 mv_phase_a(il) (the next layer's, after the down exchange)
+__global__ void __launch_bounds__(512) mv_xfin(qz_trunk_args A, unsigned int tok, int down,
+                                               int tail = 0, int il = 0, mv_gbar_st * gb = nullptr) {
     {
         const int par = tok & 1;
         for (int g = blockIdx.x; g * 32 < QZ_D; g += gridDim.x)
@@ -318,6 +401,12 @@ __global__ void __launch_bounds__(512) mv_xfin(qz_trunk_args A, unsigned int tok
     }
     int kb = 0;
     qz_xfinish_t<MV_T, MV_T, false>(nullptr, kb, A, tok, down ? A.y_ffn : A.y_core);
+    if (tail) {
+        extern __shared__ char lds_raw[];
+        mv_gbar(gb);
+        if (tail == 1) mv_norm_tail<false>(A, il, lds_raw);
+        else mv_norm_tail<true>(A, il, lds_raw);
+    }
 }
 
 __global__ void __launch_bounds__(256) mv_ffn_act(qz_trunk_args A, int il, const float * yg, const float * yu, int N) {
@@ -499,6 +588,7 @@ struct mv_ctx {
     long long * st_d = nullptr;            // the flash clock-counter dummy
     std::vector<qz_trunk_w> wh;            // host copy of the engine's per-layer weights
     qz_trunk_w * w_d = nullptr;             // ring pointers patched, device copy
+    mv_gbar_st * gb = nullptr;              // mv_xfin tail barrier
 };
 
 inline void mv_b_recr_g8(mv_ctx & m, int il, int par, int n_rep) {
@@ -526,6 +616,7 @@ inline void mv_b_attn_g8(mv_ctx & m, int il) {
                        { W.k_vals, W.k_scal, Gm::AKV, A.y_k, 0 },
                        { W.v_vals, W.v_scal, Gm::AKV, A.y_v, 0 } });
 }
+inline bool mv_fuse() { static const bool on = !qz_env_on("QZ_MV_NOFUSE"); return on; }
 inline void mv_xrow_g8(mv_ctx & m, int il, int down, unsigned int tok) {
     using Gm = qz_geo<MV_T>;
     const qz_trunk_w & W = m.wh[il];
@@ -533,7 +624,9 @@ inline void mv_xrow_g8(mv_ctx & m, int il, int down, unsigned int tok) {
     if (down && MV_T > 8 && MV_T <= 12) mv_gemv_down_launch(m.st, A.ffn_q, A.ffn_sc, Gm::FF, W.fd_vals, W.fd_scal, QZ_D, A.y_part);
     else if (down) mv_gemv8_launch(m.st, A.ffn_q, A.ffn_sc, Gm::FF, W.fd_vals, W.fd_scal, QZ_D, A.y_part);
     else mv_gemv8_launch(m.st, A.pl_vals, A.pl_scal, Gm::G, W.out_vals, W.out_scal, QZ_D, A.y_part);
-    mv_xfin<<<dim3(60), dim3(512), 0, m.st>>>(A, tok, down);
+    // the next norm rides on the exchange: phase_g after the core one, the next layer's phase_a after down
+    const int tail = !mv_fuse() ? 0 : !down ? 1 : il + 1 < (int) m.wh.size() ? 2 : 0;
+    mv_xfin<<<dim3(60), dim3(512), tail ? QZ_D * 4 + 12 * 4 + 64 : 0, m.st>>>(A, tok, down, tail, down ? il + 1 : il, m.gb);
 }
 
 // the fl9 attention partials: FL9_NS slots per (row, head)
@@ -562,6 +655,7 @@ inline int mv_init(mv_ctx & m, qz_engine & eng, int c, float * ring_share = null
     CHECK(qz_xalloc((void **) &m.xhm, (size_t) (QZ_NC - 1) * 2 * MV_T * 2 * 4, c, "xhm"));
     CHECK(qz_xalloc((void **) &m.xflag, (size_t) (QZ_NC - 1) * QZ_XFS * 4, c, "xflag"));
     fu((void **) &m.ctl_d, 8 * 4);
+    fz((void **) &m.gb, sizeof(mv_gbar_st));
     fz((void **) &m.g8a, (size_t) MV_T * Gm::FF * 4);
     fz((void **) &m.g8b, (size_t) MV_T * Gm::FF * 4);
     fu((void **) &m.toks_d, (size_t) MV_T * 4);
@@ -679,6 +773,7 @@ inline void mv_round(mv_ctx * c, int pos, int cycle, int n_rep, int verify,
         for (int i = 0; i < QZ_NC; i++) {
             mv_ctx & m = c[i];
             CHECK(hipSetDevice(m.dev));
+            if (il == 0 || !mv_fuse())
             mv_phase_a<<<dim3(10, MV_T), dim3(512), lds_a, m.st>>>(m.Ah, m.toks_d, il);
             MV_LCHK();
             MV_LCHK();
@@ -758,6 +853,7 @@ inline void mv_round(mv_ctx * c, int pos, int cycle, int n_rep, int verify,
         for (int i = 0; i < QZ_NC; i++) {
             mv_ctx & m = c[i];
             CHECK(hipSetDevice(m.dev));
+            if (!mv_fuse())
             mv_phase_g<<<dim3(10, MV_T), dim3(512), lds_a, m.st>>>(m.Ah, il);
             MV_LCHK();
         }
