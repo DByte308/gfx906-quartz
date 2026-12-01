@@ -112,9 +112,11 @@ __global__ void __launch_bounds__(512) mv_fl9_k(const __half * __restrict__ kv_k
             // right after one has the whole next phase to land
             if (tl + 1 < tl1) FL9_LOAD_K(tl + 1);
             // ---- scores: lane = position p, the full dot for the row's 6 heads
+            // a mirrored wave (tw >= nrows) only fills and syncs: it writes nothing, so it skips the math
+            const bool act = tw < nrows;
             const int p = tl * FL9_TP + lane;
             float s[6];
-            {
+            if (act) {
                 float s0[6], s1[6];
                 #pragma unroll
                 for (int h = 0; h < 6; h++) { s0[h] = 0.f; s1[h] = 0.f; }
@@ -161,6 +163,7 @@ __global__ void __launch_bounds__(512) mv_fl9_k(const __half * __restrict__ kv_k
                 for (int h = 0; h < 6; h++) s[h] = p < np_r ? (s0[h] + s1[h]) * SC : QZ_FBIG;
             }
             // ---- online softmax (log2 units), P to LDS as fp16
+            if (act)
             #pragma unroll
             for (int h = 0; h < 6; h++) {
                 const float mt = fl9_wmax(s[h]);
@@ -184,6 +187,7 @@ __global__ void __launch_bounds__(512) mv_fl9_k(const __half * __restrict__ kv_k
             __syncthreads();
             if (tl + 1 < tl1) FL9_LOAD_V(tl + 1);
             // ---- PV: lane = dims d0 .. d0 + 3, position pairs
+            if (act)
             #pragma unroll 2
             for (int k8 = 0; k8 < FL9_TP / 8; k8++) {
                 uint4 pp[6];
