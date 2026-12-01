@@ -172,6 +172,21 @@ inline void mvs_round(mv_ctx * c, mvs_card * k, const int32_t * toks_h, unsigned
             if (il == 0 || !mv_fuse())
             mv_phase_a<<<dim3(10, MV_T), dim3(512), lds_a, m.st>>>(m.Ah, m.toks_d, il);
         }
+        if (mv_cap_rows) {   // the drafter's feature rows, as mv_round ([MV_T][5][QZ_D], stream s from row s * R)
+            int fq = -1;
+            for (int q2 = 0; q2 < 5; q2++) if (mv_ldnk[q2] == il - 1) fq = q2;
+            if (fq >= 0) {
+                const int parn = ((il + 1) & 1);
+                for (int j = 0; j < QZ_NC; j++) {
+                    float * dst = j ? mv_cap_rows_c[j] : mv_cap_rows;
+                    if (!dst) continue;
+                    CHECK(hipSetDevice(qz_dev_of(j)));
+                    CHECK(hipMemcpy2DAsync(dst + (size_t) fq * QZ_D, (size_t) 5 * QZ_D * 4,
+                                           c[j].Ah.x_rows + (size_t) parn * MV_T * QZ_D, (size_t) QZ_D * 4,
+                                           (size_t) QZ_D * 4, MV_T, hipMemcpyDeviceToDevice, c[j].st));
+                }
+            }
+        }
         for (int i = 0; i < QZ_NC; i++) {
             mv_ctx & m = c[i];
             CHECK(hipSetDevice(m.dev));

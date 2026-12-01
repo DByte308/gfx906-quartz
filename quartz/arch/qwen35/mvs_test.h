@@ -10,6 +10,9 @@
 
 namespace q35 {
 
+#include "mvs_draft.h"
+static mvd_stream g_mvdst[4];   // the slots' drafter contexts
+
 static void qz_mvs_take(q35_ctx * c, const std::vector<int32_t> & p) {
     qz_engine & e = c->eng;
     qz_seq_store & ss = c->seq;
@@ -38,8 +41,130 @@ static void qz_mvs_take(q35_ctx * c, const std::vector<int32_t> & p) {
         CHECK(hipMemcpy(m.cs[i], e.C[i].cs_all, cs, hipMemcpyDeviceToDevice));
         CHECK(hipMemcpy(m.ptab_d[i], tab.data(), (size_t) QZ_PTAB_MAX * 4, hipMemcpyHostToDevice));
     }
+    if (c->ds.on) {   // the drafter's context rings, as the prefill left them
+        mvd_stream & D = g_mvdst[c->mvs_cap];
+        const size_t rb = (size_t) DS_RING * c->ds.cx[0].hn * DS_HD * 4;
+        for (int i = 0; i < QZ_NC; i++) {
+            CHECK(hipSetDevice(qz_dev_of(i)));
+            for (int l = 0; l < DS_FL; l++) {
+                if (!D.rk[i][l]) { CHECK(qz_dmalloc((void **) &D.rk[i][l], rb)); CHECK(qz_dmalloc((void **) &D.rv[i][l], rb)); }
+                CHECK(hipMemcpy(D.rk[i][l], c->ds.cx[i].ring_k[l], rb, hipMemcpyDeviceToDevice));
+                CHECK(hipMemcpy(D.rv[i][l], c->ds.cx[i].ring_v[l], rb, hipMemcpyDeviceToDevice));
+            }
+        }
+        D.ring_pos = c->ds.ring_pos;
+    }
     CHECK(hipSetDevice(qz_dev_of(0)));
     m.on = true;
+}
+
+template <class NS_CTX, class NS_CARD>
+static void mvs_setup(q35_ctx * c, NS_CTX * mvc, NS_CARD * kc, int S, size_t ring_par, std::vector<float *> & rings) {
+    const int nl = (int) mvc[0].wh.size();
+    for (int i = 0; i < QZ_NC; i++) {
+        CHECK(hipSetDevice(qz_dev_of(i)));
+        const qz_card & K = c->eng.C[i];
+        kc[i].M.S = S; kc[i].M.R = 4;
+        for (int s = 0; s < S; s++) kc[i].M.ptab[s] = c->mvs[s].ptab_d[i];
+        for (int il = 0; il < nl; il++) {
+            if (!mvc[i].wh[il].recr) continue;
+            const size_t odn = mvc[i].wh[il].dn_state - K.dn_all, ocs = mvc[i].wh[il].conv_state - K.cs_all;
+            for (int s = 0; s < S; s++) {
+                kc[i].gdn[il].dn[s] = c->mvs[s].dn[i] + odn;
+                kc[i].gdn[il].cs[s] = c->mvs[s].cs[i] + ocs;
+                float * r = nullptr;
+                CHECK(qz_dmalloc((void **) &r, 2 * ring_par * 4));
+                CHECK(hipMemset(r, 0, 2 * ring_par * 4));
+                rings.push_back(r);
+                kc[i].gdn[il].ring[s] = r;
+            }
+        }
+    }
+    CHECK(hipSetDevice(qz_dev_of(0)));
+}
+
+// real decode: batched drafts + the multi-stream verify, n_new tokens per stream from the slots' anchors.
+// out [S][n_new] the emitted tokens; ms_out [0] wall ms, [1] rounds, [2] draft ms, [3] verify ms, [4] fill ms
+template <class NS_CTX, class NS_CARD>
+static int mvs_decode_t(q35_ctx * c, NS_CTX * mvc, NS_CARD * kc, int S, int n_new, int32_t * out, double * ms_out,
+                        void (*round)(NS_CTX *, NS_CARD *, const int32_t *, unsigned int &), size_t ring_par, float * const * feat) {
+    using clk = std::chrono::steady_clock;
+    const int R = 4, nl = (int) mvc[0].wh.size();
+    int pos[4] = {}, anc[4] = {}, nrep[4] = {}, got[4] = {};
+    for (int s = 0; s < S; s++) { if (!c->mvs[s].on) return -2; pos[s] = c->mvs[s].pos; anc[s] = c->mvs[s].anchor; }
+    std::vector<float *> rings;
+    mvs_setup(c, mvc, kc, S, ring_par, rings);
+    mvd_stream * ST[4] = { &g_mvdst[0], &g_mvdst[1], &g_mvdst[2], &g_mvdst[3] };
+    int par = 0, rounds = 0;
+    double tdr = 0, tvf = 0, tfl = 0;
+    const auto t0 = clk::now();
+    int rc = 0;
+    for (;;) {
+        bool all = true;
+        for (int s = 0; s < S; s++) all = all && got[s] >= n_new;
+        if (all) break;
+        int32_t toks[12], dr[12];
+        auto a = clk::now();
+        if (!mvd_draft(c->ds, ST, S, R, anc, pos, dr)) { rc = -5; break; }
+        auto b = clk::now();
+        for (int s = 0; s < S; s++) {
+            toks[s * R] = anc[s];
+            for (int t = 1; t < R; t++) toks[s * R + t] = dr[s * (R - 1) + t - 1];
+        }
+        for (int i = 0; i < QZ_NC; i++) {
+            for (int s = 0; s < S; s++) kc[i].M.pos[s] = pos[s];
+            for (int il = 0; il < nl; il++)
+                for (int s = 0; s < S; s++) { kc[i].gdn[il].n_rep[s] = nrep[s]; kc[i].gdn[il].par[s] = par; }
+        }
+        round(mvc, kc, toks, c->ds.xtok);
+        int ctl[16], ot[12];
+        CHECK(hipSetDevice(qz_dev_of(0)));
+        CHECK(hipMemcpyAsync(ctl, kc[0].ctl_s, 16 * 4, hipMemcpyDeviceToHost, mvc[0].st));
+        CHECK(hipMemcpyAsync(ot, mvc[0].Ah.out_tok, (size_t) S * R * 4, hipMemcpyDeviceToHost, mvc[0].st));
+        for (int i = 0; i < QZ_NC; i++) { CHECK(hipSetDevice(qz_dev_of(i))); CHECK(hipStreamSynchronize(mvc[i].st)); }
+        auto v = clk::now();
+        if (const int dk = qz_env_int("QZ_MVS_DUMP", -1); dk >= 0 && got[0] <= dk && dk < got[0] + ctl[0]) {
+            // stream 0's row for its token dk: the top-2 logits over both cards' head halves
+            const int row = dk - got[0];
+            const int hr = c->eng.hrows;
+            std::vector<float> lg((size_t) QZ_NC * hr);
+            for (int i = 0; i < QZ_NC; i++) {
+                CHECK(hipSetDevice(qz_dev_of(i)));
+                CHECK(hipMemcpy(lg.data() + (size_t) i * hr, mvc[i].Ah.y_head + (size_t) row * hr, (size_t) hr * 4, hipMemcpyDeviceToHost));
+            }
+            CHECK(hipSetDevice(qz_dev_of(0)));
+            int b1 = 0, b2 = 1;
+            if (lg[b2] > lg[b1]) std::swap(b1, b2);
+            for (int v = 2; v < (int) lg.size(); v++) {
+                if (lg[v] > lg[b1]) { b2 = b1; b1 = v; } else if (lg[v] > lg[b2]) b2 = v;
+            }
+            fprintf(stderr, "mvs dump: stream 0 token %d (row %d): top %d %.6f, second %d %.6f, margin %.6f\n",
+                    dk, row, b1, lg[b1], b2, lg[b2], lg[b1] - lg[b2]);
+        }
+        for (int s = 0; s < S; s++) {
+            const int n = ctl[4 * s];
+            if (n < 1 || n > R || ctl[4 * s + 2] != pos[s] + n) { rc = -6; break; }
+            for (int j = 0; j < n && got[s] < n_new; j++) out[(size_t) s * n_new + got[s]++] = ot[s * R + j];
+            mvd_fill(c->ds, *ST[s], feat, s * R, pos[s], n);
+            anc[s] = ot[s * R + n - 1];
+            pos[s] += n;
+            nrep[s] = n;
+        }
+        for (int i = 0; i < QZ_NC; i++) { CHECK(hipSetDevice(qz_dev_of(i))); CHECK(hipStreamSynchronize(c->ds.cx[i].st)); }
+        CHECK(hipSetDevice(qz_dev_of(0)));
+        auto f = clk::now();
+        if (rounds == 0) { ms_out[5] = std::chrono::duration<double, std::milli>(f - a).count(); ms_out[6] = std::chrono::duration<double, std::milli>(b - a).count(); }
+        else tdr += std::chrono::duration<double, std::milli>(b - a).count();
+        tvf += std::chrono::duration<double, std::milli>(v - b).count();
+        tfl += std::chrono::duration<double, std::milli>(f - v).count();
+        par ^= 1;
+        rounds++;
+        if (rc) break;
+    }
+    ms_out[0] = std::chrono::duration<double, std::milli>(clk::now() - t0).count();
+    ms_out[1] = rounds; ms_out[2] = tdr; ms_out[3] = tvf; ms_out[4] = tfl;
+    for (float * p : rings) (void) hipFree(p);
+    return rc;
 }
 
 template <class NS_CTX, class NS_CARD>
@@ -134,6 +259,23 @@ extern "C" int qz_mvs_bench(qz_ctx * cx, int S, int nr, const int32_t * toks, in
         if (g_mvs12[0].gdn.empty())
             for (int i = 0; i < QZ_NC; i++) { CHECK(hipSetDevice(qz_dev_of(i))); mv12::mvs_alloc(g_mvs12[i], (int) c->ds.mw[i].wh.size()); }
         return mvs_bench_t(c, c->ds.mw, g_mvs12, 3, nr, toks, out, ms, mv12::mvs_round, 12, (size_t) mv12::mvs_geo::RING_PAR);
+    }
+    return -4;
+}
+
+extern "C" int qz_mvs_decode(qz_ctx * cx, int S, int n_new, int32_t * out, double * ms) {
+    using namespace q35;
+    q35_ctx * c = dynamic_cast<q35_ctx *>(cx);
+    if (!c || !c->ds.on || qz_link != QZ_LINK_P2P) return -1;
+    if (S == 2) {
+        if (g_mvs8[0].gdn.empty())
+            for (int i = 0; i < QZ_NC; i++) { CHECK(hipSetDevice(qz_dev_of(i))); mv8::mvs_alloc(g_mvs8[i], (int) c->ds.mv[i].wh.size()); }
+        return mvs_decode_t(c, c->ds.mv, g_mvs8, 2, n_new, out, ms, mv8::mvs_round, (size_t) mv8::mvs_geo::RING_PAR, c->ds.feat8);
+    }
+    if (S == 3) {
+        if (g_mvs12[0].gdn.empty())
+            for (int i = 0; i < QZ_NC; i++) { CHECK(hipSetDevice(qz_dev_of(i))); mv12::mvs_alloc(g_mvs12[i], (int) c->ds.mw[i].wh.size()); }
+        return mvs_decode_t(c, c->ds.mw, g_mvs12, 3, n_new, out, ms, mv12::mvs_round, (size_t) mv12::mvs_geo::RING_PAR, c->ds.feat);
     }
     return -4;
 }
