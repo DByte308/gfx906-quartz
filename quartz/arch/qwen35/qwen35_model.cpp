@@ -30,10 +30,12 @@ namespace q35 {
 #include <initializer_list>
 #include <type_traits>
 #include "qwen35_flash9.h"
+#include "mvs_fl9.h"
 namespace mv8 {
 #define MV_T 8
 #define MV_TR 12
 #include "dspine_verify.h"
+#include "mvs_verify.h"
 #undef MV_T
 #undef MV_TR
 }
@@ -41,6 +43,7 @@ namespace mv12 {
 #define MV_T 12
 #define MV_TR 12
 #include "dspine_verify.h"
+#include "mvs_verify.h"
 #undef MV_T
 #undef MV_TR
 }
@@ -94,6 +97,10 @@ struct q35_ctx : qz_ctx {
         int p0 = 0;
         bool last_ds = false;              // the drafter the answer ended on (commit_tail)
     } sw;
+    // phase 3 prototype (mvs_test.h): sequences captured after their prefill, for the multi-stream verify
+    struct mvs_slot { bool on = false; int pos = 0, anchor = 0; std::vector<int> pg;
+                      int * ptab_d[QZ_NC] = {}; float * dn[QZ_NC] = {}, * cs[QZ_NC] = {}; } mvs[4];
+    int mvs_cap = -1;   // >= 0: qz_run stops after the prefill and captures into this slot
 
     ~q35_ctx() override;
     void info(qz_model_info * out) const override;
@@ -633,6 +640,7 @@ static bool qz_seq_swap_in(q35_ctx * c, const std::vector<uint64_t> & k, int P) 
 
 // prompt through the batched prefill and decode, or the engine's own path. rc as in
 // generate. mm and row_hash carry the prompt's images; null means text only.
+static void qz_mvs_take(q35_ctx * c, const std::vector<int32_t> & p);
 static int qz_run(q35_ctx * c, const std::vector<int32_t> & p, int max_new, const std::vector<int32_t> & s,
                   qz_emit_cb cb, void * user, qz_gen_stats * st,
                   const qz_mm_view * mm = nullptr, const std::vector<uint64_t> * row_hash = nullptr) {
@@ -747,6 +755,7 @@ static int qz_run(q35_ctx * c, const std::vector<int32_t> & p, int max_new, cons
         if (!ss.ensure(P - 1, wend)) { c->live_ok = false; c->pc.drop(); if (st) st->stop = -1; return -1; }
         ss.commit();
     }
+    if (c->mvs_cap >= 0) { qz_mvs_take(c, p); c->live_ok = false; if (st) st->stop = 0; return 0; }
     const double pf_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     if (qz_rlog_on())
         qz_rlog_req("qwen35", c->plain ? "plain" : ds_on && c->sw.on ? "switch" : ds_on ? "dspine" : "mtp", p.data(), P);
@@ -1039,5 +1048,7 @@ static qz_ctx * create(const char * model, const qz_create_opts & o) {
 }
 
 }   // namespace q35
+
+#include "mvs_test.h"
 
 qz_ctx * qz_qwen35_create(const char * model, const qz_create_opts & o) { return q35::create(model, o); }
