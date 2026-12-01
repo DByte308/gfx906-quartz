@@ -129,7 +129,19 @@ bool qz_loader::load(const char * path, const qz_gguf & g, int dev, int card) {
     bool ok = true;
     int cur = 0;
     // hand out the next pinned buffer once its previous copy has landed
+    // Keep the file out of the page cache as it streams (QZ_KEEP_PAGECACHE=1: keep it). A 29 GB read fills the
+    // cache, the kernel then reclaims and compacts memory, and each migration of a GPU-mapped host page makes
+    // KFD evict every queue of the process on both cards for 100+ ms: the multi-stream decode's round stalls.
+    const bool drop_pc = !qz_env_on("QZ_KEEP_PAGECACHE");
+    size_t since_drop = 0;
+    auto drop_cache = [&]() {
+        if (!drop_pc) return;
+        if (map) madvise((void *) map, map_len, MADV_DONTNEED);   // clean read-only pages: refault from the file
+        posix_fadvise(fileno(f), 0, 0, POSIX_FADV_DONTNEED);
+        since_drop = 0;
+    };
     auto take = [&]() -> uint8_t * {
+        if ((since_drop += CHUNK) >= ((size_t) 2 << 30)) drop_cache();
         cur ^= 1;
         if (hipEventSynchronize(ev[cur]) != hipSuccess) ok = false;
         return pin[cur];
@@ -232,6 +244,7 @@ bool qz_loader::load(const char * path, const qz_gguf & g, int dev, int card) {
     (void) hipEventDestroy(ev[1]);
     (void) hipHostFree(pin[0]);
     (void) hipHostFree(pin[1]);
+    drop_cache();
     if (map) munmap((void *) map, map_len);
     if (!ok || es != hipSuccess) { fprintf(stderr, "qz_loader: streaming failed\n"); fclose(f); return false; }
     CHECK(hipDeviceSynchronize());

@@ -10,6 +10,7 @@
 
 #include "kernels/gemv.h"
 #include "core/xcheck.h"
+#include "kernels/xwprobe.h"
 
 // ---- TP exchange -----------------------------------------------
 // push partials to every peer's inbox in parity tok & 1, wait for their flags, then
@@ -30,8 +31,16 @@ template <class XA> __device__ __forceinline__ int qz_xcard(const XA & A) { retu
 // wait in one thread for inbox flag b (slot * QZ_XFS + block) to reach tok
 template <class XA> __device__ __forceinline__ void qz_xwait_slot(const XA & A, unsigned int tok, int b) {
     const long long t0 = clock64();
+    QZ_XWP_T0();
+#ifdef QZ_XWPROBE
+    unsigned xwp_v0 = ~0u, xwp_n = 0;
+#endif
     for (;;) {
         const unsigned int v = __hip_atomic_load(A.xflag_mine + b, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+#ifdef QZ_XWPROBE
+        if (xwp_n++ == 0) xwp_v0 = v;
+        if ((int) (v - tok) >= 0) { QZ_XWP_PUT(1, b, tok, xwp_v0, v, xwp_n); return; }
+#endif
         if ((int) (v - tok) >= 0) return;
         if (__hip_atomic_load(&A.xerr[1], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT)) return;
         if (clock64() - t0 > QZ_XSPIN) {

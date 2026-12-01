@@ -12,6 +12,7 @@ __global__ void __launch_bounds__(512) mvs_fl9_k(const __half * __restrict__ kv_
                                                 const __half * __restrict__ q_f16,
                                                 float * __restrict__ pm, float * __restrict__ pl,
                                                 float * __restrict__ pacc, mvs_rows M, int ns) {
+    QZ_XWK(4);
     // blockIdx.y = stream: its R rows (global rows sq * R ..), position and page table
     const int sq = blockIdx.y, nrows = M.R, pos = M.pos[sq], T = nrows;
     const int * __restrict__ ptab = M.ptab[sq];

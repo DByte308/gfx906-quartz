@@ -230,6 +230,7 @@ __global__ void __launch_bounds__(256) mv_fl9_red(const float * __restrict__ pm,
                                                   const float * __restrict__ pacc, int ns,
                                                   const float * __restrict__ y_q, float * __restrict__ o_preg,
                                                   unsigned char * __restrict__ pl_vals, float * __restrict__ pl_scal) {
+    QZ_XWK(5);
     __shared__ float ws[64];
     __shared__ float rinv;
     const int row_h = blockIdx.x, t = row_h / FQ, h = row_h % FQ, tid = threadIdx.x;

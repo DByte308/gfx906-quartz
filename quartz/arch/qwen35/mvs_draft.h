@@ -305,6 +305,8 @@ struct mvd_stream {
 };
 struct mvd_bufs {
     int * meta_d[QZ_NC] = {};
+    int * meta_h = nullptr;         // pinned staging: the per-round meta (P-fix: no pageable async)
+    int * xe_h = nullptr;            // pinned staging: the xerr read
     float * tsva_l[QZ_NC] = {};      // [MVS_MAX][2R] this card's anchors' rows
     float * recv[QZ_NC - 1] = {};    // card 0: card j's tsva_l in slot j - 1
     float * tsva_s = nullptr;        // card 0: the picked rows
@@ -316,6 +318,8 @@ static mvd_bufs g_mvd;
 inline void mvd_alloc() {
     if (g_mvd.ok) return;
     const size_t tb = (size_t) MVS_MAX * 2 * DS_R * 4;
+    DS_CHECK(hipHostMalloc((void **) &g_mvd.meta_h, MVD_META * 4, hipHostMallocPortable));
+    DS_CHECK(hipHostMalloc((void **) &g_mvd.xe_h, 4, hipHostMallocPortable));
     for (int c = 0; c < QZ_NC; c++) {
         CHECK(hipSetDevice(qz_dev_of(c)));
         CHECK(qz_dmalloc((void **) &g_mvd.meta_d[c], MVD_META * 4));
@@ -444,6 +448,7 @@ inline bool mvd_draft(qz_dsrun & ds, mvd_stream * const * ST, int nS, int R, con
     }
     for (int r = nS * R; r < DS_T; r++) meta[r] = p0[0];
     meta[48] = R; meta[49] = nS;
+    memcpy(g_mvd.meta_h, meta, sizeof(meta));   // P-fix: the async source is pinned
     const unsigned tok = ++ds.ds_tok;
     const int nt = nS * R <= 8 ? 8 : DS_T;
     for (int c = 0; c < QZ_NC; c++) {
@@ -452,7 +457,7 @@ inline bool mvd_draft(qz_dsrun & ds, mvd_stream * const * ST, int nS, int R, con
         d.ids_h[DS_ID_TOK] = (int) tok;
         DS_CHECK(hipSetDevice(d.dev));
         DS_CHECK(hipMemcpyAsync(d.ids_d, d.ids_h, DS_ID_N * 4, hipMemcpyHostToDevice, d.st));
-        DS_CHECK(hipMemcpyAsync(g_mvd.meta_d[c], meta, sizeof(meta), hipMemcpyHostToDevice, d.st));
+        DS_CHECK(hipMemcpyAsync(g_mvd.meta_d[c], g_mvd.meta_h, sizeof(meta), hipMemcpyHostToDevice, d.st));
     }
     // one captured graph per card and stream count (the slots' rings are fixed; every per-round scalar rides
     // ids / meta), the attention grid at MVD_NSP splits (a stream's past its own nsp exit)
@@ -491,8 +496,8 @@ inline bool mvd_draft(qz_dsrun & ds, mvd_stream * const * ST, int nS, int R, con
                                          g_mvd.meta_d[0], g_mvd.drafts_d);
     DS_CHECK(hipMemcpyAsync(drafts, g_mvd.drafts_d, (size_t) nS * (R - 1) * 4, hipMemcpyDeviceToHost, b.st));
     for (int c = QZ_NC - 1; c >= 0; c--) { DS_CHECK(hipSetDevice(ds.blk[c].dev)); DS_CHECK(hipStreamSynchronize(ds.blk[c].st)); }
-    int xe = 0;
-    DS_CHECK(hipMemcpy(&xe, b.xerr, 4, hipMemcpyDeviceToHost));
+    DS_CHECK(hipMemcpy(g_mvd.xe_h, b.xerr, 4, hipMemcpyDeviceToHost));
+    const int xe = *g_mvd.xe_h;
     return xe == 0;
 }
 

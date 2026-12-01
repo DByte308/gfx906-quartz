@@ -49,10 +49,19 @@ __device__ __forceinline__ void ds_xsig_set(const ds_xsig & S, int site, unsigne
         __hip_atomic_store(S.px[k] + site, tok, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
 }
 // one flag word until it carries tok, or DS_XSPIN ticks: then the marker and stale data
+#include "kernels/xwprobe.h"
 __device__ __forceinline__ void ds_xwait_one(const unsigned * __restrict__ f, unsigned tok, int * __restrict__ xerr) {
     const long long t0 = clock64();
+    QZ_XWP_T0();
+#ifdef QZ_XWPROBE
+    unsigned xwp_v0 = ~0u, xwp_n = 0;
+#endif
     for (;;) {
         const unsigned v = __hip_atomic_load(f, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+#ifdef QZ_XWPROBE
+        if (xwp_n++ == 0) xwp_v0 = v;
+        if ((int) (v - tok) >= 0) { QZ_XWP_PUT(3, 0, tok, xwp_v0, v, xwp_n); return; }
+#endif
         if ((int) (v - tok) >= 0) return;
         if (clock64() - t0 > DS_XSPIN) { *xerr = 1; return; }
     }
@@ -316,6 +325,7 @@ struct ds_segs { ds_seg s[4]; int n; };
 template <int T, int S, int NW, int LG, bool FL, int NU = 0>
 __global__ void __launch_bounds__(64 * NW) ds_gemvR(const unsigned char * a_vals, const float * a_scal, int K, int ldw,
                                                     ds_segs G, int ngr, int nkc, size_t ystr) {
+    QZ_XWK(8);
     constexpr int NQ = 64 / LG;
     extern __shared__ uint4 lsa[];
     const int lane = threadIdx.x & 63, wave = threadIdx.x >> 6, tid = threadIdx.x;

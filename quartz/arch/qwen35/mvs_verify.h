@@ -22,6 +22,7 @@ struct mvs_gdn {                                   // one recurrent layer, per s
 
 __global__ void __launch_bounds__(256) mvs_qkv_conv(const float * cq, const float * cb, const float * ca,
                                                     const float * conv1d, mvs_gdn G) {
+    QZ_XWK(1);
     using Gs = mvs_geo;
     const int s = blockIdx.y, c = blockIdx.x * 256 + threadIdx.x;
     float * rcur = G.ring[s] + (size_t) G.par[s] * Gs::RING_PAR;
@@ -58,6 +59,7 @@ __global__ void __launch_bounds__(256) mvs_qkv_conv(const float * cq, const floa
 }
 
 __global__ void __launch_bounds__(512) mvs_phase_dn(qz_trunk_args A, int il, mvs_gdn G) {
+    QZ_XWK(2);
     using Gm = qz_geo<MV_T>;
     using Gs = mvs_geo;
     extern __shared__ char lds_raw[];
@@ -75,6 +77,7 @@ __global__ void __launch_bounds__(512) mvs_phase_dn(qz_trunk_args A, int il, mvs
 
 // mv_phase_rope with per-stream positions and page tables
 __global__ void __launch_bounds__(512) mvs_phase_rope(qz_trunk_args A, int il, mvs_rows M) {
+    QZ_XWK(3);
     using Gm = qz_geo<MV_T>;
     extern __shared__ char lds_raw[];
     const qz_trunk_w * W = &A.w[il];
@@ -105,6 +108,7 @@ __global__ void __launch_bounds__(512) mvs_phase_rope(qz_trunk_args A, int il, m
 // mv_verify's merge, then a greedy accept per stream
 __global__ void __launch_bounds__(64) mvs_verify(qz_trunk_args A, const int * toks_d, unsigned int htok, mvs_rows M,
                                                  int * ctl_s) {
+    QZ_XWK(13);
     if (blockIdx.x != 0 || threadIdx.x != 0) return;
 #if QZ_NC == 2
     for (int b = 64; b < 64 + MV_T; b++) qz_xwait_b(A, htok, b);

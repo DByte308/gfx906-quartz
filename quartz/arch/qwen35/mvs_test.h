@@ -13,6 +13,68 @@ namespace q35 {
 #include "mvs_draft.h"
 static mvd_stream g_mvdst[4];   // the slots' drafter contexts
 
+
+#ifdef QZ_XWPROBE
+// wait probe host side: one ring per card, the cards' s_memrealtime mapped to CLOCK_MONOTONIC ms by two
+// (host, device) pairs taken around synchronous one-thread launches
+__global__ void xwp_now(unsigned long long * o) { *o = __builtin_amdgcn_s_memrealtime(); }
+static qz_xwrec * g_xwbuf[QZ_NC];
+static unsigned long long * g_xwnow[QZ_NC];
+static void xwp_pair(int c, double & h, unsigned long long & r) {
+    CHECK(hipSetDevice(qz_dev_of(c)));
+    const auto a = std::chrono::steady_clock::now();
+    xwp_now<<<1, 1>>>(g_xwnow[c]);
+    CHECK(hipMemcpy(&r, g_xwnow[c], 8, hipMemcpyDeviceToHost));
+    const auto b = std::chrono::steady_clock::now();
+    h = std::chrono::duration<double, std::milli>((a.time_since_epoch() + b.time_since_epoch()) / 2).count();
+}
+static double g_xwh0[QZ_NC], g_xwh1[QZ_NC];
+static unsigned long long g_xwr0[QZ_NC], g_xwr1[QZ_NC];
+static void xwp_arm() {
+    for (int c = 0; c < QZ_NC; c++) {
+        CHECK(hipSetDevice(qz_dev_of(c)));
+        if (!g_xwbuf[c]) { CHECK(hipMalloc((void **) &g_xwbuf[c], sizeof(qz_xwrec) * QZ_XWP_N)); CHECK(hipMalloc((void **) &g_xwnow[c], 8)); }
+        qz_xwrec * p = g_xwbuf[c];
+        unsigned z = 0;
+        CHECK(hipMemcpyToSymbol(HIP_SYMBOL(g_xwp), &p, sizeof(p)));
+        CHECK(hipMemcpyToSymbol(HIP_SYMBOL(g_xwn), &z, sizeof(z)));
+        xwp_pair(c, g_xwh0[c], g_xwr0[c]);
+    }
+    CHECK(hipSetDevice(qz_dev_of(0)));
+}
+static std::string xwp_kn(unsigned k) {
+    static const char * nm[] = { "?", "qkv_conv", "phase_dn", "rope", "fl9_k", "fl9_red", "xfin", "ffn_act", "gemvR",
+                                 "phase_a", "phase_g", "head_norm", "argmax", "mvs_verify" };
+    if (k == 1) return "xflag"; if (k == 2) return "gbar"; if (k == 3) return "dsflg";
+    if (k >= 200) return std::string("body:") + nm[k - 200 < 14 ? k - 200 : 0];
+    if (k >= 100) return std::string("gap->") + nm[k - 100 < 14 ? k - 100 : 0];
+    return "?";
+}
+static void xwp_dump() {
+    struct L { double t0, t1; int c; qz_xwrec r; };
+    std::vector<L> all;
+    for (int c = 0; c < QZ_NC; c++) {
+        xwp_pair(c, g_xwh1[c], g_xwr1[c]);
+        unsigned n = 0;
+        CHECK(hipMemcpyFromSymbol(&n, HIP_SYMBOL(g_xwn), sizeof(n)));
+        std::vector<qz_xwrec> v(QZ_XWP_N);
+        CHECK(hipMemcpy(v.data(), g_xwbuf[c], sizeof(qz_xwrec) * QZ_XWP_N, hipMemcpyDeviceToHost));
+        const double k = (g_xwh1[c] - g_xwh0[c]) / (double) (g_xwr1[c] - g_xwr0[c]);   // ms per tick
+        fprintf(stderr, "xwp card %d: %u waits >= 0.2 ms, clock %.6f us/tick\n", c, n, k * 1000);
+        for (unsigned i = 0; i < std::min(n, (unsigned) QZ_XWP_N); i++)
+            all.push_back({ g_xwh0[c] + (double) (long long) (v[i].t0 - g_xwr0[c]) * k, g_xwh0[c] + (double) (long long) (v[i].t1 - g_xwr0[c]) * k, c, v[i] });
+    }
+    std::sort(all.begin(), all.end(), [](const L & a, const L & b) { return a.t0 < b.t0; });
+    const double thr = qz_env_int("QZ_XWP_MS", 2);
+    for (const L & x : all)
+        if (x.t1 - x.t0 >= thr)
+            fprintf(stderr, "xwp c%d %s t=%.2f..%.2f (%.2f ms, %.1f Mcyc) b=%u tok=%u v0=%u v1=%u polls=%u blk=%u\n", x.c,
+                    xwp_kn(x.r.kind).c_str(), x.t0, x.t1, x.t1 - x.t0,
+                    (x.r.tm1 - x.r.tm0) / 1e6, x.r.b, x.r.tok, x.r.v0, x.r.v1, x.r.polls, x.r.blk);
+    CHECK(hipSetDevice(qz_dev_of(0)));
+}
+#endif
+
 static void qz_mvs_take(q35_ctx * c, const std::vector<int32_t> & p) {
     qz_engine & e = c->eng;
     qz_seq_store & ss = c->seq;
@@ -94,16 +156,35 @@ static int mvs_decode_t(q35_ctx * c, NS_CTX * mvc, NS_CARD * kc, int S, int n_ne
     for (int s = 0; s < S; s++) { if (!c->mvs[s].on) return -2; pos[s] = c->mvs[s].pos; anc[s] = c->mvs[s].anchor; }
     std::vector<float *> rings;
     mvs_setup(c, mvc, kc, S, ring_par, rings);
+#ifdef QZ_XWPROBE
+    xwp_arm();
+#endif
     mvd_stream * ST[4] = { &g_mvdst[0], &g_mvdst[1], &g_mvdst[2], &g_mvdst[3] };
     int par = 0, rounds = 0;
     double tdr = 0, tvf = 0, tfl = 0;
     const auto t0 = clk::now();
     int rc = 0, nround = 0;
+    // P1: QZ_MVS_RT=1 prints one line per round with CLOCK_MONOTONIC ms (lines up with the
+    // clock/power sampler and rocprof) and the per-phase wall times. tot is the stall detector.
+    const bool rt = qz_env_on("QZ_MVS_RT");
+    const auto rt_ms = [](const clk::time_point & p) {
+        return std::chrono::duration<double, std::milli>(p.time_since_epoch()).count(); };
+    const auto rt_d = [](const clk::time_point & a, const clk::time_point & b) {
+        return std::chrono::duration<double, std::milli>(b - a).count(); };
     for (;;) {
         bool all = true;
         for (int s = 0; s < S; s++) all = all && got[s] >= n_new;
         if (all) break;
-        int32_t toks[12], dr[12];
+        // P-fix: every per-round async copy rides pinned staging. hipMemcpyAsync to/from pageable
+        // stack memory both blocks the host until the stream drains (pageable async is host
+        // synchronous) and, on this ROCm / MI50 pair, can trip a whole-process KFD queue
+        // preemption: both cards stop mid-round for 0.2-0.9 s with the GPU idle (the stall).
+        static int32_t * pin = nullptr;   // toks[0..11] dr[12..23] ctl[24..39] ot[40..51]
+        if (!pin) {
+            CHECK(hipHostMalloc((void **) &pin, 64 * 4, hipHostMallocPortable));
+            memset(pin, 0, 64 * 4);
+        }
+        int32_t * toks = pin, * dr = pin + 12, * ctl = pin + 24, * ot = pin + 40;
         auto a = clk::now();
         if (!mvd_draft(c->ds, ST, S, R, anc, pos, dr)) { rc = -5; break; }
         auto b = clk::now();
@@ -117,10 +198,10 @@ static int mvs_decode_t(q35_ctx * c, NS_CTX * mvc, NS_CARD * kc, int S, int n_ne
                 for (int s = 0; s < S; s++) { kc[i].gdn[il].n_rep[s] = nrep[s]; kc[i].gdn[il].par[s] = par; }
         }
         round(mvc, kc, toks, c->ds.xtok);
-        int ctl[16], ot[12];
         CHECK(hipSetDevice(qz_dev_of(0)));
         CHECK(hipMemcpyAsync(ctl, kc[0].ctl_s, 16 * 4, hipMemcpyDeviceToHost, mvc[0].st));
         CHECK(hipMemcpyAsync(ot, mvc[0].Ah.out_tok, (size_t) S * R * 4, hipMemcpyDeviceToHost, mvc[0].st));
+        auto w = clk::now();   // P1: everything enqueued; the sync below is the verify + the read
         for (int i = 0; i < QZ_NC; i++) { CHECK(hipSetDevice(qz_dev_of(i))); CHECK(hipStreamSynchronize(mvc[i].st)); }
         auto v = clk::now();
         if (const int dk = qz_env_int("QZ_MVS_DUMP", -1); dk >= 0 && got[0] <= dk && dk < got[0] + ctl[0]) {
@@ -171,6 +252,14 @@ static int mvs_decode_t(q35_ctx * c, NS_CTX * mvc, NS_CARD * kc, int S, int n_ne
         for (int i = 0; i < QZ_NC; i++) { CHECK(hipSetDevice(qz_dev_of(i))); CHECK(hipStreamSynchronize(c->ds.cx[i].st)); }
         CHECK(hipSetDevice(qz_dev_of(0)));
         auto f = clk::now();
+        if (rt) {
+            char ps[40] = {};
+            int off = 0;
+            for (int s = 0; s < 4; s++) off += snprintf(ps + off, sizeof(ps) - off, "%s%d", s ? "/" : "", s < S ? pos[s] : -1);
+            fprintf(stderr, "mvs rt %3d t=%9.1f pos=%s draft=%7.2f enq=%6.2f read=%7.2f fill=%6.2f tot=%7.2f%s\n",
+                    nround, rt_ms(a), ps, rt_d(a, b), rt_d(b, w), rt_d(w, v), rt_d(v, f), rt_d(a, f),
+                    (rt_d(a, f) > 100.0 && nround > 1) ? "  <<< STALL" : (nround == 1 ? " (capture)" : ""));
+        }
         if (rounds == 0) { ms_out[5] = std::chrono::duration<double, std::milli>(f - a).count(); ms_out[6] = std::chrono::duration<double, std::milli>(b - a).count(); }
         else tdr += std::chrono::duration<double, std::milli>(b - a).count();
         tvf += std::chrono::duration<double, std::milli>(v - b).count();
@@ -181,6 +270,9 @@ static int mvs_decode_t(q35_ctx * c, NS_CTX * mvc, NS_CARD * kc, int S, int n_ne
     }
     ms_out[0] = std::chrono::duration<double, std::milli>(clk::now() - t0).count();
     ms_out[1] = rounds; ms_out[2] = tdr; ms_out[3] = tvf; ms_out[4] = tfl;
+#ifdef QZ_XWPROBE
+    xwp_dump();
+#endif
     for (float * p : rings) (void) hipFree(p);
     return rc;
 }

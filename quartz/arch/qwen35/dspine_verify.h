@@ -31,6 +31,7 @@
 
 // ------------------------------------------------------------ kernels ----
 __global__ void __launch_bounds__(512) mv_phase_a(qz_trunk_args A, const int * toks_d, int il) {
+    QZ_XWK(9);
     extern __shared__ char lds_raw[];
     float * xn = (float *) lds_raw;                              // [QZ_D]
     float * red = (float *)(lds_raw + QZ_D * 4);                // [9]
@@ -79,6 +80,7 @@ __global__ void __launch_bounds__(512) mv_phase_a(qz_trunk_args A, const int * t
 }
 
 __global__ void __launch_bounds__(512) mv_phase_g(qz_trunk_args A, int il) {
+    QZ_XWK(10);
     extern __shared__ char lds_raw[];
     float * xn = (float *) lds_raw;
     float * red = (float *)(lds_raw + QZ_D * 4);
@@ -312,7 +314,14 @@ __device__ __forceinline__ void mv_gbar(mv_gbar_st * s) {
             __threadfence();
             atomicAdd(&s->gen, 1u);
         } else {
+            QZ_XWP_T0();
+#ifdef QZ_XWPROBE
+            unsigned xwp_n = 0;
+            while (*(volatile unsigned int *) &s->gen == g0) { xwp_n++; }
+            QZ_XWP_PUT(2, 0, g0, *(volatile unsigned int *) &s->cnt, *(volatile unsigned int *) &s->gen, xwp_n);
+#else
             while (*(volatile unsigned int *) &s->gen == g0) { }
+#endif
             __threadfence();
         }
     }
@@ -383,6 +392,7 @@ template <bool PA> __device__ __forceinline__ void mv_norm_tail(const qz_trunk_a
 // tail: 0 none, 1 mv_phase_g(il), 2 mv_phase_a(il) (the next layer's, after the down exchange)
 __global__ void __launch_bounds__(512) mv_xfin(qz_trunk_args A, unsigned int tok, int down,
                                                int tail = 0, int il = 0, mv_gbar_st * gb = nullptr) {
+    QZ_XWK(6);
     {
         const int par = tok & 1;
         for (int g = blockIdx.x; g * 32 < QZ_D; g += gridDim.x)
@@ -415,6 +425,7 @@ __global__ void __launch_bounds__(512) mv_xfin(qz_trunk_args A, unsigned int tok
 }
 
 __global__ void __launch_bounds__(256) mv_ffn_act(qz_trunk_args A, int il, const float * yg, const float * yu, int N) {
+    QZ_XWK(7);
     unsigned char * ffn_q = A.ffn_q;
     float * ffn_sc = A.ffn_sc;
     {   // the phase's residual promote, xin += y_core, spread over the grid
@@ -487,6 +498,7 @@ inline void mv_fl9_reduce(const qz_trunk_args & A, hipStream_t s) {
                                                                               A.pl_vals, A.pl_scal);
 }
 __global__ void __launch_bounds__(512) mv_head_norm(qz_trunk_args A) {
+    QZ_XWK(11);
     extern __shared__ char lds_raw[];
     float * xn = (float *) lds_raw;
     float * red = (float *)(lds_raw + QZ_D * 4);
@@ -506,6 +518,7 @@ __global__ void __launch_bounds__(512) mv_head_norm(qz_trunk_args A) {
 
 
 __global__ void __launch_bounds__(512) mv_argmax(qz_trunk_args A, unsigned int htok) {
+    QZ_XWK(12);
     extern __shared__ char lds_raw[];
     float * part = (float *) lds_raw;                  // [512] + int [512]
     const int tid = threadIdx.x;
