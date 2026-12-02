@@ -109,6 +109,7 @@ struct q35_ctx : qz_ctx {
                   int max_new, const int32_t * stop, int n_stop, qz_emit_cb cb, void * user,
                   qz_stats * out, const qz_sampling_c * smp) override;
     void abort() override { eng.abort_flag = 1; }
+    void clear_abort() override { eng.abort_flag = 0; }
     int    vision_attach(const char * mmproj) override;
     int    image_add(const void * bytes, size_t n, int * nx, int * ny) override;
     double image_last_ms() const override;
@@ -875,7 +876,7 @@ int q35_ctx::generate(const int32_t * prompt, int n_prompt, const int * images, 
                       int max_new, const int32_t * stop, int n_stop, qz_emit_cb cb, void * user, qz_stats * out,
                       const qz_sampling_c * smp) {
     q35_ctx * c = this;
-    c->eng.abort_flag = 0;      // qz_abort ends the call in progress: cleared here, and only here
+    // the abort flag is cleared by the scheduler when this request turned RUNNING (clear_abort)
     // the argument checks of capi.h, in its order and before anything else is touched
     if (!prompt || n_prompt < 1) { fprintf(stderr, "qwen35: no prompt\n"); return qz_fail(out, n_prompt); }
     if (n_images < 0) { fprintf(stderr, "qwen35: n_images %d < 0\n", n_images); return qz_fail(out, n_prompt); }

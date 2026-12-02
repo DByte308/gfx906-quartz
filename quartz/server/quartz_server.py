@@ -64,7 +64,20 @@ class QzInfo(ctypes.Structure):
                 ("dspine", ctypes.c_int)]
 
 
+
 EMIT_CB = ctypes.CFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int32), ctypes.c_int)
+
+
+class QzReqC(ctypes.Structure):
+    """One queued generate (capi.h): the engine copies the arrays at submit, but it calls
+    the callback until the request ends, so the callback object must live until qz_wait
+    returns (Engine.generate holds it in the struct)."""
+    _fields_ = [("prompt", ctypes.POINTER(ctypes.c_int32)), ("n_prompt", ctypes.c_int),
+                ("images", ctypes.POINTER(ctypes.c_int)), ("n_images", ctypes.c_int),
+                ("max_new", ctypes.c_int),
+                ("stop", ctypes.POINTER(ctypes.c_int32)), ("n_stop", ctypes.c_int),
+                ("smp", ctypes.POINTER(QzSampling)), ("owner", ctypes.c_char_p),
+                ("cb", EMIT_CB), ("user", ctypes.c_void_p)]
 
 # A blocked send or recv on a request connection gives up after this: a client that stops
 # reading makes wfile.write raise, and the emit callback ends the request. It is a per-call
@@ -76,14 +89,16 @@ IMAGE_CACHE = 8         # images the engine keeps per arch (capi.h: the 8-entry 
 
 
 class ClientWatch:
-    """Ends the generate call in progress when the client behind `sock` goes away.
+    """Ends the request behind `sock` when its client goes away.
 
-    A daemon thread looks at the request socket while qz_generate_mm runs: end of file, or a
-    socket error, means gone, and it calls abort() once then stops. Readable bytes are a
-    pipelined next request, not a disconnect. It is joined before the generation lock is
-    released, and its look is taken under `mu`, so no abort lands once the call returned; the
-    engine clears the flag at the entry of its next call anyway. Without a socket nothing
-    runs."""
+    A daemon thread looks at the request socket while the request runs on the engine's
+    queue: end of file, or a socket error, means gone, and it calls abort() once then
+    stops. abort is bound to the request's id by Engine.generate, so it ends only that
+    request (a disconnect before the id exists is caught right after submit). Readable
+    bytes are a pipelined next request, not a disconnect. It is joined before the
+    generate returns, and its look is taken under `mu`, so no abort lands once the call
+    returned; the engine clears the flag when its next request starts anyway. Without
+    a socket nothing runs."""
 
     def __init__(self, sock, abort):
         self.sock = sock
@@ -113,7 +128,8 @@ class ClientWatch:
             if not self.live:
                 return
             self.gone = True
-            self.abort()
+            if self.abort:
+                self.abort()
 
     def _run(self):
         while not self.stop.is_set():
@@ -140,12 +156,11 @@ class Engine:
         L.qz_tok_chat_template.argtypes = [ctypes.c_void_p]
         L.qz_create.restype = ctypes.c_void_p
         L.qz_create.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_int, ctypes.c_int]
-        L.qz_generate.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int32), ctypes.c_int, ctypes.c_int,
-                                  ctypes.POINTER(ctypes.c_int32), ctypes.c_int, EMIT_CB, ctypes.c_void_p,
-                                  ctypes.POINTER(QzStats)]
-        L.qz_generate_s.argtypes = L.qz_generate.argtypes + [ctypes.POINTER(QzSampling)]
-        L.qz_abort.argtypes = [ctypes.c_void_p]
-        L.qz_set_owner.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+        L.qz_submit.restype = ctypes.c_int
+        L.qz_submit.argtypes = [ctypes.c_void_p, ctypes.POINTER(QzReqC)]
+        L.qz_wait.restype = ctypes.c_int
+        L.qz_wait.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(QzStats)]
+        L.qz_abort_id.argtypes = [ctypes.c_void_p, ctypes.c_int]
         L.qz_max_ctx.argtypes = [ctypes.c_void_p]
         L.qz_model_info_get.argtypes = [ctypes.c_void_p, ctypes.POINTER(QzInfo)]
         L.qz_vision_attach.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
@@ -153,8 +168,6 @@ class Engine:
                                    ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int)]
         L.qz_image_last_ms.restype = ctypes.c_double
         L.qz_image_last_ms.argtypes = [ctypes.c_void_p]
-        L.qz_generate_mm.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int32), ctypes.c_int,
-                                     ctypes.POINTER(ctypes.c_int), ctypes.c_int] + L.qz_generate_s.argtypes[3:]
         self.L = L
         self.vision = False
         self.tok = L.qz_tok_open(model.encode())
@@ -172,10 +185,11 @@ class Engine:
         self.arch = self.info.arch.decode()
         self.dialect = dialects.for_arch(self.arch)
         self.img_pad = self.info.img_pad
-        # Reentrant: a request with images holds it from its encode to the end of its
-        # generate, so another request's encode cannot evict those images.
-        self.lock = threading.RLock()
-        self._pb = ctypes.create_string_buffer(512)
+        # Requests run one at a time on the engine's queue, so text-only generates need
+        # no lock here. Images keep one: a request with images holds it from its encode
+        # to the end of its generate, so another request's encode cannot evict those
+        # images from the 8-entry LRU cache.
+        self.img_lock = threading.RLock()
         self.template = self._load_template()
 
     def drafter_name(self, drafted):
@@ -215,7 +229,7 @@ class Engine:
     def add_images(self, blobs):
         """Encode image files into [(id, nx, ny)], cached by content in libquartz."""
         out = []
-        with self.lock:
+        with self.img_lock:
             for b in blobs:
                 nx, ny = ctypes.c_int(), ctypes.c_int()
                 t0 = time.time()
@@ -274,22 +288,22 @@ class Engine:
         return out
 
     def piece(self, t, special=False):
-        n = self.L.qz_tok_piece(self.tok, t, self._pb, 512, 1 if special else 0)
-        return self._pb.raw[:n] if n > 0 else b""
+        # its own buffer: the emit callback runs on the engine thread, next to other
+        # threads' calls (detok, the trace)
+        pb = ctypes.create_string_buffer(512)
+        n = self.L.qz_tok_piece(self.tok, t, pb, 512, 1 if special else 0)
+        return pb.raw[:n] if n > 0 else b""
 
     def detok(self, ids, special=True):
         return b"".join(self.piece(t, special) for t in ids).decode("utf-8", "replace")
 
-    def abort(self):
-        """qz_abort from the watcher thread: end the generate call in progress."""
-        self.L.qz_abort(self.ctx)
-
     def generate(self, prompt, max_new, on_text, stop_strings=(), want_ids=False, ignore_eos=False, sampling=None,
                  images=(), special=False, watch=None, session=None):
-        """Blocking. on_text(str) gets text deltas and stops on False; special keeps
-        control tokens as text. Returns (text, ids, stats, finish_reason). session is
-        the request's x-session-id, if any: it tags the prefix cache's snapshots so
-        concurrent sessions do not evict each other."""
+        """Blocking: the request joins the engine's queue and this waits for it. on_text(str)
+        gets text deltas and stops on False; special keeps control tokens as text. Returns
+        (text, ids, stats, finish_reason). session is the request's x-session-id, if any: it
+        tags the prefix cache's snapshots so concurrent sessions do not evict each other.
+        watch, when given, is bound to this request's id: it aborts only that one."""
         dec = codecs.getincrementaldecoder("utf-8")(errors="replace")
         hold = max((len(s) for s in stop_strings), default=1) - 1
         state = {"text": "", "sent": 0, "ids": [], "stopped": None, "gone": False}
@@ -337,15 +351,32 @@ class Engine:
         arr = (ctypes.c_int32 * len(prompt))(*prompt)
         eog = [] if ignore_eos else self.eog
         stops = (ctypes.c_int32 * max(len(eog), 1))(*eog)
+        ids = (ctypes.c_int * max(len(images), 1))(*[i[0] for i in images])
         st = QzStats()
-        with self.lock:
-            ids = (ctypes.c_int * max(len(images), 1))(*[i[0] for i in images])
-            # under the lock: it tags the snapshots this generate takes
-            self.L.qz_set_owner(self.ctx, session.encode("utf-8", "replace") if session else None)
-            with watch or ClientWatch(None, self.abort):   # stopped and joined before the lock goes
-                rc = self.L.qz_generate_mm(self.ctx, arr, len(prompt), ids, len(images), max_new, stops, len(eog),
-                                           EMIT_CB(cb), None, ctypes.byref(st),
-                                           ctypes.byref(sampling) if sampling is not None else None)
+        # the watcher aborts its own request id: the list fills right after submit, and
+        # a disconnect seen before that is checked right after (a disconnect in between
+        # is caught by one of the two)
+        rid = []
+        w = watch or ClientWatch(None, None)
+        w.abort = lambda: rid and self.L.qz_abort_id(self.ctx, rid[0])
+        with w:   # stopped and joined before this returns
+            req = QzReqC()
+            req.prompt, req.n_prompt = arr, len(prompt)
+            req.images, req.n_images = ids, len(images)
+            req.max_new = max_new
+            req.stop, req.n_stop = stops, len(eog)
+            req.smp = ctypes.byref(sampling) if sampling is not None else None
+            req.owner = session.encode("utf-8", "replace") if session else None
+            req.cb = EMIT_CB(cb)   # held by req until qz_wait returns: the engine calls it
+            req.user = None
+            reqid = self.L.qz_submit(self.ctx, ctypes.byref(req))
+            rid.append(reqid)
+            if reqid > 0:
+                if w.gone:            # the client left before the id existed
+                    self.L.qz_abort_id(self.ctx, reqid)
+                rc = self.L.qz_wait(self.ctx, reqid, ctypes.byref(st))
+            else:
+                rc, st.stop = -1, -1
         state["text"] += dec.decode(b"", final=True)
         flush(True)
         if rc != 0:
@@ -642,6 +673,23 @@ class Handler(BaseHTTPRequestHandler):
     args = None
     model_id = "quartz"
     sent_head = False                      # a response head is out: no second one
+    # the previous prompt per session, for the `common` trace metric: bounded, the oldest
+    # session drops first
+    _last_prompts = {}
+    _last_mu = threading.Lock()
+
+    def _common(self, session, prompt):
+        with Handler._last_mu:
+            prev = Handler._last_prompts.get(session) or []
+            common = 0
+            for a, b in zip(prev, prompt):
+                if a != b:
+                    break
+                common += 1
+            Handler._last_prompts[session] = prompt
+            while len(Handler._last_prompts) > 128:
+                Handler._last_prompts.pop(next(iter(Handler._last_prompts)))
+            return common
 
     def log_request(self, code="-", size="-"):     # only failed requests get an access line
         if isinstance(code, int) and code >= 400:
@@ -902,10 +950,11 @@ class Handler(BaseHTTPRequestHandler):
             raise
         except Exception as e:                   # a template that refuses the request, mostly
             return self._err(400, "prompt: %s" % e)
-        # An image request keeps the lock from its encode to the end of its generate: another
-        # request's encode in between could evict these images from the 8-entry cache.
+        # An image request keeps the image lock from its encode to the end of its generate:
+        # another request's encode in between could evict these images from the 8-entry
+        # cache. Text-only requests never take it.
         if blobs:
-            with self.eng.lock:
+            with self.eng.img_lock:
                 return self._answer(req, chat, prompt, text, think_open, blobs, sampling, notes)
         return self._answer(req, chat, prompt, text, think_open, blobs, sampling, notes)
 
@@ -936,15 +985,9 @@ class Handler(BaseHTTPRequestHandler):
         stop = req.get("stop") or []
         if isinstance(stop, str):
             stop = [stop]
-        # how much of this prompt matches the previous one: the most the prefix cache
-        # can reuse
-        prev = getattr(Handler, "_last_prompt", [])
-        common = 0
-        for a, b in zip(prev, prompt):
-            if a != b:
-                break
-            common += 1
-        Handler._last_prompt = prompt
+        # how much of this prompt matches the session's previous one: the most the prefix
+        # cache can reuse. Per session (a shared attribute would mix concurrent requests)
+        common = self._common(self.headers.get("x-session-id") or "", prompt)
         rid = ("chatcmpl-" if chat else "cmpl-") + uuid.uuid4().hex[:24]
         created = int(time.time())
         obj = "chat.completion" if chat else "text_completion"
@@ -955,7 +998,7 @@ class Handler(BaseHTTPRequestHandler):
         if req.get("stream"):
             return self._stream(rid, created, chat, prompt, max_new, stop, want_ids, think_open, ign, sampling,
                                 req.get("tools") if chat else None, tr, imgs, notes)
-        watch = ClientWatch(self.connection, self.eng.abort)
+        watch = ClientWatch(self.connection, None)   # bound to its own request id by generate
         text, ids, st, finish = self.eng.generate(prompt, max_new, lambda s: True, stop, want_ids or tr is not None, ign,
                                                   sampling, imgs, chat and self.eng.dialect.special_pieces, watch=watch,
                                                   session=self.headers.get("x-session-id"))
@@ -1077,7 +1120,7 @@ class Handler(BaseHTTPRequestHandler):
             def on_text(s):
                 return send({"index": 0, "text": s, "finish_reason": None})
 
-        watch = ClientWatch(self.connection, self.eng.abort)
+        watch = ClientWatch(self.connection, None)   # bound to its own request id by generate
         text, ids, st, finish = self.eng.generate(prompt, max_new, on_text, stop, want_ids or tr is not None, ign, sampling, imgs,
                                                   chat and self.eng.dialect.special_pieces, watch=watch,
                                                   session=self.headers.get("x-session-id"))

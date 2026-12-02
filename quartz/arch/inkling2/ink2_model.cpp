@@ -164,6 +164,7 @@ struct ink2_ctx : qz_ctx {
     }
     int max_ctx() const override { return E.ctx; }
     void abort() override { abort_flag = true; }
+    void clear_abort() override { abort_flag = false; }
     void sync2() {
         for (int c = 0; c < QZ_NC; c++) { ICHECK(hipSetDevice(qz_dev_of(c))); ICHECK(hipStreamSynchronize(E.C[c].st)); }
         ICHECK(hipSetDevice(qz_dev_of(0)));
@@ -175,7 +176,7 @@ struct ink2_ctx : qz_ctx {
         using clk = std::chrono::steady_clock;
         qz_stats st{};
         st.n_prompt = n_prompt;
-        abort_flag = false;      // qz_abort ends the call in progress: cleared here, and only here
+        // the abort flag is cleared by the scheduler when this request turned RUNNING (clear_abort)
         auto fin = [&](int rc) { if (out) *out = st; QZ_XCK(qz_xck_poll(QZ_NC)); return rc; };
         // the argument checks of capi.h, in its order and before anything else is touched
         if (!prompt || n_prompt < 1) { fprintf(stderr, "inkling2: no prompt\n"); st.stop = -1; return fin(-1); }

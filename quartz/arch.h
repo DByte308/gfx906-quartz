@@ -3,9 +3,11 @@
 #pragma once
 
 #include "capi.h"
+#include "core/sched.h"
 
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <string>
 
 struct qz_create_opts {
@@ -17,8 +19,29 @@ struct qz_create_opts {
 struct qz_ctx {
     // the server's session id (x-session-id) for the next generate: when set, the
     // prefix cache's owner tags come from it instead of the prompt (0c)
-    std::string owner_req;
-    virtual ~qz_ctx() = default;
+    std::string owner_req;      // written by the engine thread only (from the request)
+    // qz_set_owner's value for the old calls (qz_generate*), copied into each request at
+    // submit: the caller's thread never touches owner_req, which the engine thread reads
+    std::mutex owner_mu;
+    std::string owner_next;
+    // the engine's request queue (docs/concurrent-serving.md stage A): one engine thread
+    // per ctx, one request at a time, to completion. qz_destroy joins the thread.
+    qz_sched sched;
+    qz_ctx() {
+        // the scheduler runs the arch's generate on the engine thread. owner_req and the
+        // abort flag are ctx-wide, so they move onto the ctx here; each generate clears
+        // the abort flag at its entry, as the direct call did.
+        sched.generate = [this](qz_req & r) {
+            owner_req = r.owner;
+            return generate(r.prompt.empty() ? nullptr : r.prompt.data(), r.n_prompt,
+                            r.images.empty() ? nullptr : r.images.data(), r.n_images,
+                            r.max_new, r.stop.empty() ? nullptr : r.stop.data(), r.n_stop,
+                            r.cb, r.user, &r.st, r.greedy ? nullptr : &r.smp);
+        };
+        sched.abort_ctx = [this] { abort(); };
+        sched.clear_abort = [this] { clear_abort(); };
+    }
+    virtual ~qz_ctx() { sched.stop(); }   // backstop: qz_destroy stops and joins first
     virtual void info(qz_model_info * out) const = 0;
     virtual int  max_ctx() const = 0;
     // images holds ids from image_add, and the k-th placeholder run takes images[k].
@@ -26,7 +49,8 @@ struct qz_ctx {
     virtual int  generate(const int32_t * prompt, int n_prompt, const int * images, int n_images,
                           int max_new, const int32_t * stop, int n_stop, qz_emit_cb cb, void * user,
                           qz_stats * out, const qz_sampling_c * smp) = 0;
-    virtual void abort() = 0;   // any thread: ends the generate in progress, cleared at the next one
+    virtual void abort() = 0;         // any thread: ends the generate in progress
+    virtual void clear_abort() = 0;   // the scheduler's, when a request starts (not at generate entry)
     virtual int    vision_attach(const char *) { return -1; }
     virtual int    image_add(const void *, size_t, int *, int *) { return -1; }
     virtual double image_last_ms() const { return 0.0; }

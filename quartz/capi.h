@@ -46,13 +46,15 @@ int      qz_max_ctx(const qz_ctx * c);
 //    Each prints its stderr line and returns -1.
 int      qz_generate(qz_ctx * c, const int32_t * prompt, int n_prompt, int max_new,
                      const int32_t * stop, int n_stop, qz_emit_cb cb, void * user, qz_stats * out);
-// any thread: ends the qz_generate call in progress with stop 2, at its next check (a decode
-// round, a prefill chunk, a drafter switch). It is cleared at the entry of the next generate,
-// so one that lands after the call returned changes nothing.
+// any thread: ends the request running on the engine thread with stop 2, at its next
+// check (a decode round, a prefill chunk, a drafter switch), and drops every queued one
+// (they finish with stop 2, rc 0). The flag is cleared when the next request
+// starts (under the scheduler's lock), so one that lands after the call returned changes nothing.
 void     qz_abort(qz_ctx * c);
 // the prefix cache's owner tag of the next generate's snapshots: a session id, or null
 // / empty to derive it from the prompt (its first two messages). It tells concurrent
-// sessions apart when their prompts share the system prompt.
+// sessions apart when their prompts share the system prompt. The blocking calls take it
+// from here; qz_req_c carries its own, per request.
 void     qz_set_owner(qz_ctx * c, const char * owner);
 
 typedef struct qz_sampling_c {
@@ -90,6 +92,31 @@ double   qz_image_last_ms(const qz_ctx * c);                  // last encode, 0 
 int      qz_generate_mm(qz_ctx * c, const int32_t * prompt, int n_prompt, const int * images, int n_images,
                         int max_new, const int32_t * stop, int n_stop, qz_emit_cb cb, void * user, qz_stats * out,
                         const qz_sampling_c * smp);
+
+// queued generate (docs/concurrent-serving.md stage A). The engine keeps one thread per
+// ctx and runs the requests one at a time, to completion; the blocking calls above are
+// submit + wait on this. The emit callback runs on the engine thread, so it must not
+// assume the thread that submitted (ctypes takes the GIL for it, as for any callback).
+typedef struct qz_req_c {
+    const int32_t * prompt; int n_prompt;
+    const int * images; int n_images;    // ids from qz_image_add, as in qz_generate_mm
+    int max_new;
+    const int32_t * stop; int n_stop;
+    const qz_sampling_c * smp;          // null: greedy
+    const char * owner;                 // as qz_set_owner: null / empty derives it from the prompt
+    qz_emit_cb cb; void * user;
+} qz_req_c;
+// everything is copied at submit: the caller's arrays can go away. Returns the request
+// id (> 0), or -1 when the ctx is being destroyed. The argument checks of qz_generate
+// run inside the generate on the engine thread; qz_wait reports their failure exactly
+// as the direct call would have.
+int      qz_submit(qz_ctx * c, const qz_req_c * r);
+// blocks until the request is done: the generate's rc, *out as generate filled it. Each
+// id is waited once; an unknown or already-waited one returns -1 with stop -1.
+int      qz_wait(qz_ctx * c, int id, qz_stats * out);
+// ends one request: a queued one is dropped (stop 2, rc 0), the running one is aborted as
+// qz_abort aborts its call. An id that already ended changes nothing.
+void     qz_abort_id(qz_ctx * c, int id);
 void     qz_destroy(qz_ctx * c);
 
 #ifdef __cplusplus

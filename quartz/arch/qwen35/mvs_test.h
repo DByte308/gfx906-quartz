@@ -330,62 +330,75 @@ static mv12::mvs_card g_mvs12[QZ_NC];
 
 }  // namespace q35
 
+// these call the arch directly: they go through the scheduler's exclusive() so they never
+// run next to the engine thread's request (the scheduler is qz_ctx::sched, arch.h)
 extern "C" int qz_mvs_capture(qz_ctx * cx, int s, const int32_t * prompt, int n) {
     q35::q35_ctx * c = dynamic_cast<q35::q35_ctx *>(cx);
     if (!c || s < 0 || s >= 4 || n < 32 || !c->seq.npg) return -1;
     if (c->mvs[s].on) return -2;
-    c->mvs_cap = s;
-    qz_stats st = {};
-    const int rc = c->generate(prompt, n, nullptr, 0, 512, nullptr, 0, nullptr, nullptr, &st, nullptr);
-    c->mvs_cap = -1;
-    return rc ? rc : c->mvs[s].on ? 0 : -3;
+    int rc = -3;
+    cx->sched.exclusive([&] {
+        c->mvs_cap = s;
+        qz_stats st = {};
+        rc = c->generate(prompt, n, nullptr, 0, 512, nullptr, 0, nullptr, nullptr, &st, nullptr);
+        c->mvs_cap = -1;
+        if (rc) return;                   // the generate failed: rc as it was
+        rc = c->mvs[s].on ? 0 : -3;
+    });
+    return rc;
 }
 
 extern "C" int qz_mvs_info(qz_ctx * cx, int s, int * pos, int * anchor) {
     q35::q35_ctx * c = dynamic_cast<q35::q35_ctx *>(cx);
     if (!c || s < 0 || s >= 4 || !c->mvs[s].on) return -1;
-    *pos = c->mvs[s].pos; *anchor = c->mvs[s].anchor;
+    cx->sched.exclusive([&] { *pos = c->mvs[s].pos; *anchor = c->mvs[s].anchor; });
     return 0;
 }
 
 extern "C" void qz_mvs_release(qz_ctx * cx, int s) {
     q35::q35_ctx * c = dynamic_cast<q35::q35_ctx *>(cx);
     if (!c || s < 0 || s >= 4 || !c->mvs[s].on) return;
-    for (int ph : c->mvs[s].pg) if (--c->seq.ref[ph] == 0) c->seq.freel.push_back(ph);
-    c->mvs[s].pg.clear();
-    c->mvs[s].on = false;
+    cx->sched.exclusive([&] {
+        for (int ph : c->mvs[s].pg) if (--c->seq.ref[ph] == 0) c->seq.freel.push_back(ph);
+        c->mvs[s].pg.clear();
+        c->mvs[s].on = false;
+    });
 }
 
 extern "C" int qz_mvs_bench(qz_ctx * cx, int S, int nr, const int32_t * toks, int32_t * out, double * ms) {
     using namespace q35;
     q35_ctx * c = dynamic_cast<q35_ctx *>(cx);
     if (!c || !c->ds.on) return -1;
-    if (S == 2) {
-        if (g_mvs8[0].gdn.empty())
-            for (int i = 0; i < QZ_NC; i++) { CHECK(hipSetDevice(qz_dev_of(i))); mv8::mvs_alloc(g_mvs8[i], (int) c->ds.mv[i].wh.size()); }
-        return mvs_bench_t(c, c->ds.mv, g_mvs8, 2, nr, toks, out, ms, mv8::mvs_round, 8, (size_t) mv8::mvs_geo::RING_PAR);
-    }
-    if (S == 3) {
-        if (g_mvs12[0].gdn.empty())
-            for (int i = 0; i < QZ_NC; i++) { CHECK(hipSetDevice(qz_dev_of(i))); mv12::mvs_alloc(g_mvs12[i], (int) c->ds.mw[i].wh.size()); }
-        return mvs_bench_t(c, c->ds.mw, g_mvs12, 3, nr, toks, out, ms, mv12::mvs_round, 12, (size_t) mv12::mvs_geo::RING_PAR);
-    }
-    return -4;
+    int rc = -4;
+    cx->sched.exclusive([&] {
+        if (S == 2) {
+            if (g_mvs8[0].gdn.empty())
+                for (int i = 0; i < QZ_NC; i++) { CHECK(hipSetDevice(qz_dev_of(i))); mv8::mvs_alloc(g_mvs8[i], (int) c->ds.mv[i].wh.size()); }
+            rc = mvs_bench_t(c, c->ds.mv, g_mvs8, 2, nr, toks, out, ms, mv8::mvs_round, 8, (size_t) mv8::mvs_geo::RING_PAR);
+        } else if (S == 3) {
+            if (g_mvs12[0].gdn.empty())
+                for (int i = 0; i < QZ_NC; i++) { CHECK(hipSetDevice(qz_dev_of(i))); mv12::mvs_alloc(g_mvs12[i], (int) c->ds.mw[i].wh.size()); }
+            rc = mvs_bench_t(c, c->ds.mw, g_mvs12, 3, nr, toks, out, ms, mv12::mvs_round, 12, (size_t) mv12::mvs_geo::RING_PAR);
+        }
+    });
+    return rc;
 }
 
 extern "C" int qz_mvs_decode(qz_ctx * cx, int S, int n_new, int32_t * out, double * ms) {
     using namespace q35;
     q35_ctx * c = dynamic_cast<q35_ctx *>(cx);
     if (!c || !c->ds.on || qz_link != QZ_LINK_P2P) return -1;
-    if (S == 2) {
-        if (g_mvs8[0].gdn.empty())
-            for (int i = 0; i < QZ_NC; i++) { CHECK(hipSetDevice(qz_dev_of(i))); mv8::mvs_alloc(g_mvs8[i], (int) c->ds.mv[i].wh.size()); }
-        return mvs_decode_t(c, c->ds.mv, g_mvs8, 2, n_new, out, ms, mv8::mvs_round, (size_t) mv8::mvs_geo::RING_PAR, c->ds.feat8);
-    }
-    if (S == 3) {
-        if (g_mvs12[0].gdn.empty())
-            for (int i = 0; i < QZ_NC; i++) { CHECK(hipSetDevice(qz_dev_of(i))); mv12::mvs_alloc(g_mvs12[i], (int) c->ds.mw[i].wh.size()); }
-        return mvs_decode_t(c, c->ds.mw, g_mvs12, 3, n_new, out, ms, mv12::mvs_round, (size_t) mv12::mvs_geo::RING_PAR, c->ds.feat);
-    }
-    return -4;
+    int rc = -4;
+    cx->sched.exclusive([&] {
+        if (S == 2) {
+            if (g_mvs8[0].gdn.empty())
+                for (int i = 0; i < QZ_NC; i++) { CHECK(hipSetDevice(qz_dev_of(i))); mv8::mvs_alloc(g_mvs8[i], (int) c->ds.mv[i].wh.size()); }
+            rc = mvs_decode_t(c, c->ds.mv, g_mvs8, 2, n_new, out, ms, mv8::mvs_round, (size_t) mv8::mvs_geo::RING_PAR, c->ds.feat8);
+        } else if (S == 3) {
+            if (g_mvs12[0].gdn.empty())
+                for (int i = 0; i < QZ_NC; i++) { CHECK(hipSetDevice(qz_dev_of(i))); mv12::mvs_alloc(g_mvs12[i], (int) c->ds.mw[i].wh.size()); }
+            rc = mvs_decode_t(c, c->ds.mw, g_mvs12, 3, n_new, out, ms, mv12::mvs_round, (size_t) mv12::mvs_geo::RING_PAR, c->ds.feat);
+        }
+    });
+    return rc;
 }
