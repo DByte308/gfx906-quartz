@@ -28,7 +28,9 @@ template <int T, int CAP = QZ_TMAX> struct qz_dn_rows_lds {
 };
 
 // TR is the row capacity of the rc and rp rings: QZ_TMAX, or 12 for the verify.
-template <int T, int CAP = QZ_TMAX, int TR = QZ_TMAX> __device__ __forceinline__ void qz_dn_rows(
+// BUF = true: st is the head base (dn_state + (h << 14)), accessed via an SGPR buffer
+// descriptor + soffset so LLVM does not keep 32 64-bit pointers live across the recurrence.
+template <int T, int CAP = QZ_TMAX, int TR = QZ_TMAX, bool BUF = false> __device__ __forceinline__ void qz_dn_rows(
         float * st, int n_rep, const float * rp, const float * rc, const float * y_gate,
         const float * dt_bias, const float * ssm_a, const float * ssm_norm_w,
         unsigned char * pl_vals, float * pl_scal, int h, float eps,
@@ -88,34 +90,82 @@ template <int T, int CAP = QZ_TMAX, int TR = QZ_TMAX> __device__ __forceinline__
 
     // Serial recurrence; the state strip stays in registers.
     const int j = tid & (QZ_S - 1), r = tid >> 7;
+    __amdgpu_buffer_rsrc_t rst;
+    unsigned st_voff = 0;
     float s[32];
-    #pragma unroll
-    for (int i = 0; i < 32; i++) s[i] = st[i * QZ_S];
+    if constexpr (BUF) {
+        rst = __builtin_amdgcn_make_buffer_rsrc((void *) st, (short) 0, 16384 * 4, 0x00027000);
+        st_voff = (unsigned) (r * 32 * QZ_S + j) * 4u;
+        #pragma unroll
+        for (int i = 0; i < 32; i++)
+            s[i] = __builtin_bit_cast(float, __builtin_amdgcn_raw_buffer_load_b32(rst, st_voff, i * QZ_S * 4, 0));
+    } else {
+        #pragma unroll
+        for (int i = 0; i < 32; i++) s[i] = st[i * QZ_S];
+    }
     for (int b = 0; b < nr; b++) {
         const float dec = L->dec[b], beta_h = L->beta[b];
-        #pragma unroll
-        for (int i = 0; i < 32; i++) s[i] = s[i] * dec;
-        float p = 0.f;
-        #pragma unroll
-        for (int i = 0; i < 32; i++) p += s[i] * L->k[b][r * 32 + i];
-        L->part[r][j] = p;
-        __syncthreads();
-        if (tid < QZ_S) {
-            const float sk_j = L->part[0][j] + L->part[1][j] + L->part[2][j] + L->part[3][j];
-            L->d[j] = (L->v[b][j] - sk_j) * beta_h;
-            if (b > n_rep) L->op[b - 1 - n_rep][j] = L->opb[0][j] + L->opb[1][j] + L->opb[2][j] + L->opb[3][j];
-        }
-        __syncthreads();
-        float p2 = 0.f;
-        #pragma unroll
-        for (int i = 0; i < 32; i++) {
-            s[i] += L->k[b][r * 32 + i] * L->d[j];
-            p2 += s[i] * L->q[b][r * 32 + i];
-        }
-        if (b >= n_rep) L->opb[r][j] = p2;
-        if (b == (commit_now ? nr - 1 : n_rep - 1))
+        if constexpr (BUF) {
+            const float * kb = L->k[b] + r * 32;
+            const float * qb = L->q[b] + r * 32;
+            float p = 0.f;
             #pragma unroll
-            for (int i = 0; i < 32; i++) st[i * QZ_S] = s[i];
+            for (int i = 0; i < 32; i += 4) {
+                const float k0 = kb[i], k1 = kb[i + 1], k2 = kb[i + 2], k3 = kb[i + 3];
+                s[i]     *= dec; p += s[i]     * k0;
+                s[i + 1] *= dec; p += s[i + 1] * k1;
+                s[i + 2] *= dec; p += s[i + 2] * k2;
+                s[i + 3] *= dec; p += s[i + 3] * k3;
+            }
+            L->part[r][j] = p;
+            __syncthreads();
+            if (tid < QZ_S) {
+                const float sk_j = L->part[0][j] + L->part[1][j] + L->part[2][j] + L->part[3][j];
+                L->d[j] = (L->v[b][j] - sk_j) * beta_h;
+                if (b > n_rep) L->op[b - 1 - n_rep][j] = L->opb[0][j] + L->opb[1][j] + L->opb[2][j] + L->opb[3][j];
+            }
+            __syncthreads();
+            const float dj = L->d[j];
+            float p2 = 0.f;
+            #pragma unroll
+            for (int i = 0; i < 32; i += 4) {
+                const float k0 = kb[i], k1 = kb[i + 1], k2 = kb[i + 2], k3 = kb[i + 3];
+                const float q0 = qb[i], q1 = qb[i + 1], q2 = qb[i + 2], q3 = qb[i + 3];
+                s[i]     += k0 * dj; p2 += s[i]     * q0;
+                s[i + 1] += k1 * dj; p2 += s[i + 1] * q1;
+                s[i + 2] += k2 * dj; p2 += s[i + 2] * q2;
+                s[i + 3] += k3 * dj; p2 += s[i + 3] * q3;
+            }
+            if (b >= n_rep) L->opb[r][j] = p2;
+            if (b == (commit_now ? nr - 1 : n_rep - 1))
+                #pragma unroll
+                for (int i = 0; i < 32; i++)
+                    __builtin_amdgcn_raw_buffer_store_b32(__builtin_bit_cast(int, s[i]), rst, st_voff, i * QZ_S * 4, 0);
+        } else {
+            #pragma unroll
+            for (int i = 0; i < 32; i++) s[i] = s[i] * dec;
+            float p = 0.f;
+            #pragma unroll
+            for (int i = 0; i < 32; i++) p += s[i] * L->k[b][r * 32 + i];
+            L->part[r][j] = p;
+            __syncthreads();
+            if (tid < QZ_S) {
+                const float sk_j = L->part[0][j] + L->part[1][j] + L->part[2][j] + L->part[3][j];
+                L->d[j] = (L->v[b][j] - sk_j) * beta_h;
+                if (b > n_rep) L->op[b - 1 - n_rep][j] = L->opb[0][j] + L->opb[1][j] + L->opb[2][j] + L->opb[3][j];
+            }
+            __syncthreads();
+            float p2 = 0.f;
+            #pragma unroll
+            for (int i = 0; i < 32; i++) {
+                s[i] += L->k[b][r * 32 + i] * L->d[j];
+                p2 += s[i] * L->q[b][r * 32 + i];
+            }
+            if (b >= n_rep) L->opb[r][j] = p2;
+            if (b == (commit_now ? nr - 1 : n_rep - 1))
+                #pragma unroll
+                for (int i = 0; i < 32; i++) st[i * QZ_S] = s[i];
+        }
     }
     __syncthreads();
     if (tid < QZ_S) L->op[T - 1][j] = L->opb[0][j] + L->opb[1][j] + L->opb[2][j] + L->opb[3][j];
@@ -1024,7 +1074,9 @@ template <int T, bool HEAD>
 __device__ __forceinline__ void qz_mtp_pass(
         qz_barrier_state * bst, int & kb, qz_trunk_args & A, const qz_mtp_w * M,
         int p0, const int (&ptok)[T], const float * ph, int ph_str,
-        int am_row, int * am_out, int am_step, unsigned int & xs) {
+        int am_row, int * am_out, int am_step, unsigned int & xs,
+        const int * ptab_ov = nullptr, unsigned char * save_qv = nullptr,
+        float * save_qs = nullptr, float * save_h = nullptr) {
     using Gm = qz_geo<>;
     extern __shared__ char lds_raw[];
     unsigned char * act_vals = (unsigned char *) lds_raw;                   // [T][D]
@@ -1185,7 +1237,7 @@ __device__ __forceinline__ void qz_mtp_pass(
             const int it = (int) blockIdx.x - T * Gm::HQ;
             const int t = it / Gm::HKV, kh = it % Gm::HKV;
             const int p = p0 + t;
-            const size_t row = qz_kv_row(p, Gm::HKV, kh);
+            const size_t row = ptab_ov ? qz_kv_row_at((size_t) ptab_ov[p >> 6], p, Gm::HKV, kh) : qz_kv_row(p, Gm::HKV, kh);
             qz_head_norm_rope(A.y_k + (size_t) t * Gm::AKV + (size_t) kh * QZ_HD, W->k_norm_w,
                               p + A.rope_shift, A.eps, aq, red, tid);
             if (tid < QZ_HD) W->kv_k[row + tid] = aq[tid];
@@ -1204,7 +1256,7 @@ __device__ __forceinline__ void qz_mtp_pass(
         for (int it = blockIdx.x; it < T * Gm::HKV; it += gridDim.x) {
             const int t = it / Gm::HKV, kh = it % Gm::HKV;
             const int p = p0 + t;
-            const size_t row = qz_kv_row(p, Gm::HKV, kh);
+            const size_t row = ptab_ov ? qz_kv_row_at((size_t) ptab_ov[p >> 6], p, Gm::HKV, kh) : qz_kv_row(p, Gm::HKV, kh);
             qz_head_norm_rope(A.y_k + (size_t) t * Gm::AKV + (size_t) kh * QZ_HD, W->k_norm_w,
                               p + A.rope_shift, A.eps, aq, red, tid);
             if (tid < QZ_HD) W->kv_k[row + tid] = aq[tid];
@@ -1217,7 +1269,7 @@ __device__ __forceinline__ void qz_mtp_pass(
     // fl9c attention: split-K, FL9_NS partials per (row, head), rows causal to p0 + t.
     {
         qz_fl9c_flash<T, Gm::HQ, Gm::HKV>(W->kv_k, W->kv_v, A.q_f16, A.pm, A.pl, A.pacc, p0,
-                                          kt, (__half *) part, tid);
+                                          kt, (__half *) part, tid, ptab_ov);
         qz_grid_barrier(bst, ++kb);
         // Per (row, head) merge, gate, requant.
         const int ns_act_m = min(FL9_NS, (p0 + T + FL9_TP - 1) / FL9_TP);
@@ -1329,6 +1381,14 @@ __device__ __forceinline__ void qz_mtp_pass(
                             act_scales + (size_t) t * n_u, red, tid);
         if (blockIdx.x == 0)
             for (int i = tid; i < QZ_D; i += 512) A.mtp_h[(size_t) t * QZ_D + i] = xn[i];
+    }
+    if (save_qv && blockIdx.x == 0) {
+        const unsigned char * av_am = act_vals + (size_t) am_row * QZ_D;
+        const float * as_am = act_scales + (size_t) am_row * n_u;
+        for (int i = tid; i < QZ_D / 16; i += 512) ((uint4 *) save_qv)[i] = ((const uint4 *) av_am)[i];
+        for (int i = tid; i < n_u; i += 512) save_qs[i] = as_am[i];
+        if (save_h)
+            for (int i = tid; i < QZ_D; i += 512) save_h[i] = A.mtp_h[(size_t) am_row * QZ_D + i];
     }
 
     if (HEAD) {
@@ -2108,4 +2168,397 @@ qz_mtp(qz_barrier_state * bst, qz_trunk_args A) {
         hrow = 0;
     }
     if (blockIdx.x == 0 && threadIdx.x == 0) *A.xseq = xs;
+}
+
+// ---- Batched MTP drafting for Stage C (mvs_batch.h) ----
+// Phase 1: per-stream catch-up WITHOUT lm_head (single N -> tiny, zero spills), saving row N-1's
+// shared_head_norm'd int8 activations + scales + post-FFN hidden state for the batched draft kernel.
+template <int N>
+__global__ void __launch_bounds__(512)
+qz_mtp_cu_nh(qz_barrier_state * bst, qz_trunk_args A, const int * ptab,
+             unsigned char * save_qv, float * save_qs, float * save_h) {
+    int kb = (int) __hip_atomic_load(&bst->gen, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    unsigned int xs = __hip_atomic_load(A.xseq, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    int ptk[N];
+    #pragma unroll
+    for (int t = 0; t < N; t++) ptk[t] = A.toks[t];
+    qz_mtp_pass<N, false>(bst, kb, A, A.mtp, A.pos + 1, ptk, A.h_nextn, QZ_D, N - 1, nullptr, 0, xs,
+                          ptab, save_qv, save_qs, save_h);
+    if (blockIdx.x == 0 && threadIdx.x == 0) *A.xseq = xs;
+}
+
+// Phase 2: batched greedy lm_head (draft #1) + batched draft #2 + batched draft #3 across M streams
+// (M = 2 or 3). Reads lm_head + MTP weights ONCE per step instead of M times; bit-identical to M
+// serial calls to qz_mtp_pass<1, true>.
+struct qz_mtp_bargs {
+    const int * ptab[4];       // per-stream page tables
+    int pos[4];                // per-stream pos + na (draft #2 at pos+1, draft #3 at pos+2)
+    float * h_in;              // [M][QZ_D] post-FFN hidden state from catch-up (reused between steps)
+    unsigned char * qv_in;     // [M][QZ_D] shared_head_norm'd int8 activations from catch-up
+    float * qs_in;             // [M][QZ_D/32] scales from catch-up
+    int * out_dr;              // [M][3] drafted tokens (written on all cards, read from card 0)
+};
+
+template <int M> __device__ __forceinline__ void qz_mtp_head_greedy_m(
+        qz_barrier_state * bst, int & kb, qz_trunk_args & A, unsigned int & xs,
+        const unsigned char * act_vals, const float * act_scales,
+        float * part, int * out_dr, int step, int tid) {
+    const int hn = A.hrows;
+    const int wave = __builtin_amdgcn_readfirstlane(tid >> 6), lane = tid & 63;
+    const char * hdv = qz_sptr(A.hd_vals);
+    const __half * hds = qz_sptr(A.hd_scal);
+    float bv[M];
+    int bi[M];
+    #pragma unroll
+    for (int s = 0; s < M; s++) { bv[s] = -3.4028235e38f; bi[s] = hn - 1; }
+    for (int g = blockIdx.x; g * 8 < hn; g += gridDim.x) {
+        const int r = g * 8 + wave;
+        float v[M];
+        qz_gemv_coal16_t<M, QZ_D, 3>(act_vals, act_scales, hdv, hds, hn, r, lane, v);
+        if (lane == 0 && r < hn) {
+            #pragma unroll
+            for (int s = 0; s < M; s++)
+                if (v[s] > bv[s] || (v[s] == bv[s] && r < bi[s])) { bv[s] = v[s]; bi[s] = r; }
+        }
+    }
+    if (lane == 0) {
+        #pragma unroll
+        for (int s = 0; s < M; s++) {
+            part[s * 16 + wave] = bv[s];
+            ((int *)(part + s * 16 + 8))[wave] = bi[s];
+        }
+    }
+    __syncthreads();
+    if (tid == 0) {
+        #pragma unroll
+        for (int s = 0; s < M; s++) {
+            float b0 = part[s * 16 + 0];
+            int i0 = ((int *)(part + s * 16 + 8))[0];
+            for (int w = 1; w < 8; w++) {
+                const float v = part[s * 16 + w];
+                const int ix = ((int *)(part + s * 16 + 8))[w];
+                if (v > b0 || (v == b0 && ix < i0)) { b0 = v; i0 = ix; }
+            }
+            const int idx = s * (int) gridDim.x + (int) blockIdx.x;
+            A.y_part[2 * idx] = b0;
+            A.y_part[2 * idx + 1] = __int_as_float(i0 + A.tp_card * A.hrows);
+        }
+    }
+    qz_grid_barrier(bst, ++kb);
+    const unsigned int tok = ++xs;
+    if (blockIdx.x == 0 && tid == 0) {
+        float b0[M];
+        int gid[M];
+        #pragma unroll
+        for (int s = 0; s < M; s++) {
+            b0[s] = A.y_part[2 * (s * (int) gridDim.x)];
+            gid[s] = __float_as_int(A.y_part[2 * (s * (int) gridDim.x) + 1]);
+            for (int b = 1; b < (int) gridDim.x; b++) {
+                const int idx = s * (int) gridDim.x + b;
+                const float v = A.y_part[2 * idx];
+                const int ix = __float_as_int(A.y_part[2 * idx + 1]);
+                qz_xfold(b0[s], gid[s], v, ix);
+            }
+        }
+#if QZ_NC == 2
+        #pragma unroll
+        for (int k = 0; k < QZ_NC - 1; k++) {
+            QZ_XCK(qz_xck_store(A.tp_card, k + 1, XS_HM_MTP));
+            #pragma unroll
+            for (int s = 0; s < M; s++)
+                *(float2 *) (A.xhm_px[k] + (size_t)(tok & 1) * QZ_TMAX * 2 + 2 * s) = make_float2(b0[s], __int_as_float(gid[s]));
+        }
+        qz_xflag(A, tok);
+        qz_xwait(A, tok);
+        #pragma unroll
+        for (int k = 0; k < QZ_NC - 1; k++) {
+            const float * mh = A.xhm_mine + (size_t) k * 4 * QZ_TMAX + (size_t)(tok & 1) * QZ_TMAX * 2;
+            #pragma unroll
+            for (int s = 0; s < M; s++) {
+                const float pv = __builtin_nontemporal_load(mh + 2 * s);
+                const int pi = __float_as_int(__builtin_nontemporal_load(mh + 2 * s + 1));
+                qz_xfold(b0[s], gid[s], pv, pi);
+            }
+        }
+        #pragma unroll
+        for (int s = 0; s < M; s++) out_dr[s * 3 + step] = gid[s];
+#else
+        float r[2 * M];
+        #pragma unroll
+        for (int s = 0; s < M; s++) { r[2 * s] = b0[s]; r[2 * s + 1] = __int_as_float(gid[s]); }
+        qz_xhm2(A, tok, (size_t)(tok & 1) * QZ_TMAX * 2, 4 * QZ_TMAX, M, r, 0, XS_HM_MTP, 0);
+        #pragma unroll
+        for (int s = 0; s < M; s++) out_dr[s * 3 + step] = __float_as_int(r[2 * s + 1]);
+#endif
+    }
+}
+
+template <int M> __device__ __forceinline__ void qz_mtp_pass_multi(
+        qz_barrier_state * bst, int & kb, qz_trunk_args & A, const qz_mtp_w * M_w,
+        const int (&p0)[M], const int * const (&ptab)[M], const int (&ptok)[M],
+        float * h_buf, int * out_dr, int step, unsigned int & xs) {
+    using Gm = qz_geo<>;
+    extern __shared__ char lds_raw[];
+    unsigned char * act_vals = (unsigned char *) lds_raw;
+    float * act_scales = (float *)(lds_raw + (size_t) M * QZ_D);
+    float * xn = (float *)(lds_raw + (size_t) M * (QZ_D + (QZ_D / 32) * 4));
+    float * red = (float *)(lds_raw + qz_cycle_r0<M>());
+    __half * aq = (__half *)(red + 12);
+    float * scores = (float *)(aq + QZ_HD);
+    float * sml = scores + 32;
+    float * part = sml + 4;
+    float * fslot = part + 8 * QZ_HD;
+    float * rw2 = fslot + M * 64;
+    __half * kt = (__half *) lds_raw;
+    const qz_trunk_w * W = &M_w->L;
+    int tid = threadIdx.x;
+    asm volatile ("" : "+v"(tid));
+    const int n_u = QZ_D / 32;
+    float nwr[QZ_D / 512];
+
+    if ((int) gridDim.x >= 2 * M) {
+        if ((int) blockIdx.x < M) {
+            const int t = blockIdx.x;
+            #pragma unroll
+            for (int k = 0; k < QZ_D / 512; k++) nwr[k] = M_w->enorm[tid + 512 * k];
+            const int tok = ptok[t];
+            unsigned char * ev = A.cat_vals + (size_t) t * 2 * QZ_D;
+            float * es = A.cat_scal + (size_t) t * 2 * n_u;
+            __syncthreads();
+            for (int i = tid; i < QZ_D / 4; i += 512)
+                ((int *) ev)[i] = A.emb_vals[(size_t) tok * (QZ_D / 4) + i];
+            for (int i = tid; i < n_u; i += 512)
+                es[i] = __half2float(A.emb_scal[(size_t) tok * n_u + i]);
+            __syncthreads();
+            float ss = 0.f;
+            for (int i = tid; i < QZ_D; i += 512) {
+                const float x = (float) ((signed char) ev[i]) * es[i >> 5];
+                xn[i] = x;
+                ss += x * x;
+            }
+            qz_norm_requant_row(xn, nwr, ss, A.eps, ev, es, red, tid);
+        } else if ((int) blockIdx.x < 2 * M) {
+            const int t = (int) blockIdx.x - M;
+            #pragma unroll
+            for (int k = 0; k < QZ_D / 512; k++) nwr[k] = M_w->hnorm[tid + 512 * k];
+            const float * hr = h_buf + (size_t) t * QZ_D;
+            unsigned char * hv = A.cat_vals + (size_t) t * 2 * QZ_D + QZ_D;
+            float * hs = A.cat_scal + (size_t) t * 2 * n_u + n_u;
+            __syncthreads();
+            float ss = 0.f;
+            for (int i = tid; i < QZ_D; i += 512) {
+                const float x = hr[i];
+                xn[i] = x;
+                ss += x * x;
+            }
+            qz_norm_requant_row(xn, nwr, ss, A.eps, hv, hs, red, tid);
+        }
+    }
+    qz_grid_barrier(bst, ++kb);
+
+    {
+        unsigned char * cat_lv = (unsigned char *) lds_raw;
+        float * cat_ls = (float *)(lds_raw + (size_t) M * 2 * QZ_D);
+        __syncthreads();
+        for (int i = tid; i < M * 2 * QZ_D / 16; i += 512)
+            ((uint4 *) cat_lv)[i] = ((const uint4 *) A.cat_vals)[i];
+        for (int i = tid; i < M * 2 * n_u; i += 512)
+            cat_ls[i] = A.cat_scal[i];
+        __syncthreads();
+        qz_gemv_slice_t_c16<M, 2 * QZ_D, 3>(cat_lv, cat_ls, M_w->eh_vals, M_w->eh_scal, QZ_D, A.y_core);
+        __syncthreads();
+    }
+    qz_grid_barrier(bst, ++kb);
+    #pragma unroll
+    for (int k = 0; k < QZ_D / 512; k++) nwr[k] = W->attn_norm[tid + 512 * k];
+    #pragma unroll
+    for (int t = 0; t < M; t++) {
+        float ss = 0.f;
+        __syncthreads();
+        for (int i = tid; i < QZ_D; i += 512) {
+            const float x = A.y_core[(size_t) t * QZ_D + i];
+            xn[i] = x;
+            ss += x * x;
+        }
+        qz_norm_requant_row(xn, nwr, ss, A.eps, act_vals + (size_t) t * QZ_D,
+                            act_scales + (size_t) t * n_u, red, tid);
+    }
+
+    {
+        const int o1 = (Gm::AQ / 8) % gridDim.x;
+        const int o2 = ((Gm::AQ + Gm::AKV) / 8) % gridDim.x;
+        qz_gemv_slice_t_c16<M, QZ_D, 3>(act_vals, act_scales, W->q_vals, W->q_scal, Gm::AQ, A.y_q);
+        qz_gemv_slice_t_c16<M, QZ_D, 3>(act_vals, act_scales, W->k_vals, W->k_scal, Gm::AKV, A.y_k, o1);
+        qz_gemv_slice_t_c16<M, QZ_D, 3>(act_vals, act_scales, W->v_vals, W->v_scal, Gm::AKV, A.y_v, o2);
+    }
+    qz_grid_barrier(bst, ++kb);
+
+    if ((int) gridDim.x >= M * (Gm::HQ + Gm::HKV)) {
+        if ((int) blockIdx.x < M * Gm::HQ) {
+            const int it = blockIdx.x;
+            const int t = it / Gm::HQ, h = it % Gm::HQ;
+            qz_head_norm_rope(A.y_q + (size_t) t * Gm::AQ + (size_t) h * 2 * QZ_HD, W->q_norm_w,
+                              p0[t] + A.rope_shift, A.eps, aq, red, tid);
+            if (tid < QZ_HD)
+                A.q_f16[(size_t) t * Gm::HQ * QZ_HD + (size_t) h * QZ_HD + tid] = aq[tid];
+            __syncthreads();
+        } else if ((int) blockIdx.x < M * (Gm::HQ + Gm::HKV)) {
+            const int it = (int) blockIdx.x - M * Gm::HQ;
+            const int t = it / Gm::HKV, kh = it % Gm::HKV;
+            const int p = p0[t];
+            const size_t row = qz_kv_row_at((size_t) ptab[t][p >> 6], p, Gm::HKV, kh);
+            qz_head_norm_rope(A.y_k + (size_t) t * Gm::AKV + (size_t) kh * QZ_HD, W->k_norm_w,
+                              p + A.rope_shift, A.eps, aq, red, tid);
+            if (tid < QZ_HD) W->kv_k[row + tid] = aq[tid];
+            if (tid < QZ_HD) W->kv_v[row + tid] = __float2half(A.y_v[(size_t) t * Gm::AKV + (size_t) kh * QZ_HD + tid]);
+            __syncthreads();
+        }
+    } else {
+        for (int it = blockIdx.x; it < M * Gm::HQ; it += gridDim.x) {
+            const int t = it / Gm::HQ, h = it % Gm::HQ;
+            qz_head_norm_rope(A.y_q + (size_t) t * Gm::AQ + (size_t) h * 2 * QZ_HD, W->q_norm_w,
+                              p0[t] + A.rope_shift, A.eps, aq, red, tid);
+            if (tid < QZ_HD)
+                A.q_f16[(size_t) t * Gm::HQ * QZ_HD + (size_t) h * QZ_HD + tid] = aq[tid];
+            __syncthreads();
+        }
+        for (int it = blockIdx.x; it < M * Gm::HKV; it += gridDim.x) {
+            const int t = it / Gm::HKV, kh = it % Gm::HKV;
+            const int p = p0[t];
+            const size_t row = qz_kv_row_at((size_t) ptab[t][p >> 6], p, Gm::HKV, kh);
+            qz_head_norm_rope(A.y_k + (size_t) t * Gm::AKV + (size_t) kh * QZ_HD, W->k_norm_w,
+                              p + A.rope_shift, A.eps, aq, red, tid);
+            if (tid < QZ_HD) W->kv_k[row + tid] = aq[tid];
+            if (tid < QZ_HD) W->kv_v[row + tid] = __float2half(A.y_v[(size_t) t * Gm::AKV + (size_t) kh * QZ_HD + tid]);
+            __syncthreads();
+        }
+    }
+    qz_grid_barrier(bst, ++kb);
+
+    // Per-stream fl9c<1> attention (bit-identical to serial T=1)
+    #pragma unroll
+    for (int s = 0; s < M; s++) {
+        qz_fl9c_flash<1, Gm::HQ, Gm::HKV>(W->kv_k, W->kv_v, A.q_f16 + (size_t) s * Gm::HQ * QZ_HD,
+                                          A.pm, A.pl, A.pacc, p0[s], kt, (__half *) part, tid, ptab[s]);
+        qz_grid_barrier(bst, ++kb);
+        const int ns_act_m = min(FL9_NS, (p0[s] + 1 + FL9_TP - 1) / FL9_TP);
+        for (int it = blockIdx.x; it < Gm::HQ; it += gridDim.x) {
+            qz_fl9c_reduce<1, Gm::HQ>(A.pm, A.pl, A.pacc, A.y_q + (size_t) s * Gm::AQ + QZ_HD, 2 * QZ_HD,
+                                      A.o_preg + (size_t) s * Gm::HQ * QZ_HD,
+                                      A.pl_vals + (size_t) s * Gm::G, A.pl_scal + (size_t) s * (Gm::G / 32),
+                                      rw2, it, tid, ns_act_m);
+        }
+        qz_grid_barrier(bst, ++kb);
+    }
+
+    qz_xrow_t_c16<M, Gm::G, QZ_TMAX, 3>(bst, kb, A, ++xs, A.pl_vals, A.pl_scal, W->out_vals, W->out_scal,
+                                        fslot + M * 64, A.y_core, A.y_core, nullptr, -1, 0, 0, (unsigned char *) lds_raw);
+    #pragma unroll
+    for (int k = 0; k < QZ_D / 512; k++) nwr[k] = W->post_norm[tid + 512 * k];
+    #pragma unroll
+    for (int t = 0; t < M; t++) {
+        float ss = 0.f;
+        __syncthreads();
+        for (int i = tid; i < QZ_D; i += 512) {
+            const float x = A.y_core[(size_t) t * QZ_D + i];
+            xn[i] = x;
+            ss += x * x;
+        }
+        qz_norm_requant_row(xn, nwr, ss, A.eps, act_vals + (size_t) t * QZ_D,
+                            act_scales + (size_t) t * n_u, red, tid);
+    }
+
+    {
+        const int wave = __builtin_amdgcn_readfirstlane(tid >> 6), lane = tid & 63;
+        const char * fgv = qz_sptr(W->fg_vals);
+        const __half * fgs = qz_sptr(W->fg_scal);
+        const char * fuv = qz_sptr(W->fu_vals);
+        const __half * fus = qz_sptr(W->fu_scal);
+        const int rem = (Gm::FF / 8) % (int) gridDim.x;
+        const int b_u = ((int) blockIdx.x + (int) gridDim.x - rem) % (int) gridDim.x;
+        for (int g = blockIdx.x; g * 8 < Gm::FF; g += gridDim.x) {
+            const int r = g * 8 + wave;
+            float ag[M];
+            qz_gemv_coal16_t<M, QZ_D, 3>(act_vals, act_scales, fgv, fgs, Gm::FF, r, lane, ag);
+            if (lane == 0)
+                #pragma unroll
+                for (int t = 0; t < M; t++) A.y_g[(size_t) t * Gm::FF + r] = ag[t];
+        }
+        for (int g = b_u; g * 8 < Gm::FF; g += gridDim.x) {
+            const int r = g * 8 + wave;
+            float au[M];
+            qz_gemv_coal16_t<M, QZ_D, 3>(act_vals, act_scales, fuv, fus, Gm::FF, r, lane, au);
+            if (lane == 0)
+                #pragma unroll
+                for (int t = 0; t < M; t++) A.y_u[(size_t) t * Gm::FF + r] = au[t];
+        }
+        qz_grid_barrier(bst, ++kb);
+        const int hw = tid >> 5, l32 = tid & 31;
+        constexpr int NUF = Gm::FF / 32;
+        for (int tu = blockIdx.x + hw * gridDim.x; tu < M * NUF; tu += 16 * gridDim.x) {
+            const int t = tu / NUF, u = tu % NUF;
+            const size_t off = (size_t) t * Gm::FF + u * 32 + l32;
+            const float gg = A.y_g[off];
+            const float xu = (gg / (1.f + expf(-gg))) * A.y_u[off];
+            const float ax = qz_amax32(fabsf(xu));
+            const float d = ax / 127.f, id = qz_q8_inv(d);
+            A.ffn_q[off] = (unsigned char) qz_q8_code(xu, id);
+            if (l32 == 0) A.ffn_sc[(size_t) t * NUF + u] = qz_q8_scale(d);
+        }
+        qz_grid_barrier(bst, ++kb);
+    }
+    qz_xrow_t_c16<M, Gm::FF, QZ_TMAX, 3>(bst, kb, A, ++xs, A.ffn_q, A.ffn_sc, W->fd_vals, W->fd_scal,
+                                         fslot + M * 64, A.y_core, A.y_core, nullptr, -1, 0, 0, (unsigned char *) lds_raw);
+
+    #pragma unroll
+    for (int k = 0; k < QZ_D / 512; k++) nwr[k] = M_w->shnorm[tid + 512 * k];
+    #pragma unroll
+    for (int t = 0; t < M; t++) {
+        float ss = 0.f;
+        __syncthreads();
+        for (int i = tid; i < QZ_D; i += 512) {
+            const float x = A.y_core[(size_t) t * QZ_D + i];
+            xn[i] = x;
+            ss += x * x;
+        }
+        qz_norm_requant_row(xn, nwr, ss, A.eps, act_vals + (size_t) t * QZ_D,
+                            act_scales + (size_t) t * n_u, red, tid);
+        if (blockIdx.x == 0 && step == 1)
+            for (int i = tid; i < QZ_D; i += 512) h_buf[(size_t) t * QZ_D + i] = xn[i];
+    }
+    qz_mtp_head_greedy_m<M>(bst, kb, A, xs, act_vals, act_scales, part, out_dr, step, tid);
+}
+
+template <int M>
+__global__ void __launch_bounds__(512)
+qz_mtp_batch_d(qz_barrier_state * bst, qz_trunk_args A, qz_mtp_bargs B) {
+    extern __shared__ char lds_raw[];
+    unsigned char * act_vals = (unsigned char *) lds_raw;
+    float * act_scales = (float *)(lds_raw + (size_t) M * QZ_D);
+    float * red = (float *)(lds_raw + qz_cycle_r0<M>());
+    float * part = (float *)((__half *)(red + 12) + QZ_HD) + 36;
+    const int tid = threadIdx.x, n_u = QZ_D / 32;
+    int kb = (int) __hip_atomic_load(&bst->gen, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    unsigned int xs = __hip_atomic_load(A.xseq, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+
+    // Step 0: batched lm_head for draft #1 (M rows from catch-up)
+    for (int i = tid; i < M * QZ_D / 16; i += 512) ((uint4 *) act_vals)[i] = ((const uint4 *) B.qv_in)[i];
+    for (int i = tid; i < M * n_u; i += 512) act_scales[i] = B.qs_in[i];
+    __syncthreads();
+    qz_mtp_head_greedy_m<M>(bst, kb, A, xs, act_vals, act_scales, part, B.out_dr, 0, tid);
+    qz_grid_barrier(bst, ++kb);
+
+    // Step 1: batched draft #2
+    int p0[M], ptok[M];
+    const int * ptab[M];
+    #pragma unroll
+    for (int s = 0; s < M; s++) { p0[s] = B.pos[s] + 1; ptab[s] = B.ptab[s]; ptok[s] = B.out_dr[s * 3 + 0]; }
+    qz_mtp_pass_multi<M>(bst, kb, A, A.mtp, p0, ptab, ptok, B.h_in, B.out_dr, 1, xs);
+    qz_grid_barrier(bst, ++kb);
+
+    // Step 2: batched draft #3
+    #pragma unroll
+    for (int s = 0; s < M; s++) { p0[s] = B.pos[s] + 2; ptok[s] = B.out_dr[s * 3 + 1]; }
+    qz_mtp_pass_multi<M>(bst, kb, A, A.mtp, p0, ptab, ptok, B.h_in, B.out_dr, 2, xs);
+    if (blockIdx.x == 0 && tid == 0) *A.xseq = xs;
 }

@@ -173,12 +173,94 @@ static void qz_mvb_mtp(q35_ctx * c, float * const * hn, int j, int pos, int32_t 
     CHECK(hipSetDevice(qz_dev_of(0)));
 }
 
+// Batched MTP drafting scratch per card (~77 KB) + pinned host output [4][3]
+struct mvb_mtp_buf {
+    float * h = nullptr;
+    unsigned char * qv = nullptr;
+    float * qs = nullptr;
+    int * dr = nullptr;
+};
+static mvb_mtp_buf g_mvb_mb[QZ_NC] = {};
+static int32_t * g_mvb_dr_h = nullptr;
+
+static void qz_mvb_mtp_batch_launch(q35_ctx * c, float * const * hn, const int * gidx, int ng,
+                                    const int * pos, const int32_t * ot, const int32_t * ctl) {
+    qz_engine & e = c->eng;
+    const int n_u = QZ_D / 32;
+    if (!g_mvb_dr_h) CHECK(hipHostMalloc((void **) &g_mvb_dr_h, MVS_MAX * 3 * 4, hipHostMallocPortable));
+    for (int i = 0; i < QZ_NC; i++) {
+        if (g_mvb_mb[i].h) continue;
+        CHECK(hipSetDevice(qz_dev_of(i)));
+        CHECK(qz_dmalloc((void **) &g_mvb_mb[i].h, (size_t) MVS_MAX * QZ_D * 4));
+        CHECK(qz_dmalloc((void **) &g_mvb_mb[i].qv, (size_t) MVS_MAX * QZ_D));
+        CHECK(qz_dmalloc((void **) &g_mvb_mb[i].qs, (size_t) MVS_MAX * n_u * 4));
+        CHECK(qz_dmalloc((void **) &g_mvb_mb[i].dr, (size_t) MVS_MAX * 3 * 4));
+    }
+    e.sam.smp = nullptr;
+    e.H.verify = 1; e.H.cycle = 0; e.H.mtp_t = 0;
+    e.H_mtp = true;
+    // Phase 1: per-stream catch-up WITHOUT lm_head (single-N, zero spills)
+    for (int s = 0; s < ng; s++) {
+        const int j = gidx[s];
+        const int na = ctl[4 * j];
+        const int32_t * v = ot + 4 * j;
+        e.H.pos = pos[j];
+        for (int t = 0; t < QZ_TMAX; t++) e.H.toks[t] = t < na ? v[t] : 0;
+        for (int i = 0; i < QZ_NC; i++) {
+            CHECK(hipSetDevice(qz_dev_of(i)));
+            qz_card & K = e.C[i];
+            K.A.h_nextn = hn[i] + (size_t) j * 4 * QZ_D;
+            memcpy(K.A.toks, e.H.toks, sizeof(K.A.toks));
+            K.A.pos = e.H.pos; K.A.cycle = 0; K.A.verify = 1; K.A.mtp_t = 0;
+            K.A.mtp = K.m_d; K.A.mtp_invT = 0.f;
+            unsigned char * sqv = g_mvb_mb[i].qv + (size_t) s * QZ_D;
+            float * sqs = g_mvb_mb[i].qs + (size_t) s * n_u;
+            float * sh = g_mvb_mb[i].h + (size_t) s * QZ_D;
+            const int * pt = c->mvs[j].ptab_d[i];
+            switch (na) {
+                case 1: hipLaunchKernelGGL((qz_mtp_cu_nh<1>), dim3(e.grid), dim3(512), qz_cycle_smem<1>() + e.xstage, K.st, K.bst_m, K.A, pt, sqv, sqs, sh); break;
+                case 2: hipLaunchKernelGGL((qz_mtp_cu_nh<2>), dim3(e.grid), dim3(512), qz_cycle_smem<2>() + e.xstage, K.st, K.bst_m, K.A, pt, sqv, sqs, sh); break;
+                case 3: hipLaunchKernelGGL((qz_mtp_cu_nh<3>), dim3(e.grid), dim3(512), qz_cycle_smem<3>() + e.xstage, K.st, K.bst_m, K.A, pt, sqv, sqs, sh); break;
+                default: hipLaunchKernelGGL((qz_mtp_cu_nh<4>), dim3(e.grid), dim3(512), qz_cycle_smem<4>() + e.xstage, K.st, K.bst_m, K.A, pt, sqv, sqs, sh); break;
+            }
+            CHECK(hipGetLastError());
+        }
+    }
+    // Phase 2: ONE batched kernel for Draft #1 lm_head + Draft #2 + Draft #3 across all ng streams
+    for (int i = 0; i < QZ_NC; i++) {
+        CHECK(hipSetDevice(qz_dev_of(i)));
+        qz_card & K = e.C[i];
+        K.A.cycle = 0; K.A.verify = 1; K.A.mtp_t = 0;
+        K.A.mtp = K.m_d; K.A.mtp_invT = 0.f;
+        qz_mtp_bargs B = {};
+        for (int s = 0; s < ng; s++) {
+            const int j = gidx[s];
+            B.ptab[s] = c->mvs[j].ptab_d[i];
+            B.pos[s] = pos[j] + ctl[4 * j];
+        }
+        B.h_in = g_mvb_mb[i].h;
+        B.qv_in = g_mvb_mb[i].qv;
+        B.qs_in = g_mvb_mb[i].qs;
+        B.out_dr = g_mvb_mb[i].dr;
+        if (ng == 2) hipLaunchKernelGGL((qz_mtp_batch_d<2>), dim3(e.grid), dim3(512), qz_cycle_smem<2>() + e.xstage, K.st, K.bst_m, K.A, B);
+        else         hipLaunchKernelGGL((qz_mtp_batch_d<3>), dim3(e.grid), dim3(512), qz_cycle_smem<3>() + e.xstage, K.st, K.bst_m, K.A, B);
+        CHECK(hipGetLastError());
+    }
+    CHECK(hipSetDevice(qz_dev_of(0)));
+    CHECK(hipMemcpyAsync(g_mvb_dr_h, g_mvb_mb[0].dr, (size_t) ng * 3 * 4, hipMemcpyDeviceToHost, e.C[0].st));
+}
+
 // after the streams' qz_mvb_mtp: wait, take the drafts
-static void qz_mvb_mtp_end(q35_ctx * c, mvb_stream * const * L, int S) {
+static void qz_mvb_mtp_end(q35_ctx * c, mvb_stream * const * L, int S, const int * gidx = nullptr, int ng = 0) {
     c->eng.sync2();
     const int32_t * pin = qz_mvb_mtp_pin();
-    for (int j = 0; j < S; j++)
-        if (!L[j]->end) {
+    for (int j = 0; j < S; j++) {
+        if (L[j]->end) continue;
+        int bs = -1;
+        for (int s = 0; s < ng; s++) if (gidx[s] == j) bs = s;
+        if (bs >= 0) {
+            for (int t = 0; t < 3; t++) L[j]->dr[t] = g_mvb_dr_h[bs * 3 + t];
+        } else {
             for (int t = 0; t < 3; t++) L[j]->dr[t] = pin[(MVS_MAX + j) * 8 + 3 + t];
             if (L[j]->smp && L[j]->ms.temp > 0.f) {   // its drafts' proposal, for the next round's accept
                 const float2 * q = g_mvb_q + (size_t) j * 3 * QZ_MTP_TOPK;
@@ -186,6 +268,7 @@ static void qz_mvb_mtp_end(q35_ctx * c, mvb_stream * const * L, int S) {
                 L[j]->hq = true;
             }
         }
+    }
 }
 
 // the verify variant's per-stream pointers for the running streams (slot = index)
@@ -386,13 +469,30 @@ void q35_ctx::decode_batch(qz_req * const * rs, int n) {
         }
     CHECK(hipSetDevice(qz_dev_of(0)));
     const auto t1 = clk::now();
-    // leaves every ended stream; the streams above move down a slot
+    // a stream's result as its generate fills it (st, rc), at its leave
     double lv_ms = 0;
+    auto fill = [&](mvb_stream & b) {
+        qz_req & r = *b.r;
+        qz_stats & o = r.st;
+        o.prefill_ms = ms(t0, t1) / n;
+        o.decode_ms = ms(t1, clk::now()) - lv_ms;
+        o.n_prompt = r.n_prompt;
+        o.n_gen = (int) b.gen.size();
+        o.decode_cycles = b.rounds;
+        o.decode_tok = b.rows;
+        o.stop = b.stop;
+        o.dspine = !mtp;
+        r.rc = b.stop == -1 ? -1 : 0;
+    };
+    // leaves every ended stream (its request's slice ends right then: sched.batch_left);
+    // the streams above move down a slot
     auto drop_ended = [&] {
         const auto a = clk::now();
         for (size_t j = 0; j < L.size();) {
             if (!L[j]->end) { j++; continue; }
             (void) qz_mvb_leave(c, *L[j]);
+            fill(*L[j]);
+            sched.batch_left(L[j]->r);
             for (size_t k = j + 1; k < L.size(); k++) {
                 std::swap(c->mvs[k - 1], c->mvs[k]);
                 if (!mtp) qz_mvb_mvd_move(c, (int) k - 1, (int) k);
@@ -467,6 +567,8 @@ void q35_ctx::decode_batch(qz_req * const * rs, int n) {
                 ctl[4 * j + 2] = pos[j] + na;
             }
         }
+        const bool serial_mtp = qz_env_on("QZ_MVB_MTP_SERIAL");
+        int gidx[MVS_MAX] = {}, ng = 0;
         for (int j = 0; j < S; j++) {
             mvb_stream & b = *L[j];
             qz_req & r = *b.r;
@@ -491,18 +593,22 @@ void q35_ctx::decode_batch(qz_req * const * rs, int n) {
             if (!b.end && (int) b.gen.size() >= r.max_new) { b.end = true; b.stop = 0; }
             if (!mtp) mvd_fill(c->ds, g_mvdst[j], feat, j * 4, pos[j], na);
             else if (!b.end) {
-                // a sampled stream drafts sampled (its temperature, its uniforms) and keeps
-                // the q tables; a greedy one drafts the argmax
-                e.sam.smp = b.smp ? &b.ms : nullptr;
-                if (b.smp) std::swap(e.mtp_rng, b.mrng);
-                qz_mvb_mtp(c, hn, j, pos[j], anc[j], v, na);
-                if (b.smp) {
-                    std::swap(e.mtp_rng, b.mrng);
-                    if (!g_mvb_q) CHECK(hipHostMalloc((void **) &g_mvb_q, (size_t) MVS_MAX * 3 * QZ_MTP_TOPK * sizeof(float2),
-                                                      hipHostMallocPortable));
-                    CHECK(hipSetDevice(qz_dev_of(0)));
-                    CHECK(hipMemcpyAsync(g_mvb_q + (size_t) j * 3 * QZ_MTP_TOPK, e.C[0].mtp_q_d,
-                                         (size_t) 3 * QZ_MTP_TOPK * sizeof(float2), hipMemcpyDeviceToHost, e.C[0].st));
+                if (!b.smp && !serial_mtp) {
+                    gidx[ng++] = j;
+                } else {
+                    // a sampled stream drafts sampled (its temperature, its uniforms) and keeps
+                    // the q tables; a greedy one drafts the argmax
+                    e.sam.smp = b.smp ? &b.ms : nullptr;
+                    if (b.smp) std::swap(e.mtp_rng, b.mrng);
+                    qz_mvb_mtp(c, hn, j, pos[j], anc[j], v, na);
+                    if (b.smp) {
+                        std::swap(e.mtp_rng, b.mrng);
+                        if (!g_mvb_q) CHECK(hipHostMalloc((void **) &g_mvb_q, (size_t) MVS_MAX * 3 * QZ_MTP_TOPK * sizeof(float2),
+                                                          hipHostMallocPortable));
+                        CHECK(hipSetDevice(qz_dev_of(0)));
+                        CHECK(hipMemcpyAsync(g_mvb_q + (size_t) j * 3 * QZ_MTP_TOPK, e.C[0].mtp_q_d,
+                                             (size_t) 3 * QZ_MTP_TOPK * sizeof(float2), hipMemcpyDeviceToHost, e.C[0].st));
+                    }
                 }
             }
             b.tpos = pos[j]; b.tn = na; b.tpar = par;
@@ -512,7 +618,17 @@ void q35_ctx::decode_batch(qz_req * const * rs, int n) {
             b.rounds++;
             b.rows += na;
         }
-        if (mtp) qz_mvb_mtp_end(c, L.data(), S);
+        if (mtp) {
+            if (ng >= 2) {
+                qz_mvb_mtp_batch_launch(c, hn, gidx, ng, pos, ot, ctl);
+            } else if (ng == 1) {
+                const int j = gidx[0];
+                e.sam.smp = nullptr;
+                qz_mvb_mtp(c, hn, j, pos[j], anc[j], ot + 4 * j, ctl[4 * j]);
+                ng = 0;
+            }
+            qz_mvb_mtp_end(c, L.data(), S, gidx, ng);
+        }
         else for (int i = 0; i < QZ_NC; i++) { CHECK(hipSetDevice(qz_dev_of(i))); CHECK(hipStreamSynchronize(c->ds.cx[i].st)); }
         CHECK(hipSetDevice(qz_dev_of(0)));
         par ^= 1;
@@ -536,21 +652,8 @@ void q35_ctx::decode_batch(qz_req * const * rs, int n) {
     const auto t2 = clk::now();
     const double run_ms = ms(t1, t2) - lv_ms;
     int ntok = 0;
-    for (mvb_stream & b : B) {
-        if (b.set < 0) continue;   // never joined: its own result is in st / rc
-        qz_req & r = *b.r;
-        qz_stats & o = r.st;
-        o.prefill_ms = ms(t0, t1) / n;
-        o.decode_ms = run_ms;
-        o.n_prompt = r.n_prompt;
-        o.n_gen = (int) b.gen.size();
-        o.decode_cycles = b.rounds;
-        o.decode_tok = b.rows;
-        o.stop = b.stop;
-        o.dspine = !mtp;
-        r.rc = b.stop == -1 ? -1 : 0;
-        ntok += (int) b.gen.size();
-    }
+    for (mvb_stream & b : B)   // the joined ones were filled and ended at their leave
+        if (b.set >= 0) ntok += (int) b.gen.size();
     if (qz_sched_log()) {
         int nsmp = 0;
         for (mvb_stream & b : B) nsmp += b.smp;

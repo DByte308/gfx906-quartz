@@ -58,7 +58,7 @@ __global__ void __launch_bounds__(256) mvs_qkv_conv(const float * cq, const floa
     }
 }
 
-__global__ void __launch_bounds__(512) mvs_phase_dn(qz_trunk_args A, int il, mvs_gdn G) {
+__global__ void __launch_bounds__(512, MVS_S >= 3 ? 4 : 2) mvs_phase_dn(qz_trunk_args A, int il, mvs_gdn G) {
     QZ_XWK(2);
     using Gm = qz_geo<MV_T>;
     using Gs = mvs_geo;
@@ -69,10 +69,12 @@ __global__ void __launch_bounds__(512) mvs_phase_dn(qz_trunk_args A, int il, mvs
     const int j = threadIdx.x & (QZ_S - 1), r = threadIdx.x >> 7;
     const float * rcur = G.ring[s] + (size_t) G.par[s] * Gs::RING_PAR;
     const float * rprev = G.ring[s] + (size_t) (G.par[s] ^ 1) * Gs::RING_PAR;
-    qz_dn_rows<MVS_R, MVS_R, MVS_R>(G.dn[s] + ((size_t) h << 14) + (size_t) r * 32 * QZ_S + j, G.n_rep[s],
-                                    rprev, rcur, A.y_gate + (size_t) s * MVS_R * Gm::G, W->dt_bias, W->ssm_a, W->ssm_norm_w,
-                                    A.pl_vals + (size_t) s * MVS_R * Gm::G, A.pl_scal + (size_t) s * MVS_R * (Gm::G / 32),
-                                    h, A.eps, (qz_dn_rows_lds<MVS_R, MVS_R> *) lds_raw, threadIdx.x);
+    constexpr bool USE_BUF = MVS_S >= 3;
+    float * st_p = USE_BUF ? (G.dn[s] + ((size_t) h << 14)) : (G.dn[s] + ((size_t) h << 14) + (size_t) r * 32 * QZ_S + j);
+    qz_dn_rows<MVS_R, MVS_R, MVS_R, USE_BUF>(st_p, G.n_rep[s],
+                                             rprev, rcur, A.y_gate + (size_t) s * MVS_R * Gm::G, W->dt_bias, W->ssm_a, W->ssm_norm_w,
+                                             A.pl_vals + (size_t) s * MVS_R * Gm::G, A.pl_scal + (size_t) s * MVS_R * (Gm::G / 32),
+                                             h, A.eps, (qz_dn_rows_lds<MVS_R, MVS_R> *) lds_raw, threadIdx.x);
 }
 
 // mv_phase_rope with per-stream positions and page tables
