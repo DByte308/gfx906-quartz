@@ -257,7 +257,7 @@ inline void mv_gemv8P_launch(hipStream_t st, const unsigned char * a, const floa
         constexpr int RPG = MV_RS * (64 / MV_RL);
         G = {}; b = 0;
         for (const ds_seg & x : segs) { G.s[G.n] = x; G.s[G.n].b0 = b; b += (x.N + RPG - 1) / RPG; G.n++; }
-        ds_gemvR_go<MV_T, MV_RS, MV_RW, MV_RL>(st, a, as, K, K, G, b, 1, 0);
+        ds_gemvR_go<MV_T, MV_RS, MV_RW, MV_RL>(st, a, as, K, K, G, b, 1, 0, true);
     } else
         mv_gemv8P<MV_PS, MV_PW><<<dim3(60), dim3(64 * MV_PW), (size_t) MV_T * 32 * std::min(K / 32, MV_PU), st>>>(a, as, K, G, b);
 }
@@ -270,7 +270,7 @@ inline void mv_gemv_down_launch(hipStream_t st, const unsigned char * a, const f
     constexpr int RPG = MV_RS * (64 / MV_RL);
     ds_segs G = {};
     G.s[0] = { w, ws, N, y, 0 }; G.n = 1;
-    ds_gemvR_go<MV_T, MV_RS, MV_RW, MV_RL>(st, a, as, K, K, G, (N + RPG - 1) / RPG, MV_DKC, (size_t) MV_T * N);
+    ds_gemvR_go<MV_T, MV_RS, MV_RW, MV_RL>(st, a, as, K, K, G, (N + RPG - 1) / RPG, MV_DKC, (size_t) MV_T * N, true);
 }
 inline void mv_gemv8_launch(hipStream_t st, const unsigned char * a, const float * as, int K,
                             const char * w, const __half * ws, int N, float * y) {
@@ -393,8 +393,8 @@ template <bool PA> __device__ __forceinline__ void mv_norm_tail(const qz_trunk_a
 __global__ void __launch_bounds__(512) mv_xfin(qz_trunk_args A, unsigned int tok, int down,
                                                int tail = 0, int il = 0, mv_gbar_st * gb = nullptr) {
     QZ_XWK(6);
+    const int par = tok & 1;
     {
-        const int par = tok & 1;
         for (int g = blockIdx.x; g * 32 < QZ_D; g += gridDim.x)
             for (int i = threadIdx.x; i < 8 * MV_T; i += blockDim.x) {
                 const int t = i >> 3, q = i & 7;
@@ -414,8 +414,28 @@ __global__ void __launch_bounds__(512) mv_xfin(qz_trunk_args A, unsigned int tok
         __threadfence_system();
         QZ_XCK(qz_xck_end(A.tp_card));
     }
+#if QZ_NC == 2
+    __syncthreads();
+    if (threadIdx.x == 0) { qz_xflag_b(A, tok, blockIdx.x); qz_xwait_b(A, tok, blockIdx.x); }
+    __syncthreads();
+    {   // bit-identical vectorized float4 fp32 pull + sum + store (lower card first, as qz_xsum)
+        const float * src = A.xin_mine + (size_t) par * MV_T * QZ_D;
+        float * y = down ? A.y_ffn : A.y_core;
+        for (int g = blockIdx.x; g * 32 < QZ_D; g += gridDim.x)
+            for (int i = threadIdx.x; i < 8 * MV_T; i += blockDim.x) {
+                const int t = i >> 3, q = i & 7;
+                const size_t o = (size_t) t * QZ_D + g * 32 + q * 4;
+                const float4 own = *(const float4 *)(A.y_part + o);
+                const float4 p = make_float4(
+                    __builtin_nontemporal_load(src + o + 0), __builtin_nontemporal_load(src + o + 1),
+                    __builtin_nontemporal_load(src + o + 2), __builtin_nontemporal_load(src + o + 3));
+                *(float4 *)(y + o) = make_float4(own.x + p.x, own.y + p.y, own.z + p.z, own.w + p.w);
+            }
+    }
+#else
     int kb = 0;
     qz_xfinish_t<MV_T, MV_T, false>(nullptr, kb, A, tok, down ? A.y_ffn : A.y_core);
+#endif
     if (tail) {
         extern __shared__ char lds_raw[];
         mv_gbar(gb);
@@ -428,30 +448,28 @@ __global__ void __launch_bounds__(256) mv_ffn_act(qz_trunk_args A, int il, const
     QZ_XWK(7);
     unsigned char * ffn_q = A.ffn_q;
     float * ffn_sc = A.ffn_sc;
-    {   // the phase's residual promote, xin += y_core, spread over the grid
-        float * xin = A.x_rows + (size_t) ((il + 1) & 1) * MV_T * QZ_D;
-        for (int i = blockIdx.x * 256 + threadIdx.x; i < MV_T * QZ_D; i += gridDim.x * 256)
-            xin[i] = xin[i] + A.y_core[i];
+    {   // the phase's residual promote, xin += y_core, vectorized float4 over the grid
+        float4 * xin4 = (float4 *) (A.x_rows + (size_t) ((il + 1) & 1) * MV_T * QZ_D);
+        const float4 * yc4 = (const float4 *) A.y_core;
+        const int n4 = MV_T * (QZ_D / 4);
+        for (int i = blockIdx.x * 256 + threadIdx.x; i < n4; i += gridDim.x * 256) {
+            const float4 a = xin4[i], b = yc4[i];
+            xin4[i] = make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w);
+        }
     }
-    const int wv = blockIdx.x * 4 + (threadIdx.x >> 6), lane = threadIdx.x & 63;
+    // 8 half-waves per 256-thread block: every lane active (2x utilization over 1 unit/wave)
+    const int hw = blockIdx.x * 8 + (threadIdx.x >> 5), l32 = threadIdx.x & 31;
     const int ng = N / 32;
-    if (wv >= MV_T * ng) return;
-    const int t = wv / ng, g = wv % ng;
-    float xu = 0.f, ax = 0.f;
-    if (lane < 32) {
-        const float gg = yg[(size_t) t * N + g * 32 + lane];
-        xu = (gg / (1.f + expf(-gg))) * yu[(size_t) t * N + g * 32 + lane];
-        ax = fabsf(xu);
-    }
-    #pragma unroll
-    for (int off = 32; off > 0; off >>= 1) ax = fmaxf(ax, __shfl_xor(ax, off, 64));
+    if (hw >= MV_T * ng) return;
+    const int t = hw / ng, g = hw % ng;
+    const size_t off = (size_t) t * N + g * 32 + l32;
+    const float gg = yg[off];
+    const float xu = (gg / (1.f + expf(-gg))) * yu[off];
+    const float ax = qz_amax32(fabsf(xu));
     const float d = ax / 127.f;
     const float id = qz_q8_inv(d);
-    if (lane < 32) {
-        int q = qz_q8_code(xu, id);
-        ffn_q[(size_t) t * N + g * 32 + lane] = (unsigned char) q;
-    }
-    if (lane == 0) ffn_sc[(size_t) t * (N / 32) + g] = qz_q8_scale(d);
+    ffn_q[off] = (unsigned char) qz_q8_code(xu, id);
+    if (l32 == 0) ffn_sc[(size_t) t * ng + g] = qz_q8_scale(d);
 }
 
 
@@ -882,7 +900,7 @@ inline void mv_round(mv_ctx * c, int pos, int cycle, int n_rep, int verify,
             const int N = qz_geo<>::FF;
             mv_gemv8P_launch(m.st, m.Ah.nq_vals, m.Ah.nq_scal, QZ_D,
                              { { Wl.fg_vals, Wl.fg_scal, N, m.g8a, 0 }, { Wl.fu_vals, Wl.fu_scal, N, m.g8b, 0 } });
-            mv_ffn_act<<<dim3((MV_T * (N / 32) + 3) / 4), dim3(256), 0, m.st>>>(m.Ah, il, m.g8a, m.g8b, N);
+            mv_ffn_act<<<dim3((MV_T * (N / 32) + 7) / 8), dim3(256), 0, m.st>>>(m.Ah, il, m.g8a, m.g8b, N);
             MV_LCHK();
         }
         ++xtok;

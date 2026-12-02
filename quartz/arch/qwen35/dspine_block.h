@@ -324,7 +324,8 @@ struct ds_segs { ds_seg s[4]; int n; };
 // NU > 0 (with FL): the units per K chunk as a constant, so the LDS row offsets are immediates.
 template <int T, int S, int NW, int LG, bool FL, int NU = 0>
 __global__ void __launch_bounds__(64 * NW) ds_gemvR(const unsigned char * a_vals, const float * a_scal, int K, int ldw,
-                                                    ds_segs G, int ngr, int nkc, size_t ystr) {
+                                                    ds_segs G, int ngr, int nkc, size_t ystr,
+                                                    unsigned * ctr_cur = nullptr, unsigned * ctr_clr = nullptr) {
     QZ_XWK(8);
     constexpr int NQ = 64 / LG;
     extern __shared__ uint4 lsa[];
@@ -350,10 +351,11 @@ __global__ void __launch_bounds__(64 * NW) ds_gemvR(const unsigned char * a_vals
         if constexpr (F32) lsf[u * T + t] = a_scal[(size_t) t * au + u0 + u];
         else lsc[u * T + t] = __float2half(a_scal[(size_t) t * au + u0 + u]);
     }
+    if (ctr_clr && blockIdx.x == 0 && tid < 4) ctr_clr[tid] = 0u;
     __syncthreads();
     const __amdgpu_buffer_rsrc_t ra = __builtin_amdgcn_make_buffer_rsrc((void *) a_vals, (short) 0, T * K, 0x00027000);
     const int gw = __builtin_amdgcn_readfirstlane(bl * NW + wave);
-    for (int g = gw; g < ngr; g += nb * NW) {
+    for (int g = gw; g < ngr; ) {
         int i = 0;
         #pragma unroll
         for (int j = 1; j < 4; j++) if (j < G.n && g >= G.s[j].b0) i = j;
@@ -495,6 +497,13 @@ __global__ void __launch_bounds__(64 * NW) ds_gemvR(const unsigned char * a_vals
                         else
                             y[(size_t) t * N + r0 + s] = acc[t][s];
                     }
+        if (ctr_cur) {
+            int gn = 0;
+            if (lane == 0) gn = nb * NW + (int) atomicAdd(&ctr_cur[kc], 1u);
+            g = __builtin_amdgcn_readfirstlane(gn);
+        } else {
+            g += nb * NW;
+        }
     }
 }
 // launch: segments {w, ws, N, y}; K is the activation width, ldw the weight row stride.
@@ -513,9 +522,21 @@ inline bool ds_gemvR_full(int K, int nkc) {
 // launch with the best specialization: NU-constant full staging for the known unit counts (verify 160 / 96 / 136,
 // drafter 64), the runtime full-staging one, else the general kernel. The max-LDS attribute is set once per
 // instantiation and device.
+// Per-device 1024-slot counter ring for dynamic work-stealing (zero hipMemsetAsync; slot+512 cleared by block 0).
+inline void ds_gemvR_dyn_ctrs(int dev, unsigned *& cur, unsigned *& clr) {
+    static unsigned * ring[16] = {};
+    static unsigned seq[16] = {};
+    if (!ring[dev]) {
+        DS_CHECK(qz_dmalloc((void **) &ring[dev], 1024 * 4 * sizeof(unsigned)));
+        DS_CHECK(hipMemset(ring[dev], 0, 1024 * 4 * sizeof(unsigned)));
+    }
+    const unsigned s = seq[dev]++;
+    cur = ring[dev] + (s & 1023u) * 4u;
+    clr = ring[dev] + ((s + 512u) & 1023u) * 4u;
+}
 template <int T, int S, int NW, int LG, bool FL, int NU>
 inline void ds_gemvR_go1(hipStream_t st, const unsigned char * a, const float * as, int K, int ldw, const ds_segs & G, int ngr,
-                         int nkc, size_t ystr) {
+                         int nkc, size_t ystr, bool dyn = false) {
     static bool attr[16] = {};
     int dev = 0;
     DS_CHECK(hipGetDevice(&dev));
@@ -523,19 +544,22 @@ inline void ds_gemvR_go1(hipStream_t st, const unsigned char * a, const float * 
         DS_CHECK(hipFuncSetAttribute((const void *) ds_gemvR<T, S, NW, LG, FL, NU>, hipFuncAttributeMaxDynamicSharedMemorySize, 65536));
         attr[dev] = true;
     }
-    ds_gemvR<T, S, NW, LG, FL, NU><<<dim3(60), dim3(64 * NW), 65536, st>>>(a, as, K, ldw, G, ngr, nkc, ystr);
+    unsigned * cur = nullptr, * clr = nullptr;
+    static const bool allow_dyn = !qz_env_on("QZ_GEMV_STATIC");
+    if (dyn && allow_dyn && ngr > (60 / nkc) * NW) ds_gemvR_dyn_ctrs(dev, cur, clr);
+    ds_gemvR<T, S, NW, LG, FL, NU><<<dim3(60), dim3(64 * NW), 65536, st>>>(a, as, K, ldw, G, ngr, nkc, ystr, cur, clr);
 }
 template <int T, int S, int NW, int LG>
 inline void ds_gemvR_go(hipStream_t st, const unsigned char * a, const float * as, int K, int ldw, const ds_segs & G, int ngr,
-                        int nkc, size_t ystr) {
-    if (!ds_gemvR_full<T>(K, nkc)) { ds_gemvR_go1<T, S, NW, LG, false, 0>(st, a, as, K, ldw, G, ngr, nkc, ystr); return; }
+                        int nkc, size_t ystr, bool dyn = false) {
+    if (!ds_gemvR_full<T>(K, nkc)) { ds_gemvR_go1<T, S, NW, LG, false, 0>(st, a, as, K, ldw, G, ngr, nkc, ystr, dyn); return; }
     const int au = K / 32, nu = au % nkc ? 0 : au / nkc;
     switch (nu) {
-        case 160: ds_gemvR_go1<T, S, NW, LG, true, 160>(st, a, as, K, ldw, G, ngr, nkc, ystr); break;
-        case 136: ds_gemvR_go1<T, S, NW, LG, true, 136>(st, a, as, K, ldw, G, ngr, nkc, ystr); break;
-        case 96:  ds_gemvR_go1<T, S, NW, LG, true, 96>(st, a, as, K, ldw, G, ngr, nkc, ystr); break;
-        case 64:  ds_gemvR_go1<T, S, NW, LG, true, 64>(st, a, as, K, ldw, G, ngr, nkc, ystr); break;
-        default:  ds_gemvR_go1<T, S, NW, LG, true, 0>(st, a, as, K, ldw, G, ngr, nkc, ystr); break;
+        case 160: ds_gemvR_go1<T, S, NW, LG, true, 160>(st, a, as, K, ldw, G, ngr, nkc, ystr, dyn); break;
+        case 136: ds_gemvR_go1<T, S, NW, LG, true, 136>(st, a, as, K, ldw, G, ngr, nkc, ystr, dyn); break;
+        case 96:  ds_gemvR_go1<T, S, NW, LG, true, 96>(st, a, as, K, ldw, G, ngr, nkc, ystr, dyn); break;
+        case 64:  ds_gemvR_go1<T, S, NW, LG, true, 64>(st, a, as, K, ldw, G, ngr, nkc, ystr, dyn); break;
+        default:  ds_gemvR_go1<T, S, NW, LG, true, 0>(st, a, as, K, ldw, G, ngr, nkc, ystr, dyn); break;
     }
 }
 template <int T>

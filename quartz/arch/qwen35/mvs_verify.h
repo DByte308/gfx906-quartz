@@ -231,7 +231,7 @@ inline void mvs_round(mv_ctx * c, mvs_card * k, const int32_t * toks_h, unsigned
             const int N = qz_geo<>::FF;
             mv_gemv8P_launch(m.st, m.Ah.nq_vals, m.Ah.nq_scal, QZ_D,
                              { { Wl.fg_vals, Wl.fg_scal, N, m.g8a, 0 }, { Wl.fu_vals, Wl.fu_scal, N, m.g8b, 0 } });
-            mv_ffn_act<<<dim3((MV_T * (N / 32) + 3) / 4), dim3(256), 0, m.st>>>(m.Ah, il, m.g8a, m.g8b, N);
+            mv_ffn_act<<<dim3((MV_T * (N / 32) + 7) / 8), dim3(256), 0, m.st>>>(m.Ah, il, m.g8a, m.g8b, N);
             MV_LCHK();
         }
         ++xtok;
@@ -424,7 +424,7 @@ inline void mvs_mtp_catchup(mv_ctx * c, const qz_mtp_w * mw, const mvs_mtp_in * 
         ds_segs Geh = {};
         Geh.s[0] = { MW.eh_vals, MW.eh_scal, QZ_D, A.y_part, 0 }; Geh.n = 1;
         ds_gemvR_go<MV_T, MV_RS, MV_RW, MV_RL>(m.st, cat_v[i], cat_s[i], 2 * QZ_D, 2 * QZ_D, Geh,
-                                               (QZ_D + RPG - 1) / RPG, 2, (size_t) MV_T * QZ_D);
+                                               (QZ_D + RPG - 1) / RPG, 2, (size_t) MV_T * QZ_D, true);
         mvs_mtp_eh_norm_k<<<dim3(MV_T), dim3(512), lds_a, m.st>>>(A, W.attn_norm);
         mv_gemv8P_launch(m.st, A.nq_vals, A.nq_scal, QZ_D,
                          { { W.q_vals, W.q_scal, Gm::AQ, A.y_q, 0 },
@@ -447,7 +447,7 @@ inline void mvs_mtp_catchup(mv_ctx * c, const qz_mtp_w * mw, const mvs_mtp_in * 
         mvs_mtp_add_norm_k<<<dim3(MV_T), dim3(512), lds_a, m.st>>>(A, W.post_norm);
         mv_gemv8P_launch(m.st, A.nq_vals, A.nq_scal, QZ_D,
                          { { W.fg_vals, W.fg_scal, Gm::FF, m.g8a, 0 }, { W.fu_vals, W.fu_scal, Gm::FF, m.g8b, 0 } });
-        mv_ffn_act<<<dim3((MV_T * (Gm::FF / 32) + 3) / 4), dim3(256), 0, m.st>>>(A, 0, m.g8a, m.g8b, Gm::FF);
+        mv_ffn_act<<<dim3((MV_T * (Gm::FF / 32) + 7) / 8), dim3(256), 0, m.st>>>(A, 0, m.g8a, m.g8b, Gm::FF);
         mv_gemv_down_launch(m.st, A.ffn_q, A.ffn_sc, Gm::FF, W.fd_vals, W.fd_scal, QZ_D, A.y_part);
         MV_LCHK();
     }
