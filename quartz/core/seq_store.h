@@ -213,6 +213,57 @@ public:
         return true;
     }
 
+    // ---- stage C (batched decode): a stream's park from its mvs slot ----
+    // The keys run through the claim row like every entry; the pages are the slot's
+    // own (vpg, logical page -> physical, one reference each, MOVED into the entry:
+    // the caller drops its claim without unref'ing) and the blob is the slot's fixed
+    // state after the pending rows were committed, which `put_blob` copies per card
+    // into the entry's block (the same dn-then-cs layout blob_copy writes). The
+    // entry is the decode-end snapshot a later solo or batched resume binds exactly.
+    // False: not worth keeping / no room, and the slot keeps its references.
+    bool save_parked(const std::vector<uint64_t> & keys, uint64_t owner, int hint,
+                     const std::vector<int> & vpg, const std::function<void(int, void *)> & put_blob) {
+        const int claim = (int) keys.size() - 1;
+        if (!npg || claim < 0 || claim < min_rows) return false;   // the caller lowers min_rows for a resume (a yield)
+        if ((int) vpg.size() <= (claim >> 6)) return false;   // the history must be mapped whole
+        for (int p : vpg) if (p < 0) return false;
+        held = entry{};
+        held.keys = keys;
+        held.owner = owner;
+        held.hint = hint;
+        held.last_use = now_s();
+        held.claim = claim;
+        held.pg0 = 0; held.pg1 = claim >> 6;
+        held.vpg = vpg;           // the references move: no ref++ here
+        size_t need = 0;
+        for (int c = 0; c < ncard; c++) need += block_bytes(c, held);
+        evict_for(need, nullptr);
+        if (live + need > budget) {
+            qz_stamp(stderr);
+            fprintf(stderr, "kv: park skipped: %zu MB over the %zu GB host pool\n",
+                    (live + need - budget) >> 20, budget >> 30);
+            held = entry{};
+            return false;
+        }
+        for (int c = 0; c < ncard; c++) {
+            held.blk[c] = (char *) pool_alloc(block_bytes(c, held));
+            if (!held.blk[c]) {
+                for (int i = 0; i < c; i++) pool_free(held.blk[i], block_bytes(i, held));
+                held = entry{};
+                return false;
+            }
+            live += block_bytes(c, held);
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int c = 0; c < ncard; c++) {
+            chk(hipSetDevice(qz_dev_of(c)));
+            put_blob(c, entry_blob(held, c));
+        }
+        chk(hipSetDevice(qz_dev_of(0)));
+        insert(pending(), t0, 0);
+        return true;
+    }
+
     // ---- restore: rows [from, claim] of a host-form entry back into the arena ----
     // `from` must lie at or past the entry's first page. The live table gets fresh
     // pages from `from`'s page on (the old ones may be shared with VRAM entries). The
@@ -252,6 +303,14 @@ public:
     bool dirty = false;           // tab changed since the last commit
     const std::vector<uint64_t> * live_keys = nullptr;   // the live sequence's keys
     int live_rows = 0;            // rows of live_keys the live table really holds
+
+    // stage C (batched decode): a mvs slot's page table grows on pages of its own, like
+    // the live one does through ensure. The slot's one reference is its own (the entry
+    // a stream's leave builds takes it over through save_parked); the live table is
+    // not touched. -1: the pool ran dry (palloc already paged out what it could).
+    int page_fresh() { return npg ? palloc(nullptr) : -1; }
+    // the page a slot no longer maps (its reference dropped)
+    void page_drop(int p) { if (npg && p >= 0) unref(p); }
 
     // npg physical pages, n_logical table entries. The table starts empty: the first
     // request maps pages in order, as the identity table had them.

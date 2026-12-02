@@ -1,4 +1,4 @@
-// The engine's request queue (docs/concurrent-serving.md, 2.1 and stages A and B of 5).
+// The engine's request queue (docs/concurrent-serving.md, 2.1 and stages A-C of 5).
 // One engine thread per qz_ctx runs the requests FIFO; stage A ran each to completion.
 // Stage B time-slices: a request whose quantum is used up while another waits (or every
 // n emit callbacks with QZ_SCHED_QUANTUM_ROUNDS) gets the ctx's yield flag set, the arch
@@ -11,6 +11,13 @@
 // leaves supports_yield() false never sees stop 5 and keeps stage A's behaviour. State
 // transitions happen under `mu` and the waiters wait on the request's cv with it, so an
 // abort can never land on a request other than its target.
+// Stage C batches the decode: when the head of the queue is batchable (the arch says so
+// and the request is past its prefill: slice > 0 with tokens emitted, so a new request
+// always gets its solo slice first) and at least one other queued request is batchable,
+// up to max_batch() of them run as ONE batch slice through the arch's decode_batch (the
+// quantum and the yield flag apply to the batch as a whole). Afterwards each request is
+// finished exactly like a solo slice (fold, stop 5 -> continuation). A per-request abort
+// only ends that stream; QZ_SCHED_BATCH=0 keeps stage B's behaviour.
 #pragma once
 #include "capi.h"
 #include "core/devices.h"
@@ -64,6 +71,7 @@ struct qz_req {
     qz_stats acc{};
     int n_cb = 0;                   // emit callbacks this slice (the rounds knob)
     bool yld = false;               // the arch yields this request (supports_yield)
+    bool nb = false;                // stage C: the arch refused the batch once, decode solo
     void * ew_sched = nullptr;       // the scheduler behind the emit wrapper (stage B)
     std::chrono::steady_clock::time_point t_yield;   // when the last slice yielded
 };
@@ -82,10 +90,17 @@ struct qz_sched {
     // when the arch cannot yield).
     std::function<void()> yield_ctx, clear_yield_ctx;
     std::function<bool()> can_yield_ctx;
+    // stage C: the arch's batched decode. max_batch() > 1 enables batching; batchable()
+    // is the arch's say per request; decode_batch runs one slice of 2..max_batch()
+    // requests together and fills each one's st / rc.
+    std::function<int()> max_batch_ctx;
+    std::function<bool(const qz_req &)> batchable_ctx;
+    std::function<void(qz_req * const *, int)> decode_batch_ctx;
 
     qz_sched() {
         quantum_ms = qz_env_int("QZ_SCHED_QUANTUM_MS", 2000);
         q_rounds = qz_env_int("QZ_SCHED_QUANTUM_ROUNDS", 0);   // test knob, 0 = off
+        batch_on = qz_env_int("QZ_SCHED_BATCH", 1);            // stage C, 0 = off
         slog = qz_env_on("QZ_SCHED_LOG");
     }
     ~qz_sched() { stop(); }        // backstop: qz_destroy stops and joins first
@@ -142,7 +157,9 @@ struct qz_sched {
     // ends one request: a queued one is dropped and finishes as an aborted generate
     // (stop 2, rc 0); the running one gets the ctx abort, which ends its generate with
     // stop 2 as before. A request that already ended changes nothing: clear_abort runs
-    // when the next one turns RUNNING, so a late flag cannot hit it.
+    // when the next one turns RUNNING, so a late flag cannot hit it. Stage C: a member
+    // of the running batch only gets its own flag, which ends that stream (the batch
+    // loop reads it between rounds); the others keep their slice.
     void abort_id(int id) {
         std::lock_guard<std::mutex> lk(mu);
         auto it = live.find(id);
@@ -154,6 +171,7 @@ struct qz_sched {
                 if ((*q)->id == id) { queue.erase(q); break; }
             finish_locked(r, 0, 2);
         } else if (r->state == qz_req::RUNNING && abort_ctx) {
+            for (const auto & b : curb) if (b.get() == r.get()) return;   // a batch stream: the flag is enough
             abort_ctx();
         }
     }
@@ -163,7 +181,7 @@ struct qz_sched {
         std::lock_guard<std::mutex> lk(mu);
         for (const auto & r : queue) { r->abort = 1; finish_locked(r, 0, 2); }
         queue.clear();
-        if (cur && abort_ctx) abort_ctx();
+        if ((cur || !curb.empty()) && abort_ctx) abort_ctx();
     }
 
     // runs f where the requests run (on the engine thread once it exists, else on the
@@ -206,12 +224,14 @@ private:
     std::deque<std::shared_ptr<qz_req>> queue;   // FIFO, QUEUED requests
     std::map<int, std::shared_ptr<qz_req>> live; // every submitted one, until waited
     std::deque<qz_fn *> fns;                // exclusive() closures, in order
-    std::shared_ptr<qz_req> cur;            // the RUNNING one, if any
+    std::shared_ptr<qz_req> cur;            // the RUNNING solo one, if any
+    std::vector<std::shared_ptr<qz_req>> curb;   // stage C: the RUNNING batch members
     std::thread th;
     std::thread wdog;                       // stage B: the quantum watchdog
     std::chrono::steady_clock::time_point slice_t0;   // when the running slice started
     int quantum_ms = 2000;                  // QZ_SCHED_QUANTUM_MS
     int q_rounds = 0;                        // QZ_SCHED_QUANTUM_ROUNDS, 0 = off
+    bool batch_on = true;                    // QZ_SCHED_BATCH, stage C
     bool slog = false;                       // QZ_SCHED_LOG
     bool started = false, stopping = false;
     int next_id = 1;
@@ -230,7 +250,8 @@ private:
                 std::this_thread::sleep_for(std::chrono::milliseconds(100));
                 std::lock_guard<std::mutex> lk(mu);
                 if (stopping) return;
-                if (cur && quantum_ms > 0 && !queue.empty() && can_yield_ctx && can_yield_ctx() &&
+                const bool run = cur || !curb.empty();   // stage C: a batch slice runs under the same quantum
+                if (run && quantum_ms > 0 && !queue.empty() && can_yield_ctx && can_yield_ctx() &&
                     std::chrono::steady_clock::now() - slice_t0 > std::chrono::milliseconds(quantum_ms))
                     if (yield_ctx) yield_ctx();
             }
@@ -281,6 +302,62 @@ private:
         return r->cb0 ? r->cb0(r->user0, t, n) : true;
     }
 
+    // stage B/C, under mu: one slice's generate (or batch slice) result into the
+    // request's bookkeeping and its end: a stop-5 yield whose continuation is still
+    // wanted goes to the back of the queue (the caller never sees it), everything
+    // else is DONE with the accumulated stats.
+    void end_slice_locked(const std::shared_ptr<qz_req> & r, int rc) {
+        fold(*r);
+        // a clean early end. The arch took the decode-end snapshot (or kept the
+        // prefill's), so the resume is exact; the continuation is the original prompt
+        // plus every token the caller saw, with what is left of max_new.
+        if (r->st.stop == 5 && r->yld && rc == 0 && !r->abort) {
+            bool again = true;
+            if (!r->emitted.empty())
+                for (int32_t s : r->stop) if (r->emitted.back() == s) { again = false; break; }
+            again = again && (int) r->emitted.size() < r->max_new0;
+            if (again) {
+                r->prompt = r->prompt0;
+                r->prompt.insert(r->prompt.end(), r->emitted.begin(), r->emitted.end());
+                r->n_prompt = (int) r->prompt.size();
+                r->max_new = r->max_new0 - (int) r->emitted.size();
+                r->slice++;
+                if (!r->greedy)   // a fresh random stream: the sampler must not replay its draws
+                    r->smp.seed = r->seed0 + 0x9E3779B9u * (uint32_t) r->slice;
+                r->state = qz_req::QUEUED;         // round robin: the back of the queue
+                r->t_yield = std::chrono::steady_clock::now();
+                queue.push_back(r);
+                if (slog)
+                    fprintf(stderr, "qz_sched: yield id %d slice %d pos %d emitted %d (%d this slice, %.2f tok/rnd)\n",
+                            r->id, r->slice - 1, r->n_prompt, (int) r->emitted.size(), r->st.n_gen,
+                            r->st.decode_cycles ? (double) r->st.decode_tok / r->st.decode_cycles : 0.0);
+                return;
+            }
+            // done after all (max_new reached, or the output ends in a stop id): the
+            // arch's own end semantics, never stop 5 at the ABI
+            r->acc.stop = (int) r->emitted.size() >= r->max_new0 ? 0 : 1;
+        }
+        // an abort that landed after the arch's last check still ends the request
+        if (r->abort && r->st.stop != 2 && r->st.stop != 3) r->acc.stop = 2;
+        if (slog)
+            fprintf(stderr, "qz_sched: done id %d slice %d emitted %d (%d this slice, %.2f tok/rnd) stop %d\n",
+                    r->id, r->slice, (int) r->emitted.size(), r->st.n_gen,
+                    r->st.decode_cycles ? (double) r->st.decode_tok / r->st.decode_cycles : 0.0, r->acc.stop);
+        r->st = r->acc;
+        r->rc = rc;
+        r->state = qz_req::DONE;
+        r->cv.notify_all();
+    }
+
+    // stage C: whether the request may join a batch slice. The arch's batchable() plus
+    // the core's own rule: a request that already decoded a slice (slice > 0 with
+    // tokens emitted), so every request runs its prefill on a solo slice first and a
+    // short prompt keeps its short TTFT. nb: the arch refused the batch once.
+    bool batchable_req(const qz_req & r) const {
+        return batch_on && r.slice > 0 && !r.emitted.empty() && !r.nb &&
+               batchable_ctx && batchable_ctx(r);
+    }
+
     void loop() {
         // HIP's current device is thread local: the engine thread starts where the
         // creating thread stood after the load, and each request starts there too
@@ -288,6 +365,7 @@ private:
         for (;;) {
             qz_fn * fn = nullptr;
             std::shared_ptr<qz_req> r;
+            std::vector<std::shared_ptr<qz_req>> batch;   // stage C: the batch slice's members
             {
                 std::unique_lock<std::mutex> lk(mu);
                 work_cv.wait(lk, [&] { return stopping || !fns.empty() || !queue.empty(); });
@@ -296,20 +374,49 @@ private:
                     fns.pop_front();
                     if (clear_abort) clear_abort();
                 } else if (!queue.empty()) {
-                    r = queue.front();
-                    queue.pop_front();
-                    r->state = qz_req::RUNNING;         // under mu: abort_id trusts this
-                    cur = r;
-                    if (clear_abort) clear_abort();     // under mu, before abort_id can see RUNNING
-                    if (clear_yield_ctx) clear_yield_ctx();   // stage B, the same rule
-                    r->yld = can_yield_ctx ? can_yield_ctx() : false;
-                    r->n_cb = 0;
-                    slice_t0 = std::chrono::steady_clock::now();
-                    if (r->slice > 0 && slog)          // a resume: the request was out since its yield
-                        fprintf(stderr, "qz_sched: resume id %d slice %d pos %d emitted %d, gap %.1f ms\n",
-                                r->id, r->slice, r->n_prompt, (int) r->emitted.size(),
-                                std::chrono::duration<double, std::milli>(
-                                    std::chrono::steady_clock::now() - r->t_yield).count());
+                    // stage C: the head batchable and another queued batchable -> one
+                    // batch slice of up to max_batch() of them (queue order, the ones
+                    // in between stay for their solo turn)
+                    const int mb = batch_on && max_batch_ctx ? max_batch_ctx() : 1;
+                    if (mb >= 2 && batchable_req(*queue.front()))
+                        for (auto it = queue.begin(); it != queue.end() && (int) batch.size() < mb; )
+                            if (batchable_req(**it)) { batch.push_back(*it); it = queue.erase(it); }
+                            else ++it;
+                    if (batch.size() < 2)   // not enough: back in their places, the head runs solo
+                        for (int i = (int) batch.size() - 1; i >= 0; i--) { queue.push_front(batch[i]); batch.pop_back(); }
+                    if (batch.size() >= 2) {
+                        for (const auto & b : batch) {
+                            b->state = qz_req::RUNNING;     // under mu: abort_id trusts this
+                            curb.push_back(b);
+                        }
+                        if (clear_abort) clear_abort();       // under mu, before abort_id can see RUNNING
+                        if (clear_yield_ctx) clear_yield_ctx();
+                        for (const auto & b : batch) {
+                            b->yld = can_yield_ctx ? can_yield_ctx() : false;
+                            b->n_cb = 0;
+                        }
+                        slice_t0 = std::chrono::steady_clock::now();
+                        if (slog) {
+                            fprintf(stderr, "qz_sched: batch ids");
+                            for (const auto & b : batch) fprintf(stderr, " %d", b->id);
+                            fprintf(stderr, "\n");
+                        }
+                    } else {
+                        r = queue.front();
+                        queue.pop_front();
+                        r->state = qz_req::RUNNING;         // under mu: abort_id trusts this
+                        cur = r;
+                        if (clear_abort) clear_abort();     // under mu, before abort_id can see RUNNING
+                        if (clear_yield_ctx) clear_yield_ctx();   // stage B, the same rule
+                        r->yld = can_yield_ctx ? can_yield_ctx() : false;
+                        r->n_cb = 0;
+                        slice_t0 = std::chrono::steady_clock::now();
+                        if (r->slice > 0 && slog)          // a resume: the request was out since its yield
+                            fprintf(stderr, "qz_sched: resume id %d slice %d pos %d emitted %d, gap %.1f ms\n",
+                                    r->id, r->slice, r->n_prompt, (int) r->emitted.size(),
+                                    std::chrono::duration<double, std::milli>(
+                                        std::chrono::steady_clock::now() - r->t_yield).count());
+                    }
                 } else {
                     return;                             // stopping, drained
                 }
@@ -322,6 +429,25 @@ private:
                 continue;
             }
             (void) hipSetDevice(qz_dev_of(0));
+            if (!batch.empty()) {
+                // stage C: one batched slice. The same emit wrapper as the solo generate
+                // (emitted, the rounds knob); each member's end is the solo one's.
+                for (const auto & b : batch) {
+                    b->cb0 = b->cb;
+                    b->user0 = b->user;
+                    b->ew_sched = this;
+                    b->cb = &qz_sched::ew_cb;
+                    b->user = b.get();
+                }
+                std::vector<qz_req *> rs;
+                for (const auto & b : batch) rs.push_back(b.get());
+                decode_batch_ctx(rs.data(), (int) rs.size());
+                for (const auto & b : batch) { b->cb = b->cb0; b->user = b->user0; }
+                std::lock_guard<std::mutex> lk(mu);
+                curb.clear();
+                for (const auto & b : batch) end_slice_locked(b, b->rc);
+                continue;
+            }
             int rc = 0;
             {   // stage B: the generate emits through the wrapper (emitted, the rounds knob)
                 r->cb0 = r->cb;
@@ -335,41 +461,7 @@ private:
             }
             std::unique_lock<std::mutex> lk(mu);
             cur.reset();
-            fold(*r);
-            // stage B: a clean early end. The arch took the decode-end snapshot (or kept
-            // the prefill's), so the resume is exact; the continuation is the original
-            // prompt plus every token the caller saw, with what is left of max_new.
-            if (r->st.stop == 5 && r->yld && rc == 0 && !r->abort) {
-                bool again = true;
-                if (!r->emitted.empty())
-                    for (int32_t s : r->stop) if (r->emitted.back() == s) { again = false; break; }
-                again = again && (int) r->emitted.size() < r->max_new0;
-                if (again) {
-                    r->prompt = r->prompt0;
-                    r->prompt.insert(r->prompt.end(), r->emitted.begin(), r->emitted.end());
-                    r->n_prompt = (int) r->prompt.size();
-                    r->max_new = r->max_new0 - (int) r->emitted.size();
-                    r->slice++;
-                    if (!r->greedy)   // a fresh random stream: the sampler must not replay its draws
-                        r->smp.seed = r->seed0 + 0x9E3779B9u * (uint32_t) r->slice;
-                    r->state = qz_req::QUEUED;         // round robin: the back of the queue
-                    r->t_yield = std::chrono::steady_clock::now();
-                    queue.push_back(r);
-                    if (slog)
-                        fprintf(stderr, "qz_sched: yield id %d slice %d pos %d emitted %d\n",
-                                r->id, r->slice - 1, r->n_prompt, (int) r->emitted.size());
-                    continue;
-                }
-                // done after all (max_new reached, or the output ends in a stop id): the
-                // arch's own end semantics, never stop 5 at the ABI
-                r->acc.stop = (int) r->emitted.size() >= r->max_new0 ? 0 : 1;
-            }
-            // an abort that landed after the arch's last check still ends the request
-            if (r->abort && r->st.stop != 2 && r->st.stop != 3) r->acc.stop = 2;
-            r->st = r->acc;
-            r->rc = rc;
-            r->state = qz_req::DONE;
-            r->cv.notify_all();
+            end_slice_locked(r, rc);
         }
     }
 };

@@ -365,7 +365,7 @@ class Engine:
             req.images, req.n_images = ids, len(images)
             req.max_new = max_new
             req.stop, req.n_stop = stops, len(eog)
-            req.smp = ctypes.byref(sampling) if sampling is not None else None
+            req.smp = ctypes.pointer(sampling) if sampling is not None else None
             req.owner = session.encode("utf-8", "replace") if session else None
             req.cb = EMIT_CB(cb)   # held by req until qz_wait returns: the engine calls it
             req.user = None

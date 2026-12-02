@@ -51,6 +51,10 @@ struct qz_ctx {
         sched.yield_ctx = [this] { yield_flag = 1; };
         sched.clear_yield_ctx = [this] { yield_flag = 0; };
         sched.can_yield_ctx = [this] { return supports_yield(); };
+        // stage C: the arch's batched decode behind the scheduler
+        sched.max_batch_ctx = [this] { return max_batch(); };
+        sched.batchable_ctx = [this](const qz_req & r) { return batchable(r); };
+        sched.decode_batch_ctx = [this](qz_req * const * rs, int n) { decode_batch(rs, n); };
     }
     virtual ~qz_ctx() { sched.stop(); }   // backstop: qz_destroy stops and joins first
     virtual void info(qz_model_info * out) const = 0;
@@ -65,6 +69,17 @@ struct qz_ctx {
     // stage B: whether this arch ends a generate on the yield flag (stop 5). False: the
     // request runs to completion, as in stage A.
     virtual bool supports_yield() const { return false; }
+    // stage C (batched decode): how many requests share one decode quantum, and which
+    // requests may join. max_batch() > 1 is what enables batching at all; the scheduler
+    // only groups requests past their prefill (a resumed continuation). decode_batch
+    // runs one batch slice of n in [2, max_batch()] requests: it restores each stream
+    // and decodes them together, emitting per stream through its callback (the solo
+    // semantics: max_new, stop ids, a refused callback), honouring the ctx yield flag
+    // (stop 5 each) and per-request aborts (stop 2 for that stream only), and fills
+    // each request's st and rc as its generate does.
+    virtual int  max_batch() const { return 1; }
+    virtual bool batchable(const qz_req &) const { return false; }
+    virtual void decode_batch(qz_req * const *, int) {}
     virtual int    vision_attach(const char *) { return -1; }
     virtual int    image_add(const void *, size_t, int *, int *) { return -1; }
     virtual double image_last_ms() const { return 0.0; }

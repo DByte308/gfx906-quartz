@@ -84,10 +84,12 @@ static void qz_mvs_take(q35_ctx * c, const std::vector<int32_t> & p) {
     m.pos = P - 1; m.anchor = p[P - 1];
     const int trash = e.C[0].pool_pages - 1;
     std::vector<int> tab(QZ_PTAB_MAX, trash * QZ_KV_SUB);
+    m.tab.assign(QZ_PTAB_MAX, -1);   // stage C: the host side of the slot's page table
     for (size_t lp = 0; lp < ss.tab.size() && lp < (size_t) QZ_PTAB_MAX; lp++) {
         const int ph = ss.tab[lp];
         if (ph < 0) continue;
         tab[lp] = ph * QZ_KV_SUB;
+        m.tab[lp] = ph;
         ss.ref[ph]++;
         m.pg.push_back(ph);
     }
@@ -145,13 +147,65 @@ static void mvs_setup(q35_ctx * c, NS_CTX * mvc, NS_CARD * kc, int S, size_t rin
     CHECK(hipSetDevice(qz_dev_of(0)));
 }
 
+// P-fix: the per-round H2D/D2H rides pinned staging (pageable async blocks the host and,
+// on this ROCm / MI50 pair, can trip a whole-process KFD queue preemption). The round
+// paths share one block: toks[0..11] dr[12..23] ctl[24..39] ot[40..51].
+static int32_t * mvs_pin() {
+    static int32_t * pin = nullptr;
+    if (!pin) {
+        CHECK(hipHostMalloc((void **) &pin, 64 * 4, hipHostMallocPortable));
+        memset(pin, 0, 64 * 4);
+    }
+    return pin;
+}
+
+// one round of the batched decode, shared by the test path (mvs_decode_t below) and
+// stage C (q35_ctx::decode_batch): the batched draft (the drafter streams are the
+// slots 0..S-1, the captured graphs' identity), the per-stream meta, the multi-stream
+// verify and the readback. anc/pos/nrep in, the accepted counts ctl[4 s ..] and the
+// argmax rows ot[s * 4 ..] out; ph gets the draft / enqueue / read wall ms and the
+// round start's CLOCK_MONOTONIC ms. 0 ok, -5 the draft's exchange failed.
+template <class NS_CTX, class NS_CARD>
+static int mvs_do_round(q35_ctx * c, NS_CTX * mvc, NS_CARD * kc, int S,
+                        void (*round)(NS_CTX *, NS_CARD *, const int32_t *, unsigned int &),
+                        const int * anc, const int * pos, const int * nrep, int par,
+                        int32_t * toks, int32_t * ctl, int32_t * ot, double * ph) {
+    using clk = std::chrono::steady_clock;
+    const int nl = (int) mvc[0].wh.size();
+    mvd_stream * ST[4] = { &g_mvdst[0], &g_mvdst[1], &g_mvdst[2], &g_mvdst[3] };
+    const auto a = clk::now();
+    if (!mvd_draft(c->ds, ST, S, 4, anc, pos, toks + 12)) return -5;
+    const auto b = clk::now();
+    for (int s = 0; s < S; s++) {
+        toks[s * 4] = anc[s];
+        for (int t = 1; t < 4; t++) toks[s * 4 + t] = toks[12 + s * 3 + t - 1];
+    }
+    for (int i = 0; i < QZ_NC; i++) {
+        for (int s = 0; s < S; s++) kc[i].M.pos[s] = pos[s];
+        for (int il = 0; il < nl; il++)
+            for (int s = 0; s < S; s++) { kc[i].gdn[il].n_rep[s] = nrep[s]; kc[i].gdn[il].par[s] = par; }
+    }
+    round(mvc, kc, toks, c->ds.xtok);
+    CHECK(hipSetDevice(qz_dev_of(0)));
+    CHECK(hipMemcpyAsync(ctl, kc[0].ctl_s, 16 * 4, hipMemcpyDeviceToHost, mvc[0].st));
+    CHECK(hipMemcpyAsync(ot, mvc[0].Ah.out_tok, (size_t) S * 4 * 4, hipMemcpyDeviceToHost, mvc[0].st));
+    const auto w = clk::now();   // everything enqueued; the sync below is the verify + the read
+    for (int i = 0; i < QZ_NC; i++) { CHECK(hipSetDevice(qz_dev_of(i))); CHECK(hipStreamSynchronize(mvc[i].st)); }
+    const auto v = clk::now();
+    ph[0] = std::chrono::duration<double, std::milli>(b - a).count();
+    ph[1] = std::chrono::duration<double, std::milli>(w - b).count();
+    ph[2] = std::chrono::duration<double, std::milli>(v - w).count();
+    ph[3] = std::chrono::duration<double, std::milli>(a.time_since_epoch()).count();
+    return 0;
+}
+
 // real decode: batched drafts + the multi-stream verify, n_new tokens per stream from the slots' anchors.
 // out [S][n_new] the emitted tokens; ms_out [0] wall ms, [1] rounds, [2] draft ms, [3] verify ms, [4] fill ms
 template <class NS_CTX, class NS_CARD>
 static int mvs_decode_t(q35_ctx * c, NS_CTX * mvc, NS_CARD * kc, int S, int n_new, int32_t * out, double * ms_out,
                         void (*round)(NS_CTX *, NS_CARD *, const int32_t *, unsigned int &), size_t ring_par, float * const * feat) {
     using clk = std::chrono::steady_clock;
-    const int R = 4, nl = (int) mvc[0].wh.size();
+    const int R = 4;
     int pos[4] = {}, anc[4] = {}, nrep[4] = {}, got[4] = {};
     for (int s = 0; s < S; s++) { if (!c->mvs[s].on) return -2; pos[s] = c->mvs[s].pos; anc[s] = c->mvs[s].anchor; }
     std::vector<float *> rings;
@@ -167,43 +221,17 @@ static int mvs_decode_t(q35_ctx * c, NS_CTX * mvc, NS_CARD * kc, int S, int n_ne
     // P1: QZ_MVS_RT=1 prints one line per round with CLOCK_MONOTONIC ms (lines up with the
     // clock/power sampler and rocprof) and the per-phase wall times. tot is the stall detector.
     const bool rt = qz_env_on("QZ_MVS_RT");
-    const auto rt_ms = [](const clk::time_point & p) {
-        return std::chrono::duration<double, std::milli>(p.time_since_epoch()).count(); };
-    const auto rt_d = [](const clk::time_point & a, const clk::time_point & b) {
-        return std::chrono::duration<double, std::milli>(b - a).count(); };
     for (;;) {
         bool all = true;
         for (int s = 0; s < S; s++) all = all && got[s] >= n_new;
         if (all) break;
-        // P-fix: every per-round async copy rides pinned staging. hipMemcpyAsync to/from pageable
-        // stack memory both blocks the host until the stream drains (pageable async is host
-        // synchronous) and, on this ROCm / MI50 pair, can trip a whole-process KFD queue
-        // preemption: both cards stop mid-round for 0.2-0.9 s with the GPU idle (the stall).
-        static int32_t * pin = nullptr;   // toks[0..11] dr[12..23] ctl[24..39] ot[40..51]
-        if (!pin) {
-            CHECK(hipHostMalloc((void **) &pin, 64 * 4, hipHostMallocPortable));
-            memset(pin, 0, 64 * 4);
-        }
-        int32_t * toks = pin, * dr = pin + 12, * ctl = pin + 24, * ot = pin + 40;
-        auto a = clk::now();
-        if (!mvd_draft(c->ds, ST, S, R, anc, pos, dr)) { rc = -5; break; }
-        auto b = clk::now();
-        for (int s = 0; s < S; s++) {
-            toks[s * R] = anc[s];
-            for (int t = 1; t < R; t++) toks[s * R + t] = dr[s * (R - 1) + t - 1];
-        }
-        for (int i = 0; i < QZ_NC; i++) {
-            for (int s = 0; s < S; s++) kc[i].M.pos[s] = pos[s];
-            for (int il = 0; il < nl; il++)
-                for (int s = 0; s < S; s++) { kc[i].gdn[il].n_rep[s] = nrep[s]; kc[i].gdn[il].par[s] = par; }
-        }
-        round(mvc, kc, toks, c->ds.xtok);
-        CHECK(hipSetDevice(qz_dev_of(0)));
-        CHECK(hipMemcpyAsync(ctl, kc[0].ctl_s, 16 * 4, hipMemcpyDeviceToHost, mvc[0].st));
-        CHECK(hipMemcpyAsync(ot, mvc[0].Ah.out_tok, (size_t) S * R * 4, hipMemcpyDeviceToHost, mvc[0].st));
-        auto w = clk::now();   // P1: everything enqueued; the sync below is the verify + the read
-        for (int i = 0; i < QZ_NC; i++) { CHECK(hipSetDevice(qz_dev_of(i))); CHECK(hipStreamSynchronize(mvc[i].st)); }
-        auto v = clk::now();
+        int32_t * pin = mvs_pin();
+        int32_t * toks = pin, * ctl = pin + 24, * ot = pin + 40;
+        double ph[4] = {};
+        const auto a = clk::now();
+        rc = mvs_do_round(c, mvc, kc, S, round, anc, pos, nrep, par, toks, ctl, ot, ph);
+        if (rc) break;
+        const auto b = a + std::chrono::duration_cast<clk::duration>(std::chrono::duration<double, std::milli>(ph[0]));   // the draft's end
         if (const int dk = qz_env_int("QZ_MVS_DUMP", -1); dk >= 0 && got[0] <= dk && dk < got[0] + ctl[0]) {
             // stream 0's row for its token dk: the top-2 logits over both cards' head halves
             const int row = dk - got[0];
@@ -252,18 +280,20 @@ static int mvs_decode_t(q35_ctx * c, NS_CTX * mvc, NS_CARD * kc, int S, int n_ne
         for (int i = 0; i < QZ_NC; i++) { CHECK(hipSetDevice(qz_dev_of(i))); CHECK(hipStreamSynchronize(c->ds.cx[i].st)); }
         CHECK(hipSetDevice(qz_dev_of(0)));
         auto f = clk::now();
+        const double t_fill = std::chrono::duration<double, std::milli>(f - b).count() - ph[1] - ph[2];
         if (rt) {
             char ps[40] = {};
             int off = 0;
             for (int s = 0; s < 4; s++) off += snprintf(ps + off, sizeof(ps) - off, "%s%d", s ? "/" : "", s < S ? pos[s] : -1);
+            const double tot = std::chrono::duration<double, std::milli>(f - a).count();
             fprintf(stderr, "mvs rt %3d t=%9.1f pos=%s draft=%7.2f enq=%6.2f read=%7.2f fill=%6.2f tot=%7.2f%s\n",
-                    nround, rt_ms(a), ps, rt_d(a, b), rt_d(b, w), rt_d(w, v), rt_d(v, f), rt_d(a, f),
-                    (rt_d(a, f) > 100.0 && nround > 1) ? "  <<< STALL" : (nround == 1 ? " (capture)" : ""));
+                    nround, ph[3], ps, ph[0], ph[1], ph[2], t_fill, tot,
+                    (tot > 100.0 && nround > 1) ? "  <<< STALL" : (nround == 1 ? " (capture)" : ""));
         }
-        if (rounds == 0) { ms_out[5] = std::chrono::duration<double, std::milli>(f - a).count(); ms_out[6] = std::chrono::duration<double, std::milli>(b - a).count(); }
-        else tdr += std::chrono::duration<double, std::milli>(b - a).count();
-        tvf += std::chrono::duration<double, std::milli>(v - b).count();
-        tfl += std::chrono::duration<double, std::milli>(f - v).count();
+        if (rounds == 0) { ms_out[5] = std::chrono::duration<double, std::milli>(f - a).count(); ms_out[6] = ph[0]; }
+        else tdr += ph[0];
+        tvf += ph[1] + ph[2];
+        tfl += t_fill;
         par ^= 1;
         rounds++;
         if (rc) break;
