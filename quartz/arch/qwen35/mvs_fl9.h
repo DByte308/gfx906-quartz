@@ -3,7 +3,7 @@
 #pragma once
 #include "qwen35_flash9.h"
 #define MVS_MAX 4
-struct mvs_rows { int S, R; int pos[MVS_MAX]; const int * ptab[MVS_MAX]; };
+struct mvs_rows { int S, R; int pos[MVS_MAX]; const int * ptab[MVS_MAX]; int na[MVS_MAX]; };
 #define MVS_PG(p_) ((size_t) ptab[(p_) >> 6])
 
 // mv_fl9_k per stream: grid (HKV * ns, S), one K/V pass per stream, R active waves
@@ -14,7 +14,7 @@ __global__ void __launch_bounds__(512) mvs_fl9_k(const __half * __restrict__ kv_
                                                 float * __restrict__ pacc, mvs_rows M, int ns) {
     QZ_XWK(4);
     // blockIdx.y = stream: its R rows (global rows sq * R ..), position and page table
-    const int sq = blockIdx.y, nrows = M.R, pos = M.pos[sq], T = nrows;
+    const int sq = blockIdx.y, nrows = M.R, pos = M.pos[sq], nact = M.na[sq] > 0 ? M.na[sq] : nrows, T = nact;
     const int * __restrict__ ptab = M.ptab[sq];
     constexpr int GQA = FQ / FKV;
     static_assert(GQA == 6, "fl9: 6 q heads per kv head");
@@ -83,8 +83,8 @@ __global__ void __launch_bounds__(512) mvs_fl9_k(const __half * __restrict__ kv_
             // right after one has the whole next phase to land
             if (tl + 1 < tl1) FL9_LOAD_K(tl + 1);
             // ---- scores: lane = position p, the full dot for the row's 6 heads
-            // a mirrored wave (tw >= nrows) only fills and syncs: it writes nothing, so it skips the math
-            const bool act = tw < nrows;
+            // a mirrored wave (tw >= nact) only fills and syncs: it writes nothing, so it skips the math
+            const bool act = tw < nact;
             const int p = tl * FL9_TP + lane;
             float s[6];
             if (act) {

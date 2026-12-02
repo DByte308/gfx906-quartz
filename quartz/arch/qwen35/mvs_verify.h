@@ -260,3 +260,205 @@ inline void mvs_round(mv_ctx * c, mvs_card * k, const int32_t * toks_h, unsigned
     }
     CHECK(hipSetDevice(qz_dev_of(0)));
 }
+
+// ---- Batched MTP catch-up (MVS_S streams x up to 4 rows in one 250 MB pass) ----
+// Reads the MTP transformer weights ONCE across all MVS_S streams instead of serially per stream,
+// writing each stream's row (na[s]-1) into out_qv/out_qs/out_h for qz_mtp_batch_d<MVS_S>.
+struct mvs_mtp_in {
+    int toks[MV_T];
+    const float * h_src[MVS_S];
+    int na[MVS_S];
+};
+
+// [enorm(embed(toks[t])) | hnorm(h_src[s][tl])] -> cat_v [MV_T][2*D], cat_s [MV_T][2*D/32]
+__global__ void __launch_bounds__(512) mvs_mtp_cat_k(qz_trunk_args A, const float * enorm, const float * hnorm,
+                                                     mvs_mtp_in in, unsigned char * cat_v, float * cat_s) {
+    extern __shared__ char lds_raw[];
+    float * xn = (float *) lds_raw;
+    float * red = (float *)(lds_raw + QZ_D * 4);
+    const int tid = threadIdx.x, n_u = QZ_D / 32;
+    float nwr[QZ_D / 512];
+    if ((int) blockIdx.x < MV_T) {
+        const int t = blockIdx.x;
+        const int tok = in.toks[t];
+        #pragma unroll
+        for (int k = 0; k < QZ_D / 512; k++) nwr[k] = enorm[tid + 512 * k];
+        unsigned char * ev = cat_v + (size_t) t * 2 * QZ_D;
+        float * es = cat_s + (size_t) t * 2 * n_u;
+        for (int i = tid; i < QZ_D / 4; i += 512) ((int *) ev)[i] = A.emb_vals[(size_t) tok * (QZ_D / 4) + i];
+        for (int i = tid; i < n_u; i += 512) es[i] = __half2float(A.emb_scal[(size_t) tok * n_u + i]);
+        __syncthreads();
+        float ss = 0.f;
+        for (int i = tid; i < QZ_D; i += 512) {
+            const float x = (float) ((signed char) ev[i]) * es[i >> 5];
+            xn[i] = x;
+            ss += x * x;
+        }
+        qz_norm_requant_row(xn, nwr, ss, A.eps, ev, es, red, tid);
+    } else {
+        const int t = (int) blockIdx.x - MV_T;
+        const int s = t / MVS_R, tl = t % MVS_R;
+        #pragma unroll
+        for (int k = 0; k < QZ_D / 512; k++) nwr[k] = hnorm[tid + 512 * k];
+        const float * hr = in.h_src[s] + (size_t) tl * QZ_D;
+        unsigned char * hv = cat_v + (size_t) t * 2 * QZ_D + QZ_D;
+        float * hs = cat_s + (size_t) t * 2 * n_u + n_u;
+        float ss = 0.f;
+        for (int i = tid; i < QZ_D; i += 512) {
+            const float x = tl < in.na[s] ? hr[i] : 0.f;
+            xn[i] = x;
+            ss += x * x;
+        }
+        qz_norm_requant_row(xn, nwr, ss, A.eps, hv, hs, red, tid);
+    }
+}
+
+// Sum the 2 K-chunks of eh_proj into A.x_rows[0..MV_T-1] and apply attn_norm -> A.nq_vals/scal
+__global__ void __launch_bounds__(512) mvs_mtp_eh_norm_k(qz_trunk_args A, const float * attn_norm) {
+    extern __shared__ char lds_raw[];
+    float * xn = (float *) lds_raw;
+    float * red = (float *)(lds_raw + QZ_D * 4);
+    const int tid = threadIdx.x, t = blockIdx.x, n_u = QZ_D / 32;
+    float nwr[QZ_D / 512];
+    #pragma unroll
+    for (int k = 0; k < QZ_D / 512; k++) nwr[k] = attn_norm[tid + 512 * k];
+    float ss = 0.f;
+    for (int i = tid; i < QZ_D; i += 512) {
+        const float x = A.y_part[(size_t) t * QZ_D + i] + A.y_part[(size_t) (MV_T + t) * QZ_D + i];
+        A.x_rows[(size_t) t * QZ_D + i] = x;
+        xn[i] = x;
+        ss += x * x;
+    }
+    qz_norm_requant_row(xn, nwr, ss, A.eps, A.nq_vals + (size_t) t * QZ_D, A.nq_scal + (size_t) t * n_u, red, tid);
+}
+
+// q/k norm + RoPE + KV write for MTP catch-up (only writes KV for t % MVS_R < M.na[s])
+__global__ void __launch_bounds__(512) mvs_mtp_rope_k(qz_trunk_args A, const float * q_nw, const float * k_nw,
+                                                      __half * kv_k, __half * kv_v, mvs_rows M) {
+    using Gm = qz_geo<MV_T>;
+    extern __shared__ char lds_raw[];
+    float * red = (float *) lds_raw;
+    __half * aq = (__half *)(red + 16);
+    const int tid = threadIdx.x;
+    for (int it = blockIdx.x; it < MV_T * Gm::HQ; it += gridDim.x) {
+        const int t = it / Gm::HQ, h = it % Gm::HQ;
+        const int s = t / MVS_R, tl = t % MVS_R;
+        if (tl < M.na[s]) {
+            const int p = M.pos[s] + tl;
+            qz_head_norm_rope(A.y_q + (size_t) t * Gm::AQ + (size_t) h * 2 * QZ_HD, q_nw,
+                              p + A.rope_shift, A.eps, aq, red, tid);
+            if (tid < QZ_HD)
+                A.q_f16[(size_t) t * Gm::HQ * QZ_HD + (size_t) h * QZ_HD + tid] = aq[tid];
+        }
+        __syncthreads();
+    }
+    for (int it = blockIdx.x; it < MV_T * Gm::HKV; it += gridDim.x) {
+        const int t = it / Gm::HKV, kh = it % Gm::HKV;
+        const int s = t / MVS_R, tl = t % MVS_R;
+        if (tl < M.na[s]) {
+            const int p = M.pos[s] + tl;
+            const size_t row = qz_kv_row_at((size_t) M.ptab[s][p >> 6], p, Gm::HKV, kh);
+            qz_head_norm_rope(A.y_k + (size_t) t * Gm::AKV + (size_t) kh * QZ_HD, k_nw,
+                              p + A.rope_shift, A.eps, aq, red, tid);
+            if (tid < QZ_HD) kv_k[row + tid] = aq[tid];
+            if (tid < QZ_HD) kv_v[row + tid] = __float2half(A.y_v[(size_t) t * Gm::AKV + (size_t) kh * QZ_HD + tid]);
+        }
+        __syncthreads();
+    }
+}
+
+// Residual x_rows += y_core + post_norm -> A.nq_vals/scal
+__global__ void __launch_bounds__(512) mvs_mtp_add_norm_k(qz_trunk_args A, const float * post_norm) {
+    extern __shared__ char lds_raw[];
+    float * xn = (float *) lds_raw;
+    float * red = (float *)(lds_raw + QZ_D * 4);
+    const int tid = threadIdx.x, t = blockIdx.x, n_u = QZ_D / 32;
+    float nwr[QZ_D / 512];
+    #pragma unroll
+    for (int k = 0; k < QZ_D / 512; k++) nwr[k] = post_norm[tid + 512 * k];
+    float ss = 0.f;
+    for (int i = tid; i < QZ_D; i += 512) {
+        const float x = A.x_rows[(size_t) t * QZ_D + i] + A.y_core[(size_t) t * QZ_D + i];
+        A.x_rows[(size_t) t * QZ_D + i] = x;
+        xn[i] = x;
+        ss += x * x;
+    }
+    qz_norm_requant_row(xn, nwr, ss, A.eps, A.nq_vals + (size_t) t * QZ_D, A.nq_scal + (size_t) t * n_u, red, tid);
+}
+
+// Residual x_rows[t] + y_ffn[t] for row t = s * MVS_R + na[s] - 1 -> out_h[s], shnorm -> out_qv[s]/out_qs[s]
+__global__ void __launch_bounds__(512) mvs_mtp_shnorm_k(qz_trunk_args A, const float * shnorm, mvs_mtp_in in,
+                                                        unsigned char * out_qv, float * out_qs, float * out_h) {
+    extern __shared__ char lds_raw[];
+    float * xn = (float *) lds_raw;
+    float * red = (float *)(lds_raw + QZ_D * 4);
+    const int tid = threadIdx.x, s = blockIdx.x, n_u = QZ_D / 32;
+    const int t = s * MVS_R + in.na[s] - 1;
+    float nwr[QZ_D / 512];
+    #pragma unroll
+    for (int k = 0; k < QZ_D / 512; k++) nwr[k] = shnorm[tid + 512 * k];
+    float ss = 0.f;
+    for (int i = tid; i < QZ_D; i += 512) {
+        const float x = A.x_rows[(size_t) t * QZ_D + i] + A.y_ffn[(size_t) t * QZ_D + i];
+        out_h[(size_t) s * QZ_D + i] = x;
+        xn[i] = x;
+        ss += x * x;
+    }
+    qz_norm_requant_row(xn, nwr, ss, A.eps, out_qv + (size_t) s * QZ_D, out_qs + (size_t) s * n_u, red, tid);
+}
+
+inline void mvs_mtp_catchup(mv_ctx * c, const qz_mtp_w * mw, const mvs_mtp_in * in_c, const mvs_rows * M_c,
+                            unsigned char * const * cat_v, float * const * cat_s,
+                            unsigned char * const * out_qv, float * const * out_qs, float * const * out_h,
+                            unsigned int & xtok) {
+    using Gm = qz_geo<MV_T>;
+    const int lds_a = QZ_D * 4 + 12 * 4 + 64;
+    constexpr int RPG = MV_RS * (64 / MV_RL);
+    for (int i = 0; i < QZ_NC; i++) {
+        mv_ctx & m = c[i];
+        const qz_trunk_args & A = m.Ah;
+        const qz_mtp_w & MW = mw[i];
+        const qz_trunk_w & W = MW.L;
+        CHECK(hipSetDevice(m.dev));
+        mvs_mtp_cat_k<<<dim3(2 * MV_T), dim3(512), lds_a, m.st>>>(A, MW.enorm, MW.hnorm, in_c[i], cat_v[i], cat_s[i]);
+        ds_segs Geh = {};
+        Geh.s[0] = { MW.eh_vals, MW.eh_scal, QZ_D, A.y_part, 0 }; Geh.n = 1;
+        ds_gemvR_go<MV_T, MV_RS, MV_RW, MV_RL>(m.st, cat_v[i], cat_s[i], 2 * QZ_D, 2 * QZ_D, Geh,
+                                               (QZ_D + RPG - 1) / RPG, 2, (size_t) MV_T * QZ_D);
+        mvs_mtp_eh_norm_k<<<dim3(MV_T), dim3(512), lds_a, m.st>>>(A, W.attn_norm);
+        mv_gemv8P_launch(m.st, A.nq_vals, A.nq_scal, QZ_D,
+                         { { W.q_vals, W.q_scal, Gm::AQ, A.y_q, 0 },
+                           { W.k_vals, W.k_scal, Gm::AKV, A.y_k, 0 },
+                           { W.v_vals, W.v_scal, Gm::AKV, A.y_v, 0 } });
+        mvs_mtp_rope_k<<<dim3(60), dim3(512), 640, m.st>>>(A, W.q_norm_w, W.k_norm_w, W.kv_k, W.kv_v, M_c[i]);
+        mvs_fl9_k<Gm::HQ, Gm::HKV><<<dim3(Gm::HKV * FL9_NS, MVS_S), dim3(512), FL9_LDS, m.st>>>(
+            W.kv_k, W.kv_v, A.q_f16, A.pm, A.pl, A.pacc, M_c[i], FL9_NS);
+        mv_fl9_reduce(A, m.st);
+        mv_gemv8_launch(m.st, A.pl_vals, A.pl_scal, Gm::G, W.out_vals, W.out_scal, QZ_D, A.y_part);
+        MV_LCHK();
+    }
+    ++xtok;
+    for (int i = 0; i < QZ_NC; i++) {
+        mv_ctx & m = c[i];
+        const qz_trunk_args & A = m.Ah;
+        const qz_trunk_w & W = mw[i].L;
+        CHECK(hipSetDevice(m.dev));
+        mv_xfin<<<dim3(60), dim3(512), 0, m.st>>>(A, xtok, 0, 0, 0, m.gb);
+        mvs_mtp_add_norm_k<<<dim3(MV_T), dim3(512), lds_a, m.st>>>(A, W.post_norm);
+        mv_gemv8P_launch(m.st, A.nq_vals, A.nq_scal, QZ_D,
+                         { { W.fg_vals, W.fg_scal, Gm::FF, m.g8a, 0 }, { W.fu_vals, W.fu_scal, Gm::FF, m.g8b, 0 } });
+        mv_ffn_act<<<dim3((MV_T * (Gm::FF / 32) + 3) / 4), dim3(256), 0, m.st>>>(A, 0, m.g8a, m.g8b, Gm::FF);
+        mv_gemv_down_launch(m.st, A.ffn_q, A.ffn_sc, Gm::FF, W.fd_vals, W.fd_scal, QZ_D, A.y_part);
+        MV_LCHK();
+    }
+    ++xtok;
+    for (int i = 0; i < QZ_NC; i++) {
+        mv_ctx & m = c[i];
+        const qz_trunk_args & A = m.Ah;
+        CHECK(hipSetDevice(m.dev));
+        mv_xfin<<<dim3(60), dim3(512), 0, m.st>>>(A, xtok, 1, 0, 0, m.gb);
+        mvs_mtp_shnorm_k<<<dim3(MVS_S), dim3(512), lds_a, m.st>>>(A, mw[i].shnorm, in_c[i], out_qv[i], out_qs[i], out_h[i]);
+        MV_LCHK();
+    }
+    CHECK(hipSetDevice(qz_dev_of(0)));
+}

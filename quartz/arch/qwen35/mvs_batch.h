@@ -173,12 +173,14 @@ static void qz_mvb_mtp(q35_ctx * c, float * const * hn, int j, int pos, int32_t 
     CHECK(hipSetDevice(qz_dev_of(0)));
 }
 
-// Batched MTP drafting scratch per card (~77 KB) + pinned host output [4][3]
+// Batched MTP drafting scratch per card (~215 KB) + pinned host output [4][3]
 struct mvb_mtp_buf {
     float * h = nullptr;
     unsigned char * qv = nullptr;
     float * qs = nullptr;
     int * dr = nullptr;
+    unsigned char * cat_v = nullptr;
+    float * cat_s = nullptr;
 };
 static mvb_mtp_buf g_mvb_mb[QZ_NC] = {};
 static int32_t * g_mvb_dr_h = nullptr;
@@ -195,35 +197,77 @@ static void qz_mvb_mtp_batch_launch(q35_ctx * c, float * const * hn, const int *
         CHECK(qz_dmalloc((void **) &g_mvb_mb[i].qv, (size_t) MVS_MAX * QZ_D));
         CHECK(qz_dmalloc((void **) &g_mvb_mb[i].qs, (size_t) MVS_MAX * n_u * 4));
         CHECK(qz_dmalloc((void **) &g_mvb_mb[i].dr, (size_t) MVS_MAX * 3 * 4));
+        CHECK(qz_dmalloc((void **) &g_mvb_mb[i].cat_v, (size_t) (4 * MVS_MAX) * 2 * QZ_D));
+        CHECK(qz_dmalloc((void **) &g_mvb_mb[i].cat_s, (size_t) (4 * MVS_MAX) * 2 * n_u * 4));
     }
     e.sam.smp = nullptr;
     e.H.verify = 1; e.H.cycle = 0; e.H.mtp_t = 0;
     e.H_mtp = true;
-    // Phase 1: per-stream catch-up WITHOUT lm_head (single-N, zero spills)
-    for (int s = 0; s < ng; s++) {
-        const int j = gidx[s];
-        const int na = ctl[4 * j];
-        const int32_t * v = ot + 4 * j;
-        e.H.pos = pos[j];
-        for (int t = 0; t < QZ_TMAX; t++) e.H.toks[t] = t < na ? v[t] : 0;
+    // Phase 1: batched catch-up across all ng streams in one 250 MB pass (QZ_MVB_MTP_SERIAL_CU=1 falls back)
+    if (!qz_env_on("QZ_MVB_MTP_SERIAL_CU")) {
+        qz_mtp_w mw[QZ_NC];
+        unsigned char * cat_v[QZ_NC], * out_qv[QZ_NC];
+        float * cat_s[QZ_NC], * out_qs[QZ_NC], * out_h[QZ_NC];
+        mvs_rows M_c[QZ_NC] = {};
         for (int i = 0; i < QZ_NC; i++) {
-            CHECK(hipSetDevice(qz_dev_of(i)));
-            qz_card & K = e.C[i];
-            K.A.h_nextn = hn[i] + (size_t) j * 4 * QZ_D;
-            memcpy(K.A.toks, e.H.toks, sizeof(K.A.toks));
-            K.A.pos = e.H.pos; K.A.cycle = 0; K.A.verify = 1; K.A.mtp_t = 0;
-            K.A.mtp = K.m_d; K.A.mtp_invT = 0.f;
-            unsigned char * sqv = g_mvb_mb[i].qv + (size_t) s * QZ_D;
-            float * sqs = g_mvb_mb[i].qs + (size_t) s * n_u;
-            float * sh = g_mvb_mb[i].h + (size_t) s * QZ_D;
-            const int * pt = c->mvs[j].ptab_d[i];
-            switch (na) {
-                case 1: hipLaunchKernelGGL((qz_mtp_cu_nh<1>), dim3(e.grid), dim3(512), qz_cycle_smem<1>() + e.xstage, K.st, K.bst_m, K.A, pt, sqv, sqs, sh); break;
-                case 2: hipLaunchKernelGGL((qz_mtp_cu_nh<2>), dim3(e.grid), dim3(512), qz_cycle_smem<2>() + e.xstage, K.st, K.bst_m, K.A, pt, sqv, sqs, sh); break;
-                case 3: hipLaunchKernelGGL((qz_mtp_cu_nh<3>), dim3(e.grid), dim3(512), qz_cycle_smem<3>() + e.xstage, K.st, K.bst_m, K.A, pt, sqv, sqs, sh); break;
-                default: hipLaunchKernelGGL((qz_mtp_cu_nh<4>), dim3(e.grid), dim3(512), qz_cycle_smem<4>() + e.xstage, K.st, K.bst_m, K.A, pt, sqv, sqs, sh); break;
+            mw[i] = e.C[i].mw;
+            cat_v[i] = g_mvb_mb[i].cat_v; cat_s[i] = g_mvb_mb[i].cat_s;
+            out_qv[i] = g_mvb_mb[i].qv; out_qs[i] = g_mvb_mb[i].qs; out_h[i] = g_mvb_mb[i].h;
+            M_c[i].S = ng; M_c[i].R = 4;
+            for (int s = 0; s < ng; s++) {
+                const int j = gidx[s];
+                M_c[i].pos[s] = pos[j] + 1;
+                M_c[i].ptab[s] = c->mvs[j].ptab_d[i];
+                M_c[i].na[s] = ctl[4 * j];
             }
-            CHECK(hipGetLastError());
+        }
+        if (ng == 2) {
+            mv8::mvs_mtp_in in_c[QZ_NC] = {};
+            for (int i = 0; i < QZ_NC; i++)
+                for (int s = 0; s < 2; s++) {
+                    const int j = gidx[s], na = ctl[4 * j];
+                    in_c[i].h_src[s] = hn[i] + (size_t) j * 4 * QZ_D;
+                    in_c[i].na[s] = na;
+                    for (int t = 0; t < 4; t++) in_c[i].toks[s * 4 + t] = t < na ? ot[4 * j + t] : 0;
+                }
+            mv8::mvs_mtp_catchup(c->ds.mv, mw, in_c, M_c, cat_v, cat_s, out_qv, out_qs, out_h, c->ds.xtok);
+        } else {
+            mv12::mvs_mtp_in in_c[QZ_NC] = {};
+            for (int i = 0; i < QZ_NC; i++)
+                for (int s = 0; s < 3; s++) {
+                    const int j = gidx[s], na = ctl[4 * j];
+                    in_c[i].h_src[s] = hn[i] + (size_t) j * 4 * QZ_D;
+                    in_c[i].na[s] = na;
+                    for (int t = 0; t < 4; t++) in_c[i].toks[s * 4 + t] = t < na ? ot[4 * j + t] : 0;
+                }
+            mv12::mvs_mtp_catchup(c->ds.mw, mw, in_c, M_c, cat_v, cat_s, out_qv, out_qs, out_h, c->ds.xtok);
+        }
+    } else {
+        for (int s = 0; s < ng; s++) {
+            const int j = gidx[s];
+            const int na = ctl[4 * j];
+            const int32_t * v = ot + 4 * j;
+            e.H.pos = pos[j];
+            for (int t = 0; t < QZ_TMAX; t++) e.H.toks[t] = t < na ? v[t] : 0;
+            for (int i = 0; i < QZ_NC; i++) {
+                CHECK(hipSetDevice(qz_dev_of(i)));
+                qz_card & K = e.C[i];
+                K.A.h_nextn = hn[i] + (size_t) j * 4 * QZ_D;
+                memcpy(K.A.toks, e.H.toks, sizeof(K.A.toks));
+                K.A.pos = e.H.pos; K.A.cycle = 0; K.A.verify = 1; K.A.mtp_t = 0;
+                K.A.mtp = K.m_d; K.A.mtp_invT = 0.f;
+                unsigned char * sqv = g_mvb_mb[i].qv + (size_t) s * QZ_D;
+                float * sqs = g_mvb_mb[i].qs + (size_t) s * n_u;
+                float * sh = g_mvb_mb[i].h + (size_t) s * QZ_D;
+                const int * pt = c->mvs[j].ptab_d[i];
+                switch (na) {
+                    case 1: hipLaunchKernelGGL((qz_mtp_cu_nh<1>), dim3(e.grid), dim3(512), qz_cycle_smem<1>() + e.xstage, K.st, K.bst_m, K.A, pt, sqv, sqs, sh); break;
+                    case 2: hipLaunchKernelGGL((qz_mtp_cu_nh<2>), dim3(e.grid), dim3(512), qz_cycle_smem<2>() + e.xstage, K.st, K.bst_m, K.A, pt, sqv, sqs, sh); break;
+                    case 3: hipLaunchKernelGGL((qz_mtp_cu_nh<3>), dim3(e.grid), dim3(512), qz_cycle_smem<3>() + e.xstage, K.st, K.bst_m, K.A, pt, sqv, sqs, sh); break;
+                    default: hipLaunchKernelGGL((qz_mtp_cu_nh<4>), dim3(e.grid), dim3(512), qz_cycle_smem<4>() + e.xstage, K.st, K.bst_m, K.A, pt, sqv, sqs, sh); break;
+                }
+                CHECK(hipGetLastError());
+            }
         }
     }
     // Phase 2: ONE batched kernel for Draft #1 lm_head + Draft #2 + Draft #3 across all ng streams
