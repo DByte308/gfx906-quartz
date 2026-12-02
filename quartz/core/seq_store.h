@@ -378,7 +378,9 @@ public:
                 // done entries go first once they have been idle a while, then the
                 // least recently used; an aborted or continuing request is likely back
                 double key;
-                if (e.hint == HINT_DONE && now_s() - e.last_use > idle_done_s) key = 1e12 + (now_s() - e.last_use);
+                // (the smallest key goes: idle done entries below every last_use, the
+                // longest idle first)
+                if (e.hint == HINT_DONE && now_s() - e.last_use > idle_done_s) key = -1e12 - (now_s() - e.last_use);
                 else key = e.last_use;
                 if (!best || key < best_key) { best = &e; best_key = key; }
             }

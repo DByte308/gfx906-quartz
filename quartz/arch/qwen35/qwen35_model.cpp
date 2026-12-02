@@ -116,7 +116,7 @@ struct q35_ctx : qz_ctx {
     // stage B: text requests yield (the decode loops and the batched prefill's chunk
     // boundaries); image requests ignore the flag (qz_run nulls eng.yflag for them).
     bool supports_yield() const override { return true; }
-    // stage C: the batched decode of 2-3 greedy text requests. The multi-stream verify
+    // stage C: the batched decode of 2-3 text requests, greedy or sampled. The multi-stream verify
     // (its contexts: ds.vf) and the p2p link (as qz_mvs_decode); drafts from the MTP layer
     // (DSpine with QZ_MVB_DSPINE=1, or without an MTP layer); the sequence pool must be on
     // (a stream's pages and state park from its slot).
@@ -124,7 +124,9 @@ struct q35_ctx : qz_ctx {
     int  max_batch() const override { return mvb_ok() ? 3 : 1; }
     bool batchable(const qz_req & r) const override {
         // a prompt the batched prefill takes (the capture never runs the engine's own path)
-        return mvb_ok() && pf_ok && r.greedy && r.images.empty() && r.n_prompt >= 32;
+        // greedy, or a sampler chain the host sampler takes (the batch accepts its rows on the host)
+        qz_sampling ms;
+        return mvb_ok() && pf_ok && (r.greedy || qz_sampling_from_c(&r.smp, ms)) && r.images.empty() && r.n_prompt >= 32;
     }
     void decode_batch(qz_req * const * rs, int n) override;   // mvs_batch.h
     int    vision_attach(const char * mmproj) override;
@@ -581,7 +583,10 @@ static void qz_seq_swap_out(q35_ctx * c, const std::vector<uint64_t> & k) {
     if ((int) pc.keys.size() - 1 - d < c->seq.min_rows) return;
     for (const auto & e : c->seq.entries)
         if (e.keys == pc.keys) return;          // an identical entry is already stored
-    const int hint = c->live_ok ? qz_seq_store::HINT_DONE : qz_seq_store::HINT_ABORT;
+    // a yielded resident (stage B) resumes: a continuation, whether it yielded in decode
+    // (live_ok) or at a prefill chunk (its deepest snapshot below)
+    const int hint = c->res_yielded ? qz_seq_store::HINT_CONT
+                   : c->live_ok ? qz_seq_store::HINT_DONE : qz_seq_store::HINT_ABORT;
     if (c->live_ok) {
         // the deepest prompt snapshot below the claim, the entry's second restore point
         const qz_pcache::slot * s2 = nullptr;
