@@ -329,6 +329,18 @@ static __global__ void __launch_bounds__(256) pf_quant(const float * __restrict_
     for (int k = threadIdx.x; k < K; k += 256) pf_quant_unit(y[(size_t) m * ldy + k], k, m, Mp, Ag, sag, threadIdx.x & 31);
 }
 
+// Multi-projection segment descriptor used by pf_gemm_sm_multi (small-M prefill).
+struct pf_seg {
+    const char * W;
+    const __half * sw;
+    float * C;
+    int ldc, N, b0;
+};
+struct pf_segs {
+    pf_seg s[4];
+    int n;
+};
+
 // launch pf_gemm over ntiles token tiles with `valid` rows in all: the half-tile body
 // when it is one tile and the rows fit in its first 64
 template <int SWI, class... Ar> inline void pf_gemm_go(int ntiles, int valid, dim3 grid, hipStream_t st, Ar... a) {

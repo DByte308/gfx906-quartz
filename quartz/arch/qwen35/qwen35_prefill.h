@@ -94,6 +94,11 @@ __global__ void __launch_bounds__(256) pf_conv_prep(
 
 // The DeltaNet recurrence over n rows in the decode scan's order: one wave per head
 // and 16 value columns. Row m + 1's inputs load while row m computes.
+__device__ __forceinline__ float pf_wave4_sum(float v) {
+    v += __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(v), 0x401F));
+    v += __shfl_xor(v, 32, 64);
+    return v;
+}
 struct pf_dn_in { float k[32], q[32], v, bt, dc; };
 __device__ __forceinline__ void pf_dn_load(pf_dn_in & a, const float * __restrict__ qn, const float * __restrict__ kn,
                                            const float * __restrict__ conv, const float * __restrict__ beta,
@@ -110,14 +115,14 @@ __device__ __forceinline__ void pf_dn_load(pf_dn_in & a, const float * __restric
     a.bt = beta[(size_t) m * PF_HV + h];
     a.dc = dec[(size_t) m * PF_HV + h];
 }
-__device__ __forceinline__ void pf_dn_row(float (&s)[32], const pf_dn_in & a, float * o, int m, int h, int r, int jl, int j) {
+__device__ __forceinline__ void pf_dn_row(float (&s)[32], const pf_dn_in & a, float * o, int m, int h, int r, int j) {
 #pragma unroll
     for (int i = 0; i < 32; i++) s[i] = s[i] * a.dc;
     // explicit fmas so the result does not depend on where the compiler contracts
     float p = 0.f;
 #pragma unroll
     for (int i = 0; i < 32; i++) p = __builtin_fmaf(s[i], a.k[i], p);
-    const float sk = __shfl(p, jl, 64) + __shfl(p, 16 + jl, 64) + __shfl(p, 32 + jl, 64) + __shfl(p, 48 + jl, 64);
+    const float sk = pf_wave4_sum(p);
     const float d = (a.v - sk) * a.bt;
     float p2 = 0.f;
 #pragma unroll
@@ -125,7 +130,7 @@ __device__ __forceinline__ void pf_dn_row(float (&s)[32], const pf_dn_in & a, fl
         s[i] = __builtin_fmaf(a.k[i], d, s[i]);
         p2 = __builtin_fmaf(s[i], a.q[i], p2);
     }
-    const float oj = __shfl(p2, jl, 64) + __shfl(p2, 16 + jl, 64) + __shfl(p2, 32 + jl, 64) + __shfl(p2, 48 + jl, 64);
+    const float oj = pf_wave4_sum(p2);
     if (r == 0) o[((size_t) m * PF_HV + h) * PF_S + j] = oj;
 }
 __global__ void __launch_bounds__(64) pf_dn_scan(
@@ -152,12 +157,12 @@ __global__ void __launch_bounds__(64) pf_dn_scan(
     for (; m + 1 < n; m += 2) {
         pf_dn_load(b, qn, kn, conv, beta, dec, m + 1, h, kh, r, j);
         snap_at(m);
-        pf_dn_row(s, a, o, m, h, r, jl, j);
+        pf_dn_row(s, a, o, m, h, r, j);
         if (m + 2 < n) pf_dn_load(a, qn, kn, conv, beta, dec, m + 2, h, kh, r, j);
         snap_at(m + 1);
-        pf_dn_row(s, b, o, m + 1, h, r, jl, j);
+        pf_dn_row(s, b, o, m + 1, h, r, j);
     }
-    if (m < n) { snap_at(m); pf_dn_row(s, a, o, m, h, r, jl, j); }
+    if (m < n) { snap_at(m); pf_dn_row(s, a, o, m, h, r, j); }
 #pragma unroll
     for (int i = 0; i < 32; i++) st[(r * 32 + i) * PF_S + j] = s[i];
 }
@@ -579,6 +584,11 @@ struct qz_prefill {
         pf_gemm_sm_go<0>(H.nty, H.r1 - H.r0, dim3((N + 63) / 64, H.nty), hs(e, i, h), A ? A : c[i].aq, As ? As : c[i].as, Mp,
                            W, sw, K, K, C, ldc, N, H.ty0, 0);
     }
+    void gemm_multi(qz_engine & e, int i, int h, int K, std::initializer_list<pf_seg> segs,
+                    const int8_t * A = nullptr, const float * As = nullptr) {
+        const half & H = hv[h];
+        pf_gemm_sm_multi_go(H.nty, H.r1 - H.r0, hs(e, i, h), A ? A : c[i].aq, As ? As : c[i].as, Mp, segs, K, K, H.ty0);
+    }
     // Row-parallel projection. Each card writes its bf16 partial locally and to the peers.
     // The next norm() applies x += the partials in card order. Two partial sets alternate.
     // At more than two cards every partial goes by copy (below), one per peer.
@@ -815,12 +825,12 @@ struct qz_prefill {
                             CHECK(hipMemcpyAsync(feat + ((size_t) ft * Mmax + H.r0) * PF_D, k.x + (size_t) H.r0 * PF_D,
                                                  (size_t) (H.r1 - H.r0) * PF_D * 4, hipMemcpyDeviceToDevice, st));
                     if (recr) {
-                        gemm(e, i, h, W.bet_vals, W.bet_scal, PF_HV, PF_D, k.ba, 2 * PF_HV);
-                        gemm(e, i, h, W.alp_vals, W.alp_scal, PF_HV, PF_D, k.ba + PF_HV, 2 * PF_HV);
-                        // qkv at row stride PF_AQ: k.y is shared with attention, and the
-                        // halves may be a layer apart.
-                        gemm(e, i, h, W.qkv_vals, W.qkv_scal, PF_CCH, PF_D, k.y, PF_AQ);
-                        gemm(e, i, h, W.gat_vals, W.gat_scal, PF_G, PF_D, k.z, PF_G);
+                        gemm_multi(e, i, h, PF_D, {
+                            { W.qkv_vals, W.qkv_scal, k.y, PF_AQ, PF_CCH, 0 },
+                            { W.gat_vals, W.gat_scal, k.z, PF_G, PF_G, 0 },
+                            { W.bet_vals, W.bet_scal, k.ba, 2 * PF_HV, PF_HV, 0 },
+                            { W.alp_vals, W.alp_scal, k.ba + PF_HV, 2 * PF_HV, PF_HV, 0 }
+                        });
                         // conv: half 1's window is half 0's last three qkv rows,
                         // copied into k.edge once per recurrent layer.
                         float * edge = k.edge + (size_t) nrl * 3 * PF_CCH;
@@ -845,9 +855,11 @@ struct qz_prefill {
                         if (h == 0 && nh == 2) ev(e, i, h, EV_SCAN);
                         hipLaunchKernelGGL(pf_dn_out, dim3(np * PF_HV), dim3(128), 0, st, k.o, k.z, W.ssm_norm_w, eps, k.aq, k.as, Mp, H.r0, n);
                     } else {
-                        gemm(e, i, h, W.q_vals, W.q_scal, PF_AQ, PF_D, k.y, PF_AQ);
-                        gemm(e, i, h, W.k_vals, W.k_scal, PF_AKV, PF_D, k.yk, PF_AKV);
-                        gemm(e, i, h, W.v_vals, W.v_scal, PF_AKV, PF_D, k.yv, PF_AKV);
+                        gemm_multi(e, i, h, PF_D, {
+                            { W.q_vals, W.q_scal, k.y, PF_AQ, PF_AQ, 0 },
+                            { W.k_vals, W.k_scal, k.yk, PF_AKV, PF_AKV, 0 },
+                            { W.v_vals, W.v_scal, k.yv, PF_AKV, PF_AKV, 0 }
+                        });
                         hipLaunchKernelGGL(pf_attn_qk, dim3(nr * (PF_HQ + PF_HKV)), dim3(256), 0, st, k.y, k.yk, k.yv,
                                            W.q_norm_w, W.k_norm_w, eps, p0, k.q16, W.kv_k, W.kv_v, 0, PF_HQ + PF_HKV, H.r0,
                                            mm ? (const int *) k.rpos : nullptr);
