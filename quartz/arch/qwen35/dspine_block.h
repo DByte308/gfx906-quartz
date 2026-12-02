@@ -454,18 +454,42 @@ __global__ void __launch_bounds__(64 * NW) ds_gemvR(const unsigned char * a_vals
             }
         };
         WB A, B;
-        int u = ql;
-        if (u < n_u) ld(u, A);
-        while (u < n_u) {
-            int un = u + LG;
-            if (un < n_u) ld(un, B);
-            comp(u, A);
-            u = un;
-            if (u >= n_u) break;
-            un = u + LG;
-            if (un < n_u) ld(un, A);
-            comp(u, B);
-            u = un;
+        if constexpr (NU > 0 && (NU % LG) == 0) {
+            constexpr int NF = NU / LG;          // exact LG-wide iterations (5 for 160, 3 for 96, 2 for 64)
+            ld(ql, A);
+            int k = 0;
+            // Scalar-counted 2-step loop with unconditional prefetches: LLVM tracks exact vmcnt(6)
+            // and overlaps next iteration's HBM loads with all T tokens of v_dot4_i32_i8 compute.
+            for (; k + 2 < NF; k += 2) {
+                ld(ql + (k + 1) * LG, B);
+                __builtin_amdgcn_sched_barrier(0);
+                comp(ql + k * LG, A);
+                ld(ql + (k + 2) * LG, A);
+                __builtin_amdgcn_sched_barrier(0);
+                comp(ql + (k + 1) * LG, B);
+            }
+            if (k + 1 < NF) {
+                ld(ql + (k + 1) * LG, B);
+                __builtin_amdgcn_sched_barrier(0);
+                comp(ql + k * LG, A);
+                comp(ql + (k + 1) * LG, B);
+            } else {
+                comp(ql + k * LG, A);
+            }
+        } else {
+            int u = ql;
+            if (u < n_u) ld(u, A);
+            while (u < n_u) {
+                int un = u + LG;
+                if (un < n_u) ld(un, B);
+                comp(u, A);
+                u = un;
+                if (u >= n_u) break;
+                un = u + LG;
+                if (un < n_u) ld(un, A);
+                comp(u, B);
+                u = un;
+            }
         }
         // 32-lane tree as qz_wsum_dpp: one ds_bpermute (xor 16, crossing DPP rows) then the
         // in-row levels as DPP, which is bit-equal to the xor butterfly without its LDS traffic
