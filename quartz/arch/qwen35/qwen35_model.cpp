@@ -117,8 +117,8 @@ struct q35_ctx : qz_ctx {
     // boundaries); image requests ignore the flag (qz_run nulls eng.yflag for them).
     bool supports_yield() const override { return true; }
     // stage C: the batched decode of 2-3 greedy text requests. The multi-stream verify
-    // (its contexts: ds.vf) and the p2p link (as qz_mvs_decode); drafts from DSpine, or
-    // from the MTP layer without it (or with QZ_MVB_MTP); the sequence pool must be on
+    // (its contexts: ds.vf) and the p2p link (as qz_mvs_decode); drafts from the MTP layer
+    // (DSpine with QZ_MVB_DSPINE=1, or without an MTP layer); the sequence pool must be on
     // (a stream's pages and state park from its slot).
     bool mvb_ok() const { return ds.vf && (ds.on || eng.C[0].m_d) && !plain && seq.npg && qz_link == QZ_LINK_P2P; }
     int  max_batch() const override { return mvb_ok() ? 3 : 1; }

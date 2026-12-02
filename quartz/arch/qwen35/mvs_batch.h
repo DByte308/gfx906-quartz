@@ -11,8 +11,8 @@
 // the next round start would replay) committed into its slot state, then the sequence parked
 // from the slot (keys through the claim row, the slot's page references moved, blob = dn + cs):
 // the entry a later solo or batched resume binds exactly, and the decode-end snapshot the
-// next turn reuses. Drafts: DSpine's batched draft, or (no DSpine, or QZ_MVB_MTP) the MTP
-// layer per stream, whose catch-up also writes the MTP K/V rows of the batched rows. The
+// next turn reuses. Drafts: the MTP layer per stream (default; more tokens per round than
+// DSpine's batched draft), or with QZ_MVB_DSPINE=1 DSpine's batched draft, whose catch-up also writes the MTP K/V rows of the batched rows. The
 // drafter not in use gets nothing for batched rows (its ring / MTP rows): that shapes
 // drafts (speed), never outputs: the verify alone decides the tokens.
 
@@ -50,7 +50,7 @@ struct mvb_stream {
     int32_t dr[3] = {};               // MTP drafts for its next round (the first round has none)
 };
 
-// MTP drafts (stage C without DSpine, or QZ_MVB_MTP): the solo engine's qz_mtp per stream
+// MTP drafts (the default; QZ_MVB_DSPINE=1 drafts with DSpine when it is loaded): the solo engine's qz_mtp per stream
 // after the batched verify, as the drafter switch's mtp_seed runs it: the engine's page
 // table is the stream's slot table, h_nextn its verify rows, ctl {accepted, bonus, claim}.
 // The catch-up writes the MTP layer's K/V rows pos + 1 .. pos + na into the slot's pages,
@@ -246,9 +246,10 @@ void q35_ctx::decode_batch(qz_req * const * rs, int n) {
             for (int k = 0; k < n; k++) { rs[k]->st.stop = 5; rs[k]->nb = true; }
             return;
         }
-    // the drafts: DSpine's batched draft, else the MTP layer per stream (QZ_MVB_MTP forces it)
+    // the drafts: the MTP layer per stream; DSpine's batched draft with QZ_MVB_DSPINE=1 (or no MTP layer).
+    // MTP measured 2.5-3.2 tok/round per stream in batches against DSpine's 2.2-2.8.
     qz_engine & e = c->eng;
-    const bool mtp = e.C[0].m_d && (!c->ds.on || qz_env_on("QZ_MVB_MTP"));
+    const bool mtp = e.C[0].m_d && (!c->ds.on || !qz_env_on("QZ_MVB_DSPINE"));
     const qz_sampling * smp0 = e.sam.smp;
     float * hn0[QZ_NC];
     int32_t ctl0[QZ_NC][8] = {};   // the engine's ctl, which the MTP launches overwrite
