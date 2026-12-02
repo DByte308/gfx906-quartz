@@ -372,6 +372,7 @@ struct qz_dsrun {
         while (!done) {
             const auto tr0 = clk::now();
             if (eng.abort_flag) { st.stop = 2; break; }
+            if (eng.yflag && eng.yflag->load()) { st.stop = 5; break; }   // stage B yield: end like max_new
             if (pos + W > eng.steps) W = 8;
             if (pos + W > eng.steps) { st.stop = 0; break; }        // arena full: end like max_new
             nw12 += W > 8;

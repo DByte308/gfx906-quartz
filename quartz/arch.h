@@ -24,6 +24,13 @@ struct qz_ctx {
     // submit: the caller's thread never touches owner_req, which the engine thread reads
     std::mutex owner_mu;
     std::string owner_next;
+    // stage B (time slicing): the scheduler's yield request. Set while a request runs
+    // (the watchdog when its quantum is used up and another request waits, or the emit
+    // wrapper's rounds knob); the arch reads it where it reads the abort flag and ends
+    // the generate cleanly with stop 5. Cleared under the scheduler's mutex when the
+    // next request starts, like the abort flag.
+    std::atomic<int> yield_flag{0};
+    int req_slice = 0;          // the running request's slice count (engine thread only)
     // the engine's request queue (docs/concurrent-serving.md stage A): one engine thread
     // per ctx, one request at a time, to completion. qz_destroy joins the thread.
     qz_sched sched;
@@ -33,6 +40,7 @@ struct qz_ctx {
         // the abort flag at its entry, as the direct call did.
         sched.generate = [this](qz_req & r) {
             owner_req = r.owner;
+            req_slice = r.slice;
             return generate(r.prompt.empty() ? nullptr : r.prompt.data(), r.n_prompt,
                             r.images.empty() ? nullptr : r.images.data(), r.n_images,
                             r.max_new, r.stop.empty() ? nullptr : r.stop.data(), r.n_stop,
@@ -40,6 +48,9 @@ struct qz_ctx {
         };
         sched.abort_ctx = [this] { abort(); };
         sched.clear_abort = [this] { clear_abort(); };
+        sched.yield_ctx = [this] { yield_flag = 1; };
+        sched.clear_yield_ctx = [this] { yield_flag = 0; };
+        sched.can_yield_ctx = [this] { return supports_yield(); };
     }
     virtual ~qz_ctx() { sched.stop(); }   // backstop: qz_destroy stops and joins first
     virtual void info(qz_model_info * out) const = 0;
@@ -51,6 +62,9 @@ struct qz_ctx {
                           qz_stats * out, const qz_sampling_c * smp) = 0;
     virtual void abort() = 0;         // any thread: ends the generate in progress
     virtual void clear_abort() = 0;   // the scheduler's, when a request starts (not at generate entry)
+    // stage B: whether this arch ends a generate on the yield flag (stop 5). False: the
+    // request runs to completion, as in stage A.
+    virtual bool supports_yield() const { return false; }
     virtual int    vision_attach(const char *) { return -1; }
     virtual int    image_add(const void *, size_t, int *, int *) { return -1; }
     virtual double image_last_ms() const { return 0.0; }

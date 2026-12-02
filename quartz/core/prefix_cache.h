@@ -87,6 +87,13 @@ public:
     void forget_past(int pos) { for (auto & sn : slots) if (sn.pos > pos) sn.pos = -1; }
     // the engine state no longer matches any snapshot
     void drop() { forget_all(); keys.clear(); head = -1; owner = 0; }
+    // a sequence's superseded slice snapshot (stage B: the yield that just ran took a
+    // deeper one of the same claim chain, and the continuation restores that). Position
+    // alone is not identity, so the owner tag must match too; the prefill snapshots the
+    // session shares (chunk ends, the head) sit at other positions and stay.
+    void forget_owned(int pos, unsigned long own) {
+        for (auto & sn : slots) if (sn.pos == pos && sn.owner == own) sn.pos = -1;
+    }
 
     // a slot for position pos: the one already there, a free one, or a victim (never `keep`)
     slot * pick(int pos, const slot * keep = nullptr) {

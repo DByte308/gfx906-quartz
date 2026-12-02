@@ -97,6 +97,9 @@ public:
     hooks h;
     bool on = false;
     int ncard = 2;
+    // a swap below this saves nothing measurable; the arch lowers it to 1 for a sequence
+    // that will resume for sure (a stage B yield), whose lost snapshot costs its whole prefill
+    int min_rows = 256;
     std::list<entry> entries;      // a list: eviction must not move the other entries
 
     bool init(const hooks & hk, int nc, const hipStream_t * streams) {
@@ -337,7 +340,6 @@ public:
     }
 
 private:
-    static constexpr int min_rows = 256;    // a swap below this saves nothing measurable
     double idle_done_s = 60.0;
     size_t budget = (size_t) 16 << 30;
     size_t live = 0;                       // bytes held by entries

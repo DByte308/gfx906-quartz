@@ -78,6 +78,8 @@ struct q35_ctx : qz_ctx {
     qz_dsrun ds;
     qz_seq_store seq;             // saved sequences swapped to host (kv sessions phase 1)
     bool live_ok = false;         // the live state sits at pc.keys' claim row (commit_tail ran)
+    int y_prev = -1;              // stage B: this request's previous yield snapshot's pos
+    bool res_yielded = false;     // stage B: the resident sequence yielded and will resume (always park it)
     bool plain = false;   // QZ_PLAIN: decode plain autoregressive (no MTP, no DSpine)
     // drafter switch, on with DSpine unless QZ_NO_SWITCH: DSpine or MTP, mid-answer
     struct {
@@ -110,6 +112,9 @@ struct q35_ctx : qz_ctx {
                   qz_stats * out, const qz_sampling_c * smp) override;
     void abort() override { eng.abort_flag = 1; }
     void clear_abort() override { eng.abort_flag = 0; }
+    // stage B: text requests yield (the decode loops and the batched prefill's chunk
+    // boundaries); image requests ignore the flag (qz_run nulls eng.yflag for them).
+    bool supports_yield() const override { return true; }
     int    vision_attach(const char * mmproj) override;
     int    image_add(const void * bytes, size_t n, int * nx, int * ny) override;
     double image_last_ms() const override;
@@ -419,6 +424,10 @@ static int qz_switch_run(q35_ctx * c, int pos, int32_t anchor, int max_new, cons
     };
     for (;;) {
         if (e.abort_flag) { tot.stop = 2; break; }      // qz_abort: before a segment
+        if (e.yflag && e.yflag->load()) {              // stage B yield: no segment of this
+            e.tail.clear(); ds.tail.clear();          // slice ran, no round is pending; the
+            tot.stop = 5; break;                      // resume recomputes from the snapshots
+        }
         win.reset();
         seg_pos0 = pc; seg_t0 = now_ms(); t_prev = seg_t0; exit_reason = "end"; why[0] = 0;
         int r;
@@ -470,6 +479,10 @@ static int qz_switch_run(q35_ctx * c, int pos, int32_t anchor, int max_new, cons
         on_ds = !on_ds;
         nsw++;
         if (e.abort_flag) { tot.stop = 2; break; }      // qz_abort: after the switch's catch-up
+        if (e.yflag && e.yflag->load()) {              // stage B yield: the catch-up committed
+            e.tail.clear(); ds.tail.clear();          // everything, but no round is pending
+            tot.stop = 5; break;                      // in either ring; recompute on resume
+        }
     }
     ds.forced.clear();
     if (!on_ds && e.tail.src == 1 && fl < e.tail.pos + e.tail.n)
@@ -492,11 +505,14 @@ static int qz_switch_run(q35_ctx * c, int pos, int32_t anchor, int max_new, cons
 // can speak for, with keys extended by the emitted tokens (0a). tsrc: 1 the engine
 // cycle's ring (plain or MTP), 2 the DSpine verify's ring. gen holds the emitted
 // tokens, P the prompt length. The next turn's prompt then matches through the output,
-// and its prefill recomputes exactly one row of it.
-static void qz_commit_tail(q35_ctx * c, int tsrc, const std::vector<int32_t> & gen, int P) {
+// and its prefill recomputes exactly one row of it. Returns whether the snapshot was
+// taken: false when no round ran (the tails are clear) or nothing was emitted, where
+// the live state is not at a claim row and stage B's resume recomputes from the
+// deepest surviving snapshot instead.
+static bool qz_commit_tail(q35_ctx * c, int tsrc, const std::vector<int32_t> & gen, int P) {
     const qz_tail & t = tsrc == 2 ? c->ds.tail : c->eng.tail;
     const int32_t stop = t.stop;
-    if (t.src == 0 || (gen.empty() && !stop)) return;
+    if (t.src == 0 || (gen.empty() && !stop)) return false;
     const int f = P + (int) gen.size() - (stop ? 0 : 1);   // the row of the last key's token
     // the pending rows of the last round, into the live state: rows t.pos .. f - 1
     if (t.n > 0) {
@@ -517,7 +533,7 @@ static void qz_commit_tail(q35_ctx * c, int tsrc, const std::vector<int32_t> & g
         if (ne >= 1) {
             std::vector<int32_t> toks;
             const int ng = stop ? ne - 1 : ne;         // the emitted tail of gen
-            if (ng > (int) gen.size()) return;
+            if (ng > (int) gen.size()) return false;
             toks.reserve(ne);
             for (int j = (int) gen.size() - ng; j < (int) gen.size(); j++) toks.push_back(gen[j]);
             if (stop) toks.push_back(stop);
@@ -534,6 +550,7 @@ static void qz_commit_tail(q35_ctx * c, int tsrc, const std::vector<int32_t> & g
     for (int32_t g : gen) c->pc.keys.push_back((uint64_t) (uint32_t) g);
     if (stop) c->pc.keys.push_back((uint64_t) (uint32_t) stop);
     c->pc.take(f);
+    return true;
 }
 
 // The phase 1 swap-out: the resident sequence (pc.keys, the previous request) is
@@ -546,7 +563,10 @@ static void qz_seq_swap_out(q35_ctx * c, const std::vector<uint64_t> & k) {
     for (uint64_t x : pc.keys)
         if (x >> 63) return;                    // image rows are not stored (phase 1)
     const int d = qz_seq_store::lcp(pc.keys, k);
-    if ((int) pc.keys.size() - 1 - d < 256) return;   // too little of its own to be worth
+    // too little of its own to be worth a save, unless it yielded (stage B): it resumes for
+    // sure, and a lost snapshot means its whole prefill again
+    c->seq.min_rows = c->res_yielded ? 1 : 256;
+    if ((int) pc.keys.size() - 1 - d < c->seq.min_rows) return;
     for (const auto & e : c->seq.entries)
         if (e.keys == pc.keys) return;          // an identical entry is already stored
     const int hint = c->live_ok ? qz_seq_store::HINT_DONE : qz_seq_store::HINT_ABORT;
@@ -639,6 +659,8 @@ static bool qz_seq_swap_in(q35_ctx * c, const std::vector<uint64_t> & k, int P) 
     return true;
 }
 
+static bool qz_sched_log() { static const bool on = qz_env_on("QZ_SCHED_LOG"); return on; }
+
 // prompt through the batched prefill and decode, or the engine's own path. rc as in
 // generate. mm and row_hash carry the prompt's images; null means text only.
 static void qz_mvs_take(q35_ctx * c, const std::vector<int32_t> & p);
@@ -647,6 +669,11 @@ static int qz_run(q35_ctx * c, const std::vector<int32_t> & p, int max_new, cons
                   const qz_mm_view * mm = nullptr, const std::vector<uint64_t> * row_hash = nullptr) {
     const int P = (int) p.size();
     c->last_cached = 0;
+    // stage B: this run yields where it reads the abort flag; image requests never do
+    // (their decode is MTP-only and the vision rows pin the prefill). A fresh request
+    // has no slice snapshot to supersede.
+    c->eng.yflag = mm ? nullptr : &c->yield_flag;
+    if (c->req_slice == 0) c->y_prev = -1;
     // generate() refused a request that does not fit the arena before this: no cache is
     // dropped for one, and nothing here may write past max_ctx()
     if (P + max_new > c->max_ctx()) { if (st) st->stop = -1; return -1; }
@@ -676,6 +703,7 @@ static int qz_run(q35_ctx * c, const std::vector<int32_t> & p, int max_new, cons
     // resets the arena), then swap the deepest stored history in if it beats the
     // resident snapshots
     qz_seq_swap_out(c, k);
+    c->res_yielded = false;
     if (!c->pf_ok || (P < c->pf_min && !mm)) {
         qz_cache_drop(c);   // the engine's own path resets the arena
         c->live_ok = false;
@@ -736,19 +764,26 @@ static int qz_run(q35_ctx * c, const std::vector<int32_t> & p, int max_new, cons
         return 0;
     };
     h.sync = [&] { c->eng.sync2(); };
-    h.aborted = [&] { return c->eng.abort_flag != 0; };   // 0b: an abort keeps the cache
+    h.aborted = [&] { return c->eng.abort_flag != 0 ||   // 0b: an abort or a stage B yield
+                             (c->eng.yflag && c->eng.yflag->load() != 0); };   // keeps the cache
     // message boundary: <|im_start|>
     // 0c: the owner of this request's snapshots, the server's session id or the prompt
     // through the end of the second message
     c->pc.owner = c->owner_req.empty() ? qz_pcache::owner_of(k, QZ_IM_START)
                                        : qz_pcache::owner_hash(c->owner_req.data(), c->owner_req.size());
     qz_seq_swap_in(c, k, P);
+    const auto tp0 = std::chrono::steady_clock::now();
     const int start = c->pc.prefill(p.data(), P, k, QZ_IM_START, 2048, c->tail, h);
-    if (start < 0) {   // an abort is not a failure: the cache keeps its snapshots, the live state is stale
-        const bool ab = c->eng.abort_flag;
+    if (qz_sched_log())
+        fprintf(stderr, "qz_sched: prefill P=%d cached=%d %.1f ms\n", P, start,
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count());
+    if (start < 0) {   // an abort or a yield is not a failure: the cache keeps its
+        const bool ab = c->eng.abort_flag;   // snapshots, the live state is stale
+        const bool yl = !ab && c->eng.yflag && c->eng.yflag->load() != 0;
         c->live_ok = false;
-        if (st) st->stop = ab ? 2 : -1;
-        return ab ? 0 : -1;
+        c->res_yielded = yl;
+        if (st) st->stop = ab ? 2 : yl ? 5 : -1;
+        return (ab || yl) ? 0 : -1;
     }
     c->last_cached = start;
     if (!mapped) {   // the whole prompt was cached: the decode writes from P - 1 on
@@ -786,8 +821,27 @@ static int qz_run(q35_ctx * c, const std::vector<int32_t> & p, int max_new, cons
         rc = c->eng.generate(std::vector<int32_t>{ p[P - 1] }, max_new, s, (qz_emit_fn) gcb, &gw, st, P - 1);
         tsrc = 1;
     }
-    if (st && (st->stop == 0 || st->stop == 1)) qz_commit_tail(c, tsrc, gen, P);
-    c->live_ok = st && (st->stop == 0 || st->stop == 1);   // the live state sits at the claim row
+    // stage B: a yield (stop 5) ends like max_new for the commit and the live state, so
+    // the resume is exact; the core resubmits the continuation. The new slice snapshot
+    // supersedes this request's previous one (y_prev, set below), which is dropped so N
+    // slices of one request do not evict other sessions' snapshots. When no round ran
+    // (an early yield, the tails clear) the commit no-ops and the resume recomputes
+    // from the deepest surviving snapshot.
+    if (st && st->stop == 5) {
+        c->res_yielded = true;
+        if (c->y_prev >= 0) c->pc.forget_owned(c->y_prev, c->pc.owner);
+        const auto tc0 = std::chrono::steady_clock::now();
+        const bool ok = qz_commit_tail(c, tsrc, gen, P);
+        c->y_prev = ok ? (int) c->pc.keys.size() - 1 : -1;
+        c->live_ok = ok;
+        if (qz_sched_log())
+            fprintf(stderr, "qz_sched: yield snapshot pos %d %s, %.1f ms\n", c->y_prev,
+                    ok ? "claimed" : "no round pending",
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc0).count());
+    } else {
+        if (st && (st->stop == 0 || st->stop == 1)) qz_commit_tail(c, tsrc, gen, P);
+        c->live_ok = st && (st->stop == 0 || st->stop == 1);   // the live state sits at the claim row
+    }
     if (st) { st->prefill_ms += pf_ms; st->n_prompt = P; }
     if (qz_rlog_on()) qz_rlog_end(st ? st->n_gen : 0, st ? st->decode_ms : 0.0, st ? st->stop : 0);
     return rc;

@@ -178,6 +178,11 @@ public:
                      const std::vector<int32_t> & stop, qz_emit_fn emit, void * user,
                      qz_gen_stats * out);
     volatile int abort_flag = 0;          // set from another thread to end generate()
+    // stage B (time slicing): the scheduler's yield request, set while this generate
+    // runs; null when this run must not yield (an image request). Read where abort_flag
+    // is read in the decode loops: a set flag ends the loop like max_new would, with
+    // stop 5, so the decode-end snapshot makes the later resume exact.
+    const std::atomic<int> * yflag = nullptr;
     qz_tail tail;                        // the last decode round, for commit_tail (0e)
     // Drafter switch, called after each decode cycle with (pos, rows). True ends
     // generate() / decode_plain() with stop 4; sw_pc / sw_pend = the rows and the next anchor.
@@ -730,6 +735,7 @@ inline int qz_engine::decode_plain(int & pos, int32_t & anchor, int max_new,
     while (!done) {
         const auto tr0 = clk::now();
         if (abort_flag) { st.stop = 2; break; }
+        if (yflag && yflag->load()) { st.stop = 5; break; }   // stage B yield: end like max_new
         if (pos + 1 + 2 * QZ_TMAX > steps) { st.stop = 0; break; }   // arena full: end like max_new
         int32_t next = 0;
 #ifdef QZ_PROF
@@ -889,6 +895,7 @@ inline int qz_engine::generate(const std::vector<int32_t> & prompt_in, int max_n
     while (!done) {
         const auto tr0 = clk::now();
         if (abort_flag) { st.stop = 2; break; }
+        if (yflag && yflag->load()) { st.stop = 5; break; }   // stage B yield: end like max_new
         H.verify = 1;
         H.mtp_t = slot_t ? 0 : -(TT + 8 * adapt_slack);
         H.pos = pos; H.cycle = cyc++;
