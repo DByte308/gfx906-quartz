@@ -28,9 +28,7 @@ template <int T, int CAP = QZ_TMAX> struct qz_dn_rows_lds {
 };
 
 // TR is the row capacity of the rc and rp rings: QZ_TMAX, or 12 for the verify.
-// BUF = true: st is the head base (dn_state + (h << 14)), accessed via an SGPR buffer
-// descriptor + soffset so LLVM does not keep 32 64-bit pointers live across the recurrence.
-template <int T, int CAP = QZ_TMAX, int TR = QZ_TMAX, bool BUF = false> __device__ __forceinline__ void qz_dn_rows(
+template <int T, int CAP = QZ_TMAX, int TR = QZ_TMAX> __device__ __forceinline__ void qz_dn_rows(
         float * st, int n_rep, const float * rp, const float * rc, const float * y_gate,
         const float * dt_bias, const float * ssm_a, const float * ssm_norm_w,
         unsigned char * pl_vals, float * pl_scal, int h, float eps,
@@ -90,82 +88,34 @@ template <int T, int CAP = QZ_TMAX, int TR = QZ_TMAX, bool BUF = false> __device
 
     // Serial recurrence; the state strip stays in registers.
     const int j = tid & (QZ_S - 1), r = tid >> 7;
-    __amdgpu_buffer_rsrc_t rst;
-    unsigned st_voff = 0;
     float s[32];
-    if constexpr (BUF) {
-        rst = __builtin_amdgcn_make_buffer_rsrc((void *) st, (short) 0, 16384 * 4, 0x00027000);
-        st_voff = (unsigned) (r * 32 * QZ_S + j) * 4u;
-        #pragma unroll
-        for (int i = 0; i < 32; i++)
-            s[i] = __builtin_bit_cast(float, __builtin_amdgcn_raw_buffer_load_b32(rst, st_voff, i * QZ_S * 4, 0));
-    } else {
-        #pragma unroll
-        for (int i = 0; i < 32; i++) s[i] = st[i * QZ_S];
-    }
+    #pragma unroll
+    for (int i = 0; i < 32; i++) s[i] = st[i * QZ_S];
     for (int b = 0; b < nr; b++) {
         const float dec = L->dec[b], beta_h = L->beta[b];
-        if constexpr (BUF) {
-            const float * kb = L->k[b] + r * 32;
-            const float * qb = L->q[b] + r * 32;
-            float p = 0.f;
-            #pragma unroll
-            for (int i = 0; i < 32; i += 4) {
-                const float k0 = kb[i], k1 = kb[i + 1], k2 = kb[i + 2], k3 = kb[i + 3];
-                s[i]     *= dec; p += s[i]     * k0;
-                s[i + 1] *= dec; p += s[i + 1] * k1;
-                s[i + 2] *= dec; p += s[i + 2] * k2;
-                s[i + 3] *= dec; p += s[i + 3] * k3;
-            }
-            L->part[r][j] = p;
-            __syncthreads();
-            if (tid < QZ_S) {
-                const float sk_j = L->part[0][j] + L->part[1][j] + L->part[2][j] + L->part[3][j];
-                L->d[j] = (L->v[b][j] - sk_j) * beta_h;
-                if (b > n_rep) L->op[b - 1 - n_rep][j] = L->opb[0][j] + L->opb[1][j] + L->opb[2][j] + L->opb[3][j];
-            }
-            __syncthreads();
-            const float dj = L->d[j];
-            float p2 = 0.f;
-            #pragma unroll
-            for (int i = 0; i < 32; i += 4) {
-                const float k0 = kb[i], k1 = kb[i + 1], k2 = kb[i + 2], k3 = kb[i + 3];
-                const float q0 = qb[i], q1 = qb[i + 1], q2 = qb[i + 2], q3 = qb[i + 3];
-                s[i]     += k0 * dj; p2 += s[i]     * q0;
-                s[i + 1] += k1 * dj; p2 += s[i + 1] * q1;
-                s[i + 2] += k2 * dj; p2 += s[i + 2] * q2;
-                s[i + 3] += k3 * dj; p2 += s[i + 3] * q3;
-            }
-            if (b >= n_rep) L->opb[r][j] = p2;
-            if (b == (commit_now ? nr - 1 : n_rep - 1))
-                #pragma unroll
-                for (int i = 0; i < 32; i++)
-                    __builtin_amdgcn_raw_buffer_store_b32(__builtin_bit_cast(int, s[i]), rst, st_voff, i * QZ_S * 4, 0);
-        } else {
-            #pragma unroll
-            for (int i = 0; i < 32; i++) s[i] = s[i] * dec;
-            float p = 0.f;
-            #pragma unroll
-            for (int i = 0; i < 32; i++) p += s[i] * L->k[b][r * 32 + i];
-            L->part[r][j] = p;
-            __syncthreads();
-            if (tid < QZ_S) {
-                const float sk_j = L->part[0][j] + L->part[1][j] + L->part[2][j] + L->part[3][j];
-                L->d[j] = (L->v[b][j] - sk_j) * beta_h;
-                if (b > n_rep) L->op[b - 1 - n_rep][j] = L->opb[0][j] + L->opb[1][j] + L->opb[2][j] + L->opb[3][j];
-            }
-            __syncthreads();
-            float p2 = 0.f;
-            #pragma unroll
-            for (int i = 0; i < 32; i++) {
-                s[i] += L->k[b][r * 32 + i] * L->d[j];
-                p2 += s[i] * L->q[b][r * 32 + i];
-            }
-            if (b >= n_rep) L->opb[r][j] = p2;
-            if (b == (commit_now ? nr - 1 : n_rep - 1))
-                #pragma unroll
-                for (int i = 0; i < 32; i++) st[i * QZ_S] = s[i];
+        #pragma unroll
+        for (int i = 0; i < 32; i++) s[i] = s[i] * dec;
+        float p = 0.f;
+        #pragma unroll
+        for (int i = 0; i < 32; i++) p += s[i] * L->k[b][r * 32 + i];
+        L->part[r][j] = p;
+        __syncthreads();
+        if (tid < QZ_S) {
+            const float sk_j = L->part[0][j] + L->part[1][j] + L->part[2][j] + L->part[3][j];
+            L->d[j] = (L->v[b][j] - sk_j) * beta_h;
+            if (b > n_rep) L->op[b - 1 - n_rep][j] = L->opb[0][j] + L->opb[1][j] + L->opb[2][j] + L->opb[3][j];
         }
+        __syncthreads();
+        float p2 = 0.f;
+        #pragma unroll
+        for (int i = 0; i < 32; i++) {
+            s[i] += L->k[b][r * 32 + i] * L->d[j];
+            p2 += s[i] * L->q[b][r * 32 + i];
+        }
+        if (b >= n_rep) L->opb[r][j] = p2;
+        if (b == (commit_now ? nr - 1 : n_rep - 1))
+            #pragma unroll
+            for (int i = 0; i < 32; i++) st[i * QZ_S] = s[i];
     }
     __syncthreads();
     if (tid < QZ_S) L->op[T - 1][j] = L->opb[0][j] + L->opb[1][j] + L->opb[2][j] + L->opb[3][j];
@@ -1074,9 +1024,7 @@ template <int T, bool HEAD>
 __device__ __forceinline__ void qz_mtp_pass(
         qz_barrier_state * bst, int & kb, qz_trunk_args & A, const qz_mtp_w * M,
         int p0, const int (&ptok)[T], const float * ph, int ph_str,
-        int am_row, int * am_out, int am_step, unsigned int & xs,
-        const int * ptab_ov = nullptr, unsigned char * save_qv = nullptr,
-        float * save_qs = nullptr, float * save_h = nullptr) {
+        int am_row, int * am_out, int am_step, unsigned int & xs) {
     using Gm = qz_geo<>;
     extern __shared__ char lds_raw[];
     unsigned char * act_vals = (unsigned char *) lds_raw;                   // [T][D]
@@ -1237,7 +1185,7 @@ __device__ __forceinline__ void qz_mtp_pass(
             const int it = (int) blockIdx.x - T * Gm::HQ;
             const int t = it / Gm::HKV, kh = it % Gm::HKV;
             const int p = p0 + t;
-            const size_t row = ptab_ov ? qz_kv_row_at((size_t) ptab_ov[p >> 6], p, Gm::HKV, kh) : qz_kv_row(p, Gm::HKV, kh);
+            const size_t row = qz_kv_row(p, Gm::HKV, kh);
             qz_head_norm_rope(A.y_k + (size_t) t * Gm::AKV + (size_t) kh * QZ_HD, W->k_norm_w,
                               p + A.rope_shift, A.eps, aq, red, tid);
             if (tid < QZ_HD) W->kv_k[row + tid] = aq[tid];
@@ -1256,7 +1204,7 @@ __device__ __forceinline__ void qz_mtp_pass(
         for (int it = blockIdx.x; it < T * Gm::HKV; it += gridDim.x) {
             const int t = it / Gm::HKV, kh = it % Gm::HKV;
             const int p = p0 + t;
-            const size_t row = ptab_ov ? qz_kv_row_at((size_t) ptab_ov[p >> 6], p, Gm::HKV, kh) : qz_kv_row(p, Gm::HKV, kh);
+            const size_t row = qz_kv_row(p, Gm::HKV, kh);
             qz_head_norm_rope(A.y_k + (size_t) t * Gm::AKV + (size_t) kh * QZ_HD, W->k_norm_w,
                               p + A.rope_shift, A.eps, aq, red, tid);
             if (tid < QZ_HD) W->kv_k[row + tid] = aq[tid];
@@ -1269,7 +1217,7 @@ __device__ __forceinline__ void qz_mtp_pass(
     // fl9c attention: split-K, FL9_NS partials per (row, head), rows causal to p0 + t.
     {
         qz_fl9c_flash<T, Gm::HQ, Gm::HKV>(W->kv_k, W->kv_v, A.q_f16, A.pm, A.pl, A.pacc, p0,
-                                          kt, (__half *) part, tid, ptab_ov);
+                                          kt, (__half *) part, tid);
         qz_grid_barrier(bst, ++kb);
         // Per (row, head) merge, gate, requant.
         const int ns_act_m = min(FL9_NS, (p0 + T + FL9_TP - 1) / FL9_TP);
@@ -1381,14 +1329,6 @@ __device__ __forceinline__ void qz_mtp_pass(
                             act_scales + (size_t) t * n_u, red, tid);
         if (blockIdx.x == 0)
             for (int i = tid; i < QZ_D; i += 512) A.mtp_h[(size_t) t * QZ_D + i] = xn[i];
-    }
-    if (save_qv && blockIdx.x == 0) {
-        const unsigned char * av_am = act_vals + (size_t) am_row * QZ_D;
-        const float * as_am = act_scales + (size_t) am_row * n_u;
-        for (int i = tid; i < QZ_D / 16; i += 512) ((uint4 *) save_qv)[i] = ((const uint4 *) av_am)[i];
-        for (int i = tid; i < n_u; i += 512) save_qs[i] = as_am[i];
-        if (save_h)
-            for (int i = tid; i < QZ_D; i += 512) save_h[i] = A.mtp_h[(size_t) am_row * QZ_D + i];
     }
 
     if (HEAD) {
@@ -2171,23 +2111,7 @@ qz_mtp(qz_barrier_state * bst, qz_trunk_args A) {
 }
 
 // ---- Batched MTP drafting for Stage C (mvs_batch.h) ----
-// Phase 1: per-stream catch-up WITHOUT lm_head (single N -> tiny, zero spills), saving row N-1's
-// shared_head_norm'd int8 activations + scales + post-FFN hidden state for the batched draft kernel.
-template <int N>
-__global__ void __launch_bounds__(512)
-qz_mtp_cu_nh(qz_barrier_state * bst, qz_trunk_args A, const int * ptab,
-             unsigned char * save_qv, float * save_qs, float * save_h) {
-    int kb = (int) __hip_atomic_load(&bst->gen, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-    unsigned int xs = __hip_atomic_load(A.xseq, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-    int ptk[N];
-    #pragma unroll
-    for (int t = 0; t < N; t++) ptk[t] = A.toks[t];
-    qz_mtp_pass<N, false>(bst, kb, A, A.mtp, A.pos + 1, ptk, A.h_nextn, QZ_D, N - 1, nullptr, 0, xs,
-                          ptab, save_qv, save_qs, save_h);
-    if (blockIdx.x == 0 && threadIdx.x == 0) *A.xseq = xs;
-}
-
-// Phase 2: batched greedy lm_head (draft #1) + batched draft #2 + batched draft #3 across M streams
+// Batched greedy lm_head (draft #1) + batched draft #2 + batched draft #3 across M streams
 // (M = 2 or 3). Reads lm_head + MTP weights ONCE per step instead of M times; bit-identical to M
 // serial calls to qz_mtp_pass<1, true>.
 struct qz_mtp_bargs {

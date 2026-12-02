@@ -71,12 +71,6 @@ template <int T, int CAP> struct mvs_dn_lds {
     float orr[T][2];
 };
 
-static __device__ __forceinline__ float mvs_wave4_sum(float v) {
-    v += __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(v), 0x401F));
-    v += __shfl_xor(v, 32, 64);
-    return v;
-}
-
 // Zero-barrier intra-wave 4-band DeltaNet recurrence (r = lane >> 4, j = wave*16 + (lane & 15)):
 // - 16 consecutive columns per band -> 64B coalesced nontemporal (aux=3) dn_state loads/stores.
 // - 4-band sum via ds_swizzle(xor16) + shfl_xor(32) in registers: 0 __syncthreads() across
@@ -184,7 +178,7 @@ template <int T, int CAP, int TR> __device__ __forceinline__ void mvs_dn_rows_wa
             s[i * 4 + 2] *= dec; p += s[i * 4 + 2] * kv.z;
             s[i * 4 + 3] *= dec; p += s[i * 4 + 3] * kv.w;
         }
-        p = mvs_wave4_sum(p);
+        p = qz_wave4_sum(p);
         const float dj = (L->v[b][j] - p) * beta_h;
         asm volatile("" ::: "memory");  // do not keep kv4[0..7] live across reduction
         #pragma unroll
@@ -218,7 +212,7 @@ template <int T, int CAP, int TR> __device__ __forceinline__ void mvs_dn_rows_wa
             s[i * 4 + 2] *= dec; p += s[i * 4 + 2] * kv.z;
             s[i * 4 + 3] *= dec; p += s[i * 4 + 3] * kv.w;
         }
-        p = mvs_wave4_sum(p);
+        p = qz_wave4_sum(p);
         const float dj = (L->v[b][j] - p) * beta_h;
         asm volatile("" ::: "memory");  // do not keep kv4[0..7] live across reduction
         float p2 = 0.f;
@@ -231,7 +225,7 @@ template <int T, int CAP, int TR> __device__ __forceinline__ void mvs_dn_rows_wa
             s[i * 4 + 2] += kv.z * dj; p2 += s[i * 4 + 2] * qv.z;
             s[i * 4 + 3] += kv.w * dj; p2 += s[i * 4 + 3] * qv.w;
         }
-        p2 = mvs_wave4_sum(p2);
+        p2 = qz_wave4_sum(p2);
         if (r == 0) L->op[t][j] = p2;
     }
     __syncthreads();

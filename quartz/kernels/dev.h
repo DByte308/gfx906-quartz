@@ -102,6 +102,12 @@ template <int C, bool BC = true> __device__ __forceinline__ float qz_dpp(float x
 template <int C> __device__ __forceinline__ float qz_dpp_mov(float x) {
     return __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), C, 0xF, 0xF, false));
 }
+// 4-band intra-wave sum across stride-16 lane groups (r = lane >> 4, jl = lane & 15)
+__device__ __forceinline__ float qz_wave4_sum(float v) {
+    v += __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(v), 0x401F));
+    v += __shfl_xor(v, 32, 64);
+    return v;
+}
 // wave sum in every lane, by the xor butterfly 32, 16, ..., 1
 __device__ __forceinline__ float qz_wsum(float x) {
     #pragma unroll

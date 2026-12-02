@@ -94,11 +94,6 @@ __global__ void __launch_bounds__(256) pf_conv_prep(
 
 // The DeltaNet recurrence over n rows in the decode scan's order: one wave per head
 // and 16 value columns. Row m + 1's inputs load while row m computes.
-__device__ __forceinline__ float pf_wave4_sum(float v) {
-    v += __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(v), 0x401F));
-    v += __shfl_xor(v, 32, 64);
-    return v;
-}
 struct pf_dn_in { float k[32], q[32], v, bt, dc; };
 __device__ __forceinline__ void pf_dn_load(pf_dn_in & a, const float * __restrict__ qn, const float * __restrict__ kn,
                                            const float * __restrict__ conv, const float * __restrict__ beta,
@@ -122,7 +117,7 @@ __device__ __forceinline__ void pf_dn_row(float (&s)[32], const pf_dn_in & a, fl
     float p = 0.f;
 #pragma unroll
     for (int i = 0; i < 32; i++) p = __builtin_fmaf(s[i], a.k[i], p);
-    const float sk = pf_wave4_sum(p);
+    const float sk = qz_wave4_sum(p);
     const float d = (a.v - sk) * a.bt;
     float p2 = 0.f;
 #pragma unroll
@@ -130,7 +125,7 @@ __device__ __forceinline__ void pf_dn_row(float (&s)[32], const pf_dn_in & a, fl
         s[i] = __builtin_fmaf(a.k[i], d, s[i]);
         p2 = __builtin_fmaf(s[i], a.q[i], p2);
     }
-    const float oj = pf_wave4_sum(p2);
+    const float oj = qz_wave4_sum(p2);
     if (r == 0) o[((size_t) m * PF_HV + h) * PF_S + j] = oj;
 }
 __global__ void __launch_bounds__(64) pf_dn_scan(

@@ -484,10 +484,6 @@ inline int qz_engine::init(const char * path, int steps_, int slot_t_, int adapt
         CHECK(hipFuncSetAttribute((const void *) qz_cycle<4>, hipFuncAttributeMaxDynamicSharedMemorySize, sm4));
         CHECK(hipFuncSetAttribute((const void *) qz_mtp<3>, hipFuncAttributeMaxDynamicSharedMemorySize, sm3));
         CHECK(hipFuncSetAttribute((const void *) qz_mtp<4>, hipFuncAttributeMaxDynamicSharedMemorySize, sm4));
-        CHECK(hipFuncSetAttribute((const void *) qz_mtp_cu_nh<1>, hipFuncAttributeMaxDynamicSharedMemorySize, sm1));
-        CHECK(hipFuncSetAttribute((const void *) qz_mtp_cu_nh<2>, hipFuncAttributeMaxDynamicSharedMemorySize, sm2));
-        CHECK(hipFuncSetAttribute((const void *) qz_mtp_cu_nh<3>, hipFuncAttributeMaxDynamicSharedMemorySize, sm3));
-        CHECK(hipFuncSetAttribute((const void *) qz_mtp_cu_nh<4>, hipFuncAttributeMaxDynamicSharedMemorySize, sm4));
         CHECK(hipFuncSetAttribute((const void *) qz_mtp_batch_d<2>, hipFuncAttributeMaxDynamicSharedMemorySize, sm2));
         CHECK(hipFuncSetAttribute((const void *) qz_mtp_batch_d<3>, hipFuncAttributeMaxDynamicSharedMemorySize, sm3));
         // the grid barrier needs all its blocks resident, so check every specialization
@@ -496,8 +492,6 @@ inline int qz_engine::init(const char * path, int steps_, int slot_t_, int adapt
                 {(const void *) qz_cycle<1>, sm1, "qz_cycle<1>"}, {(const void *) qz_cycle<2>, sm2, "qz_cycle<2>"},
                 {(const void *) qz_cycle<3>, sm3, "qz_cycle<3>"}, {(const void *) qz_cycle<4>, sm4, "qz_cycle<4>"},
                 {(const void *) qz_mtp<3>, sm3, "qz_mtp<3>"}, {(const void *) qz_mtp<4>, sm4, "qz_mtp<4>"},
-                {(const void *) qz_mtp_cu_nh<1>, sm1, "qz_mtp_cu_nh<1>"}, {(const void *) qz_mtp_cu_nh<2>, sm2, "qz_mtp_cu_nh<2>"},
-                {(const void *) qz_mtp_cu_nh<3>, sm3, "qz_mtp_cu_nh<3>"}, {(const void *) qz_mtp_cu_nh<4>, sm4, "qz_mtp_cu_nh<4>"},
                 {(const void *) qz_mtp_batch_d<2>, sm2, "qz_mtp_batch_d<2>"}, {(const void *) qz_mtp_batch_d<3>, sm3, "qz_mtp_batch_d<3>"}};
             if (!qz_resident(qz_dev_of(c), ks, (int) (sizeof(ks) / sizeof(ks[0])), grid, 512)) return 1;
         }

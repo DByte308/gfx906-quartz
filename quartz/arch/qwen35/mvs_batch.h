@@ -203,8 +203,8 @@ static void qz_mvb_mtp_batch_launch(q35_ctx * c, float * const * hn, const int *
     e.sam.smp = nullptr;
     e.H.verify = 1; e.H.cycle = 0; e.H.mtp_t = 0;
     e.H_mtp = true;
-    // Phase 1: batched catch-up across all ng streams in one 250 MB pass (QZ_MVB_MTP_SERIAL_CU=1 falls back)
-    if (!qz_env_on("QZ_MVB_MTP_SERIAL_CU")) {
+    // Phase 1: batched catch-up across all ng streams in one 250 MB pass
+    {
         qz_mtp_w mw[QZ_NC];
         unsigned char * cat_v[QZ_NC], * out_qv[QZ_NC];
         float * cat_s[QZ_NC], * out_qs[QZ_NC], * out_h[QZ_NC];
@@ -241,33 +241,6 @@ static void qz_mvb_mtp_batch_launch(q35_ctx * c, float * const * hn, const int *
                     for (int t = 0; t < 4; t++) in_c[i].toks[s * 4 + t] = t < na ? ot[4 * j + t] : 0;
                 }
             mv12::mvs_mtp_catchup(c->ds.mw, mw, in_c, M_c, cat_v, cat_s, out_qv, out_qs, out_h, c->ds.xtok);
-        }
-    } else {
-        for (int s = 0; s < ng; s++) {
-            const int j = gidx[s];
-            const int na = ctl[4 * j];
-            const int32_t * v = ot + 4 * j;
-            e.H.pos = pos[j];
-            for (int t = 0; t < QZ_TMAX; t++) e.H.toks[t] = t < na ? v[t] : 0;
-            for (int i = 0; i < QZ_NC; i++) {
-                CHECK(hipSetDevice(qz_dev_of(i)));
-                qz_card & K = e.C[i];
-                K.A.h_nextn = hn[i] + (size_t) j * 4 * QZ_D;
-                memcpy(K.A.toks, e.H.toks, sizeof(K.A.toks));
-                K.A.pos = e.H.pos; K.A.cycle = 0; K.A.verify = 1; K.A.mtp_t = 0;
-                K.A.mtp = K.m_d; K.A.mtp_invT = 0.f;
-                unsigned char * sqv = g_mvb_mb[i].qv + (size_t) s * QZ_D;
-                float * sqs = g_mvb_mb[i].qs + (size_t) s * n_u;
-                float * sh = g_mvb_mb[i].h + (size_t) s * QZ_D;
-                const int * pt = c->mvs[j].ptab_d[i];
-                switch (na) {
-                    case 1: hipLaunchKernelGGL((qz_mtp_cu_nh<1>), dim3(e.grid), dim3(512), qz_cycle_smem<1>() + e.xstage, K.st, K.bst_m, K.A, pt, sqv, sqs, sh); break;
-                    case 2: hipLaunchKernelGGL((qz_mtp_cu_nh<2>), dim3(e.grid), dim3(512), qz_cycle_smem<2>() + e.xstage, K.st, K.bst_m, K.A, pt, sqv, sqs, sh); break;
-                    case 3: hipLaunchKernelGGL((qz_mtp_cu_nh<3>), dim3(e.grid), dim3(512), qz_cycle_smem<3>() + e.xstage, K.st, K.bst_m, K.A, pt, sqv, sqs, sh); break;
-                    default: hipLaunchKernelGGL((qz_mtp_cu_nh<4>), dim3(e.grid), dim3(512), qz_cycle_smem<4>() + e.xstage, K.st, K.bst_m, K.A, pt, sqv, sqs, sh); break;
-                }
-                CHECK(hipGetLastError());
-            }
         }
     }
     // Phase 2: ONE batched kernel for Draft #1 lm_head + Draft #2 + Draft #3 across all ng streams
