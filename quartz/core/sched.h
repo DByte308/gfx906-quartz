@@ -72,6 +72,7 @@ struct qz_req {
     int n_cb = 0;                   // emit callbacks this slice (the rounds knob)
     bool yld = false;               // the arch yields this request (supports_yield)
     bool nb = false;                // stage C: the arch refused the batch once, decode solo
+    bool bend = false;              // stage C: its batch slice already ended (batch_left)
     void * ew_sched = nullptr;       // the scheduler behind the emit wrapper (stage B)
     std::chrono::steady_clock::time_point t_yield;   // when the last slice yielded
 };
@@ -209,6 +210,24 @@ struct qz_sched {
         }
         if (th.joinable()) th.join();
         if (wdog.joinable()) wdog.join();
+    }
+
+    // stage C: the arch's decode_batch, right after a stream left the batch with its st
+    // and rc filled: that member's slice ends now rather than when the whole batch slice
+    // returns, so a finished request's caller (an agent waiting on its tool call) is not
+    // held behind the streams still decoding. The engine thread, outside mu.
+    void batch_left(qz_req * rp) {
+        std::lock_guard<std::mutex> lk(mu);
+        for (auto it = curb.begin(); it != curb.end(); ++it) {
+            if (it->get() != rp) continue;
+            const std::shared_ptr<qz_req> b = *it;
+            curb.erase(it);
+            b->cb = b->cb0;
+            b->user = b->user0;
+            b->bend = true;
+            end_slice_locked(b, b->rc);
+            return;
+        }
     }
 
 private:
@@ -438,14 +457,15 @@ private:
                     b->ew_sched = this;
                     b->cb = &qz_sched::ew_cb;
                     b->user = b.get();
+                    b->bend = false;
                 }
                 std::vector<qz_req *> rs;
                 for (const auto & b : batch) rs.push_back(b.get());
                 decode_batch_ctx(rs.data(), (int) rs.size());
-                for (const auto & b : batch) { b->cb = b->cb0; b->user = b->user0; }
                 std::lock_guard<std::mutex> lk(mu);
                 curb.clear();
-                for (const auto & b : batch) end_slice_locked(b, b->rc);
+                for (const auto & b : batch)
+                    if (!b->bend) { b->cb = b->cb0; b->user = b->user0; end_slice_locked(b, b->rc); }
                 continue;
             }
             int rc = 0;
