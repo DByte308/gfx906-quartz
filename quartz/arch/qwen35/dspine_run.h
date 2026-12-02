@@ -42,13 +42,12 @@ struct qz_dsrun {
     int qc_h[(DS_T - 1) * DS_TOPK];
     unsigned int xtok = 0;
 
-    int init(qz_engine & eng, const char * draft) {
-        // what the draft's capture can rely on, per device; the graphs need it all and
-        // the p2p copy path (the host link's staging rotates its slots, which no
-        // captured copy node can follow)
-        const int gc = qz_graph_check();
-        const bool graphs = gc == 0 && qz_link == QZ_LINK_P2P && !qz_env_on("QZ_NO_GRAPHS");
-        qz_mem_scope mem("dspine run");
+    bool vf = false;   // the verify contexts (mv / mw) are up: DSpine, or stage C's MTP batches alone
+
+    // the 8- and 12-row verify contexts and their feature captures, without the drafter:
+    // what the multi-stream verify needs (stage C batches drafted by MTP)
+    int init_verify(qz_engine & eng) {
+        if (vf) return 0;
         for (int c = 0; c < QZ_NC; c++)
             if (mv12::mv_init(mw[c], eng, c)) return 1;
         for (int c = 0; c < QZ_NC; c++)
@@ -58,6 +57,24 @@ struct qz_dsrun {
         feat[0] = mv12::mv_feat_cap(eng);
         feat8[0] = mv8::mv_feat_cap(eng);
         for (int c = 1; c < QZ_NC; c++) { feat[c] = mv12::mv_feat_cap_c(c); feat8[c] = mv8::mv_feat_cap_c(c); }
+        for (int c = 0; c < QZ_NC; c++) {   // the exchange flags (no kernel is in flight yet)
+            DS_CHECK(hipSetDevice(qz_dev_of(c)));
+            DS_CHECK(qz_xzero(mv[c].xflag, (size_t) (QZ_NC - 1) * QZ_XFS * 4));
+            DS_CHECK(qz_xzero(mw[c].xflag, (size_t) (QZ_NC - 1) * QZ_XFS * 4));
+        }
+        DS_CHECK(hipSetDevice(qz_dev_of(0)));
+        vf = true;
+        return 0;
+    }
+
+    int init(qz_engine & eng, const char * draft) {
+        // what the draft's capture can rely on, per device; the graphs need it all and
+        // the p2p copy path (the host link's staging rotates its slots, which no
+        // captured copy node can follow)
+        const int gc = qz_graph_check();
+        const bool graphs = gc == 0 && qz_link == QZ_LINK_P2P && !qz_env_on("QZ_NO_GRAPHS");
+        qz_mem_scope mem("dspine run");
+        if (init_verify(eng)) return 1;
         // the drafter embeds with the engine's token_embd and reads its half of the head
         // on each card; TG and TSV are built per vocab half too
         auto emb = [&](int c) { return &eng.C[c].ld.ts[eng.C[c].ld.find("token_embd.weight")]; };

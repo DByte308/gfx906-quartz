@@ -11,8 +11,10 @@
 // the next round start would replay) committed into its slot state, then the sequence parked
 // from the slot (keys through the claim row, the slot's page references moved, blob = dn + cs):
 // the entry a later solo or batched resume binds exactly, and the decode-end snapshot the
-// next turn reuses. The MTP layer's K/V rows and the solo drafter's ring are not written
-// for batched rows: they shape drafts (speed), never outputs.
+// next turn reuses. Drafts: DSpine's batched draft, or (no DSpine, or QZ_MVB_MTP) the MTP
+// layer per stream, whose catch-up also writes the MTP K/V rows of the batched rows. The
+// drafter not in use gets nothing for batched rows (its ring / MTP rows): that shapes
+// drafts (speed), never outputs: the verify alone decides the tokens.
 
 namespace q35 {
 
@@ -45,7 +47,56 @@ struct mvb_stream {
     int32_t stop_id = 0;              // the stop id that ended it (stop 1)
     std::vector<int32_t> gen;         // emitted this slice
     int rounds = 0, rows = 0;         // rounds run, rows accepted
+    int32_t dr[3] = {};               // MTP drafts for its next round (the first round has none)
 };
+
+// MTP drafts (stage C without DSpine, or QZ_MVB_MTP): the solo engine's qz_mtp per stream
+// after the batched verify, as the drafter switch's mtp_seed runs it: the engine's page
+// table is the stream's slot table, h_nextn its verify rows, ctl {accepted, bonus, claim}.
+// The catch-up writes the MTP layer's K/V rows pos + 1 .. pos + na into the slot's pages,
+// then the chain drafts the 3 rows after the bonus into ctl[3..5]. The verify contexts
+// run on the engine's streams, so the launches queue behind the round; the drafts come
+// back through pinned memory, one sync for all streams (qz_mvb_mtp_end).
+static int32_t * qz_mvb_mtp_pin() {   // [MVS_MAX][8] ctl in, [MVS_MAX][8] ctl out
+    static int32_t * pin = nullptr;
+    if (!pin) {
+        CHECK(hipHostMalloc((void **) &pin, 2 * MVS_MAX * 8 * 4, hipHostMallocPortable));
+        memset(pin, 0, 2 * MVS_MAX * 8 * 4);
+    }
+    return pin;
+}
+
+static void qz_mvb_mtp(q35_ctx * c, float * const * hn, int j, int pos, int32_t anchor, const int32_t * v, int na) {
+    qz_engine & e = c->eng;
+    int32_t * cin = qz_mvb_mtp_pin() + j * 8, * cout = qz_mvb_mtp_pin() + (MVS_MAX + j) * 8;
+    cin[0] = na; cin[1] = v[na - 1]; cin[2] = pos + na;
+    for (int t = 3; t < 8; t++) cin[t] = 0;
+    const size_t tb = std::min(e.ptab_h.size(), (size_t) QZ_PTAB_MAX) * 4;
+    for (int i = 0; i < QZ_NC; i++) {
+        CHECK(hipSetDevice(qz_dev_of(i)));
+        qz_card & K = e.C[i];
+        CHECK(hipMemcpyAsync(K.ptab_d, c->mvs[j].ptab_d[i], tb, hipMemcpyDeviceToDevice, K.st));
+        CHECK(hipMemcpyAsync(K.ctl_d, cin, 8 * 4, hipMemcpyHostToDevice, K.st));
+        K.A.h_nextn = hn[i] + (size_t) j * 4 * QZ_D;   // the stream's rows 0 .. na - 1
+    }
+    e.H.pos = pos;                  // the round's row 0, the catch-up starts at pos + 1
+    e.H.verify = 1; e.H.cycle = 0; e.H.mtp_t = 0;
+    e.H.toks[0] = anchor;
+    for (int t = 1; t < QZ_TMAX; t++) e.H.toks[t] = t < na ? v[t - 1] : 0;   // the accepted drafts
+    e.H_mtp = true;
+    e.launch_mtp(4);
+    CHECK(hipMemcpyAsync(cout, e.C[0].ctl_d, 8 * 4, hipMemcpyDeviceToHost, e.C[0].st));
+    CHECK(hipSetDevice(qz_dev_of(0)));
+}
+
+// after the streams' qz_mvb_mtp: wait, take the drafts
+static void qz_mvb_mtp_end(q35_ctx * c, mvb_stream * const * L, int S) {
+    c->eng.sync2();
+    const int32_t * pin = qz_mvb_mtp_pin();
+    for (int j = 0; j < S; j++)
+        if (!L[j]->end)
+            for (int t = 0; t < 3; t++) L[j]->dr[t] = pin[(MVS_MAX + j) * 8 + 3 + t];
+}
 
 // the verify variant's per-stream pointers for the running streams (slot = index)
 template <class CTX, class CARD>
@@ -195,6 +246,13 @@ void q35_ctx::decode_batch(qz_req * const * rs, int n) {
             for (int k = 0; k < n; k++) { rs[k]->st.stop = 5; rs[k]->nb = true; }
             return;
         }
+    // the drafts: DSpine's batched draft, else the MTP layer per stream (QZ_MVB_MTP forces it)
+    qz_engine & e = c->eng;
+    const bool mtp = e.C[0].m_d && (!c->ds.on || qz_env_on("QZ_MVB_MTP"));
+    const qz_sampling * smp0 = e.sam.smp;
+    float * hn0[QZ_NC];
+    int32_t ctl0[QZ_NC][8] = {};   // the engine's ctl, which the MTP launches overwrite
+    for (int i = 0; i < QZ_NC; i++) hn0[i] = e.C[i].A.h_nextn;
     std::vector<mvb_stream> B(n);
     std::vector<mvb_stream *> L;   // the running streams, L[j] in slot j
     // ENTER
@@ -223,6 +281,12 @@ void q35_ctx::decode_batch(qz_req * const * rs, int n) {
         b.anchor = c->mvs[j].anchor;
         L.push_back(&b);
     }
+    if (mtp)
+        for (int i = 0; i < QZ_NC; i++) {
+            CHECK(hipSetDevice(qz_dev_of(i)));
+            CHECK(hipMemcpy(ctl0[i], e.C[i].ctl_d, 8 * 4, hipMemcpyDeviceToHost));
+        }
+    CHECK(hipSetDevice(qz_dev_of(0)));
     const auto t1 = clk::now();
     // leaves every ended stream; the streams above move down a slot
     double lv_ms = 0;
@@ -233,7 +297,7 @@ void q35_ctx::decode_batch(qz_req * const * rs, int n) {
             (void) qz_mvb_leave(c, *L[j]);
             for (size_t k = j + 1; k < L.size(); k++) {
                 std::swap(c->mvs[k - 1], c->mvs[k]);
-                qz_mvb_mvd_move(c, (int) k - 1, (int) k);
+                if (!mtp) qz_mvb_mvd_move(c, (int) k - 1, (int) k);
                 L[k]->slot = (int) k - 1;
             }
             L.erase(L.begin() + j);
@@ -258,21 +322,27 @@ void q35_ctx::decode_batch(qz_req * const * rs, int n) {
         for (int j = 0; j < S; j++) { anc[j] = L[j]->anchor; pos[j] = L[j]->pos; nrep[j] = L[j]->nrep; }
         int32_t * pin = mvs_pin();
         int32_t * toks = pin, * ctl = pin + 24, * ot = pin + 40;
+        if (mtp)
+            for (int j = 0; j < S; j++)
+                for (int t = 0; t < 3; t++) toks[12 + 3 * j + t] = L[j]->dr[t];
         double ph[4] = {};
         int rc = 0;
         float * const * feat = nullptr;
+        float * hn[QZ_NC] = {};
         if (S == 2) {
             if (g_mvs8[0].gdn.empty())
                 for (int i = 0; i < QZ_NC; i++) { CHECK(hipSetDevice(qz_dev_of(i))); mv8::mvs_alloc(g_mvs8[i], (int) c->ds.mv[i].wh.size()); }
             qz_mvb_setup(c, c->ds.mv, g_mvs8, L.data(), S);
-            rc = mvs_do_round(c, c->ds.mv, g_mvs8, S, mv8::mvs_round, anc, pos, nrep, par, toks, ctl, ot, ph);
+            rc = mvs_do_round(c, c->ds.mv, g_mvs8, S, mv8::mvs_round, anc, pos, nrep, par, toks, ctl, ot, ph, mtp);
             feat = c->ds.feat8;
+            for (int i = 0; i < QZ_NC; i++) hn[i] = c->ds.mv[i].Ah.h_nextn;
         } else {
             if (g_mvs12[0].gdn.empty())
                 for (int i = 0; i < QZ_NC; i++) { CHECK(hipSetDevice(qz_dev_of(i))); mv12::mvs_alloc(g_mvs12[i], (int) c->ds.mw[i].wh.size()); }
             qz_mvb_setup(c, c->ds.mw, g_mvs12, L.data(), S);
-            rc = mvs_do_round(c, c->ds.mw, g_mvs12, S, mv12::mvs_round, anc, pos, nrep, par, toks, ctl, ot, ph);
+            rc = mvs_do_round(c, c->ds.mw, g_mvs12, S, mv12::mvs_round, anc, pos, nrep, par, toks, ctl, ot, ph, mtp);
             feat = c->ds.feat;
+            for (int i = 0; i < QZ_NC; i++) hn[i] = c->ds.mw[i].Ah.h_nextn;
         }
         CHECK(hipSetDevice(qz_dev_of(0)));
         if (rc) {   // the draft's exchange failed: no round ran, the slots hold the last state
@@ -304,7 +374,11 @@ void q35_ctx::decode_batch(qz_req * const * rs, int n) {
                 if (r.cb && !r.cb(r.user, v, k)) { b.end = true; b.stop = 3; }
             }
             if (!b.end && (int) b.gen.size() >= r.max_new) { b.end = true; b.stop = 0; }
-            mvd_fill(c->ds, g_mvdst[j], feat, j * 4, pos[j], na);
+            if (!mtp) mvd_fill(c->ds, g_mvdst[j], feat, j * 4, pos[j], na);
+            else if (!b.end) {
+                e.sam.smp = nullptr;   // greedy drafts (the batch is greedy)
+                qz_mvb_mtp(c, hn, j, pos[j], anc[j], v, na);
+            }
             b.tpos = pos[j]; b.tn = na; b.tpar = par;
             b.anchor = v[na - 1];
             b.pos = pos[j] + na;
@@ -312,7 +386,8 @@ void q35_ctx::decode_batch(qz_req * const * rs, int n) {
             b.rounds++;
             b.rows += na;
         }
-        for (int i = 0; i < QZ_NC; i++) { CHECK(hipSetDevice(qz_dev_of(i))); CHECK(hipStreamSynchronize(c->ds.cx[i].st)); }
+        if (mtp) qz_mvb_mtp_end(c, L.data(), S);
+        else for (int i = 0; i < QZ_NC; i++) { CHECK(hipSetDevice(qz_dev_of(i))); CHECK(hipStreamSynchronize(c->ds.cx[i].st)); }
         CHECK(hipSetDevice(qz_dev_of(0)));
         par ^= 1;
         rounds++;
@@ -320,6 +395,18 @@ void q35_ctx::decode_batch(qz_req * const * rs, int n) {
     // the last stream (or none): a yield, the core resumes it solo
     for (mvb_stream * b : L) { b->end = true; b->stop = 5; }
     drop_ended();
+    if (mtp) {   // the engine as the solo path left it: its bound page table, its own rows
+        e.H_mtp = false; e.H.mtp_t = 0;
+        e.sam.smp = smp0;
+        const size_t tb = std::min(e.ptab_h.size(), (size_t) QZ_PTAB_MAX) * 4;
+        for (int i = 0; i < QZ_NC; i++) {
+            CHECK(hipSetDevice(qz_dev_of(i)));
+            e.C[i].A.h_nextn = hn0[i];
+            CHECK(hipMemcpy(e.C[i].ptab_d, e.ptab_h.data(), tb, hipMemcpyHostToDevice));
+            CHECK(hipMemcpy(e.C[i].ctl_d, ctl0[i], 8 * 4, hipMemcpyHostToDevice));
+        }
+        CHECK(hipSetDevice(qz_dev_of(0)));
+    }
     const auto t2 = clk::now();
     const double run_ms = ms(t1, t2) - lv_ms;
     int ntok = 0;
@@ -334,12 +421,12 @@ void q35_ctx::decode_batch(qz_req * const * rs, int n) {
         o.decode_cycles = b.rounds;
         o.decode_tok = b.rows;
         o.stop = b.stop;
-        o.dspine = 1;
+        o.dspine = !mtp;
         r.rc = b.stop == -1 ? -1 : 0;
         ntok += (int) b.gen.size();
     }
     if (qz_sched_log()) {
-        fprintf(stderr, "qz_sched: batch S=%d ids", n);
+        fprintf(stderr, "qz_sched: batch S=%d (%s) ids", n, mtp ? "mtp" : "dspine");
         for (mvb_stream & b : B) fprintf(stderr, " %d", b.r->id);
         fprintf(stderr, ": enter %.1f ms, %d rounds, tokens", ms(t0, t1), rounds);
         for (mvb_stream & b : B) fprintf(stderr, " %d(%.2f/rnd, stop %d)", (int) b.gen.size(),

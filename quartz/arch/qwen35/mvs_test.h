@@ -164,17 +164,18 @@ static int32_t * mvs_pin() {
 // slots 0..S-1, the captured graphs' identity), the per-stream meta, the multi-stream
 // verify and the readback. anc/pos/nrep in, the accepted counts ctl[4 s ..] and the
 // argmax rows ot[s * 4 ..] out; ph gets the draft / enqueue / read wall ms and the
-// round start's CLOCK_MONOTONIC ms. 0 ok, -5 the draft's exchange failed.
+// round start's CLOCK_MONOTONIC ms. 0 ok, -5 the draft's exchange failed. own_dr: the
+// caller put the drafts in toks[12 + 3 s ..] (stage C's MTP drafts), no DSpine draft.
 template <class NS_CTX, class NS_CARD>
 static int mvs_do_round(q35_ctx * c, NS_CTX * mvc, NS_CARD * kc, int S,
                         void (*round)(NS_CTX *, NS_CARD *, const int32_t *, unsigned int &),
                         const int * anc, const int * pos, const int * nrep, int par,
-                        int32_t * toks, int32_t * ctl, int32_t * ot, double * ph) {
+                        int32_t * toks, int32_t * ctl, int32_t * ot, double * ph, bool own_dr = false) {
     using clk = std::chrono::steady_clock;
     const int nl = (int) mvc[0].wh.size();
     mvd_stream * ST[4] = { &g_mvdst[0], &g_mvdst[1], &g_mvdst[2], &g_mvdst[3] };
     const auto a = clk::now();
-    if (!mvd_draft(c->ds, ST, S, 4, anc, pos, toks + 12)) return -5;
+    if (!own_dr && !mvd_draft(c->ds, ST, S, 4, anc, pos, toks + 12)) return -5;
     const auto b = clk::now();
     for (int s = 0; s < S; s++) {
         toks[s * 4] = anc[s];

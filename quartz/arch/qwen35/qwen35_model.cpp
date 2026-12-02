@@ -116,14 +116,15 @@ struct q35_ctx : qz_ctx {
     // stage B: text requests yield (the decode loops and the batched prefill's chunk
     // boundaries); image requests ignore the flag (qz_run nulls eng.yflag for them).
     bool supports_yield() const override { return true; }
-    // stage C: the batched decode of 2-3 greedy text requests. The DSpine drafter and
-    // the p2p link are what the multi-stream verify needs (as qz_mvs_decode); the
-    // sequence pool must be on (a stream's pages and state park from its slot).
-    int  max_batch() const override { return (ds.on && !plain && seq.npg && qz_link == QZ_LINK_P2P) ? 3 : 1; }
+    // stage C: the batched decode of 2-3 greedy text requests. The multi-stream verify
+    // (its contexts: ds.vf) and the p2p link (as qz_mvs_decode); drafts from DSpine, or
+    // from the MTP layer without it (or with QZ_MVB_MTP); the sequence pool must be on
+    // (a stream's pages and state park from its slot).
+    bool mvb_ok() const { return ds.vf && (ds.on || eng.C[0].m_d) && !plain && seq.npg && qz_link == QZ_LINK_P2P; }
+    int  max_batch() const override { return mvb_ok() ? 3 : 1; }
     bool batchable(const qz_req & r) const override {
         // a prompt the batched prefill takes (the capture never runs the engine's own path)
-        return !plain && ds.on && pf_ok && seq.npg && qz_link == QZ_LINK_P2P && r.greedy && r.images.empty() &&
-               r.n_prompt >= 32;
+        return mvb_ok() && pf_ok && r.greedy && r.images.empty() && r.n_prompt >= 32;
     }
     void decode_batch(qz_req * const * rs, int n) override;   // mvs_batch.h
     int    vision_attach(const char * mmproj) override;
@@ -1088,6 +1089,17 @@ static qz_ctx * create(const char * model, const qz_create_opts & o) {
     }
     c->plain = qz_env_on("QZ_PLAIN");
     if (c->plain) fprintf(stderr, "quartz: plain decode on (QZ_PLAIN)\n");
+    // stage C without DSpine: the verify contexts alone, for batches drafted by MTP
+    if (!c->plain && !c->ds.on && c->pf_ok && c->eng.C[0].m_d && qz_link == QZ_LINK_P2P &&
+        qz_env_int("QZ_SCHED_BATCH", 1) != 0) {
+        qz_mem_scope mem("batch verify");
+        if (c->ds.init_verify(c->eng)) {
+            fprintf(stderr, "quartz: batch verify init failed\n");
+            delete c;
+            return nullptr;
+        }
+        fprintf(stderr, "quartz: batched decode drafts with MTP (no DSpine drafter)\n");
+    }
     if (!c->plain && c->ds.on && !qz_env_on("QZ_NO_SWITCH")) {
         auto & w = c->sw;
         w.margin = (float) qz_env_f("QZ_SW_MARGIN", w.margin);
