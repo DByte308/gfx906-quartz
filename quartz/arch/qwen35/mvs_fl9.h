@@ -21,9 +21,10 @@ __global__ void __launch_bounds__(512) mvs_fl9_k(const __half * __restrict__ kv_
     extern __shared__ char lds_raw[];
     // LDS: buf holds K [64][256] with 16 B chunks xor p & 7, then V [32][256][2]
     __half * buf = (__half *) lds_raw;
-    __half * pw = buf + FL9_TP * QZ_HD;                   // [8 waves][6][64]
-    // tw is this wave's row; waves past nrows mirror row nrows - 1
-    const int tid = threadIdx.x, tw = tid >> 6, t = min(tw, nrows - 1), gt = sq * nrows + t, lane = tid & 63;
+    __half * pw = buf + FL9_TP * QZ_HD;                   // [8 waves][3 heads][64]
+    // 8 waves cover 4 rows x 2 head-halves (waves 0..3 -> heads 0..2, waves 4..7 -> heads 3..5)
+    // so all 8 waves (2 active waves/SIMD) run QK/softmax/PV in parallel.
+    const int tid = threadIdx.x, tw = tid >> 6, t = tw & 3, hg = (tw >> 2) * 3, gt = sq * nrows + t, lane = tid & 63;
     const int kvh = blockIdx.x / ns, sp = blockIdx.x % ns;
     const int ntile = (pos + T + FL9_TP - 1) / FL9_TP;
     const int per = (ntile + ns - 1) / ns;
@@ -32,9 +33,9 @@ __global__ void __launch_bounds__(512) mvs_fl9_k(const __half * __restrict__ kv_
     const int d0 = lane * 4;
     constexpr float SC = 0.0625f * 1.4426950408889634f;   // 1/sqrt(256), log2 units
 
-    float m_run[6], l_ln[6], ac[6][4];
+    float m_run[3], l_ln[3], ac[3][4];
     #pragma unroll
-    for (int h = 0; h < 6; h++) {
+    for (int h = 0; h < 3; h++) {
         m_run[h] = QZ_FBIG; l_ln[h] = 0.f;
         #pragma unroll
         for (int e = 0; e < 4; e++) ac[h][e] = 0.f;
@@ -70,8 +71,8 @@ __global__ void __launch_bounds__(512) mvs_fl9_k(const __half * __restrict__ kv_
             __half * dst_ = buf + ((size_t) vk * QZ_HD + vc * 8) * 2;                             \
             fl9_pair(rv0 & m0_, rv1 & m1_, dst_); fl9_pair(rv2 & m0_, rv3 & m1_, dst_ + 16 * 8 * 2); } while (0)
         // q comes straight from global at a wave-uniform address (scalar loads)
-        const __half * qrow = q_f16 + (size_t) __builtin_amdgcn_readfirstlane(gt * FQ + kvh * GQA) * QZ_HD;
-        __half * prow = pw + (size_t) (tid >> 6) * 6 * FL9_TP;   // this wave's P slot, not t
+        const __half * qrow = q_f16 + (size_t) __builtin_amdgcn_readfirstlane(gt * FQ + kvh * GQA + hg) * QZ_HD;
+        __half * prow = pw + (size_t) tw * 3 * FL9_TP;
         // K_{i+1} loads during QK_i, V_{i+1} during PV_i
         FL9_LOAD_K(tl0);
         FL9_LOAD_V(tl0);
@@ -82,61 +83,57 @@ __global__ void __launch_bounds__(512) mvs_fl9_k(const __half * __restrict__ kv_
             // gfx906 drains every outstanding load at a barrier, so a prefetch issued
             // right after one has the whole next phase to land
             if (tl + 1 < tl1) FL9_LOAD_K(tl + 1);
-            // ---- scores: lane = position p, the full dot for the row's 6 heads
-            // a mirrored wave (tw >= nact) only fills and syncs: it writes nothing, so it skips the math
-            const bool act = tw < nact;
+            // ---- scores: lane = position p, the full dot for this wave's 3 heads
+            const bool act = t < nact;
             const int p = tl * FL9_TP + lane;
-            float s[6];
+            float s[3];
             if (act) {
-                float s0[6], s1[6];
+                float s0[3], s1[3];
                 #pragma unroll
-                for (int h = 0; h < 6; h++) { s0[h] = 0.f; s1[h] = 0.f; }
+                for (int h = 0; h < 3; h++) { s0[h] = 0.f; s1[h] = 0.f; }
                 const __half * kr = buf + lane * QZ_HD;
                 const int sw = lane & 7;
-                // 32 dims per step: 4 K chunks from LDS, q for 3 heads at a time as
-                // 64 B scalar loads (48 SGPRs), one wait per 96 dots
+                // 32 dims per step: 4 K chunks from LDS, q for 3 heads as
+                // 64 B scalar loads (48 SGPRs), one wait per 48 dots
                 #pragma unroll 1
                 for (int c = 0; c < 32; c += 4) {
                     const fl9_v4 k0 = *(const fl9_v4 *) (kr + ((c ^ sw) * 8));
                     const fl9_v4 k1 = *(const fl9_v4 *) (kr + (((c + 1) ^ sw) * 8));
                     const fl9_v4 k2 = *(const fl9_v4 *) (kr + (((c + 2) ^ sw) * 8));
                     const fl9_v4 k3 = *(const fl9_v4 *) (kr + (((c + 3) ^ sw) * 8));
+                    fl9_v16 qv[3];
                     #pragma unroll
-                    for (int h3 = 0; h3 < 6; h3 += 3) {
-                        fl9_v16 qv[3];
-                        #pragma unroll
-                        for (int h = 0; h < 3; h++) qv[h] = fl9_sload16(qrow + (h3 + h) * QZ_HD + c * 8);
-                        #pragma unroll
-                        for (int h = 0; h < 3; h++) {
-                            const fl9_v16 q = qv[h];
-                            float a0 = s0[h3 + h], a1 = s1[h3 + h];
-                            a0 = __builtin_amdgcn_fdot2(fl9_h2(q.s0), fl9_h2(k0.x), a0, false);
-                            a1 = __builtin_amdgcn_fdot2(fl9_h2(q.s1), fl9_h2(k0.y), a1, false);
-                            a0 = __builtin_amdgcn_fdot2(fl9_h2(q.s2), fl9_h2(k0.z), a0, false);
-                            a1 = __builtin_amdgcn_fdot2(fl9_h2(q.s3), fl9_h2(k0.w), a1, false);
-                            a0 = __builtin_amdgcn_fdot2(fl9_h2(q.s4), fl9_h2(k1.x), a0, false);
-                            a1 = __builtin_amdgcn_fdot2(fl9_h2(q.s5), fl9_h2(k1.y), a1, false);
-                            a0 = __builtin_amdgcn_fdot2(fl9_h2(q.s6), fl9_h2(k1.z), a0, false);
-                            a1 = __builtin_amdgcn_fdot2(fl9_h2(q.s7), fl9_h2(k1.w), a1, false);
-                            a0 = __builtin_amdgcn_fdot2(fl9_h2(q.s8), fl9_h2(k2.x), a0, false);
-                            a1 = __builtin_amdgcn_fdot2(fl9_h2(q.s9), fl9_h2(k2.y), a1, false);
-                            a0 = __builtin_amdgcn_fdot2(fl9_h2(q.sa), fl9_h2(k2.z), a0, false);
-                            a1 = __builtin_amdgcn_fdot2(fl9_h2(q.sb), fl9_h2(k2.w), a1, false);
-                            a0 = __builtin_amdgcn_fdot2(fl9_h2(q.sc), fl9_h2(k3.x), a0, false);
-                            a1 = __builtin_amdgcn_fdot2(fl9_h2(q.sd), fl9_h2(k3.y), a1, false);
-                            a0 = __builtin_amdgcn_fdot2(fl9_h2(q.se), fl9_h2(k3.z), a0, false);
-                            a1 = __builtin_amdgcn_fdot2(fl9_h2(q.sf), fl9_h2(k3.w), a1, false);
-                            s0[h3 + h] = a0; s1[h3 + h] = a1;
-                        }
+                    for (int h = 0; h < 3; h++) qv[h] = fl9_sload16(qrow + h * QZ_HD + c * 8);
+                    #pragma unroll
+                    for (int h = 0; h < 3; h++) {
+                        const fl9_v16 q = qv[h];
+                        float a0 = s0[h], a1 = s1[h];
+                        a0 = __builtin_amdgcn_fdot2(fl9_h2(q.s0), fl9_h2(k0.x), a0, false);
+                        a1 = __builtin_amdgcn_fdot2(fl9_h2(q.s1), fl9_h2(k0.y), a1, false);
+                        a0 = __builtin_amdgcn_fdot2(fl9_h2(q.s2), fl9_h2(k0.z), a0, false);
+                        a1 = __builtin_amdgcn_fdot2(fl9_h2(q.s3), fl9_h2(k0.w), a1, false);
+                        a0 = __builtin_amdgcn_fdot2(fl9_h2(q.s4), fl9_h2(k1.x), a0, false);
+                        a1 = __builtin_amdgcn_fdot2(fl9_h2(q.s5), fl9_h2(k1.y), a1, false);
+                        a0 = __builtin_amdgcn_fdot2(fl9_h2(q.s6), fl9_h2(k1.z), a0, false);
+                        a1 = __builtin_amdgcn_fdot2(fl9_h2(q.s7), fl9_h2(k1.w), a1, false);
+                        a0 = __builtin_amdgcn_fdot2(fl9_h2(q.s8), fl9_h2(k2.x), a0, false);
+                        a1 = __builtin_amdgcn_fdot2(fl9_h2(q.s9), fl9_h2(k2.y), a1, false);
+                        a0 = __builtin_amdgcn_fdot2(fl9_h2(q.sa), fl9_h2(k2.z), a0, false);
+                        a1 = __builtin_amdgcn_fdot2(fl9_h2(q.sb), fl9_h2(k2.w), a1, false);
+                        a0 = __builtin_amdgcn_fdot2(fl9_h2(q.sc), fl9_h2(k3.x), a0, false);
+                        a1 = __builtin_amdgcn_fdot2(fl9_h2(q.sd), fl9_h2(k3.y), a1, false);
+                        a0 = __builtin_amdgcn_fdot2(fl9_h2(q.se), fl9_h2(k3.z), a0, false);
+                        a1 = __builtin_amdgcn_fdot2(fl9_h2(q.sf), fl9_h2(k3.w), a1, false);
+                        s0[h] = a0; s1[h] = a1;
                     }
                 }
                 #pragma unroll
-                for (int h = 0; h < 6; h++) s[h] = p < np_r ? (s0[h] + s1[h]) * SC : QZ_FBIG;
+                for (int h = 0; h < 3; h++) s[h] = p < np_r ? (s0[h] + s1[h]) * SC : QZ_FBIG;
             }
             // ---- online softmax (log2 units), P to LDS as fp16
             if (act)
             #pragma unroll
-            for (int h = 0; h < 6; h++) {
+            for (int h = 0; h < 3; h++) {
                 const float mt = fl9_wmax(s[h]);
                 const float mn = fmaxf(m_run[h], mt);
                 if (mn > QZ_FBIG) {
@@ -161,14 +158,14 @@ __global__ void __launch_bounds__(512) mvs_fl9_k(const __half * __restrict__ kv_
             if (act)
             #pragma unroll 2
             for (int k8 = 0; k8 < FL9_TP / 8; k8++) {
-                uint4 pp[6];
+                uint4 pp[3];
                 #pragma unroll
-                for (int h = 0; h < 6; h++) pp[h] = *(const uint4 *) (prow + h * FL9_TP + k8 * 8);
+                for (int h = 0; h < 3; h++) pp[h] = *(const uint4 *) (prow + h * FL9_TP + k8 * 8);
                 #pragma unroll
                 for (int j = 0; j < 4; j++) {
                     const uint4 vv = *(const uint4 *) (buf + ((size_t) (k8 * 4 + j) * QZ_HD + d0) * 2);
                     #pragma unroll
-                    for (int h = 0; h < 6; h++) {
+                    for (int h = 0; h < 3; h++) {
                         const unsigned int pj = j == 0 ? pp[h].x : j == 1 ? pp[h].y : j == 2 ? pp[h].z : pp[h].w;
                         const qz_h2 p2 = __builtin_bit_cast(qz_h2, pj);
                         ac[h][0] = __builtin_amdgcn_fdot2(p2, __builtin_bit_cast(qz_h2, vv.x), ac[h][0], false);
@@ -182,11 +179,11 @@ __global__ void __launch_bounds__(512) mvs_fl9_k(const __half * __restrict__ kv_
     }
 
     #pragma unroll
-    for (int h = 0; h < 6; h++) {
+    for (int h = 0; h < 3; h++) {
         const float l = qz_wsum(l_ln[h]);
-        const size_t slot = (size_t) (gt * FQ + kvh * GQA + h) * ns + sp;
-        if (tw < nrows) *(float4 *) (pacc + slot * QZ_HD + d0) = make_float4(ac[h][0], ac[h][1], ac[h][2], ac[h][3]);
-        if (lane == 0 && tw < nrows) { pm[slot] = m_run[h]; pl[slot] = l; }
+        const size_t slot = (size_t) (gt * FQ + kvh * GQA + hg + h) * ns + sp;
+        if (t < nrows) *(float4 *) (pacc + slot * QZ_HD + d0) = make_float4(ac[h][0], ac[h][1], ac[h][2], ac[h][3]);
+        if (lane == 0 && t < nrows) { pm[slot] = m_run[h]; pl[slot] = l; }
     }
 }
 
