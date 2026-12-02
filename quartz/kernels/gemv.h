@@ -136,7 +136,7 @@ template <class P> __device__ __forceinline__ P qz_sptr(P p) {
 
 __device__ __forceinline__ float qz_wsum_even32_exact(float x) {
     x += __shfl_xor(x, 32, 64);
-    x += __shfl_xor(x, 16, 64);
+    x += __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(x), 0x401F));   // xor 16
     x += qz_dpp<0x128>(x);   // row_ror:8
     x += qz_dpp<0x124>(x);   // row_ror:4
     x += qz_dpp<0x4E>(x);    // quad_perm [2,3,0,1]

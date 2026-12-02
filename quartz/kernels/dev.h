@@ -30,9 +30,51 @@ struct qz_barrier_state {
     unsigned int gen;
 };
 
-// Grid barrier with parity alternation and a monotonic generation. The wait polls
-// gen with a plain load, since an atomic spin would fight the arrivals' RMWs.
+// Scalar-unit (SMEM/L2) barrier helpers for gfx906: avoids vector-L1 traffic and VGPR waitcnt pressure.
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx906__)
+template <class P> __device__ __forceinline__ P qz_dev_sptr(P p) {
+    const unsigned long long a = (unsigned long long) p;
+    const unsigned int lo = (unsigned int) __builtin_amdgcn_readfirstlane((unsigned int) a);
+    const unsigned int hi = (unsigned int) __builtin_amdgcn_readfirstlane((unsigned int) (a >> 32));
+    return (P) (((unsigned long long) hi << 32) | lo);
+}
+__device__ __forceinline__ unsigned int qz_s_atomic_add(unsigned int * p, unsigned int v) {
+    unsigned int r = v;
+    asm volatile("s_atomic_add %0, %1, 0x0 glc\n\ts_waitcnt lgkmcnt(0)" : "+s"(r) : "s"(p) : "memory");
+    return r;
+}
+__device__ __forceinline__ unsigned int qz_s_load_glc(const unsigned int * p) {
+    unsigned int r;
+    asm volatile("s_load_dword %0, %1, 0x0 glc\n\ts_waitcnt lgkmcnt(0)" : "=s"(r) : "s"(p) : "memory");
+    return r;
+}
+__device__ __forceinline__ void qz_s_store_glc(unsigned int * p, unsigned int v) {
+    asm volatile("s_store_dword %0, %1, 0x0 glc\n\ts_waitcnt lgkmcnt(0)" : : "s"(v), "s"(p) : "memory");
+}
+#endif
+
+// Grid barrier with parity alternation and a monotonic generation.
+// On gfx906, runs on the SMEM scalar unit (s_atomic_add + s_load_dword glc + s_sleep)
+// and invalidates vector L1 on acquire, avoiding vector-L1 contention at ~350+ barriers/step.
 __device__ __forceinline__ void qz_grid_barrier(qz_barrier_state * st, int k) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx906__)
+    asm volatile("s_waitcnt vmcnt(0) lgkmcnt(0)" ::: "memory");
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        const unsigned int p = (unsigned int) k & 1u;
+        unsigned int * cntp = qz_dev_sptr(&st->cnt[p]);
+        unsigned int * genp = qz_dev_sptr(&st->gen);
+        const unsigned int arrived = qz_s_atomic_add(cntp, 1u);
+        if (arrived == gridDim.x - 1) {
+            qz_s_store_glc(cntp, 0u);
+            qz_s_atomic_add(genp, 1u);
+        } else {
+            while (qz_s_load_glc(genp) < (unsigned int) k) { __builtin_amdgcn_s_sleep(1); }
+        }
+    }
+    __syncthreads();
+    __builtin_amdgcn_buffer_wbinvl1();
+#else
     __syncthreads();
     if (threadIdx.x == 0) {
         const unsigned int p = (unsigned int)k & 1u;
@@ -48,6 +90,7 @@ __device__ __forceinline__ void qz_grid_barrier(qz_barrier_state * st, int k) {
         }
     }
     __syncthreads();
+#endif
 }
 
 // x from another lane through DPP control C, for example 0xB1 for xor 1, 0x141 for
@@ -71,7 +114,7 @@ __device__ __forceinline__ float qz_wsum(float x) {
 // bit, and only the two shuffles cost an LDS round trip.
 __device__ __forceinline__ float qz_wsum_dpp(float x) {
     x += __shfl_xor(x, 32, 64);
-    x += __shfl_xor(x, 16, 64);
+    x += __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(x), 0x401F));   // xor 16, no bank conflicts
     x += qz_dpp<0x128>(x);   // row_ror:8
     x += qz_dpp<0x124>(x);   // row_ror:4
     x += qz_dpp<0x4E>(x);    // quad_perm [2,3,0,1]

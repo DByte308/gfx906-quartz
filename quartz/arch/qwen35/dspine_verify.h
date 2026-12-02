@@ -305,6 +305,23 @@ __global__ void __launch_bounds__(256) mv_qkv_conv(const float * y_qkv, int N, f
 // can replay it: the arrivals count up, the last one zeroes the count and bumps gen.
 struct mv_gbar_st { unsigned int cnt, gen; };
 __device__ __forceinline__ void mv_gbar(mv_gbar_st * s) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx906__) && !defined(QZ_XWPROBE)
+    asm volatile("s_waitcnt vmcnt(0) lgkmcnt(0)" ::: "memory");
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        unsigned int * cntp = qz_dev_sptr(&s->cnt);
+        unsigned int * genp = qz_dev_sptr(&s->gen);
+        const unsigned int g0 = qz_s_load_glc(genp);
+        if (qz_s_atomic_add(cntp, 1u) == gridDim.x - 1) {
+            qz_s_store_glc(cntp, 0u);
+            qz_s_atomic_add(genp, 1u);
+        } else {
+            while (qz_s_load_glc(genp) == g0) { __builtin_amdgcn_s_sleep(1); }
+        }
+    }
+    __syncthreads();
+    __builtin_amdgcn_buffer_wbinvl1();
+#else
     __syncthreads();
     if (threadIdx.x == 0) {
         const unsigned int g0 = *(volatile unsigned int *) &s->gen;
@@ -327,6 +344,7 @@ __device__ __forceinline__ void mv_gbar(mv_gbar_st * s) {
     }
     __syncthreads();
     __builtin_amdgcn_buffer_wbinvl1();        // the other blocks' stores, not stale L1 lines
+#endif
 }
 
 // mv_phase_a (il > 0) / mv_phase_g as a tail of mv_xfin: the same per-row math, rows x MV_NSL
@@ -389,11 +407,75 @@ template <bool PA> __device__ __forceinline__ void mv_norm_tail(const qz_trunk_a
     }
 }
 
+static constexpr unsigned MV_XARM = 0x7f800001u;
+static constexpr unsigned MV_XQNAN = 0x7fc00001u;
+__global__ void __launch_bounds__(256) mv_arm_xin(unsigned * dst, size_t n) {
+    for (size_t i = (size_t) blockIdx.x * 256 + threadIdx.x; i < n; i += (size_t) gridDim.x * 256) dst[i] = MV_XARM;
+}
+
 // tail: 0 none, 1 mv_phase_g(il), 2 mv_phase_a(il) (the next layer's, after the down exchange)
+// snan: signaling-NaN data-as-flag lock-free P2P (eliminates __threadfence_system + flag write + flag poll)
 __global__ void __launch_bounds__(512) mv_xfin(qz_trunk_args A, unsigned int tok, int down,
-                                               int tail = 0, int il = 0, mv_gbar_st * gb = nullptr) {
+                                               int tail = 0, int il = 0, mv_gbar_st * gb = nullptr, int snan = 0) {
     QZ_XWK(6);
     const int par = tok & 1;
+#if QZ_NC == 2
+    if (snan) {
+        typedef unsigned mv_v4u __attribute__((ext_vector_type(4)));
+        const size_t n4 = (size_t) MV_T * (QZ_D / 4);
+        unsigned * dst = (unsigned *) (qz_xhop1_px(A) + (size_t) par * MV_T * QZ_D);
+        unsigned * src = (unsigned *) (A.xin_mine + (size_t) par * MV_T * QZ_D);
+        float * y = down ? A.y_ffn : A.y_core;
+        const mv_v4u arm4 = { MV_XARM, MV_XARM, MV_XARM, MV_XARM };
+        for (size_t idx = (size_t) blockIdx.x * blockDim.x + threadIdx.x; idx < n4; idx += (size_t) gridDim.x * blockDim.x) {
+            const size_t o = idx * 4;
+            float4 v = *(const float4 *)(A.y_part + o);
+            if (MV_GR && down) {
+                #pragma unroll
+                for (int c = 1; c < MV_DKC; c++) {
+                    const float4 w = *(const float4 *)(A.y_part + (size_t) c * MV_T * QZ_D + o);
+                    v.x += w.x; v.y += w.y; v.z += w.z; v.w += w.w;
+                }
+            }
+            unsigned u0 = __float_as_uint(v.x), u1 = __float_as_uint(v.y), u2 = __float_as_uint(v.z), u3 = __float_as_uint(v.w);
+            if (u0 == MV_XARM) u0 = MV_XQNAN;
+            if (u1 == MV_XARM) u1 = MV_XQNAN;
+            if (u2 == MV_XARM) u2 = MV_XQNAN;
+            if (u3 == MV_XARM) u3 = MV_XQNAN;
+            QZ_XCK(qz_xck_store(A.tp_card, qz_xkpair(A), XS_VPUSH));
+            *(uint4 *)(dst + o) = make_uint4(u0, u1, u2, u3);
+
+            mv_v4u p;
+            long long t0 = 0;
+            for (;;) {
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx906__)
+                asm volatile("global_load_dwordx4 %0, %1, off glc\n\ts_waitcnt vmcnt(0)"
+                             : "=v"(p) : "v"(src + o) : "memory");
+#else
+                p[0] = __hip_atomic_load(src + o + 0, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+                p[1] = __hip_atomic_load(src + o + 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+                p[2] = __hip_atomic_load(src + o + 2, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+                p[3] = __hip_atomic_load(src + o + 3, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+#endif
+                if (p[0] != MV_XARM && p[1] != MV_XARM && p[2] != MV_XARM && p[3] != MV_XARM) break;
+                if (!t0) t0 = clock64();
+                else if (clock64() - t0 > QZ_XSPIN) break;
+                __builtin_amdgcn_s_sleep(1);
+            }
+            *(float4 *)(y + o) = make_float4(v.x + __uint_as_float(p[0]), v.y + __uint_as_float(p[1]),
+                                             v.z + __uint_as_float(p[2]), v.w + __uint_as_float(p[3]));
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx906__)
+            asm volatile("global_store_dwordx4 %0, %1, off glc slc" :: "v"(src + o), "v"(arm4) : "memory");
+#else
+            __builtin_nontemporal_store(MV_XARM, src + o + 0);
+            __builtin_nontemporal_store(MV_XARM, src + o + 1);
+            __builtin_nontemporal_store(MV_XARM, src + o + 2);
+            __builtin_nontemporal_store(MV_XARM, src + o + 3);
+#endif
+        }
+        QZ_XCK(qz_xck_end(A.tp_card));
+    } else
+#endif
     {
         for (int g = blockIdx.x; g * 32 < QZ_D; g += gridDim.x)
             for (int i = threadIdx.x; i < 8 * MV_T; i += blockDim.x) {
@@ -413,29 +495,29 @@ __global__ void __launch_bounds__(512) mv_xfin(qz_trunk_args A, unsigned int tok
             }
         __threadfence_system();
         QZ_XCK(qz_xck_end(A.tp_card));
-    }
 #if QZ_NC == 2
-    __syncthreads();
-    if (threadIdx.x == 0) { qz_xflag_b(A, tok, blockIdx.x); qz_xwait_b(A, tok, blockIdx.x); }
-    __syncthreads();
-    {   // bit-identical vectorized float4 fp32 pull + sum + store (lower card first, as qz_xsum)
-        const float * src = A.xin_mine + (size_t) par * MV_T * QZ_D;
-        float * y = down ? A.y_ffn : A.y_core;
-        for (int g = blockIdx.x; g * 32 < QZ_D; g += gridDim.x)
-            for (int i = threadIdx.x; i < 8 * MV_T; i += blockDim.x) {
-                const int t = i >> 3, q = i & 7;
-                const size_t o = (size_t) t * QZ_D + g * 32 + q * 4;
-                const float4 own = *(const float4 *)(A.y_part + o);
-                const float4 p = make_float4(
-                    __builtin_nontemporal_load(src + o + 0), __builtin_nontemporal_load(src + o + 1),
-                    __builtin_nontemporal_load(src + o + 2), __builtin_nontemporal_load(src + o + 3));
-                *(float4 *)(y + o) = make_float4(own.x + p.x, own.y + p.y, own.z + p.z, own.w + p.w);
-            }
-    }
+        __syncthreads();
+        if (threadIdx.x == 0) { qz_xflag_b(A, tok, blockIdx.x); qz_xwait_b(A, tok, blockIdx.x); }
+        __syncthreads();
+        {
+            const float * src = A.xin_mine + (size_t) par * MV_T * QZ_D;
+            float * y = down ? A.y_ffn : A.y_core;
+            for (int g = blockIdx.x; g * 32 < QZ_D; g += gridDim.x)
+                for (int i = threadIdx.x; i < 8 * MV_T; i += blockDim.x) {
+                    const int t = i >> 3, q = i & 7;
+                    const size_t o = (size_t) t * QZ_D + g * 32 + q * 4;
+                    const float4 own = *(const float4 *)(A.y_part + o);
+                    const float4 p = make_float4(
+                        __builtin_nontemporal_load(src + o + 0), __builtin_nontemporal_load(src + o + 1),
+                        __builtin_nontemporal_load(src + o + 2), __builtin_nontemporal_load(src + o + 3));
+                    *(float4 *)(y + o) = make_float4(own.x + p.x, own.y + p.y, own.z + p.z, own.w + p.w);
+                }
+        }
 #else
-    int kb = 0;
-    qz_xfinish_t<MV_T, MV_T, false>(nullptr, kb, A, tok, down ? A.y_ffn : A.y_core);
+        int kb = 0;
+        qz_xfinish_t<MV_T, MV_T, false>(nullptr, kb, A, tok, down ? A.y_ffn : A.y_core);
 #endif
+    }
     if (tail) {
         extern __shared__ char lds_raw[];
         mv_gbar(gb);
@@ -653,6 +735,7 @@ inline void mv_b_attn_g8(mv_ctx & m, int il) {
                        { W.v_vals, W.v_scal, Gm::AKV, A.y_v, 0 } });
 }
 inline bool mv_fuse() { static const bool on = !qz_env_on("QZ_MV_NOFUSE"); return on; }
+inline bool mv_snan() { static const bool on = !qz_env_on("QZ_MV_NOSNAN"); return on; }
 inline void mv_xrow_g8(mv_ctx & m, int il, int down, unsigned int tok) {
     using Gm = qz_geo<MV_T>;
     const qz_trunk_w & W = m.wh[il];
@@ -662,7 +745,7 @@ inline void mv_xrow_g8(mv_ctx & m, int il, int down, unsigned int tok) {
     else mv_gemv8_launch(m.st, A.pl_vals, A.pl_scal, Gm::G, W.out_vals, W.out_scal, QZ_D, A.y_part);
     // the next norm rides on the exchange: phase_g after the core one, the next layer's phase_a after down
     const int tail = !mv_fuse() ? 0 : !down ? 1 : il + 1 < (int) m.wh.size() ? 2 : 0;
-    mv_xfin<<<dim3(60), dim3(512), tail ? QZ_D * 4 + 12 * 4 + 64 : 0, m.st>>>(A, tok, down, tail, down ? il + 1 : il, m.gb);
+    mv_xfin<<<dim3(60), dim3(512), tail ? QZ_D * 4 + 12 * 4 + 64 : 0, m.st>>>(A, tok, down, tail, down ? il + 1 : il, m.gb, mv_snan() ? 1 : 0);
 }
 
 // the fl9 attention partials: FL9_NS slots per (row, head)
@@ -727,6 +810,10 @@ inline int mv_init(mv_ctx & m, qz_engine & eng, int c, float * ring_share = null
     fz(&A.out_tok, (size_t) MV_T * 4);
     fz(&A.y_part, (size_t) MV_DKC * MV_T * QZ_D * 4);
     CHECK(qz_xalloc((void **) &A.xin_mine, (QZ_NC - 1) * qz_xin_slot<MV_T, QZ_D>() * 4, c, "xin"));
+#if QZ_NC == 2
+    mv_arm_xin<<<dim3(60), dim3(256), 0, m.st>>>((unsigned *) A.xin_mine, (size_t) 2 * MV_T * QZ_D);
+    CHECK(hipStreamSynchronize(m.st));
+#endif
     A.xhm_mine = m.xhm;
     A.xflag_mine = m.xflag;
     A.ctl = m.ctl_d;

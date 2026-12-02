@@ -47,6 +47,7 @@ template <class XA> __device__ __forceinline__ void qz_xwait_slot(const XA & A, 
             if (atomicCAS(&A.xerr[1], 0, 1) == 0) { A.xerr[2] = 1; A.xerr[3] = (int) tok; A.xerr[4] = (int) v; }
             return;
         }
+        __builtin_amdgcn_s_sleep(1);
     }
 }
 // per-block exchange flags, set in every peer and waited on from every peer. Block b

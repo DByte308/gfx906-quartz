@@ -475,7 +475,7 @@ __global__ void __launch_bounds__(64 * NW) ds_gemvR(const unsigned char * a_vals
             for (int s = 0; s < S; s++) {
                 float x = acc[t][s];
                 if constexpr (LG == 32) {
-                    x += __shfl_xor(x, 16, 32);
+                    x += __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(x), 0x401F));   // xor 16
                     x += qz_dpp<0x128>(x);   // row_ror:8 = xor 8
                     x += qz_dpp<0x124>(x);   // row_ror:4 = xor 4
                     x += qz_dpp<0x4E>(x);    // quad_perm [2,3,0,1] = xor 2

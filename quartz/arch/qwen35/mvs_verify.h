@@ -443,7 +443,7 @@ inline void mvs_mtp_catchup(mv_ctx * c, const qz_mtp_w * mw, const mvs_mtp_in * 
         const qz_trunk_args & A = m.Ah;
         const qz_trunk_w & W = mw[i].L;
         CHECK(hipSetDevice(m.dev));
-        mv_xfin<<<dim3(60), dim3(512), 0, m.st>>>(A, xtok, 0, 0, 0, m.gb);
+        mv_xfin<<<dim3(60), dim3(512), 0, m.st>>>(A, xtok, 0, 0, 0, m.gb, mv_snan() ? 1 : 0);
         mvs_mtp_add_norm_k<<<dim3(MV_T), dim3(512), lds_a, m.st>>>(A, W.post_norm);
         mv_gemv8P_launch(m.st, A.nq_vals, A.nq_scal, QZ_D,
                          { { W.fg_vals, W.fg_scal, Gm::FF, m.g8a, 0 }, { W.fu_vals, W.fu_scal, Gm::FF, m.g8b, 0 } });
@@ -456,7 +456,7 @@ inline void mvs_mtp_catchup(mv_ctx * c, const qz_mtp_w * mw, const mvs_mtp_in * 
         mv_ctx & m = c[i];
         const qz_trunk_args & A = m.Ah;
         CHECK(hipSetDevice(m.dev));
-        mv_xfin<<<dim3(60), dim3(512), 0, m.st>>>(A, xtok, 1, 0, 0, m.gb);
+        mv_xfin<<<dim3(60), dim3(512), 0, m.st>>>(A, xtok, 1, 0, 0, m.gb, mv_snan() ? 1 : 0);
         mvs_mtp_shnorm_k<<<dim3(MVS_S), dim3(512), lds_a, m.st>>>(A, mw[i].shnorm, in_c[i], out_qv[i], out_qs[i], out_h[i]);
         MV_LCHK();
     }

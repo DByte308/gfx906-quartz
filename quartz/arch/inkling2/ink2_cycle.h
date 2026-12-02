@@ -21,7 +21,7 @@ __device__ __forceinline__ void cyc_barrier(unsigned int * fl, int k) {
             __hip_atomic_store(&fl[blockIdx.x], (unsigned int) k, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
         }
         if (threadIdx.x < gridDim.x)
-            while (__hip_atomic_load(&fl[threadIdx.x], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) < (unsigned int) k) { }
+            while (__hip_atomic_load(&fl[threadIdx.x], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) < (unsigned int) k) { __builtin_amdgcn_s_sleep(1); }
         __threadfence();
     }
     __syncthreads();
