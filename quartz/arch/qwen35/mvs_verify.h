@@ -58,7 +58,215 @@ __global__ void __launch_bounds__(256) mvs_qkv_conv(const float * cq, const floa
     }
 }
 
-__global__ void __launch_bounds__(512, MVS_S >= 3 ? 4 : 2) mvs_phase_dn(qz_trunk_args A, int il, mvs_gdn G) {
+// Wave-independent zero-barrier DeltaNet LDS: q/k padded to 36 floats (9 float4) per band
+// so r = lane >> 4 (0..3) hits disjoint LDS banks (0, 4, 8, 12) on ds_read_b128.
+template <int T, int CAP> struct mvs_dn_lds {
+    float q[T][4][36];
+    float k[CAP + T][4][36];
+    float v[CAP + T][QZ_S];
+    float qr[CAP + T][4];
+    float inv[CAP + T][2];
+    float beta[CAP + T], dec[CAP + T];
+    float op[T][QZ_S];
+    float orr[T][2];
+};
+
+static __device__ __forceinline__ float mvs_wave4_sum(float v) {
+    v += __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(v), 0x401F));
+    v += __shfl_xor(v, 32, 64);
+    return v;
+}
+
+// Zero-barrier intra-wave 4-band DeltaNet recurrence (r = lane >> 4, j = wave*16 + (lane & 15)):
+// - 16 consecutive columns per band -> 64B coalesced nontemporal (aux=3) dn_state loads/stores.
+// - 4-band sum via ds_swizzle(xor16) + shfl_xor(32) in registers: 0 __syncthreads() across
+//   the entire replay + new-row recurrence.
+// - Split Loop 1 (replay, no q/p2) -> async nontemporal state commit -> Loop 2 (T new rows).
+template <int T, int CAP, int TR> __device__ __forceinline__ void mvs_dn_rows_wave(
+        float * st, int n_rep, const float * rp, const float * rc, const float * y_gate,
+        const float * dt_bias, const float * ssm_a, const float * ssm_norm_w,
+        unsigned char * pl_vals, float * pl_scal, int h, float eps,
+        mvs_dn_lds<T, CAP> * L, int tid) {
+    using Gm = qz_geo<TR>;
+    const int kh = h % Gm::HK;
+    const int nr = n_rep + T;
+    const int wave = tid >> 6, lane = tid & 63;
+    const float epsn = eps * (1.f / 128.f);
+
+    // Prep: q L2 only for T new rows; k L2 for all nr rows.
+    for (int u = wave; u < 2 * (nr + T); u += 8) {
+        float x;
+        if (u < 2 * T) {
+            const int t = u >> 1, half = u & 1, e = half * 64 + lane;
+            const float * src = rc + Gm::RING_CONV + (size_t) t * Gm::CCH;
+            x = src[kh * QZ_S + e];
+            L->q[t][e >> 5][e & 31] = x;
+            float sq;
+            {
+                #pragma clang fp contract(off)
+                sq = x * x;
+            }
+            #pragma unroll
+            for (int off = 32; off > 0; off >>= 1) sq += __shfl_down(sq, off, 64);
+            if (lane == 0) L->qr[t][half] = sq;
+        } else {
+            const int u2 = u - 2 * T, b = u2 >> 1, half = u2 & 1, e = half * 64 + lane;
+            const float * src = b < n_rep ? rp + Gm::RING_CONV + (size_t) b * Gm::CCH
+                                          : rc + Gm::RING_CONV + (size_t)(b - n_rep) * Gm::CCH;
+            x = src[QZ_S * Gm::HK + kh * QZ_S + e];
+            L->k[b][e >> 5][e & 31] = x;
+            float sq;
+            {
+                #pragma clang fp contract(off)
+                sq = x * x;
+            }
+            #pragma unroll
+            for (int off = 32; off > 0; off >>= 1) sq += __shfl_down(sq, off, 64);
+            if (lane == 0) L->qr[b][2 + half] = sq;
+        }
+    }
+    for (int i = tid; i < nr * QZ_S; i += 512) {
+        const int b = i >> 7, j = i & (QZ_S - 1);
+        const float * src = b < n_rep ? rp + Gm::RING_CONV + (size_t) b * Gm::CCH
+                                      : rc + Gm::RING_CONV + (size_t)(b - n_rep) * Gm::CCH;
+        L->v[b][j] = src[2 * QZ_S * Gm::HK + h * QZ_S + j];
+    }
+    if (tid < nr) {
+        const int b = tid;
+        const float * pb = b < n_rep ? rp + Gm::RING_BETA + (size_t) b * Gm::HV
+                                     : rc + Gm::RING_BETA + (size_t)(b - n_rep) * Gm::HV;
+        const float * pa = b < n_rep ? rp + Gm::RING_ALPH + (size_t) b * Gm::HV
+                                     : rc + Gm::RING_ALPH + (size_t)(b - n_rep) * Gm::HV;
+        L->beta[b] = 1.f / (1.f + expf(-pb[h]));
+        const float a0 = pa[h] + dt_bias[h];
+        const float sp = a0 > 20.f ? a0 : logf(1.f + expf(a0));
+        L->dec[b] = expf(sp * ssm_a[h]);
+    }
+    __syncthreads();
+    if (tid < nr) {
+        const int b = tid;
+        const float l2i = 1.f / sqrtf(128.f);
+        if (b < T) L->inv[b][0] = 1.f / sqrtf((L->qr[b][0] + L->qr[b][1]) * (1.f / 128.f) + epsn) * l2i * l2i;
+        L->inv[b][1] = 1.f / sqrtf((L->qr[b][2] + L->qr[b][3]) * (1.f / 128.f) + epsn) * l2i;
+    }
+    __syncthreads();
+    for (int i = tid; i < nr * QZ_S; i += 512) {
+        const int b = i >> 7, j = i & (QZ_S - 1);
+        L->k[b][j >> 5][j & 31] *= L->inv[b][1];
+    }
+    for (int i = tid; i < T * QZ_S; i += 512) {
+        const int t = i >> 7, j = i & (QZ_S - 1);
+        L->q[t][j >> 5][j & 31] *= L->inv[t][0];
+    }
+    __syncthreads();
+
+    // Intra-wave 4-band recurrence: zero __syncthreads() across all nr rows.
+    const int r = lane >> 4;
+    const int j = wave * 16 + (lane & 15);
+    __amdgpu_buffer_rsrc_t rst = __builtin_amdgcn_make_buffer_rsrc((void *) st, (short) 0, 16384 * 4, 0x00027000);
+    const unsigned st_voff = (unsigned) (r * 32 * QZ_S + j) * 4u;
+    float s[32];
+    #pragma unroll
+    for (int i = 0; i < 32; i++)
+        s[i] = __builtin_bit_cast(float, __builtin_amdgcn_raw_buffer_load_b32(rst, st_voff, i * QZ_S * 4, 3));
+
+    // Loop 1: replay rows (no q reads, no p2 FMAs).
+    #pragma unroll 1
+    for (int b = 0; b < n_rep; b++) {
+        const float dec = L->dec[b], beta_h = L->beta[b];
+        const float4 * kv4 = (const float4 *) L->k[b][r];
+        float p = 0.f;
+        #pragma unroll
+        for (int i = 0; i < 8; i++) {
+            const float4 kv = kv4[i];
+            s[i * 4 + 0] *= dec; p += s[i * 4 + 0] * kv.x;
+            s[i * 4 + 1] *= dec; p += s[i * 4 + 1] * kv.y;
+            s[i * 4 + 2] *= dec; p += s[i * 4 + 2] * kv.z;
+            s[i * 4 + 3] *= dec; p += s[i * 4 + 3] * kv.w;
+        }
+        p = mvs_wave4_sum(p);
+        const float dj = (L->v[b][j] - p) * beta_h;
+        asm volatile("" ::: "memory");  // do not keep kv4[0..7] live across reduction
+        #pragma unroll
+        for (int i = 0; i < 8; i++) {
+            const float4 kv = kv4[i];
+            s[i * 4 + 0] += kv.x * dj;
+            s[i * 4 + 1] += kv.y * dj;
+            s[i * 4 + 2] += kv.z * dj;
+            s[i * 4 + 3] += kv.w * dj;
+        }
+    }
+    if (n_rep > 0) {
+        #pragma unroll
+        for (int i = 0; i < 32; i++)
+            __builtin_amdgcn_raw_buffer_store_b32(__builtin_bit_cast(int, s[i]), rst, st_voff, i * QZ_S * 4, 3);
+    }
+
+    // Loop 2: T new rows (overlaps async state commit stores above).
+    #pragma unroll 1
+    for (int t = 0; t < T; t++) {
+        const int b = n_rep + t;
+        const float dec = L->dec[b], beta_h = L->beta[b];
+        const float4 * kv4 = (const float4 *) L->k[b][r];
+        const float4 * qv4 = (const float4 *) L->q[t][r];
+        float p = 0.f;
+        #pragma unroll
+        for (int i = 0; i < 8; i++) {
+            const float4 kv = kv4[i];
+            s[i * 4 + 0] *= dec; p += s[i * 4 + 0] * kv.x;
+            s[i * 4 + 1] *= dec; p += s[i * 4 + 1] * kv.y;
+            s[i * 4 + 2] *= dec; p += s[i * 4 + 2] * kv.z;
+            s[i * 4 + 3] *= dec; p += s[i * 4 + 3] * kv.w;
+        }
+        p = mvs_wave4_sum(p);
+        const float dj = (L->v[b][j] - p) * beta_h;
+        asm volatile("" ::: "memory");  // do not keep kv4[0..7] live across reduction
+        float p2 = 0.f;
+        #pragma unroll
+        for (int i = 0; i < 8; i++) {
+            const float4 kv = kv4[i];
+            const float4 qv = qv4[i];
+            s[i * 4 + 0] += kv.x * dj; p2 += s[i * 4 + 0] * qv.x;
+            s[i * 4 + 1] += kv.y * dj; p2 += s[i * 4 + 1] * qv.y;
+            s[i * 4 + 2] += kv.z * dj; p2 += s[i * 4 + 2] * qv.z;
+            s[i * 4 + 3] += kv.w * dj; p2 += s[i * 4 + 3] * qv.w;
+        }
+        p2 = mvs_wave4_sum(p2);
+        if (r == 0) L->op[t][j] = p2;
+    }
+    __syncthreads();
+
+    // Tails: a wave pair per new row, element e = half * 64 + lane.
+    for (int w = wave; w < 2 * T; w += 8) {
+        const int t = w >> 1, e = (w & 1) * 64 + lane;
+        const float o = L->op[t][e];
+        float so;
+        {
+            #pragma clang fp contract(off)
+            so = o * o;
+        }
+        #pragma unroll
+        for (int off = 32; off > 0; off >>= 1) so += __shfl_down(so, off, 64);
+        if (lane == 0) L->orr[t][w & 1] = so;
+    }
+    __syncthreads();
+    for (int w = wave; w < 2 * T; w += 8) {
+        const int t = w >> 1, e = (w & 1) * 64 + lane;
+        const float inv2 = 1.f / sqrtf((L->orr[t][0] + L->orr[t][1]) * (1.f / 128.f) + eps);
+        const float z_j = y_gate[(size_t) t * Gm::G + h * QZ_S + e];
+        const float o = (L->op[t][e] * inv2) * ssm_norm_w[e] * (z_j / (1.f + expf(-z_j)));
+        const int u = e >> 5, l = e & 31;
+        const float ax = qz_amax32(fabsf(o));
+        const float dq = ax / 127.f;
+        const float id = qz_q8_inv(dq);
+        const float d16 = qz_q8_scale(dq);
+        int q = qz_q8_code(o, id);
+        pl_vals[(size_t) t * Gm::G + (h * 4 + u) * 32 + l] = (unsigned char) q;
+        if (l == 0) pl_scal[(size_t) t * (Gm::G / 32) + h * 4 + u] = d16;
+    }
+}
+
+__global__ void __launch_bounds__(512, 4) mvs_phase_dn(qz_trunk_args A, int il, mvs_gdn G) {
     QZ_XWK(2);
     using Gm = qz_geo<MV_T>;
     using Gs = mvs_geo;
@@ -66,15 +274,12 @@ __global__ void __launch_bounds__(512, MVS_S >= 3 ? 4 : 2) mvs_phase_dn(qz_trunk
     const qz_trunk_w * W = &A.w[il];
     if (blockIdx.x >= Gs::HV) return;
     const int s = blockIdx.y, h = blockIdx.x;
-    const int j = threadIdx.x & (QZ_S - 1), r = threadIdx.x >> 7;
     const float * rcur = G.ring[s] + (size_t) G.par[s] * Gs::RING_PAR;
     const float * rprev = G.ring[s] + (size_t) (G.par[s] ^ 1) * Gs::RING_PAR;
-    constexpr bool USE_BUF = MVS_S >= 3;
-    float * st_p = USE_BUF ? (G.dn[s] + ((size_t) h << 14)) : (G.dn[s] + ((size_t) h << 14) + (size_t) r * 32 * QZ_S + j);
-    qz_dn_rows<MVS_R, MVS_R, MVS_R, USE_BUF>(st_p, G.n_rep[s],
-                                             rprev, rcur, A.y_gate + (size_t) s * MVS_R * Gm::G, W->dt_bias, W->ssm_a, W->ssm_norm_w,
-                                             A.pl_vals + (size_t) s * MVS_R * Gm::G, A.pl_scal + (size_t) s * MVS_R * (Gm::G / 32),
-                                             h, A.eps, (qz_dn_rows_lds<MVS_R, MVS_R> *) lds_raw, threadIdx.x);
+    mvs_dn_rows_wave<MVS_R, MVS_R, MVS_R>(G.dn[s] + ((size_t) h << 14), G.n_rep[s],
+                                          rprev, rcur, A.y_gate + (size_t) s * MVS_R * Gm::G, W->dt_bias, W->ssm_a, W->ssm_norm_w,
+                                          A.pl_vals + (size_t) s * MVS_R * Gm::G, A.pl_scal + (size_t) s * MVS_R * (Gm::G / 32),
+                                          h, A.eps, (mvs_dn_lds<MVS_R, MVS_R> *) lds_raw, threadIdx.x);
 }
 
 // mv_phase_rope with per-stream positions and page tables
@@ -167,7 +372,7 @@ inline void mvs_round(mv_ctx * c, mvs_card * k, const int32_t * toks_h, unsigned
         CHECK(hipMemcpyAsync(m.toks_d, toks_h, (size_t) MV_T * 4, hipMemcpyHostToDevice, m.st));
     }
     const int lds_a = QZ_D * 4 + 12 * 4 + 64;
-    const int lds_dn = (int) sizeof(qz_dn_rows_lds<MVS_R, MVS_R>);
+    const int lds_dn = (int) sizeof(mvs_dn_lds<MVS_R, MVS_R>);
     const int lds_am = 512 * 4 * 2;
     unsigned int htok = ++xtok;
     for (int il = 0; il < (int) c[0].wh.size(); il++) {

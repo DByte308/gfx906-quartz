@@ -365,7 +365,7 @@ static void qz_mvb_commit(q35_ctx * c, const mvb_stream & b, int m) {
     if (m <= 0) return;
     if (g_mvs8[0].gdn.empty())
         for (int i = 0; i < QZ_NC; i++) { CHECK(hipSetDevice(qz_dev_of(i))); mv8::mvs_alloc(g_mvs8[i], (int) c->ds.mv[i].wh.size()); }
-    const int lds_dn = (int) sizeof(qz_dn_rows_lds<4, 4>);
+    const int lds_dn = (int) sizeof(mv8::mvs_dn_lds<4, 4>);
     for (int i = 0; i < QZ_NC; i++) {
         CHECK(hipSetDevice(qz_dev_of(i)));
         auto & mm = c->ds.mv[i];
