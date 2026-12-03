@@ -785,7 +785,9 @@ static int qz_run(q35_ctx * c, const std::vector<int32_t> & p, int max_new, cons
         c->eng.sync2();
     };
     bool mapped = false;   // the request's rows are on private pages (ensure ran)
+    int first_row = -1;    // the first chunk's start: the rows the caches put back
     h.chunk = [&](int a, int b, int mid) {
+        if (first_row < 0) first_row = a;
         if (!mapped) {
             ss.live_rows = a;
             if (!ss.ensure(a, wend)) return -1;
@@ -818,6 +820,7 @@ static int qz_run(q35_ctx * c, const std::vector<int32_t> & p, int max_new, cons
         const bool yl = !ab && c->eng.yflag && c->eng.yflag->load() != 0;
         c->live_ok = false;
         c->res_yielded = yl;
+        c->last_cached = std::max(first_row, 0);   // a yield's slice still reports its cached rows
         if (st) st->stop = ab ? 2 : yl ? 5 : -1;
         return (ab || yl) ? 0 : -1;
     }
