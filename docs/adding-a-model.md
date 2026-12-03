@@ -12,7 +12,7 @@ directory and a few table entries and leaves the others alone.
 |---|---|---|---|
 | `qwen35` | `quartz/arch/qwen35/` | Qwen3.8-27B Q8_0 or a fine-tune, with the nextn block | TP2 (TP4 with `make tp4`), MTP and DSpine, prefix cache, `qwen3vl` images |
 | `inkling2_loop` | `quartz/arch/inkling2/` | Inkling-2-Mini Q8_0 | TP2 (TP4 with `make tp4`), DSpark, prefix cache, `inkling2v` images |
-| `qwen4` | `quartz/arch/qwen4/` | Qwen4-27B Q8_0 (planned; no weights or GGUF spec yet) | skeleton only: registered, probes the GGUF's keys and tensor families, refuses to load (PLAN_QWEN4.md) |
+| `qwen4exp` | `quartz/arch/qwen4/` | Qwen4 (dense) Q8_0 (planned; weights not released yet) | skeleton only: registered, probes the GGUF's keys and tensor families, refuses to load (PLAN_QWEN4.md) |
 
 ## Layout
 

@@ -320,7 +320,7 @@ class _InklingStream:
         return self.calls
 
 
-DIALECTS = {"qwen35": Qwen, "qwen4": Qwen, "inkling2_loop": Inkling}
+DIALECTS = {"qwen35": Qwen, "qwen4exp": Qwen, "inkling2_loop": Inkling}
 
 
 def for_arch(arch):

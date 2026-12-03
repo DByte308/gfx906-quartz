@@ -6,12 +6,14 @@ Scope of this plan: the **dense** Qwen4 (`qwen4`) on two MI50s. The MoE family (
 Qwen4-Exp/Qwen3.8-Flash-Next) is assessed and ruled out for this hardware (§6).
 
 Progress: **phase 1 (skeleton) built on `qwen4-dev`** — `quartz/arch/qwen4/` registers the
-`qwen4` architecture in `qz_archs[]` with the `Qwen` server dialect; `create()` probes the
-GGUF (every `qwen4.*` metadata key, and the layer tensor families — backbone vs GR vs QSA
-vs MTP vs MoE-only, each with a sample shape) and then refuses: the engine is phases 2-3.
-The hparams parser was deliberately **not** written against guessed key names — the probe
-output is what it will be written against once llama.cpp pins the GGUF spec.
-`scripts/fake_qwen4_gguf.py` writes a minimal fake `qwen4` GGUF to exercise the probe.
+GGUF architecture in `qz_archs[]` (as **`qwen4exp`**, the one arch llama.cpp's merged
+converter writes for every Qwen4 model, dense and MoE) with the `Qwen` server dialect;
+`create()` probes the GGUF (every `qwen4exp.*` metadata key, and the layer tensor families
+— backbone vs GR vs QSA vs MTP vs MoE-only, each with a sample shape) and then refuses:
+the engine is phases 2-3. After the llama.cpp merge (#33626) the GGUF key and tensor
+names are pinned (§4), so the hparams parser of phase 2 is written against §4 and the
+probe, not against guesses. `scripts/fake_qwen4_gguf.py` writes a minimal dense qwen4exp
+GGUF (751 tensors, merged weight pairs, both nextn conventions) to exercise the probe.
 
 ## 1. What PR 51678 is
 
@@ -36,11 +38,17 @@ config evidence so far).
 
 ## 2. The architectures
 
-| GGUF arch to be | transformers `model_type` | Heads | What it is |
+| GGUF arch | transformers `model_type` | Heads | What it is |
 |---|---|---|---|
-| `qwen4` | `qwen4` (+ `qwen4_text`, `qwen4_vision`) | `Qwen4ForCausalLM`, `Qwen4ForConditionalGeneration` (image+video), `Qwen4ForSequenceClassification` | Dense hybrid: Gated DeltaNet + Qwen Sparse Attention with GatedResidual, dense SwiGLU FFN |
-| `qwen4_moe` | `qwen4_moe` (+ `qwen4_moe_text`, `qwen4_moe_vision`) | `Qwen4MoeForCausalLM`, `Qwen4MoeForConditionalGeneration` | Same hybrid skeleton, MoE FFN + Per-Layer Embedding (PLE) — "the architecture described in Qwen4-Exp" |
-| `qwen4_exp` | `qwen4_exp` | `Qwen4ExpForCausalLM`, `Qwen4ExpForConditionalGeneration` | Predecessor (Aug 2026), open-weights preview is **Qwen3.8-Flash-Next**; MoE + PLE + MTP |
+| `qwen4exp` | `qwen4` (+ `qwen4_text`, `qwen4_vision`) | `Qwen4ForCausalLM`, `Qwen4ForConditionalGeneration` (image+video), `Qwen4ForSequenceClassification` | Dense hybrid: Gated DeltaNet + Qwen Sparse Attention with GatedResidual, dense SwiGLU FFN |
+| `qwen4exp` | `qwen4_moe` (+ `qwen4_moe_text`, `qwen4_moe_vision`) | `Qwen4MoeForCausalLM`, `Qwen4MoeForConditionalGeneration` | Same hybrid skeleton, MoE FFN + Per-Layer Embedding (PLE) — "the architecture described in Qwen4-Exp" |
+| `qwen4exp` | `qwen4_exp` | `Qwen4ExpForCausalLM`, `Qwen4ExpForConditionalGeneration` | Predecessor (Aug 2026), open-weights preview is **Qwen3.8-Flash-Next**; MoE + PLE + MTP |
+
+**One GGUF arch carries the whole family**: llama.cpp's converter maps every Qwen4
+`ForCausalLM`/`ForConditionalGeneration` to `general.architecture = qwen4exp` — dense is
+the `n_expert == 0` path with plain `ffn_gate/up/down` ("model: qwen4", #33626, §4). The
+first Qwen4 model is **Qwen4-35B-A3B** (40 layers, MoE, 3B active; its chat template
+landed with #33626).
 
 Shared building blocks (from the PR's configs and docs):
 
@@ -142,19 +150,44 @@ Still unknown until weights ship: layer count, FFN size, whether the checkpoint 
 QSA indexer weights at all, MTP head layout, and the GGUF-side names for all of the above
 (the probe prints them).
 
-## 4. Release and ecosystem status (2026-12-03)
+## 4. Release and ecosystem status (updated 2026-12-03, after the llama.cpp merge)
 
-- **Qwen4-Max**: out 2026-11-16 as a closed API model (2.4T total, 71B active, 1M ctx).
-  No open weights.
-- **Qwen4-27B**: **no weights, no model card yet** — it surfaced only through kernels pushed
-  to acceleration repos. Docs already point at `Qwen/Qwen4-27B`.
-- **Qwen3.8-Flash-Next**: Qwen's own open-weights preview of the Qwen4 architecture
-  (`model_type: qwen4_exp`): 177B MoE, PLE + MTP, 262k ctx. GGUFs exist (unsloth); runs on
-  unsloth's llama.cpp branch `qwen4exp/mtp` (`--spec-type draft-mtp`, plus an n-gram drafter
-  `ngram-mod`); **official llama.cpp support still in review** — so GGUF tensor names and
-  metadata keys for Qwen4 are not pinned anywhere yet.
-- Consequence: quartz cannot load, convert against, or A/B validate any Qwen4 GGUF today.
-  This plan's Phase 0 is a watching brief.
+- **llama.cpp: merged.** PR [#33626](https://github.com/ggml-org/llama.cpp/pull/33626)
+  "model: qwen4" (ngxson, merged 2026-12-03 18:18Z, `74e7f44`) extends the existing
+  `qwen4exp` arch: the converter registers `Qwen4ForCausalLM` / `Qwen4MoeForCausalLM`
+  (+ ConditionalGeneration) → `qwen4exp`; dense layers take `ffn_gate/up/down` when
+  `n_expert == 0`; `case 40: LLM_TYPE_35B_A3B`. The graph keeps one shared
+  implementation for dense and MoE.
+- **GGUF spec pinned** (from the merged tree, verified in the local llama.cpp clone):
+  - keys: `qwen4exp.{embedding_length, block_count, attention.head_count[_kv],
+    attention.key_length, attention.layer_norm_rms_epsilon, ssm.{conv_kernel, inner_size,
+    state_size, time_step_rank, group_count}, hyper_connection.{count, low_rank},
+    attention.indexer.{head_count, key_length, top_k}, attention.compress_ratios
+    (per-layer array, ratio on the indexed/full-attention layers, 0 on linear),
+    expert_count / expert_used_count / expert_feed_forward_length /
+    expert_shared_feed_forward_length (MoE only), ple.* (MoE only; dense writes
+    no ple_layer_ids)}`. QSA layers must share one compress ratio; `top_k` % ratio == 0.
+  - tensors: GR per layer `blk.N.hc_{attn,ffn}_{norm,down,up,inject}.weight` plus the
+    merged `hc_*_down_inject` pair (one matmul for the low-rank rows then the inject
+    rows, both scaled 1/hc); final mixer `output_hc_{norm,down,up}` (**no output_norm**:
+    the final HC mixer carries it); QSA `blk.N.indexer.{q,k}_proj.weight` + `indexer.{q,k}_norm`;
+    attention `attn_qkv` + `attn_qkv_gate` (the qkv gate) or the split `attn_q` (2× q)
+    + `attn_gate` + `attn_{q,k}_norm`; GDN `ssm_{conv1d,a,dt,norm,out}` + `ssm_beta` +
+    `ssm_alpha` or merged `ssm_beta_alpha`; MTP `blk.N.nextn.{eh_proj, enorm, hnorm,
+    hc_head_norm, hc_head_down, hc_head_up}` (MTP has its own HC mixer); MoE adds
+    `ffn_gate_inp[_shexp]`, `ffn_{gate,up,down}_shexp`, `ffn_{gate_up,down}_exps`; PLE
+    adds `per_layer_token_embd` + `blk.N.ple_{key,value,norm_key,norm_query,norm_conv,
+    conv1d}`.
+  - tokenizer: pre **`qwen4`** — tiktoken-encoded (`ignore_merges`), hashes like qwen35;
+    llama.cpp maps it to the qwen35 pre-type with ignore_merges on, clean_spaces off.
+    quartz `tokapi.cpp` needs a `TOK_PRES[]` row for it (phase 1's tokenizer step).
+- **Qwen3.8-Flash-Next** (177B, open weights since Aug): same GGUF arch, MoE + PLE +
+  MTP; unsloth GGUFs exist — a real qwen4exp file the probe can be pointed at, at
+  177B too big to be more than a probe target on this hardware.
+- **Qwen4-27B / Qwen4-35B-A3B weights**: still none on HF as of 2026-12-03 (the
+  35B-A3B chat template in #33626 says the release is close). Until they land there is
+  no file whose *dense* path (n_expert 0) can be validated against.
+- **Qwen4-Max**: closed API since 2026-11-16 (2.4T total, 71B active); never open.
 
 ## 5. What quartz already has that maps onto `qwen4`
 
@@ -184,26 +217,29 @@ QSA indexer weights at all, MTP head layout, and the GGUF-side names for all of 
   residual streams add ~40 KB f16 per parked sequence (vs ~48 MB/layer-seq GDN state that
   seq_store already parks) — noise for state, but they widen every prefill activation row
   4× and change the residual math everywhere (§8 phase 2).
-- **`qwen4_moe` / Qwen4-Exp — not feasible here.** The open-weights member (Qwen3.8-Flash-Next)
-  is 177 B: ≈190 GB at Q8_0, ~3× the total VRAM of two MI50s. Even the small placeholder MoE
-  config (512 experts × 512 × 2048 × 40 layers ≈ 64 B experts) overflows 64 GB at Q8_0.
-  Serving it needs CPU expert offload (`--n-cpu-moe`-style), a fundamentally different engine
-  from quartz's GPU-persistent kernel. **Out of scope; document and stop.** Revisit only if
-  Qwen ships an open MoE small enough to fit (≈<50 B total, top-k active ≈ dense-27B class).
+- **`qwen4_moe` / Qwen4-Exp — split verdict, revised after #33626.** The open-weights
+  member (Qwen3.8-Flash-Next, 177 B) stays out: ≈190 GB at Q8_0, ~3× the VRAM of two
+  MI50s, and serving it needs CPU expert offload, a different engine class. But the
+  **Qwen4-35B-A3B** (the first Qwen4 model, 40 layers, template already in llama.cpp)
+  is a different animal: ~35 B total ≈ 37 GB Q8_0 ≈ 18.5 GB/card at TP2 — **fits on two
+  MI50s**, the exact class inkling2 already serves (grouped expert GEMMs, shared expert,
+  top-k router). PLE adds the n-gram table (`per_layer_token_embd`, ~20M entries) and a
+  per-layer hashed-n-gram + conv state to the cache, which is the real new work.
+  Plan: dense first (§7), then a scoped phase 6 for 35B-A3B once weights land.
 
 ## 7. Plan (dense `qwen4` only)
 
 Follows the nine steps of `docs/adding-a-model.md`. Order is chosen so each phase is
 A/B-checkable before the next.
 
-**Phase 0 — watching brief (no code).** Blockers to clear, in order:
-1. Qwen4-27B open weights (HF `Qwen/Qwen4-27B`, config.json settles §3 unknowns).
-2. llama.cpp Qwen4 GGUF support merged (tensor names, `qwen4.*` hparam keys, MTP block
-   layout, mmproj) — quartz validates against llama.cpp and follows its GGUF naming.
-3. A Q8_0 GGUF with the MTP block kept (unsloth or equivalent), later a DSpine-style drafter.
-Meanwhile: nothing in quartz to change. Optional: pre-read the merged transformers
-modeling code (`models/qwen4/`) against this doc and correct §2/§3 — a day of reading,
-no engine risk.
+**Phase 0 — watching brief (one blocker left).** The GGUF spec is merged (#33626, §4);
+what remains is the weights themselves:
+1. Qwen4 open weights (Qwen4-27B or the 35B-A3B; the 35B-A3B template in llama.cpp says
+   release is close). Config.json settles §3 unknowns; a Q8_0 GGUF converted with the
+   merged converter gives the dense path a file to A/B against.
+2. A Q8_0 GGUF with the MTP block kept (unsloth or equivalent), later a DSpine-style drafter.
+Meanwhile: nothing in quartz to change beyond what is built. The probe output on the first
+real file corrects any residual §4 mismatch in one run.
 
 **Phase 1 — skeleton (`quartz/arch/qwen4/`).** Copy the qwen35 layout: prelude, namespace,
 `qz_ctx`, `qz_qwen4_create`, `qz_archs[]` row, dialect class, README/docs rows. Hparams from

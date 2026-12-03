@@ -1,27 +1,28 @@
 // qwen4: phase 1 skeleton (PLAN_QWEN4.md). The architecture is registered in qz_archs[]
-// so a Qwen4 GGUF is recognised, and create() probes the file — the metadata keys and the
-// tensor families it prints are what the hparams table (phase 2) will be written against —
-// then refuses: the engine (GatedResidual, QSA) is phases 2-3 and no Qwen4 GGUF spec
-// exists yet. Nothing here guesses key or tensor names into a parser; the probe is the
-// diagnostic that will pin them when llama.cpp merges Qwen4 support.
+// under its GGUF name — llama.cpp merged "model: qwen4" (#33626) as the existing
+// general.architecture "qwen4exp", which carries the whole Qwen4 family: dense
+// (n_expert 0, plain ffn_gate/up/down), MoE with PLE, MTP, GR, QSA. create() probes the
+// file — the metadata keys and tensor families it prints are what the hparams table
+// (phase 2) is written against — then refuses: the engine (GatedResidual, QSA) is
+// phases 2-3 and no Qwen4 GGUF exists to test against yet.
 #include "qwen4_prelude.h"
 
 namespace q40 {
 
-// The building blocks PLAN_QWEN4.md expects in a Qwen4 dense GGUF, matched loosely over
-// tensor-name suffixes so a first file can be told at a glance: the Qwen4 additions first
-// (GR hyper-connections, QSA indexer, MoE-only families), then the qwen35 backbone.
-// Specific before general: attn_hyper_connection lands in GR, not attention, and a mixer
-// name carrying "hyper" is claimed by the hyper row before the mix row can see it.
+// The tensor families of the qwen4exp GGUF, as pinned by llama.cpp's MODEL_TENSORS
+// (merged #33626, gguf-py constants.py). Matched loosely over layer-name suffixes so a
+// first file can be told at a glance: the Qwen4 additions first, then the qwen35
+// backbone. Specific before general: hc_attn_down lands in GR, not attention.
+// Top-level GR (output_hc_norm/down/up, per_layer_token_embd) prints under top-level.
 static const char * const FAMILIES[][2] = {
-    {"hyper",  "GatedResidual / hyper-connection (new, phase 2)"},
-    {"input_mix", "GR input mixer (new, phase 2)"},
-    {"index",  "QSA indexer (new, phase 3)"},
-    {"ple",    "per-layer embedding (MoE only, dense must not have it)"},
-    {"exp",    "MoE experts / router (MoE only, dense must not have it)"},
-    {"attn_",  "full attention (backbone, qwen35 has it)"},
-    {"ssm_",   "gated delta net (backbone, qwen35 has it)"},
-    {"ffn_",   "dense FFN (backbone, qwen35 has it)"},
+    {"hc_",     "GatedResidual / hyper-connection (new, phase 2)"},
+    {"indexer", "QSA indexer (new, phase 3)"},
+    {"ple",     "per-layer embedding (MoE only, dense must not have it)"},
+    {"exps",    "MoE experts (MoE only, dense must not have it)"},
+    {"gate_inp", "MoE router (MoE only, dense must not have it)"},
+    {"attn_",   "full attention (backbone, qwen35 has it)"},
+    {"ssm_",    "gated delta net (backbone, qwen35 has it)"},
+    {"ffn_",    "dense FFN (dense Qwen4's own path, #33626)"},
 };
 static const char NEXTN_FAM[]    = "MTP block (nextn, reuse from qwen35)";
 static const char OTHER_FAM[]   = "unmatched (no known family yet)";
@@ -82,13 +83,13 @@ static int layer_index(const char * s) {
 // blk.<n>.nextn.<suffix> (qwen35_hparams.cpp classifies by the suffix), so that comes
 // first; a top-level nextn.<n>. form is kept as a fallback in case llama.cpp moves it.
 static void probe(const qz_gguf & g) {
-    fprintf(stderr, "qwen4: probing %s\n", g.str("general.name").c_str());
-    fprintf(stderr, "qwen4: %lld metadata keys, %lld tensors\n",
+    fprintf(stderr, "qwen4exp: probing %s\n", g.str("general.name").c_str());
+    fprintf(stderr, "qwen4exp: %lld metadata keys, %lld tensors\n",
             (long long) g.ctx->kvs.size(), (long long) g.ctx->tinfo.size());
 
-    fprintf(stderr, "qwen4: metadata keys:\n");
+    fprintf(stderr, "qwen4exp: metadata keys:\n");
     for (const gguf_kv & kv : g.ctx->kvs) {
-        if (kv.key.rfind("qwen4.", 0) != 0) continue;   // qwen4.* is ours to pin; general.* the loader's
+        if (kv.key.rfind("qwen4exp.", 0) != 0) continue;   // qwen4exp.* is ours to pin; general.* the loader's
         fprintf(stderr, "  %s = %s\n", kv.key.c_str(), kv_value(kv).c_str());
     }
 
@@ -117,7 +118,7 @@ static void probe(const qz_gguf & g) {
             F.ty = t.type;
         }
     }
-    fprintf(stderr, "qwen4: tensor families:\n");
+    fprintf(stderr, "qwen4exp: tensor families:\n");
     for (const auto & [name, F] : by_family) {
         fprintf(stderr, "  %-56s %d suffixes, first %s%d: [%lld, %lld, %lld, %lld] %s\n",
                 name.c_str(), (int) F.suf.size(), F.pfx, F.first_il,
@@ -128,14 +129,14 @@ static void probe(const qz_gguf & g) {
     for (const std::string & s : other) fprintf(stderr, "  %s: %s\n", TOPLEVEL_MSG, s.c_str());
 }
 
-// qz_archs[] entry: recognise qwen4, probe, refuse. The engine is phases 2-3. qz_create
-// dispatches here only on an exact general.architecture match, so the arch is qwen4.
+// qz_archs[] entry: recognise qwen4exp, probe, refuse. The engine is phases 2-3. qz_create
+// dispatches here only on an exact general.architecture match, so the arch is qwen4exp.
 static qz_ctx * create(const char * model, const qz_create_opts & o) {
     (void) o;
     qz_gguf g;
-    if (!g.open(model)) { fprintf(stderr, "qwen4: cannot open %s\n", model); return nullptr; }
+    if (!g.open(model)) { fprintf(stderr, "qwen4exp: cannot open %s\n", model); return nullptr; }
     probe(g);
-    fprintf(stderr, "qwen4: the engine is not built yet (PLAN_QWEN4.md: phase 2 GatedResidual,"
+    fprintf(stderr, "qwen4exp: the engine is not built yet (PLAN_QWEN4.md: phase 2 GatedResidual,"
                     " phase 3 QSA); refusing to load %s\n", model);
     return nullptr;
 }
