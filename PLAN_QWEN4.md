@@ -224,6 +224,31 @@ Concretely: persistent-decode state layout (4×5120 f16 + norm state), prefill r
 blob definition for the prefix cache, parked-sequence copies for seq_store. Verify first
 against llama.cpp on prompts ≤ 2048 tokens with QSA not yet active (next phase).
 
+*Engine mapping (read off `qwen35_cycle.hip`'s phases; equations verified numerically,
+`scripts/qwen4_gr_check.py`: f64 reference vs f32 engine-style loops, max diff 1.1e-6):*
+- **State**: the trunk's one-stream `h` (`y_core`/`xprev`, QZ_D=5120 f16) becomes 4
+  streams [4][5120]; the parked blob (`dn`, `cs` staging in `qz_pcache`/seq_store) grows
+  by 3×QZ_D ≈ 30 KB/seq — noise next to the GDN state it already carries.
+- **Phase A** (norm of h + prev ffn out / embedding) becomes: per-branch Gemma norm, then
+  **mix** for the attention block's input — a K=20480→N=320 GEMV, silu(/hc), a
+  K=320→N=20480 GEMV, sigmoid, weighted mean over the 4 streams. GR is stateless, so the
+  conv/GDN state plumbing is untouched.
+- **Phase G** (`h = x + core out`, post norm) and **Phase J** (ffn down + fused residual
+  into `xprev`) become **combine**: `q = 2·sigmoid(W_inject·hn/hc)` (K=20480→N=4), inject
+  `y` into every stream; the FFN block then takes its own mix.
+- **Per token**: 2 mixes + 2 combines per layer × ~64 layers — 256 small GEMV pairs
+  riding the existing phase structure, no new synchronisation; `h_nextn` (the MTP
+  catch-up input) becomes the **final mix-only mixer**'s output (§3a), then the last norm.
+- **Weights ledger**: per GR instance W_down + W_up are 20480×320 each → ~13.2 M params;
+  2 instances per layer + the final mixer ≈ **1.7-1.8 GB extra Q8_0** across the trunk,
+  ~0.9 GB/card at TP2 — preflight and `docs/requirements.md` must carry it.
+- **Prefill** (`qwen35_prefill.h`): activation rows widen 4× ([M, 20480]); the chunk GEMMs
+  gain mix/combine epilogues; the mix down-proj is the only new large-K GEMM.
+- **TP slice**: down splits rowwise over streams (partial sums), up columnwise per
+  stream, inject replicated — finalise against the probe's real shapes (the transformers
+  tp_plan pins `input_mix_weight_down` rowwise_split_input; the rest of its plan was in
+  the truncated part of the config and re-checks against the GGUF).
+
 **Phase 3 — QSA indexer + sparse attention.** Key property for bring-up: with
 `indexer_budget=2048`, any sequence ≤ 2048 tokens selects **every** block, so QSA output
 equals plain full attention — phases 1–2 validate without any selection logic. Then:
