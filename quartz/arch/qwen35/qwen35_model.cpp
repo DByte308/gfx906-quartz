@@ -1154,6 +1154,7 @@ static qz_ctx * create(const char * model, const qz_create_opts & o) {
 
 }   // namespace q35
 
+#include "core/batch.h"
 #include "mvs_batch.h"
 
 qz_ctx * qz_qwen35_create(const char * model, const qz_create_opts & o) { return q35::create(model, o); }

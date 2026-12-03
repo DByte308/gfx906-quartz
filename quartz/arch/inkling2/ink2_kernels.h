@@ -21,6 +21,9 @@ constexpr int GUL = 2 * FFL;                            // local gate + up rows 
 // at least a window of WIN plus the in-flight chunk, and the slack keeps a prefix-cache
 // snapshot at s restorable while writes stay below s - WIN + 1 + PF_RING.
 constexpr int PF_M = 2048, PF_RING = 8192;
+// a batch slot's SWA ring (ink2_engine.h): never a prefill chunk, only the window and a round
+constexpr int SL_RING = 2048;
+static_assert(SL_RING >= WIN + 16, "a slot ring holds a window plus a verify round");
 static_assert(PF_RING >= WIN + PF_M, "the SWA ring holds a window plus a chunk");
 // Full-attention cache pages. The 8 full slots' K and V and the drafter's 3 layers' K and V
 // are 22 buffers of the pool, each [pool_pages][64][KVL] f16 ([buffer][page]: a buffer stays
@@ -296,6 +299,7 @@ struct hpost {
     __half * qh;                                             // out: q as f16 * log2(e)/sqrt(HD), [QL]
     __half * kc, * vc;                                       // the cache rows to write
     float tau, qk_clip, rel_clip, eps;
+    int rmask;                                               // SWA ring rows - 1 (PF_RING, SL_RING)
 };
 // dmax: the table entries computed (TBW, or min(TBW, pos + 1) in the persistent kernel)
 __device__ __forceinline__ void d_head_post(const hpost & a, int b, int t, bool act, int dmax = TBW) {
@@ -368,7 +372,7 @@ struct attn_args {
     const float * tb, * gate;
     const __half * qh;            // q as f16 * log2(e)/sqrt(HD), pre-scaled by head post
     const __half * kc, * vc;      // cache base: row r at r * KVL
-    int pos, full;
+    int pos, full, rmask;         // rmask: the SWA ring's rows - 1 (PF_RING live, SL_RING batch slots)
     const int * pt;               // full layers: the sequence's page table (null: ink_ptab, the live one)
     unsigned char * oq; float * os;
     float * part;                 // [HKVL][ATT_SPL][GQ][ATT_PW]

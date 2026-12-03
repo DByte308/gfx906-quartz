@@ -9,6 +9,7 @@
 #include "core/switch.h"
 #include "core/draft_cal.h"
 #include "core/graph_check.h"
+#include "core/batch.h"
 
 #include <atomic>
 #include <algorithm>
@@ -63,25 +64,10 @@ struct ink2_ctx : qz_ctx {
     static constexpr int NSWB = 2 * (NAPP - 8);   // SWA ring buffers per card (K and V of 40 slots)
     static size_t win_bytes() { return (size_t) NSWB * (WIN - 1) * KVL * sizeof(__half); }
     static size_t hist_bytes() { return (size_t) NAPP * 3 * CHL * 4; }
-    // the SWA window of a restore point at s, between card c's rings and host (async)
-    void win_copy(int c, int s, char * host, int dir, hipStream_t st) {
-        const int f0 = s - (WIN - 1);
-        int b = 0;
-        for (int sl = 0; sl < NAPP; sl++) {
-            if (is_full(slot_phys(sl))) continue;
-            for (int kv = 0; kv < 2; kv++, b++) {
-                __half * ring = kv ? E.C[c].vc[sl] : E.C[c].kc[sl];
-                for (int j = std::max(0, f0); j < s;) {
-                    const int r = j & (PF_RING - 1), n = std::min(s - j, PF_RING - r);
-                    __half * dv = ring + (size_t) r * KVL;
-                    char * ho = host + ((size_t) b * (WIN - 1) + (j - f0)) * KVL * sizeof(__half);
-                    const size_t nb = (size_t) n * KVL * sizeof(__half);
-                    if (dir == qz_seq_store::D2H) ICHECK(hipMemcpyAsync(ho, dv, nb, hipMemcpyDeviceToHost, st));
-                    else                          ICHECK(hipMemcpyAsync(dv, ho, nb, hipMemcpyHostToDevice, st));
-                    j += n;
-                }
-            }
-        }
+    // the SWA window of a restore point at s, between card c's rings (of sequence slot sl:
+    // 0 the live one, else a batch slot) and host [80][1023][KVL] (async)
+    void win_copy(int c, int s, char * host, int dir, hipStream_t st, int sl = 0) {
+        E.ring_copy(c, sl, s - (WIN - 1), s, host, dir == qz_seq_store::D2H ? 0 : 1, st);
     }
     // DSpark drafter (QZ_DRAFTER=<drafter gguf>) for speculative rounds. The anchor and
     // the 7 drafts are the 8 rows of the verify kernel (ink2_verify.h).
@@ -215,6 +201,22 @@ struct ink2_ctx : qz_ctx {
     // time slicing: a text request ends its generate on the scheduler's yield flag (stop 5)
     // at the next decode round or prefill chunk; image requests run to completion
     bool supports_yield() const override { return true; }
+    // the batched decode (ink2_batch.h): one plain verify row per stream, each sequence in
+    // a batch slot (its own conv history, SWA rings and page table) beside the live one
+    struct bslot { bool on = false; std::vector<int> tab; };   // tab: its page references (-1 none)
+    bslot bs[INK_SLOTS + 1];          // 1 .. E.nslot; 0 is the live sequence's
+    int ms_cap = -1;                  // >= 0: generate stops after the prefill and takes into batch slot ms_cap
+    int max_batch() const override { return seq.npg && E.nslot >= 2 ? E.nslot : 1; }
+    bool batchable(const qz_req & r) const override {
+        if (r.n_images || !seq.npg) return false;
+        if (std::find(r.prompt.begin(), r.prompt.end(), IMG_PAD) != r.prompt.end()) return false;
+        qz_sampling m;
+        return r.greedy || qz_sampling_from_c(&r.smp, m);
+    }
+    void decode_batch(qz_req * const * rs, int n) override;   // ink2_batch.h
+    void take_slot(int sl, const int32_t * prompt, int P);
+    bool grow_slot(int sl, int upto);
+    void clear_slot(int sl);
     int y_prev = -1;      // this request's previous yield snapshot's pos
     void clear_abort() override { abort_flag = false; }
     void sync2() {
@@ -496,6 +498,12 @@ struct ink2_ctx : qz_ctx {
             return fin(-1);
         }
         st.n_cached = start;
+        if (ms_cap >= 0) {   // a batch member: its state through row P - 2 into the batch slot
+            if (!resume) { st.stop = -1; return fin(-1); }   // batchable requests continue a decode
+            take_slot(ms_cap + 1, prompt, n_prompt);
+            st.prefill_cycles = n_prompt - start;
+            return fin(0);
+        }
         ring_mark(n_prompt - 1, n_prompt - 1);
         if (did_last) {
             // Restore the full prompt's conv history after pc.prefill() queued its P - 1 snapshot.
@@ -983,10 +991,20 @@ static qz_ctx * create(const char * path, const qz_create_opts & o) {
     }
     c->store_init();
     if (qz_env_int("QZ_INK_MSCHK", 0)) c->mk.on = c->E.alloc_slots(1);
+    else if (c->seq.npg) {   // batch slots (QZ_INK_SLOTS, 0 = no batching)
+        const int ns = std::min(qz_env_int("QZ_INK_SLOTS", 8), INK_SLOTS);
+        if (ns >= 2) {
+            int k = 0;
+            while (k < ns && c->E.alloc_slots(k + 1)) k++;
+            fprintf(stderr, "inkling2: %d batch slots\n", k);
+        }
+    }
     ICHECK(hipSetDevice(qz_dev_of(0)));
     qz_mem_report(stderr, QZ_NC);
     return c;
 }
+
+#include "ink2_batch.h"
 
 }   // namespace ink2
 

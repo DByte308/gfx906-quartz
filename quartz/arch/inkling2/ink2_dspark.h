@@ -277,10 +277,15 @@ static __global__ __launch_bounds__(256) void k_ds_gemv_wide(const unsigned char
             for (int s = 0; s < S; s++)
                 if (r0 + s < N) y[(size_t) t * N + r0 + s] = acc[t][s];
 }
+// The rows of a fill that are not one sequence's consecutive positions (a batch round: one
+// row per stream): row r at position p[r], its cache row k[r] (the stream's page table).
+// n = 0: the rows are pos0 .. through the live table.
+struct ds_rowmap { int n; int p[8]; int k[8]; };
 // per (row, head) RMSNorm by w over 128 lanes, then NeoX rope at pos0 + row. x is
 // [rows][nh][128]; head blockIdx.x < nq reads q, the rest read k.
 static __global__ __launch_bounds__(128) void k_ds_hnorm_rope(float * xq, const float * wq, int nq, float * xk, const float * wk,
-                                                              int nk, int pos0, float eps, const int * posp = nullptr) {
+                                                              int nk, int pos0, float eps, const int * posp = nullptr,
+                                                              ds_rowmap rm = ds_rowmap{}) {
     __shared__ float red[4], s[HD];
     const bool isq = (int) blockIdx.x < nq;
     float * x = isq ? xq : xk;
@@ -299,7 +304,7 @@ static __global__ __launch_bounds__(128) void k_ds_hnorm_rope(float * xq, const 
     __syncthreads();
     if (e < HD / 2) {
         const float inv = powf(DS_THETA, -2.f * e / HD);
-        const float ang = (float) ((posp ? *posp : pos0) + (int) blockIdx.y) * inv;
+        const float ang = (float) (rm.n ? rm.p[blockIdx.y] : (posp ? *posp : pos0) + (int) blockIdx.y) * inv;
         float sn, cs;
         sincosf(ang, &sn, &cs);
         const float x0 = s[e], x1 = s[e + HD / 2];
@@ -308,10 +313,11 @@ static __global__ __launch_bounds__(128) void k_ds_hnorm_rope(float * xq, const 
     }
 }
 // f32 rows [m][DS_KVL] of this card's kv heads into the f16 cache at rows pos0 ..
-static __global__ void k_ds_store(const float * k, const float * v, __half * ck, __half * cv, int pos0, int m) {
+static __global__ void k_ds_store(const float * k, const float * v, __half * ck, __half * cv, int pos0, int m,
+                                  ds_rowmap rm = ds_rowmap{}) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= m * DS_KVL) return;
-    const size_t o = ink_kv_row(pos0 + i / DS_KVL) * DS_KVL + i % DS_KVL;   // paged rows
+    const size_t o = (rm.n ? (size_t) rm.k[i / DS_KVL] : ink_kv_row(pos0 + i / DS_KVL)) * DS_KVL + i % DS_KVL;   // paged rows
     ck[o] = __float2half(k[i]);
     cv[o] = __float2half(v[i]);
 }
@@ -1123,9 +1129,12 @@ struct ink2_dspark {
     // fill context rows p0 .. p0 + m - 1 from their features, which sit on card 0 at row
     // stride tstride floats. g takes the last row. Card 0 mixes and quantizes the rows for
     // the 3 layers and hands the int8 planes to the other cards; each card fills its own kv heads.
-    void fill(const float * taps, size_t tstride, int p0, int m) {
+    // rm: the rows' own positions and cache rows (a batch round, m <= 8), else p0 ..
+    void fill(const float * taps, size_t tstride, int p0, int m, const ds_rowmap * rm = nullptr) {
         if (m > PF_M) { fprintf(stderr, "dspark: fill of %d rows (max %d)\n", m, PF_M); exit(1); }
         const bool batched = m > 8;
+        const ds_rowmap rm0 = rm ? *rm : ds_rowmap{};
+        if (rm && m > 8) { fprintf(stderr, "dspark: a mapped fill of %d rows (max 8)\n", m); exit(1); }
         {
             ICHECK(hipSetDevice(qz_dev_of(0)));
             hipStream_t st = E->C[0].st;
@@ -1183,8 +1192,9 @@ struct ink2_dspark {
                         const float * s = k.fs + ((size_t) l * m + r0) * (D / 32);
                         gemv(st, q, s, k.L[l].kc, k.ckf, n);
                         gemv(st, q, s, k.L[l].vc, k.cvf, n);
-                        k_ds_hnorm_rope<<<dim3(DS_NKVL, n), 128, 0, st>>>(k.ckf, k.L[l].kcn, DS_NKVL, k.ckf, k.L[l].kcn, 0, p0 + r0, DS_EPS);
-                        k_ds_store<<<(n * DS_KVL + 255) / 256, 256, 0, st>>>(k.ckf, k.cvf, k.ck[l], k.cv[l], p0 + r0, n);
+                        k_ds_hnorm_rope<<<dim3(DS_NKVL, n), 128, 0, st>>>(k.ckf, k.L[l].kcn, DS_NKVL, k.ckf, k.L[l].kcn, 0, p0 + r0, DS_EPS,
+                                                                          nullptr, rm0);
+                        k_ds_store<<<(n * DS_KVL + 255) / 256, 256, 0, st>>>(k.ckf, k.cvf, k.ck[l], k.cv[l], p0 + r0, n, rm0);
                     }
                 }
             }

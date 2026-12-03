@@ -201,7 +201,7 @@ VR_NI void d_head_post_v(const hpost & a, int b, int t, bool act, int dmax, int 
 VR_NI void v_head_post(CK hpost * e, int pos, int krow, float tau, int v, int tid, int r, int lr, float * uh, int rsf, const float * hb, int nper) {
     asm volatile ("" : "+v"(tid));
     hpost h = *e;
-    const size_t row = e->dk ? (size_t) krow : (size_t) (pos % PF_RING);   // dk: full layers only; krow from the host (a table read here breaks the kernel's codegen)
+    const size_t row = e->dk ? (size_t) krow : (size_t) (pos & e->rmask);   // dk: full layers only; krow from the host (a table read here breaks the kernel's codegen)
     h.qr = qz_gp(h.qr); h.rr = qz_gp(h.rr); h.sk = qz_gp(h.sk); h.kr = qz_gp(h.kr); h.vr = qz_gp(h.vr);
     h.dk = h.dk ? qz_gp(h.dk) : nullptr; h.dv = h.dv ? qz_gp(h.dv) : nullptr;
     h.qclip = qz_gp(h.qclip); h.rclip = qz_gp(h.rclip); h.relb = qz_gp(h.relb); h.kconv = qz_gp(h.kconv); h.vconv = qz_gp(h.vconv);
@@ -1107,6 +1107,24 @@ static __global__ void k_vcommit(float * hist, const float * uh, int m, int rb) 
     const int slot = i / CHL, ch = i % CHL;
     float * h = hist + (size_t) slot * 3 * CHL + ch;
     const float * u = uh + ((size_t) slot * VR + rb) * CHL + ch;
+    float nv[3];
+    #pragma unroll
+    for (int k = 0; k < 3; k++) {
+        const int q = m + k;
+        nv[k] = q < 3 ? h[(size_t) q * CHL] : u[(size_t) (q - 3) * CHL];
+    }
+    #pragma unroll
+    for (int k = 0; k < 3; k++) h[(size_t) k * CHL] = nv[k];
+}
+// the streams of a multi-stream round at once (blockIdx.y = stream s): stream s's m[s]
+// rows from row rb[s] into the conv history of its sequence slot sl[s]
+struct vcommit_ms { int sl[VR], rb[VR], m[VR]; };
+static __global__ void k_vcommit_ms(float * hist0, const float * uh, vcommit_ms a) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x, s = blockIdx.y;
+    if (i >= NAPP * CHL || a.m[s] <= 0) return;
+    const int slot = i / CHL, ch = i % CHL, m = a.m[s];
+    float * h = hist0 + ((size_t) a.sl[s] * NAPP + slot) * 3 * CHL + ch;
+    const float * u = uh + ((size_t) slot * VR + a.rb[s]) * CHL + ch;
     float nv[3];
     #pragma unroll
     for (int k = 0; k < 3; k++) {

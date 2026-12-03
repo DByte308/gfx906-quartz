@@ -47,7 +47,7 @@ struct ink2_card {
     int * ptab_d = nullptr;                   // this card's ink_ptab
     float * hist;                             // [1 + INK_SLOTS][NAPP][3][CHL]: the live sequence's, then the batch slots'
     // batch slots 1 .. nslot (ink2_verify.h's sequence slots): each its own SWA rings
-    // ([80 buffers][PF_RING][KVL], the 40 SWA slots' K and V in application order) and page
+    // ([80 buffers][SL_RING][KVL], the 40 SWA slots' K and V in application order) and page
     // table; slot 0 is the live sequence (kc / vc and ink_ptab)
     __half * sring[INK_SLOTS + 1] = {};
     int * spt_d[INK_SLOTS + 1] = {};
@@ -377,9 +377,9 @@ struct ink2_engine {
         a.hist = K.hist + (size_t) slot * 3 * CHL;
         a.qh = K.qh; a.tb = K.TB;
         a.kc = K.kc[slot]; a.vc = K.vc[slot];              // + the row, per token
-        a.tau = 1.f; a.qk_clip = hp.qk_clip; a.rel_clip = hp.rel_clip; a.eps = hp.eps;
+        a.rmask = PF_RING - 1; a.tau = 1.f; a.qk_clip = hp.qk_clip; a.rel_clip = hp.rel_clip; a.eps = hp.eps;
         attn_args & t = e.at;
-        t.qh = K.qh; t.tb = K.TB; t.gate = K.GR; t.kc = K.kc[slot]; t.vc = K.vc[slot]; t.full = full;
+        t.qh = K.qh; t.tb = K.TB; t.gate = K.GR; t.kc = K.kc[slot]; t.vc = K.vc[slot]; t.full = full; t.rmask = PF_RING - 1;
         t.oq = K.oq; t.os = K.os; t.part = K.apart; t.cnt = K.acnt;
         e.go = gj({job(L.out, K.oq, K.os, K.PART[0])}, e.ngo);
         e.pconv = L.pconv; e.hsa = K.hist + (size_t) slot * 3 * CHL + H_A; e.blk = push >= 0 ? K.BLK[push] : nullptr;
@@ -522,11 +522,11 @@ struct ink2_engine {
             for (int s = 0; s < NAPP; s++) if (swa_index[s] == b / 2) { k = s; break; }
             return b & 1 ? C[c].vc[k] : C[c].kc[k];
         }
-        return C[c].sring[sl] + (size_t) b * PF_RING * KVL;
+        return C[c].sring[sl] + (size_t) b * SL_RING * KVL;
     }
     float * hist_of(int c, int sl) const { return C[c].hist + (size_t) sl * NAPP * 3 * CHL; }
     void map_swa() { for (int s = 0, k = 0; s < NAPP; s++) swa_index[s] = is_full(slot_phys(s)) ? -1 : k++; }
-    // n batch slots on every card (rings 640 MB per slot and card); false: no room
+    // n batch slots on every card (rings 160 MB per slot and card); false: no room
     bool alloc_slots(int n) {
         map_swa();
         n = std::min(n, INK_SLOTS);
@@ -535,7 +535,7 @@ struct ink2_engine {
                 ink2_card & K = C[c];
                 ICHECK(hipSetDevice(qz_dev_of(c)));
                 qz_mem_scope mem("batch slots");
-                if (qz_dmalloc((void **) &K.sring[sl], (size_t) 2 * (NAPP - 8) * PF_RING * KVL * sizeof(__half)) != hipSuccess ||
+                if (qz_dmalloc((void **) &K.sring[sl], (size_t) 2 * (NAPP - 8) * SL_RING * KVL * sizeof(__half)) != hipSuccess ||
                     qz_dmalloc((void **) &K.spt_d[sl], INK_PTAB_MAX * sizeof(int)) != hipSuccess) {
                     ICHECK(hipSetDevice(qz_dev_of(0)));
                     return false;
@@ -557,22 +557,33 @@ struct ink2_engine {
         }
         ICHECK(hipSetDevice(qz_dev_of(0)));
     }
+    static int ring_rows(int sl) { return sl ? SL_RING : PF_RING; }
+    // the SWA rows [a, b) of every ring of sequence slot sl on card c, to or from host
+    // ([80][b - a][KVL]: dir 0 device to host, 1 host to device) or (dsl >= 0) to slot dsl
+    void ring_copy(int c, int sl, int a, int b, char * host, int dir, hipStream_t st, int dsl = -1) {
+        const int m = ring_rows(sl), md = dsl >= 0 ? ring_rows(dsl) : 1 << 30;
+        for (int k = 0; k < 2 * (NAPP - 8); k++)
+            for (int j = std::max(a, 0); j < b;) {
+                const int r = j & (m - 1), rd = j & (md - 1), n = std::min({b - j, m - r, md - rd});
+                __half * dv = swa_buf(c, sl, k) + (size_t) r * KVL;
+                const size_t nb = (size_t) n * KVL * sizeof(__half);
+                if (dsl >= 0) ICHECK(hipMemcpyAsync(swa_buf(c, dsl, k) + (size_t) rd * KVL, dv, nb, hipMemcpyDeviceToDevice, st));
+                else {
+                    char * ho = host + ((size_t) k * (b - a) + (j - a)) * KVL * sizeof(__half);
+                    if (dir == 0) ICHECK(hipMemcpyAsync(ho, dv, nb, hipMemcpyDeviceToHost, st));
+                    else          ICHECK(hipMemcpyAsync(dv, ho, nb, hipMemcpyHostToDevice, st));
+                }
+                j += n;
+            }
+    }
     // sequence slot sl's conv history and SWA window (positions s - 1023 .. s - 1) from the
     // live sequence's (the full layers' rows go by page references, the caller's)
     void slot_copy_live(int sl, int s) {
-        const int f0 = std::max(0, s - (WIN - 1));
         for (int c = 0; c < QZ_NC; c++) {
             ink2_card & K = C[c];
             ICHECK(hipSetDevice(qz_dev_of(c)));
             ICHECK(hipMemcpyAsync(hist_of(c, sl), K.hist, (size_t) NAPP * 3 * CHL * 4, hipMemcpyDeviceToDevice, K.st));
-            for (int b = 0; b < 2 * (NAPP - 8); b++)
-                for (int j = f0; j < s;) {
-                    const int r = j & (PF_RING - 1), n = std::min(s - j, PF_RING - r);
-                    const size_t o = (size_t) r * KVL;
-                    ICHECK(hipMemcpyAsync(swa_buf(c, sl, b) + o, swa_buf(c, 0, b) + o, (size_t) n * KVL * sizeof(__half),
-                                          hipMemcpyDeviceToDevice, K.st));
-                    j += n;
-                }
+            ring_copy(c, 0, s - (WIN - 1), s, nullptr, 0, K.st, sl);
         }
         for (int c = 0; c < QZ_NC; c++) { ICHECK(hipSetDevice(qz_dev_of(c))); ICHECK(hipStreamSynchronize(C[c].st)); }
         ICHECK(hipSetDevice(qz_dev_of(0)));
@@ -587,6 +598,7 @@ struct ink2_engine {
             const int k = swa_index[e.slot];
             __half * kb = swa_buf(c, sl, 2 * k), * vb = swa_buf(c, sl, 2 * k + 1);
             e.hp.kc = kb; e.at.kc = kb; e.hp.vc = vb; e.at.vc = vb;
+            e.hp.rmask = e.at.rmask = SL_RING - 1;
         }
     }
     void vplan() {
@@ -687,6 +699,16 @@ struct ink2_engine {
     }
     // the conv histories of the m committed rows (both cards)
     void commit(int m) { commit_s(0, 0, m); }
+    // a multi-stream round's streams at once: stream s (rows from rb[s], slot sl[s]) commits m[s] rows
+    void commit_ms(const int * sl, const int * rb, const int * m, int ns) {
+        vcommit_ms a{};
+        for (int s = 0; s < ns; s++) { a.sl[s] = sl[s]; a.rb[s] = rb[s]; a.m[s] = m[s]; }
+        for (int c = 0; c < QZ_NC; c++) {
+            ink2_card & K = C[c];
+            ICHECK(hipSetDevice(qz_dev_of(c)));
+            k_vcommit_ms<<<dim3((NAPP * CHL + 255) / 256, ns), 256, 0, K.st>>>(K.hist, K.uh, a);
+        }
+    }
     // the m first rows of the stream at row rb (sequence slot sl) into its conv history
     void commit_s(int sl, int rb, int m) {
         for (int c = 0; c < QZ_NC; c++) {
