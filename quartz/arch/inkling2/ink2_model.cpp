@@ -164,6 +164,10 @@ struct ink2_ctx : qz_ctx {
     }
     int max_ctx() const override { return E.ctx; }
     void abort() override { abort_flag = true; }
+    // time slicing: a text request ends its generate on the scheduler's yield flag (stop 5)
+    // at the next decode round or prefill chunk; image requests run to completion
+    bool supports_yield() const override { return true; }
+    int y_prev = -1;      // this request's previous yield snapshot's pos
     void clear_abort() override { abort_flag = false; }
     void sync2() {
         for (int c = 0; c < QZ_NC; c++) { ICHECK(hipSetDevice(qz_dev_of(c))); ICHECK(hipStreamSynchronize(E.C[c].st)); }
@@ -214,8 +218,17 @@ struct ink2_ctx : qz_ctx {
         h.reset = [&] { E.reset(); hi = -1; };
         h.restored = [&] { sync2(); };
         bool did_last = false;
+        // a yield ends the prefill at a chunk boundary like an abort (the cache keeps the
+        // chunks done); image requests never yield
+        const std::atomic<int> * yfl = nullptr;
+        // a resumed slice computes its last prompt row with the decode step, as the
+        // unsliced run computed that row (a verify row or a step, bit-identical), so the
+        // slices give the unsliced tokens
+        const bool resume = req_slice > 0;
+        if (req_slice == 0) y_prev = -1;
         h.chunk = [&](int a, int b, int mid) {
-            if (b == n_prompt - 1 && n_prompt - a <= PF_M) {
+            if (yfl && yfl->load()) return -1;
+            if (!resume && b == n_prompt - 1 && n_prompt - a <= PF_M) {
                 hi = std::max(hi, n_prompt - 1);
                 did_last = true;
                 return EPF.prefill(prompt, a, n_prompt, true, mid, b - a) ? 0 : -1;
@@ -225,7 +238,7 @@ struct ink2_ctx : qz_ctx {
         };
         h.sync = [&] { sync2(); };
         h.valid = [&](int s) { return hi < s - WIN + 1 + PF_RING; };
-        h.aborted = [&] { return abort_flag.load(); };   // 0b: an abort keeps the cache
+        h.aborted = [&] { return abort_flag.load() || (yfl && yfl->load()); };   // 0b: an abort or a yield keeps the cache
         std::vector<uint64_t> keys(prompt, prompt + n_prompt);
         std::vector<int> irow;
         if (n_images || std::find(prompt, prompt + n_prompt, IMG_PAD) != prompt + n_prompt) {
@@ -233,14 +246,15 @@ struct ink2_ctx : qz_ctx {
             EPF.irow = irow.data(); for (int c = 0; c < QZ_NC; c++) EPF.img[c] = img_dev[c];
         }
         struct unset { ink2_pf & f; ~unset() { f.irow = nullptr; } } un{EPF};
+        if (irow.empty()) yfl = &yield_flag;
         // 0c: the owner of this request's snapshots, the server's session id or the
         // prompt through the end of the second message
         pc.owner = owner_req.empty() ? qz_pcache::owner_of(keys, END_MESSAGE)
                                      : qz_pcache::owner_hash(owner_req.data(), owner_req.size());
         const int start = pc.prefill(prompt, n_prompt, keys, END_MESSAGE, PF_M, tail, h);
-        if (start < 0) {   // an abort is not a failure: the cache kept what was written
-            st.stop = abort_flag ? 2 : -1;
-            return fin(st.stop == 2 ? 0 : -1);
+        if (start < 0) {   // an abort or a yield is not a failure: the cache kept what was written
+            st.stop = abort_flag ? 2 : yfl && yfl->load() ? 5 : -1;
+            return fin(st.stop == 2 || st.stop == 5 ? 0 : -1);
         }
         st.n_cached = start;
         hi = std::max(hi, n_prompt - 1);
@@ -250,6 +264,9 @@ struct ink2_ctx : qz_ctx {
                 ICHECK(hipSetDevice(qz_dev_of(c)));
                 ICHECK(hipMemcpyAsync(E.C[c].hist, ehist[c], pc.blobs[0].bytes, hipMemcpyDeviceToDevice, E.C[c].st));
             }
+        } else if (resume) {
+            E.step(prompt[n_prompt - 1], n_prompt - 1, true);   // the step writes the conv history itself
+            if (ds_on) DS.fill(DS.tap, 4 * D, n_prompt - 1, 1);
         } else {
             // The last row and its logits go through the same batched path when it did not fit the final chunk.
             if (!EPF.prefill(prompt, n_prompt - 1, n_prompt, true)) {
@@ -442,6 +459,9 @@ struct ink2_ctx : qz_ctx {
             if (!anchor) anc = pick();
             anchor = false;
             if (emit(anc)) break;
+            // a yield ends here like max_new: the anchor is emitted and its row is the
+            // continuation's last prompt row, computed again by the resume's step
+            if (yfl && yfl->load()) { st.stop = 5; break; }
             const int nr = std::min(pick_rows(), rows_cap), nd = nr - 1;
             if (!dsr || pos + nr > E.ctx || !spec) {
                 const auto ts0 = clk::now();
@@ -564,7 +584,13 @@ struct ink2_ctx : qz_ctx {
         // cut the emit: the next turn's template echoes it). The drafter's context
         // rows follow the same commit. The next turn's prefill then recomputes at
         // most one row of the output.
-        if ((st.stop == 0 || st.stop == 1) && (!gen.empty() || stop_tok)) {
+        if ((st.stop == 0 || st.stop == 1 || st.stop == 5) && (!gen.empty() || stop_tok)) {
+            // a yield's snapshot supersedes this request's previous one, so the slices of
+            // one request do not evict other sessions' snapshots
+            if (st.stop == 5) {
+                if (y_prev >= 0) pc.forget_owned(y_prev, pc.owner);
+                y_prev = n_prompt + (int) gen.size() - 1;
+            }
             const int s = n_prompt + (int) gen.size() - (st.stop == 1 ? 0 : 1);
             if (pend && s > pend_pos) {
                 E.commit(s - pend_pos);
