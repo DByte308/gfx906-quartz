@@ -41,6 +41,7 @@ struct ds_rmeta {
     unsigned int seed;      // sampled: request seed
     unsigned int rnd;       // sampled: round counter
     float cap;              // sampled: logit softcap
+    const int * pt;         // the context's page table (a batch slot's), null: ink_ptab (the live one)
 };
 
 // the DFlash exchange's peer flag pointers: px[k - 1] is peer k's array, slot NC - 1 - k
@@ -453,6 +454,7 @@ static __global__ __launch_bounds__(DS_ATT_T) void k_ds_attn(const float * q, co
                                                             int layer_idx, float * part) {
     __shared__ float sk[DS_TILE * DS_TROW], sv[DS_TILE * DS_TROW];
     const int lo = rm->lo[layer_idx], a = rm->a, nspl = rm->nsp[layer_idx], cks = rm->cks[layer_idx];
+    const int * pt = rm->pt;
     const int kh = blockIdx.x, sp = blockIdx.y, tid = threadIdx.x;
     const int grp = tid >> 3, li = tid & 7;                  // query vector, its 16 dims
     const int r = grp % DS_BS, gq = grp / DS_BS, h = kh * DS_GQA + gq;
@@ -472,7 +474,8 @@ static __global__ __launch_bounds__(DS_ATT_T) void k_ds_attn(const float * q, co
     const int lds = lt * DS_TROW + (ldq >> 4) * DS_TPAD + (ldq & 15);
     uint4 kc, vc;
     auto fetch = [&](int t0, int n) {
-        const size_t so = ink_kv_row(lo + t0 + min(lt, n - 1)) * DS_KVL + kh * HD + ldq;
+        const int p = lo + t0 + min(lt, n - 1);
+        const size_t so = (pt ? (size_t) qz_gp(pt)[p >> 6] * 64 + (p & 63) : ink_kv_row(p)) * DS_KVL + kh * HD + ldq;
         kc = *(const uint4 *) (ck + so); vc = *(const uint4 *) (cv + so);
     };
     if (jb < je) fetch(jb, min(DS_TILE, je - jb));
@@ -860,6 +863,30 @@ struct ink2_dspark {
     unsigned int xtok = 0;                     // monotonic DFlash exchange flag token (p2p)
     // card 0: the Markov chain
     float * g = nullptr;                       // the Markov context of the last committed row
+    // batched decode (ink2_batch.h): the drafted sequence's page table per card (null: the
+    // live one) and each batch slot's own g, loaded into g before its draft
+    const int * cur_pt[QZ_NC] = {};
+    float * gslot = nullptr;                   // card 0: [1 + INK_SLOTS][D]
+    float * g_of(int sl) {
+        if (!gslot) {
+            ICHECK(hipSetDevice(qz_dev_of(0)));
+            ICHECK(qz_dmalloc((void **) &gslot, (size_t) (1 + INK_SLOTS) * D * sizeof(float), "dspark"));
+            ICHECK(hipMemset(gslot, 0, (size_t) (1 + INK_SLOTS) * D * sizeof(float)));
+        }
+        return gslot + (size_t) sl * D;
+    }
+    // slot sl's g from verify row r's taps (the row it last committed), as fill's mixnorm
+    void g_set(int sl, const float * taps, size_t tstride, int r) {
+        float * dst = g_of(sl);
+        ICHECK(hipSetDevice(qz_dev_of(0)));
+        k_ds_mixnorm<<<1, 256, 0, E->C[0].st>>>(taps + (size_t) r * tstride, tstride, alpha[DS_NL], dsn, dst, D, DS_EPS);
+    }
+    // slot sl's g into the chain's g, and its page tables for the next draft
+    void use_slot(int sl, int * const * pts) {
+        ICHECK(hipSetDevice(qz_dev_of(0)));
+        ICHECK(hipMemcpyAsync(g, g_of(sl), D * sizeof(float), hipMemcpyDeviceToDevice, E->C[0].st));
+        for (int c = 0; c < QZ_NC; c++) cur_pt[c] = pts ? pts[c] : nullptr;
+    }
     float * tap = nullptr;                     // decode features [4][D] (the cycle writes them)
     float * vtap = nullptr;                    // verify features [VR][4][D] (the verify kernel writes them)
     float * joint = nullptr, * state = nullptr;
@@ -1220,7 +1247,7 @@ struct ink2_dspark {
         seq += (unsigned int) nd;
         if (sa) { m.invTq = sa->invTq; m.seed = sa->seed; m.rnd = sa->rnd; m.cap = sa->cap; }
         else { m.invTq = 1.f; m.seed = 0u; m.rnd = 0u; m.cap = 0.f; }
-        for (int c = 0; c < QZ_NC; c++) *K[c].rmeta_h = m;
+        for (int c = 0; c < QZ_NC; c++) { m.pt = cur_pt[c]; *K[c].rmeta_h = m; }
     }
 
     // one card's full draft chain (DFlash 3 layers + nd Markov steps + D2H outputs) on its own

@@ -14,6 +14,17 @@
 // (its page references move into it, blob = conv history + SWA window).
 
 struct ink_bstream : qz_bstream {
+    bool gok = false;                 // its drafter g holds its last committed row (after its first round)
+    int qa[32] = {}, qt[32] = {}, qn = 0, qh = 0, sa = 0, st = 0;   // its last rounds' accepted / tested drafts
+    double acc() const {              // its per-draft acceptance, a prior of 0.6 over 4 tests
+        const double a = (sa + 2.4) / (st + 4.0);
+        return a < 0.05 ? 0.05 : a > 0.98 ? 0.98 : a;
+    }
+    void note(int a, int t) {
+        if (qn == 32) { sa -= qa[qh]; st -= qt[qh]; } else qn++;
+        qa[qh] = a; qt[qh] = t; sa += a; st += t;
+        qh = (qh + 1) & 31;
+    }
     bool smp = false;
     qz_sampling ms;                   // its chain, with this slice's seed
     qz_sampler sp;                    // its RNG; tk holds the round's row
@@ -95,12 +106,12 @@ void ink2_ctx::decode_batch(qz_req * const * rs, int n) {
         }
         return true;
     };
-    ops.room = [&](ink_bstream & b) { return b.pos + 1 < E.ctx && grow_slot(b.set + 1, b.pos); };
+    ops.room = [&](ink_bstream & b) { return b.pos + 1 < E.ctx && grow_slot(b.set + 1, std::min(b.pos + DS_BS - 1, E.ctx - 1)); };
     // a stream keeps its sequence slot (set + 1) for the whole slice; only its row moves
     ops.swap = [](int, int) {};
     static const bool bprof = qz_env_on("QZ_INK_BPROF");
     using bclk = std::chrono::steady_clock;
-    double tp[5] = {}; int np = 0;
+    double tp[6] = {}; int np = 0;
     auto lap = [&](bclk::time_point & t, int k) {
         if (!bprof) return;
         sync2();
@@ -108,43 +119,151 @@ void ink2_ctx::decode_batch(qz_req * const * rs, int n) {
         tp[k] += std::chrono::duration<double, std::milli>(u - t).count();
         t = u;
     };
+    // Rows per stream: each stream's expected tokens E(n) = (1 - a^n) / (1 - a) from its own
+    // acceptance a; for every total R (S .. 8) the extra rows go one at a time to the stream
+    // whose next row adds the most (a^n), and the R with the most tokens per estimated round
+    // time wins: the verify's time at R rows (an EMA per R, else the nearest measured R
+    // scaled by the solo tier table) plus one draft per drafting stream (an EMA).
+    // Sampled streams and a stream's first round take one row. QZ_INK_BROWS=n fixes n.
+    static constexpr double RT_SEED[VR + 1] = { 0.0, 0.45, 0.51, 0.61, 0.66, 0.84, 0.90, 0.95, 1.00 };
+    static double tv_ms[VR + 1] = {}, td_ms = 0.0;      // across batch slices
+    static int tv_n[VR + 1] = {}, td_n = 0;
+    const int rows_fixed = qz_env_int("QZ_INK_BROWS", 0);
+    auto tv_est = [&](int R) {
+        if (tv_n[R]) return tv_ms[R];
+        int best = -1;
+        for (int k = 1; k <= VR; k++) if (tv_n[k] && (best < 0 || std::abs(k - R) < std::abs(best - R))) best = k;
+        return best < 0 ? 20.0 * RT_SEED[R] : tv_ms[best] * RT_SEED[R] / RT_SEED[best];
+    };
+    auto plan = [&](std::vector<ink_bstream *> & L, int * nrow) {
+        const int S = (int) L.size();
+        bool can[VR];
+        int cap[VR];
+        for (int j = 0; j < S; j++) {
+            const ink_bstream & b = *L[j];
+            can[j] = ds_on && !b.smp && b.gok;
+            cap[j] = std::min(DS_BS, E.ctx - b.pos);
+            nrow[j] = 1;
+        }
+        if (rows_fixed >= 2) {
+            for (int j = 0; j < S; j++) if (can[j]) nrow[j] = std::min({rows_fixed, cap[j], VR - (S - 1)});
+            for (int tot = 0, j = 0; j < S; j++) {   // the total stays within VR
+                nrow[j] = std::max(1, std::min(nrow[j], VR - tot - (S - 1 - j)));
+                tot += nrow[j];
+            }
+            return;
+        }
+        int n[VR], best[VR];
+        for (int j = 0; j < S; j++) n[j] = best[j] = 1;
+        double bv = -1.0;
+        double e = 0.0;
+        int k = 0;
+        for (int j = 0; j < S; j++) e += 1.0;
+        for (int R = S; R <= VR; R++) {
+            if (R > S) {   // one more row to the stream it helps most
+                int bj = -1;
+                double bg = 0.0;
+                for (int j = 0; j < S; j++) {
+                    if (!can[j] || n[j] >= cap[j]) continue;
+                    const double gn = std::pow(L[j]->acc(), n[j]);
+                    if (gn > bg) { bg = gn; bj = j; }
+                }
+                if (bj < 0) break;
+                if (n[bj] == 1) k++;
+                n[bj]++;
+                e += bg;
+            }
+            const double v = e / (tv_est(R) + k * td_ms);
+            if (v > bv) { bv = v; for (int j = 0; j < S; j++) best[j] = n[j]; }
+        }
+        for (int j = 0; j < S; j++) nrow[j] = best[j];
+    };
     ops.round = [&](std::vector<ink_bstream *> & L) {
         const int S = (int) L.size();
         auto tq = bclk::now();
         if (bprof) sync2(), tq = bclk::now(), np++;
-        ink2_engine::vstream vs[VR];
-        int sl[VR], rbs[VR], m1[VR];
-        for (int j = 0; j < S; j++) {
-            vs[j] = {L[j]->set + 1, L[j]->pos, 1, &L[j]->anchor};
-            sl[j] = L[j]->set + 1; rbs[j] = j; m1[j] = 1;
-        }
-        E.verify_ms(vs, S);
-        lap(tq, 0);
-        E.commit_ms(sl, rbs, m1, S);
-        lap(tq, 1);
-        if (ds_on) {   // the rows into each stream's drafter context
-            ds_rowmap rm{};
-            rm.n = S;
-            for (int j = 0; j < S; j++) { rm.p[j] = L[j]->pos; rm.k[j] = E.kv_row_slot(L[j]->set + 1, L[j]->pos); }
-            DS.fill(E.vtap, 4 * D, 0, S, &rm);
-        }
-        lap(tq, 2);
+        int nrow[VR], dr[VR][DS_BS] = {}, rbs[VR], sl[VR], em[VR];
+        plan(L, nrow);
+        // drafts, one stream at a time on its own context and g
+        int nd_streams = 0;
+        const auto td0 = bclk::now();
         for (int j = 0; j < S; j++) {
             ink_bstream & b = *L[j];
-            int32_t g;
-            if (!b.smp) g = E.greedy_row(j);
-            else {
-                for (int i = 0; i < QZ_NC; i++) b.sp.tk[i].assign(E.vtkp[i] + (size_t) j * rb, E.vtkp[i] + (size_t) (j + 1) * rb);
-                g = b.sp.sample_row(0);
+            dr[j][0] = b.anchor;
+            if (nrow[j] < 2) continue;
+            int * pts[QZ_NC];
+            for (int c = 0; c < QZ_NC; c++) pts[c] = E.C[c].spt_d[b.set + 1];
+            DS.use_slot(b.set + 1, pts);
+            DS.draft(b.anchor, b.pos, dr[j] + 1, nullptr, nrow[j] - 1);
+            nd_streams++;
+        }
+        if (nd_streams) {
+            const double t = std::chrono::duration<double, std::milli>(bclk::now() - td0).count() / nd_streams;
+            td_ms = td_n++ ? 0.8 * td_ms + 0.2 * t : t;
+        }
+        lap(tq, 4);
+        ink2_engine::vstream vs[VR];
+        int R = 0;
+        for (int j = 0; j < S; j++) {
+            vs[j] = {L[j]->set + 1, L[j]->pos, nrow[j], dr[j]};
+            sl[j] = L[j]->set + 1; rbs[j] = R;
+            R += nrow[j];
+        }
+        const auto tv0 = bclk::now();
+        E.verify_ms(vs, S);
+        {
+            const double t = std::chrono::duration<double, std::milli>(bclk::now() - tv0).count();
+            tv_ms[R] = tv_n[R] == 0 ? t : 0.75 * tv_ms[R] + 0.25 * std::min(t, 1.5 * tv_ms[R]);
+            tv_n[R]++;
+        }
+        lap(tq, 0);
+        // the picks: each stream accepts its leading drafts that match its rows' picks, plus
+        // the pick after them (a sampled stream: its one row through its own sampler)
+        for (int j = 0; j < S; j++) {
+            ink_bstream & b = *L[j];
+            const int nd = nrow[j] - 1;
+            int32_t v[DS_BS];
+            int na = 0;
+            if (!b.smp) {
+                int g[DS_BS];
+                for (int r = 0; r < nrow[j]; r++) g[r] = E.greedy_row(rbs[j] + r);
+                while (na < nd && dr[j][na + 1] == g[na]) na++;
+                for (int r = 0; r < na; r++) v[r] = dr[j][r + 1];
+                v[na] = g[na];
+                if (nd > 0) b.note(na, std::min(nd, na + 1));
+            } else {
+                for (int i = 0; i < QZ_NC; i++)
+                    b.sp.tk[i].assign(E.vtkp[i] + (size_t) rbs[j] * rb, E.vtkp[i] + (size_t) (rbs[j] + 1) * rb);
+                v[0] = b.sp.sample_row(0);
             }
-            b.tpos = b.pos; b.tn = 1;
-            qz_bemit(b, &g, 1);
-            b.anchor = g;
-            b.pos++;
+            const size_t g0 = b.gen.size();
+            qz_bemit(b, v, na + 1);
+            // the rows the stream's keys now cover: the emitted tokens, plus the stop id
+            const int e = (int) (b.gen.size() - g0) + (b.end && b.stop == 1 ? 1 : 0);
+            em[j] = e;
+            b.tpos = b.pos; b.tn = e;
+            b.pos += e;
+            if (e > 0) b.anchor = v[e - 1];
             b.rounds++;
-            b.rows++;
+            b.rows += e;
         }
         lap(tq, 3);
+        E.commit_ms(sl, rbs, em, S);
+        lap(tq, 1);
+        if (ds_on) {   // every row into its stream's drafter context (rows past a stream's
+                       // commit are rewritten before its drafter reads them), then each g
+            ds_rowmap rm{};
+            rm.n = R;
+            for (int j = 0; j < S; j++)
+                for (int r = 0; r < nrow[j]; r++) {
+                    const int p = L[j]->tpos + r;
+                    rm.p[rbs[j] + r] = p; rm.k[rbs[j] + r] = E.kv_row_slot(sl[j], p);
+                }
+            DS.fill(E.vtap, 4 * D, 0, R, &rm);
+            for (int j = 0; j < S; j++)
+                if (em[j] > 0) { DS.g_set(sl[j], E.vtap, 4 * D, rbs[j] + em[j] - 1); L[j]->gok = true; }
+        }
+        lap(tq, 2);
     };
     ops.leave = [&](ink_bstream & b) {
         qz_req & r = *b.r;
@@ -183,7 +302,7 @@ void ink2_ctx::decode_batch(qz_req * const * rs, int n) {
         }
         clear_slot(s);
     };
-    ops.restore = [&] {};
+    ops.restore = [&] { if (ds_on) DS.use_slot(0, nullptr); };   // the live tables again (its g is set by the next resume)
     std::vector<ink_bstream> B;
     ops.tag = [&] {
         int nsmp = 0;
@@ -193,11 +312,11 @@ void ink2_ctx::decode_batch(qz_req * const * rs, int n) {
     ops.room = [&, room = ops.room](ink_bstream & b) {
         auto t = bclk::now();
         const bool ok = room(b);
-        if (bprof) tp[4] += std::chrono::duration<double, std::milli>(bclk::now() - t).count();
+        if (bprof) tp[5] += std::chrono::duration<double, std::milli>(bclk::now() - t).count();
         return ok;
     };
     qz_batch_run(c, rs, n, B, ops, [&] { return abort_flag.load() != 0; });
     if (bprof && np)
-        fprintf(stderr, "ink batch prof: %d rounds: verify %.2f commit %.2f fill %.2f pick %.2f room %.2f ms/round\n", np,
-                tp[0] / np, tp[1] / np, tp[2] / np, tp[3] / np, tp[4] / np);
+        fprintf(stderr, "ink batch prof: %d rounds: draft %.2f verify %.2f pick %.2f commit %.2f fill %.2f room %.2f ms/round\n", np,
+                tp[4] / np, tp[0] / np, tp[3] / np, tp[1] / np, tp[2] / np, tp[5] / np);
 }
