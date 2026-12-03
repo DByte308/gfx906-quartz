@@ -53,14 +53,17 @@ __device__ __forceinline__ void fl_lds_wait() { asm volatile("s_waitcnt lgkmcnt(
 constexpr int FL_ST = 512;                       // the megakernels' block size
 constexpr int FL_KI = FL_TP * FL_CH / FL_ST;     // K items per thread (2)
 static_assert(FL_TP * FL_CH % FL_ST == 0 && FL_VP * FL_CH == FL_ST, "staging items per thread");
+static_assert(FL_TP == 64, "a full layer's key tile is one KV page");
 
 __device__ __forceinline__ void fl_ld_k(const __half * kc, int tile, int lo, int rp, int full, int tid,
                                        fl_v4 & r0, fl_v4 & r1) {
+    // a full layer's tile is one page (lo = 0, keys tile * 64 .. min(+63, rp)): one table read
+    const size_t pg = full ? (size_t) ink_ptab[tile] * 64 : 0;
     #pragma unroll
     for (int n = 0; n < FL_KI; n++) {
         const int i = tid + n * FL_ST, p = i / FL_CH, c = i - p * FL_CH;
         const int j = min(max(tile * FL_TP + p, lo), rp);       // clamped: no read past the row
-        const size_t row = full ? ink_kv_row(j) : (size_t) (j & (PF_RING - 1));
+        const size_t row = full ? pg + (size_t) (j & 63) : (size_t) (j & (PF_RING - 1));
         *(n ? &r1 : &r0) = *(const fl_v4 *) (kc + row * KVL + c * 8);
     }
 }
@@ -90,8 +93,9 @@ __device__ __forceinline__ void fl_ld_v(const __half * vc, int tile, int lo, int
                                        fl_v4 & a, fl_v4 & b) {
     const int i = tid, pk = i / FL_CH, c = i - pk * FL_CH;
     const int j0 = min(max(tile * FL_TP + 2 * pk, lo), rp), j1 = min(max(tile * FL_TP + 2 * pk + 1, lo), rp);
-    const size_t r0 = full ? ink_kv_row(j0) : (size_t) (j0 & (PF_RING - 1));
-    const size_t r1 = full ? ink_kv_row(j1) : (size_t) (j1 & (PF_RING - 1));
+    const size_t pg = full ? (size_t) ink_ptab[tile] * 64 : 0;     // the tile's page (fl_ld_k)
+    const size_t r0 = full ? pg + (size_t) (j0 & 63) : (size_t) (j0 & (PF_RING - 1));
+    const size_t r1 = full ? pg + (size_t) (j1 & 63) : (size_t) (j1 & (PF_RING - 1));
     a = *(const fl_v4 *) (vc + r0 * KVL + c * 8);
     b = *(const fl_v4 *) (vc + r1 * KVL + c * 8);
 }

@@ -65,6 +65,10 @@ public:
         // positions >= from_pos in the drafter's ring no longer hold the resident
         // sequence's rows (a swap replaced them)
         std::function<void(int)> invalidate_drafter;
+        // optional: the blob's bytes past the prefix cache's blobs for a restore point at
+        // pos, D2H into host (inkling2: the SWA window, which the pcache slots do not
+        // hold). Only called for a pos whose state the arch said is still in the arena.
+        std::function<void(int, int, void *, hipStream_t)> blob_tail;
     };
 
     // One saved sequence. keys runs through the claim row (length claim + 1, the
@@ -184,6 +188,7 @@ public:
                     memcpy((char *) entry_blob2(e, c) + off, sn2->host[c][j], (*blobs)[j].bytes);
                     off += (*blobs)[j].bytes;
                 }
+                tail(c, sn2->pos, (char *) entry_blob2(e, c) + off);
                 e.pos2 = sn2->pos;
             }
             if (sn3 && blobs) {     // the siblings' shared head, host to host
@@ -192,6 +197,7 @@ public:
                     memcpy((char *) entry_blob3(e, c) + off, sn3->host[c][j], (*blobs)[j].bytes);
                     off += (*blobs)[j].bytes;
                 }
+                tail(c, sn3->pos, (char *) entry_blob3(e, c) + off);
                 e.pos3 = sn3->pos;
             }
         }
@@ -217,6 +223,7 @@ public:
                 memcpy((char *) entry_blob(e, c) + off, sn.host[c][j], blobs[j].bytes);
                 off += blobs[j].bytes;
             }
+            tail(c, sn.pos, (char *) entry_blob(e, c) + off);
         }
         chk(hipSetDevice(qz_dev_of(0)));
         insert(pending(), t0, d0);
@@ -424,6 +431,18 @@ private:
     entry held;                            // the entry being built, until inserted
 
     entry & pending() { return held; }
+    // the blob_tail of a restore point, through the staging buffer (the host block is
+    // pageable); current device card c
+    void tail(int c, int pos, char * dst) {
+        if (!h.blob_tail) return;
+        h.blob_tail(c, pos, blob_st[c], st[c]);
+        chk(hipStreamSynchronize(st[c]));
+        memcpy(dst, blob_st[c], tail_bytes[c]);
+    }
+public:
+    // bytes the arch's blob_tail writes per card (0: none)
+    size_t tail_bytes[QZ_NC_MAX] = {};
+private:
 
     static void chk(hipError_t e) {
         if (e != hipSuccess) {

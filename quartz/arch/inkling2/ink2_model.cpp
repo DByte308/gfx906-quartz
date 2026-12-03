@@ -3,6 +3,7 @@
 // Decode is one step() per token.
 #include "ink2_prelude.h"
 #include "core/prefix_cache.h"
+#include "core/seq_store.h"
 #include "core/spec_accept.h"
 #include "core/round_log.h"
 #include "core/switch.h"
@@ -29,12 +30,49 @@ struct ink2_ctx : qz_ctx {
     ink2_engine E;
     ink2_pf EPF;
     std::atomic<bool> abort_flag{false};
-    // Prefix cache: the snapshot is the conv history, KV rows are positional in the
-    // arena. hi is the highest position written since the last reset, so the snapshot
-    // at s is restorable while hi < s - WIN + 1 + PF_RING (its SWA window is intact).
+    // Prefix cache: the snapshot is the conv history. The full-attention rows are on the
+    // page pool (the live table), the SWA rows in the positional rings: ringpos[r] is the
+    // position ring row r holds (-1: none), so the snapshot at s is restorable while the
+    // rings still hold its window s - WIN + 1 .. s - 1 (ring_valid).
     qz_pcache pc;
     float * shist[QZ_NC] = {}, * ehist[QZ_NC] = {};
-    int hi = -1;
+    std::vector<int> ringpos = std::vector<int>(PF_RING, -1);
+    void ring_reset() { std::fill(ringpos.begin(), ringpos.end(), -1); }
+    void ring_mark(int a, int b) { for (int j = std::max(a, 0); j <= b; j++) ringpos[j & (PF_RING - 1)] = j; }
+    bool ring_valid(int s) const {
+        for (int j = std::max(0, s - WIN + 1); j < s; j++) if (ringpos[j & (PF_RING - 1)] != j) return false;
+        return true;
+    }
+    // The sequence store (core/seq_store.h): sequences parked when another request takes
+    // the engine. Pages: the 22 subpages of the pool. Blob: the conv history plus the SWA
+    // window at the restore point ([80 ring buffers][WIN - 1 rows][KVL] f16).
+    qz_seq_store seq;
+    bool live_ok = false;         // the resident sequence ended cleanly (its decode-end snapshot was taken)
+    bool res_yielded = false;     // the resident yielded (it resumes for sure)
+    int res_req = 0;              // the resident sequence's request id
+    static constexpr int NSWB = 2 * (NAPP - 8);   // SWA ring buffers per card (K and V of 40 slots)
+    static size_t win_bytes() { return (size_t) NSWB * (WIN - 1) * KVL * sizeof(__half); }
+    static size_t hist_bytes() { return (size_t) NAPP * 3 * CHL * 4; }
+    // the SWA window of a restore point at s, between card c's rings and host (async)
+    void win_copy(int c, int s, char * host, int dir, hipStream_t st) {
+        const int f0 = s - (WIN - 1);
+        int b = 0;
+        for (int sl = 0; sl < NAPP; sl++) {
+            if (is_full(slot_phys(sl))) continue;
+            for (int kv = 0; kv < 2; kv++, b++) {
+                __half * ring = kv ? E.C[c].vc[sl] : E.C[c].kc[sl];
+                for (int j = std::max(0, f0); j < s;) {
+                    const int r = j & (PF_RING - 1), n = std::min(s - j, PF_RING - r);
+                    __half * dv = ring + (size_t) r * KVL;
+                    char * ho = host + ((size_t) b * (WIN - 1) + (j - f0)) * KVL * sizeof(__half);
+                    const size_t nb = (size_t) n * KVL * sizeof(__half);
+                    if (dir == qz_seq_store::D2H) ICHECK(hipMemcpyAsync(ho, dv, nb, hipMemcpyDeviceToHost, st));
+                    else                          ICHECK(hipMemcpyAsync(dv, ho, nb, hipMemcpyHostToDevice, st));
+                    j += n;
+                }
+            }
+        }
+    }
     // DSpark drafter (QZ_DRAFTER=<drafter gguf>) for speculative rounds. The anchor and
     // the 7 drafts are the 8 rows of the verify kernel (ink2_verify.h).
     ink2_dspark DS;
@@ -174,6 +212,167 @@ struct ink2_ctx : qz_ctx {
         ICHECK(hipSetDevice(qz_dev_of(0)));
     }
 
+    // ---- the sequence store (as qwen35_model.cpp's) ----
+    void store_init() {
+        static_assert(NSWB == 80, "40 SWA slots (8 full of 48)");
+        // a page is 22 subpages, one per buffer ([buffer][page] in the pool and in host blocks)
+        const size_t sb = (size_t) 64 * KVL * sizeof(__half);
+        qz_seq_store::hooks sh;
+        sh.kv_page_bytes = [sb](int) { return INK_KV_SUB * sb; };
+        sh.kv_buffers = [](int) { return INK_KV_SUB; };
+        sh.kv_copy = [this, sb](int i, const int * phys, int np, void * host, int dir, hipStream_t stm) {
+            ICHECK(hipSetDevice(qz_dev_of(i)));
+            const size_t bb = (size_t) E.C[i].pool_pages * sb;   // one buffer
+            for (int j = 0; j < np;) {               // a run of consecutive physical pages per copy
+                const int ph = phys[j];
+                int n = 1;
+                while (j + n < np && phys[j + n] == ph + n) n++;
+                for (int b = 0; b < INK_KV_SUB; b++) {
+                    char * dev = (char *) E.C[i].pool + b * bb + (size_t) ph * sb;
+                    char * ho = (char *) host + ((size_t) b * np + j) * sb;
+                    if (dir == qz_seq_store::D2H) ICHECK(hipMemcpyAsync(ho, dev, (size_t) n * sb, hipMemcpyDeviceToHost, stm));
+                    else                          ICHECK(hipMemcpyAsync(dev, ho, (size_t) n * sb, hipMemcpyHostToDevice, stm));
+                }
+                j += n;
+            }
+        };
+        sh.page_dup = [this, sb](int i, int src, int dst, hipStream_t stm) {
+            const size_t bb = (size_t) E.C[i].pool_pages * sb;
+            for (int b = 0; b < INK_KV_SUB; b++)
+                ICHECK(hipMemcpyAsync((char *) E.C[i].pool + b * bb + (size_t) dst * sb,
+                                      (char *) E.C[i].pool + b * bb + (size_t) src * sb, sb, hipMemcpyDeviceToDevice, stm));
+        };
+        sh.bind = [this](const std::vector<int> & tab) {
+            // unmapped pages point at the pool's last page, which nothing holds
+            const int trash = E.C[0].pool_pages - 1;
+            for (size_t i = 0; i < tab.size(); i++) E.ptab_h[i] = tab[i] >= 0 ? tab[i] : trash;
+            for (int i = 0; i < QZ_NC; i++) {
+                ICHECK(hipSetDevice(qz_dev_of(i)));
+                ICHECK(hipDeviceSynchronize());   // no kernel reads the table while it changes
+                ICHECK(hipMemcpy(E.C[i].ptab_d, E.ptab_h.data(), tab.size() * sizeof(int), hipMemcpyHostToDevice));
+            }
+            ICHECK(hipSetDevice(qz_dev_of(0)));
+        };
+        sh.blob_bytes = [](int) { return hist_bytes() + win_bytes(); };
+        sh.blob_copy = [this](int i, void * host, int dir, hipStream_t stm) {   // the live state at the claim
+            const int claim = (int) pc.keys.size() - 1;
+            ICHECK(hipSetDevice(qz_dev_of(i)));
+            if (dir == qz_seq_store::D2H) ICHECK(hipMemcpyAsync(host, E.C[i].hist, hist_bytes(), hipMemcpyDeviceToHost, stm));
+            else                          ICHECK(hipMemcpyAsync(E.C[i].hist, host, hist_bytes(), hipMemcpyHostToDevice, stm));
+            win_copy(i, claim, (char *) host + hist_bytes(), dir, stm);
+        };
+        sh.invalidate_drafter = [](int) {};          // the drafter's context is on the pages
+        sh.blob_tail = [this](int i, int pos, void * host, hipStream_t stm) { win_copy(i, pos, (char *) host, qz_seq_store::D2H, stm); };
+        hipStream_t ps[QZ_NC];
+        for (int i = 0; i < QZ_NC; i++) ps[i] = E.C[i].st;
+        if (!seq.init(sh, QZ_NC, ps)) { fprintf(stderr, "inkling2: sequence store off (no host staging or QZ_KV_STORE=0)\n"); return; }
+        for (int i = 0; i < QZ_NC; i++) seq.tail_bytes[i] = win_bytes();
+        if (qz_env_int("QZ_KV_POOL", 1)) {
+            const int n = E.C[0].pool_pages - 1;     // the last page is the unmapped rows' sink
+            const int cap = qz_env_int("QZ_KV_POOL_PAGES", n);
+            seq.init_pool(std::max(1, std::min(n, cap)), n);
+            seq.live_keys = &pc.keys;
+        }
+    }
+    // The resident sequence (pc.keys, the previous request) into the store before this
+    // request overwrites its rows from the divergence on. Skipped when the store is off,
+    // the resident is empty or carries image rows, or the new prompt keeps its whole history.
+    void swap_out(const std::vector<uint64_t> & k) {
+        if (!seq.on || pc.keys.empty()) return;
+        for (uint64_t x : pc.keys)
+            if (x >> 63) return;                    // image rows are not stored
+        const int d = qz_seq_store::lcp(pc.keys, k);
+        // a yield mid-prefill: the chunks up to its deepest snapshot are the progress its
+        // resume starts from, saved even when the next prompt extends every row of it
+        const bool pf_yield = res_yielded && !live_ok;
+        seq.cur_req = res_req;
+        seq.cur_pf = pf_yield;
+        seq.min_rows = pf_yield ? 0 : res_yielded ? 1 : 256;
+        if (!pf_yield && (int) pc.keys.size() - 1 - d < seq.min_rows) return;
+        for (const auto & e : seq.entries)
+            if (e.keys == pc.keys) return;          // an identical entry is already stored
+        const int hint = res_yielded ? qz_seq_store::HINT_CONT
+                       : live_ok ? qz_seq_store::HINT_DONE : qz_seq_store::HINT_ABORT;
+        if (live_ok) {
+            const int claim = (int) pc.keys.size() - 1;
+            if (!ring_valid(claim)) return;
+            // the deepest prompt snapshot below the claim, and the shallowest past the
+            // divergence at a message end (the siblings' shared head); each needs its window
+            const qz_pcache::slot * s2 = nullptr, * s3 = nullptr;
+            for (const auto & x : pc.slots)
+                if (x.pos >= d + 256 && x.pos < claim && ring_valid(x.pos) && (!s2 || x.pos > s2->pos)) s2 = &x;
+            for (const auto & x : pc.slots)
+                if (x.pos > d && x.pos < (s2 ? s2->pos : claim) && (int32_t) pc.keys[x.pos] == END_MESSAGE &&
+                    ring_valid(x.pos) && (!s3 || x.pos < s3->pos)) s3 = &x;
+            seq.save_live(pc.keys, pc.owner, hint, d, s2, &pc.blobs, s3);
+            return;
+        }
+        // an unclean end: the deepest surviving snapshot is the state to keep
+        qz_pcache::slot * sn = nullptr;
+        for (auto & x : pc.slots)
+            if (x.pos >= 0 && ring_valid(x.pos) && (!sn || x.pos > sn->pos)) sn = &x;
+        if (!sn) return;
+        if (pf_yield) {
+            if (sn->pos <= 0) return;
+            for (const auto & e : seq.entries)
+                if (e.claim == sn->pos && qz_seq_store::lcp(e.keys, pc.keys) >= sn->pos + 1) return;
+        }
+        seq.save_slot(pc.keys, pc.owner, hint, pf_yield ? std::min(d, sn->pos) : d, *sn, pc.blobs);
+    }
+    // A store entry whose history (or restore point) is a prefix of this prompt and beats
+    // the resident snapshots: its pages become the live table's, its hist goes into a
+    // pcache slot at the restore point (pc.prefill's match restores it) and its SWA window
+    // back into the rings. True when the swap ran.
+    bool swap_in(const std::vector<uint64_t> & k, int P) {
+        if (!seq.on || seq.entries.empty()) return false;
+        for (uint64_t x : k)
+            if (x >> 63) return false;
+        qz_pcache::slot * rs = pc.keys.empty() ? nullptr : pc.match(k, P, [&](int s) { return ring_valid(s); });
+        const int s_res = rs ? rs->pos : -1;
+        qz_seq_store::entry * best = nullptr;
+        int bs = 0, bpos = -1, bw = 1;
+        for (auto & e : seq.entries) {
+            const int L = qz_seq_store::lcp(e.keys, k);
+            int pos = -1, w = 1;
+            if (L == (int) e.keys.size()) pos = e.claim;
+            else if (e.pos2 >= 0 && L >= e.pos2 + 1) { pos = e.pos2; w = 2; }
+            else if (e.pos3 >= 0 && L >= e.pos3 + 1) { pos = e.pos3; w = 3; }
+            if (pos < 0 || pos > P - 1) continue;
+            const int s = qz_seq_store::lcp(e.keys, pc.keys);
+            if (e.vpg.empty() && (s >> 6) < e.pg0) continue;
+            if (pos - s_res < (e.vpg.empty() ? 256 : 1)) continue;
+            if (!best || pos > bpos) { best = &e; bs = s; bpos = pos; bw = w; }
+        }
+        if (!best) return false;
+        const auto t0 = std::chrono::steady_clock::now();
+        size_t bytes = 0;
+        const bool vram = !best->vpg.empty();
+        seq.live_rows = std::min(seq.live_rows, bs);
+        if (vram) seq.bind_entry(*best, bpos >> 6);
+        else seq.load_pages(*best, bs, &bytes);
+        seq.live_rows = bpos + 1;
+        pc.keys.assign(best->keys.begin(), best->keys.begin() + bpos + 1);
+        pc.forget_past(bs);
+        qz_pcache::slot * sn = pc.pick(bpos);
+        for (int i = 0; i < QZ_NC; i++) {
+            char * b = (char *) (bw == 3 ? seq.entry_blob3(*best, i) : bw == 2 ? seq.entry_blob2(*best, i) : seq.entry_blob(*best, i));
+            memcpy(sn->host[i][0], b, hist_bytes());
+            ICHECK(hipSetDevice(qz_dev_of(i)));
+            win_copy(i, bpos, b + hist_bytes(), qz_seq_store::H2D, E.C[i].st);
+        }
+        sync2();                                     // the host block may go with an eviction
+        ring_mark(bpos - WIN + 1, bpos - 1);
+        sn->pos = bpos;
+        sn->owner = best->owner;
+        sn->use = ++pc.clock;
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        qz_stamp(stderr);
+        fprintf(stderr, "kv: %s %06lx rows %d..%d%s %.0f MB %.1f ms (resident match was %d)\n",
+                vram ? "bind" : "load", best->owner & 0xffffff, bs, bpos, bw == 3 ? " (shared head)" : bw == 2 ? " (prompt snapshot)" : "",
+                (bytes + (hist_bytes() + win_bytes()) * QZ_NC) / 1e6, ms, s_res);
+        return true;
+    }
+
     int generate(const int32_t * prompt, int n_prompt, const int * images, int n_images, int max_new,
                  const int32_t * stop, int n_stop, qz_emit_cb cb, void * user,
                  qz_stats * out, const qz_sampling_c * smp) override {
@@ -215,7 +414,7 @@ struct ink2_ctx : qz_ctx {
         const auto t0 = clk::now();
         EPF.abort = &abort_flag;
         qz_pcache::hooks h;
-        h.reset = [&] { E.reset(); hi = -1; };
+        h.reset = [&] { E.reset(); ring_reset(); };
         h.restored = [&] { sync2(); };
         bool did_last = false;
         // a yield ends the prefill at a chunk boundary like an abort (the cache keeps the
@@ -224,20 +423,37 @@ struct ink2_ctx : qz_ctx {
         // a resumed slice computes its last prompt row with the decode step, as the
         // unsliced run computed that row (a verify row or a step, bit-identical), so the
         // slices give the unsliced tokens
-        const bool resume = req_slice > 0;
+        // (only when the earlier slices emitted tokens: a yield mid-prefill resumes as the
+        // unsliced prefill)
         if (req_slice == 0) y_prev = -1;
+        const bool resume = req_slice > 0 && req_emitted > 0;
+        // the rows this request writes go on pages private to the live table: the prompt
+        // and a first stretch of the decode up front, the rest as the decode reaches it
+        seq.live_rows = (int) pc.keys.size();
+        const int wmax = std::min(n_prompt + max_new + VR, E.ctx) - 1;
+        int wend = std::min(n_prompt + 1024, wmax);
+        bool mapped = false;
+        auto map_rows = [&](int a) {
+            if (mapped || !seq.npg) { mapped = true; return true; }
+            seq.live_rows = a;
+            if (!seq.ensure(a, wend)) return false;
+            seq.commit();
+            mapped = true;
+            return true;
+        };
         h.chunk = [&](int a, int b, int mid) {
             if (yfl && yfl->load()) return -1;
+            if (!map_rows(a)) return -1;
             if (!resume && b == n_prompt - 1 && n_prompt - a <= PF_M) {
-                hi = std::max(hi, n_prompt - 1);
+                ring_mark(a, n_prompt - 1);
                 did_last = true;
                 return EPF.prefill(prompt, a, n_prompt, true, mid, b - a) ? 0 : -1;
             }
-            hi = std::max(hi, b - 1);
+            ring_mark(a, b - 1);
             return EPF.prefill(prompt, a, b, false, mid) ? 0 : -1;
         };
         h.sync = [&] { sync2(); };
-        h.valid = [&](int s) { return hi < s - WIN + 1 + PF_RING; };
+        h.valid = [&](int s) { return ring_valid(s); };
         h.aborted = [&] { return abort_flag.load() || (yfl && yfl->load()); };   // 0b: an abort or a yield keeps the cache
         std::vector<uint64_t> keys(prompt, prompt + n_prompt);
         std::vector<int> irow;
@@ -249,15 +465,28 @@ struct ink2_ctx : qz_ctx {
         if (irow.empty()) yfl = &yield_flag;
         // 0c: the owner of this request's snapshots, the server's session id or the
         // prompt through the end of the second message
+        // the resident sequence into the store before its rows are overwritten, then the
+        // deepest stored history back if it beats the resident snapshots
+        swap_out(keys);
+        live_ok = false;
+        res_yielded = false;
+        res_req = req_id;
         pc.owner = owner_req.empty() ? qz_pcache::owner_of(keys, END_MESSAGE)
                                      : qz_pcache::owner_hash(owner_req.data(), owner_req.size());
+        swap_in(keys, n_prompt);
         const int start = pc.prefill(prompt, n_prompt, keys, END_MESSAGE, PF_M, tail, h);
         if (start < 0) {   // an abort or a yield is not a failure: the cache kept what was written
             st.stop = abort_flag ? 2 : yfl && yfl->load() ? 5 : -1;
+            res_yielded = st.stop == 5;
             return fin(st.stop == 2 || st.stop == 5 ? 0 : -1);
         }
+        if (!map_rows(n_prompt - 1)) {   // the whole prompt was cached: the last row and the decode
+            pc.drop();
+            st.stop = -1;
+            return fin(-1);
+        }
         st.n_cached = start;
-        hi = std::max(hi, n_prompt - 1);
+        ring_mark(n_prompt - 1, n_prompt - 1);
         if (did_last) {
             // Restore the full prompt's conv history after pc.prefill() queued its P - 1 snapshot.
             for (int c = 0; c < QZ_NC; c++) {
@@ -463,9 +692,15 @@ struct ink2_ctx : qz_ctx {
             // continuation's last prompt row, computed again by the resume's step
             if (yfl && yfl->load()) { st.stop = 5; break; }
             const int nr = std::min(pick_rows(), rows_cap), nd = nr - 1;
+            if (seq.npg && pos + VR + 64 > wend && wend < wmax) {   // the next stretch of pages
+                const int to = std::min(wend + 2048, wmax);
+                if (!seq.ensure(wend + 1, to)) { st.stop = -1; break; }
+                seq.commit();
+                wend = to;
+            }
             if (!dsr || pos + nr > E.ctx || !spec) {
                 const auto ts0 = clk::now();
-                hi = std::max(hi, pos);
+                ring_mark(pos, pos);
                 E.step(anc, pos++, true);   // the step writes the conv history itself
                 pend = false;
                 if (ds_on) DS.fill(DS.tap, 4 * D, pos - 1, 1);
@@ -551,7 +786,7 @@ struct ink2_ctx : qz_ctx {
             has_prev_S = true;
             DS.rounds++;
             DS.accepted += n;
-            hi = std::max(hi, pos + nr - 1);          // the SWA ring rows the verify wrote
+            ring_mark(pos, pos + nr - 1);             // the SWA ring rows the verify wrote
             st.decode_cycles++; st.decode_tok += n + 1;
             st.dspine = 1;
             bool end = false;
@@ -599,6 +834,8 @@ struct ink2_ctx : qz_ctx {
             for (int32_t t : gen) pc.keys.push_back((uint64_t) (uint32_t) t);
             if (st.stop == 1) pc.keys.push_back((uint64_t) (uint32_t) stop_tok);
             pc.take(s);
+            live_ok = true;
+            res_yielded = st.stop == 5;
         }
         if (dsr && DS.rounds > r0) {
             char b[160];                              // the rounds per width, as n<width>=<rounds>
@@ -670,6 +907,7 @@ static qz_ctx * create(const char * path, const qz_create_opts & o) {
         c->ds_on = true;
         fprintf(stderr, "inkling2: DSpark drafter %s\n", dp);
     }
+    c->store_init();
     ICHECK(hipSetDevice(qz_dev_of(0)));
     qz_mem_report(stderr, QZ_NC);
     return c;

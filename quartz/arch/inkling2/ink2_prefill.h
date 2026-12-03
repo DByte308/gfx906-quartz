@@ -460,12 +460,14 @@ static __global__ __launch_bounds__(16 * FA_R / RPT) void k_pf_fattn(pfat a, int
     constexpr int NLD = FA_K * HD / 8 / NTH;
     static_assert(NLD * NTH == FA_K * HD / 8, "the K / V tile splits evenly over the block");
     uint4 kr[NLD], vr[NLD];
+    static_assert(FA_K == 64, "a full layer's key tile (k0 = 0) is one KV page");
     auto ld = [&](const __half * c, int kb, uint4 * r) {
+        const size_t pg = a.full ? (size_t) ink_ptab[kb >> 6] * 64 : 0;
         #pragma unroll
         for (int u = 0; u < NLD; u++) {
             const int e = t + u * NTH, j = kb + e / (HD / 8), c8 = e % (HD / 8);
             r[u] = make_uint4(0, 0, 0, 0);
-            if (j <= plast) { const size_t rr = a.full ? ink_kv_row(j) : (size_t) (j % PF_RING); r[u] = *(const uint4 *) (c + rr * KVL + kvh * HD + c8 * 8); }
+            if (j <= plast) { const size_t rr = a.full ? pg + (size_t) (j & 63) : (size_t) (j % PF_RING); r[u] = *(const uint4 *) (c + rr * KVL + kvh * HD + c8 * 8); }
         }
     };
     auto st = [&](const uint4 * r) {

@@ -23,10 +23,10 @@ constexpr int GUL = 2 * FFL;                            // local gate + up rows 
 constexpr int PF_M = 2048, PF_RING = 8192;
 static_assert(PF_RING >= WIN + PF_M, "the SWA ring holds a window plus a chunk");
 // Full-attention cache pages. The 8 full slots' K and V and the drafter's 3 layers' K and V
-// (22 buffers of [64][KVL] f16) share one pool of 64-row physical pages per card. A buffer's
-// pointer is the pool plus its subpage offset; the page table maps a logical page (p >> 6)
-// to its physical page pre-multiplied by the 22 subpages, so the row of position p is
-// ink_kv_row(p) rows from the buffer's pointer. The SWA rings stay positional.
+// are 22 buffers of the pool, each [pool_pages][64][KVL] f16 ([buffer][page]: a buffer stays
+// contiguous, so an identity table is the old contiguous cache). The page table maps a
+// logical page (p >> 6) to a physical page, so the row of position p is ink_kv_row(p) rows
+// from the buffer's pointer. The SWA rings stay positional.
 #define INK_KV_SUB 22
 #define INK_PTAB_MAX 4160         // logical pages: 262144 positions plus the overhang
 static __constant__ int ink_ptab[INK_PTAB_MAX];   // the bound sequence's page table, per card

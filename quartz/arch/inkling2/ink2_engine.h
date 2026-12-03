@@ -42,7 +42,7 @@ struct ink2_card {
     unsigned char * hq; float * hs;           // expert activation planes [NE_USED][FFL]
     float2 * tk;                              // head top-K [QZ_TOPK_NB][QZ_TOPK]
     __half * kc[NAPP], * vc[NAPP];            // per slot: full = its subpage of the pool (ink_kv_row), SWA ring [PF_RING][KVL]
-    __half * pool = nullptr;                  // full-attention pages [pool_pages][INK_KV_SUB][64][KVL]
+    __half * pool = nullptr;                  // full-attention pages [INK_KV_SUB][pool_pages][64][KVL]
     int pool_pages = 0;                       // the last one is the unmapped rows' sink
     int * ptab_d = nullptr;                   // this card's ink_ptab
     float * hist;                             // [NAPP][3][CHL]
@@ -204,8 +204,9 @@ struct ink2_engine {
         for (int s = 0; s < NAPP; s++)
             if (!is_full(slot_phys(s))) { K.kc[s] = (__half *) nx_(); K.vc[s] = (__half *) nx_(); }
         K.hist = (float *) nx_();
-        {   // the page pool: ctx rows plus the sink page, identity table
-            K.pool_pages = (ctx + 63) / 64 + 1;
+        {   // the page pool: ctx rows plus the sink page, rounded so each buffer is a whole
+            // number of 2 MiB (off that alignment the verify reads 1.5% slower at 6k), identity table
+            K.pool_pages = ((ctx + 63) / 64 + 1 + 31) / 32 * 32;
             const size_t pb = (size_t) K.pool_pages * INK_KV_SUB * 64 * KVL * sizeof(__half);
             if (qz_dmalloc((void **) &K.pool, pb, "kv pool") != hipSuccess) { fprintf(stderr, "inkling2: card %d: no room for the %.2f GB KV pool\n", c, pb / 1e9); return false; }
             ICHECK(hipMemset(K.pool, 0, pb));
@@ -213,7 +214,7 @@ struct ink2_engine {
                 if (is_full(slot_phys(s))) { K.kc[s] = kv_sub(c, 2 * f); K.vc[s] = kv_sub(c, 2 * f + 1); f++; }
             ICHECK(hipGetSymbolAddress((void **) &K.ptab_d, HIP_SYMBOL(ink_ptab)));
             std::vector<int> id(INK_PTAB_MAX);
-            for (int i = 0; i < INK_PTAB_MAX; i++) id[i] = std::min(i, K.pool_pages - 1) * INK_KV_SUB;
+            for (int i = 0; i < INK_PTAB_MAX; i++) id[i] = std::min(i, K.pool_pages - 1);
             ICHECK(hipMemcpy(K.ptab_d, id.data(), id.size() * sizeof(int), hipMemcpyHostToDevice));
             ptab_h = id;
         }
@@ -261,7 +262,7 @@ struct ink2_engine {
     std::vector<int> ptab_h;
     int kv_row_h(int p) const { return ptab_h[p >> 6] * 64 + (p & 63); }
     // subpage sub's buffer of card c: row p at ink_kv_row(p) * KVL from it
-    __half * kv_sub(int c, int sub) const { return C[c].pool + (size_t) sub * 64 * KVL; }
+    __half * kv_sub(int c, int sub) const { return C[c].pool + (size_t) sub * C[c].pool_pages * 64 * KVL; }
     void reset() {   // a fresh sequence: zero conv history (KV rows are written before they are read)
         for (int c = 0; c < QZ_NC; c++) {
             ICHECK(hipSetDevice(qz_dev_of(c)));
