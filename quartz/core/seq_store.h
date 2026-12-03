@@ -98,7 +98,7 @@ public:
     bool on = false;
     int ncard = 2;
     // a swap below this saves nothing measurable; the arch lowers it to 1 for a sequence
-    // that will resume for sure (a stage B yield), whose lost snapshot costs its whole prefill
+    // that will resume for sure (a yield), whose lost snapshot costs its whole prefill
     int min_rows = 256;
     std::list<entry> entries;      // a list: eviction must not move the other entries
 
@@ -213,7 +213,7 @@ public:
         return true;
     }
 
-    // ---- stage C (batched decode): a stream's park from its mvs slot ----
+    // ---- batched decode: a stream's park from its mvs slot ----
     // The keys run through the claim row like every entry; the pages are the slot's
     // own (vpg, logical page -> physical, one reference each, MOVED into the entry:
     // the caller drops its claim without unref'ing) and the blob is the slot's fixed
@@ -304,7 +304,7 @@ public:
     const std::vector<uint64_t> * live_keys = nullptr;   // the live sequence's keys
     int live_rows = 0;            // rows of live_keys the live table really holds
 
-    // stage C (batched decode): a mvs slot's page table grows on pages of its own, like
+    // batched decode: a mvs slot's page table grows on pages of its own, like
     // the live one does through ensure. The slot's one reference is its own (the entry
     // a stream's leave builds takes it over through save_parked); the live table is
     // not touched. -1: the pool ran dry (palloc already paged out what it could).

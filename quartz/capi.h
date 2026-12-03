@@ -93,7 +93,7 @@ int      qz_generate_mm(qz_ctx * c, const int32_t * prompt, int n_prompt, const 
                         int max_new, const int32_t * stop, int n_stop, qz_emit_cb cb, void * user, qz_stats * out,
                         const qz_sampling_c * smp);
 
-// queued generate (docs/concurrent-serving.md stage A). The engine keeps one thread per
+// queued generate (docs/concurrent-serving.md). The engine keeps one thread per
 // ctx and runs the requests one at a time, to completion; the blocking calls above are
 // submit + wait on this. The emit callback runs on the engine thread, so it must not
 // assume the thread that submitted (ctypes takes the GIL for it, as for any callback).

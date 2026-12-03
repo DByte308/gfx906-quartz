@@ -2110,7 +2110,7 @@ qz_mtp(qz_barrier_state * bst, qz_trunk_args A) {
     if (blockIdx.x == 0 && threadIdx.x == 0) *A.xseq = xs;
 }
 
-// ---- Batched MTP drafting for Stage C (mvs_batch.h) ----
+// ---- Batched MTP drafting (mvs_batch.h) ----
 // Batched greedy lm_head (draft #1) + batched draft #2 + batched draft #3 across M streams
 // (M = 2 or 3). Reads lm_head + MTP weights ONCE per step instead of M times; bit-identical to M
 // serial calls to qz_mtp_pass<1, true>.

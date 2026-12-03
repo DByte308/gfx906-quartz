@@ -768,7 +768,7 @@ struct qz_prefill {
         if (snap <= 0 || snap >= n || !snap_dn) snap = -1;
         int nrl = 0;   // recurrent layers so far
         if (n <= 0 || n + 1 > Mmax) return 1;
-        if (e.abort_flag || (e.yflag && e.yflag->load())) return 1;   // qz_abort / stage B yield: no chunk
+        if (e.abort_flag || (e.yflag && e.yflag->load())) return 1;   // qz_abort / yield: no chunk
                                                                  // started, the state is as it was
         Mp = (n + PF_MT - 1) / PF_MT * PF_MT;
         const float eps = e.eps;

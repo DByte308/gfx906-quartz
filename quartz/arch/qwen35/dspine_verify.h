@@ -31,7 +31,6 @@
 
 // ------------------------------------------------------------ kernels ----
 __global__ void __launch_bounds__(512) mv_phase_a(qz_trunk_args A, const int * toks_d, int il) {
-    QZ_XWK(9);
     extern __shared__ char lds_raw[];
     float * xn = (float *) lds_raw;                              // [QZ_D]
     float * red = (float *)(lds_raw + QZ_D * 4);                // [9]
@@ -79,34 +78,6 @@ __global__ void __launch_bounds__(512) mv_phase_a(qz_trunk_args A, const int * t
     }
 }
 
-__global__ void __launch_bounds__(512) mv_phase_g(qz_trunk_args A, int il) {
-    QZ_XWK(10);
-    extern __shared__ char lds_raw[];
-    float * xn = (float *) lds_raw;
-    float * red = (float *)(lds_raw + QZ_D * 4);
-    const int tid = threadIdx.x, n_u = QZ_D / 32;
-    const qz_trunk_w * W = &A.w[il];
-    float * xin = A.x_rows + (size_t) ((il + 1) & 1) * MV_T * QZ_D;
-    const int t0 = gridDim.y > 1 ? (int) blockIdx.y : 0, t1 = gridDim.y > 1 ? t0 + 1 : MV_T;
-    for (int t = t0; t < t1; t++) {
-        float ss = 0.f;
-        __syncthreads();
-        float xr[QZ_D / 512];
-        #pragma unroll
-        for (int k = 0; k < QZ_D / 512; k++)
-            xr[k] = xin[(size_t) t * QZ_D + tid + 512 * k] + A.y_core[(size_t) t * QZ_D + tid + 512 * k];
-        #pragma unroll
-        for (int k = 0; k < QZ_D / 512; k++) {
-            const int i = tid + 512 * k;
-            xn[i] = xr[k];
-            ss = fmaf(xr[k], xr[k], ss);
-        }
-        qz_norm_requant_slice<QZ_D>(xn, W->post_norm, ss, A.eps, A.nq_vals + (size_t) t * QZ_D,
-                              A.nq_scal + (size_t) t * n_u, red, tid);
-    }
-}
-
-
 __global__ void __launch_bounds__(512) mv_phase_dn(qz_trunk_args A, int il, int par, int n_rep) {
     using Gm = qz_geo<MV_T>;
     extern __shared__ char lds_raw[];
@@ -124,13 +95,7 @@ __global__ void __launch_bounds__(512) mv_phase_dn(qz_trunk_args A, int il, int 
 
 
 // ------------------------------------------------------- verify GEMVs ----
-// T-row GEMVs: mv_gemv8P for T = 8, ds_gemvR for T = 12 (dspine_block.h), up to 4 planes
-// MV_GR: the verify GEMVs through ds_gemvR (12-row kernel); at 8 rows 1.22x over mv_gemv8P, a different
-// summation order (MV_R8=0: mv_gemv8P, bit-equal to the old 8-row verify)
-#ifndef MV_R8
-#define MV_R8 1
-#endif
-#define MV_GR ((MV_T > 8 || (MV_R8 && MV_T == 8)) && MV_T <= 12)
+// T-row GEMVs through ds_gemvR (dspine_block.h), up to 4 planes
 #ifndef MV_RL
 #define MV_RL 32
 #endif
@@ -140,128 +105,15 @@ __global__ void __launch_bounds__(512) mv_phase_dn(qz_trunk_args A, int il, int 
 #ifndef MV_RW
 #define MV_RW 8
 #endif
-#ifndef MV_PS
-#define MV_PS 2
-#endif
-#ifndef MV_PW
-#define MV_PW 16
-#endif
-#define MV_PU (65536 / (MV_T * 32))              // units staged by mv_gemv8P: 64 KB, MV_T * 32 bytes each
-template <int S, int NW>
-__global__ void __launch_bounds__(64 * NW) mv_gemv8P(const unsigned char * a_vals, const float * a_scal, int K,
-                                                    ds_segs G, int ngr) {
-    extern __shared__ uint4 lsa[];
-    const int lane = threadIdx.x & 63, wave = threadIdx.x >> 6, tid = threadIdx.x;
-    const int n_u = K / 32, lsw = K / 32, ldw = K;
-    const int nst = min(n_u, MV_PU);           // staged units; the rest, the down layer's last 16, come from global
-    for (int i = tid; i < MV_T * nst * 2; i += 64 * NW) {
-        const int t = i / (nst * 2), r = i % (nst * 2);
-        lsa[((size_t) t * 2 + (r & 1)) * nst + (r >> 1)] = *(const uint4 *)(a_vals + (size_t) t * K + r * 16);
-    }
-    __syncthreads();
-    const __amdgpu_buffer_rsrc_t ra = __builtin_amdgcn_make_buffer_rsrc((void *) a_vals, (short) 0, MV_T * K, 0x00027000);
-    const int gw = __builtin_amdgcn_readfirstlane(blockIdx.x * NW + wave);   // wave-uniform, so the segment state stays in SGPRs
-    for (int g = gw; g < ngr; g += gridDim.x * NW) {
-        int i = 0;
-        #pragma unroll
-        for (int j = 1; j < 4; j++) if (j < G.n && g >= G.s[j].b0) i = j;
-        const char * w_vals = G.s[i].w;
-        const __half * w_scal = G.s[i].ws;
-        const int N = G.s[i].N;
-        float * y = G.s[i].y;
-        const int r0 = (g - G.s[i].b0) * S;
-        float acc[MV_T][S];
-        #pragma unroll
-        for (int t = 0; t < MV_T; t++)
-            #pragma unroll
-            for (int s = 0; s < S; s++) acc[t][s] = 0.f;
-        const int rb = __builtin_amdgcn_readfirstlane(r0);
-        __amdgpu_buffer_rsrc_t rv[S], rs[S];
-        #pragma unroll
-        for (int s = 0; s < S; s++) {
-            const int r = min(rb + s, N - 1);
-            rv[s] = __builtin_amdgcn_make_buffer_rsrc((void *)(w_vals + (size_t) r * ldw), (short) 0, n_u * 32, 0x00027000);
-            rs[s] = __builtin_amdgcn_make_buffer_rsrc((void *)(w_scal + (size_t) r * lsw), (short) 0, n_u * 2, 0x00027000);
-        }
-        // one unit step; GL takes the activations from global (the units past nst)
-        auto step = [&](int u, auto gl) {
-            float sag[MV_T];
-            #pragma unroll
-            for (int t = 0; t < MV_T; t++) sag[t] = a_scal[(size_t) t * (K / 32) + u];
-            qz_v4u w0[S], w1[S];
-            unsigned short sh[S];
-            #pragma unroll
-            for (int s = 0; s < S; s++) {
-                w0[s] = __builtin_bit_cast(qz_v4u, __builtin_amdgcn_raw_buffer_load_b128(rv[s], u * 32, 0, 0));
-                w1[s] = __builtin_bit_cast(qz_v4u, __builtin_amdgcn_raw_buffer_load_b128(rv[s], u * 32 + 16, 0, 0));
-                sh[s] = __builtin_amdgcn_raw_buffer_load_b16(rs[s], u * 2, 0, 0);
-            }
-            float sw[S];
-            #pragma unroll
-            for (int s = 0; s < S; s++) sw[s] = __half2float(__ushort_as_half(sh[s]));
-            #pragma unroll
-            for (int t = 0; t < MV_T; t++) {
-                uint4 a0, a1;
-                if constexpr (decltype(gl)::value) {
-                    a0 = __builtin_bit_cast(uint4, __builtin_amdgcn_raw_buffer_load_b128(ra, t * K + u * 32, 0, 0));
-                    a1 = __builtin_bit_cast(uint4, __builtin_amdgcn_raw_buffer_load_b128(ra, t * K + u * 32 + 16, 0, 0));
-                } else {
-                    a0 = lsa[((size_t) t * 2) * nst + u];
-                    a1 = lsa[((size_t) t * 2 + 1) * nst + u];
-                }
-                const float sa = sag[t];
-                #pragma unroll
-                for (int s = 0; s < S; s++) {
-                    int d = 0;
-                    DOT4(d, w0[s].x, a0.x);
-                    DOT4(d, w0[s].y, a0.y);
-                    DOT4(d, w0[s].z, a0.z);
-                    DOT4(d, w0[s].w, a0.w);
-                    DOT4(d, w1[s].x, a1.x);
-                    DOT4(d, w1[s].y, a1.y);
-                    DOT4(d, w1[s].z, a1.z);
-                    DOT4(d, w1[s].w, a1.w);
-                    acc[t][s] += (float) d * sw[s] * sa;
-                }
-            }
-        };
-
-        int u = lane;
-        for (; u < nst; u += 64) step(u, std::false_type{});
-        for (; u < n_u; u += 64) step(u, std::true_type{});
-        #pragma unroll
-        for (int t = 0; t < MV_T; t++)
-            #pragma unroll
-            for (int s = 0; s < S; s++)
-                #pragma unroll
-                for (int off = 32; off > 0; off >>= 1) acc[t][s] += __shfl_down(acc[t][s], off, 64);
-        if (lane == 0)
-            #pragma unroll
-            for (int t = 0; t < MV_T; t++)
-                #pragma unroll
-                for (int s = 0; s < S; s++)
-                    if (r0 + s < N) y[(size_t) t * N + r0 + s] = acc[t][s];
-    }
-}
-
-
-// mv_gemv8P stages MV_PU units per row in LDS, the rest (max 64 per lane) from global
-static_assert(MV_GR || (QZ_D / 32 <= MV_PU + 64 && QZ_G / 64 <= MV_PU + 64 && QZ_FF / 64 <= MV_PU + 64),
-              "verify GEMV: a K too wide for mv_gemv8P");
-inline void mv_gemv8P_launch(hipStream_t st, const unsigned char * a, const float * as, int K,
-                             std::initializer_list<ds_seg> segs) {
+inline void mv_gemv_launch(hipStream_t st, const unsigned char * a, const float * as, int K,
+                           std::initializer_list<ds_seg> segs) {
+    constexpr int RPG = MV_RS * (64 / MV_RL);
     ds_segs G = {};
     int b = 0;
-    for (const ds_seg & x : segs) { G.s[G.n] = x; G.s[G.n].b0 = b; b += (x.N + MV_PS - 1) / MV_PS; G.n++; }
-    if constexpr (MV_GR) {
-        constexpr int RPG = MV_RS * (64 / MV_RL);
-        G = {}; b = 0;
-        for (const ds_seg & x : segs) { G.s[G.n] = x; G.s[G.n].b0 = b; b += (x.N + RPG - 1) / RPG; G.n++; }
-        ds_gemvR_go<MV_T, MV_RS, MV_RW, MV_RL>(st, a, as, K, K, G, b, 1, 0, true);
-    } else
-        mv_gemv8P<MV_PS, MV_PW><<<dim3(60), dim3(64 * MV_PW), (size_t) MV_T * 32 * std::min(K / 32, MV_PU), st>>>(a, as, K, G, b);
+    for (const ds_seg & x : segs) { G.s[G.n] = x; G.s[G.n].b0 = b; b += (x.N + RPG - 1) / RPG; G.n++; }
+    ds_gemvR_go<MV_T, MV_RS, MV_RW, MV_RL>(st, a, as, K, K, G, b, 1, 0, true);
 }
-// down at > 8 rows: T x 8704 activations exceed 64 KB, so MV_DKC chunks land at y + c T N
+// down: T x 8704 activations exceed 64 KB, so MV_DKC K chunks land at y + c T N
 #ifndef MV_DKC
 #define MV_DKC 2
 #endif
@@ -272,9 +124,9 @@ inline void mv_gemv_down_launch(hipStream_t st, const unsigned char * a, const f
     G.s[0] = { w, ws, N, y, 0 }; G.n = 1;
     ds_gemvR_go<MV_T, MV_RS, MV_RW, MV_RL>(st, a, as, K, K, G, (N + RPG - 1) / RPG, MV_DKC, (size_t) MV_T * N, true);
 }
-inline void mv_gemv8_launch(hipStream_t st, const unsigned char * a, const float * as, int K,
+inline void mv_gemv1_launch(hipStream_t st, const unsigned char * a, const float * as, int K,
                             const char * w, const __half * ws, int N, float * y) {
-    mv_gemv8P_launch(st, a, as, K, { { w, ws, N, y, 0 } });
+    mv_gemv_launch(st, a, as, K, { { w, ws, N, y, 0 } });
 }
 
 __global__ void __launch_bounds__(256) mv_qkv_conv(const float * y_qkv, int N, float * conv_state,
@@ -305,7 +157,7 @@ __global__ void __launch_bounds__(256) mv_qkv_conv(const float * y_qkv, int N, f
 // can replay it: the arrivals count up, the last one zeroes the count and bumps gen.
 struct mv_gbar_st { unsigned int cnt, gen; };
 __device__ __forceinline__ void mv_gbar(mv_gbar_st * s) {
-#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx906__) && !defined(QZ_XWPROBE)
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__gfx906__)
     asm volatile("s_waitcnt vmcnt(0) lgkmcnt(0)" ::: "memory");
     __syncthreads();
     if (threadIdx.x == 0) {
@@ -331,14 +183,7 @@ __device__ __forceinline__ void mv_gbar(mv_gbar_st * s) {
             __threadfence();
             atomicAdd(&s->gen, 1u);
         } else {
-            QZ_XWP_T0();
-#ifdef QZ_XWPROBE
-            unsigned xwp_n = 0;
-            while (*(volatile unsigned int *) &s->gen == g0) { xwp_n++; }
-            QZ_XWP_PUT(2, 0, g0, *(volatile unsigned int *) &s->cnt, *(volatile unsigned int *) &s->gen, xwp_n);
-#else
             while (*(volatile unsigned int *) &s->gen == g0) { }
-#endif
             __threadfence();
         }
     }
@@ -347,7 +192,7 @@ __device__ __forceinline__ void mv_gbar(mv_gbar_st * s) {
 #endif
 }
 
-// mv_phase_a (il > 0) / mv_phase_g as a tail of mv_xfin: the same per-row math, rows x MV_NSL
+// the norms as a tail of mv_xfin: mv_phase_a's per-row math (il > 0), or the post-attention norm, rows x MV_NSL
 // slices spread over the grid. Every unit is requanted from the same xn and rs as in the phase
 // kernels (any slice split gives the same bits), each half-wave taking every 16th unit of its slice.
 #define MV_NSL (60 / MV_T)     // one (row, slice) per block of the 60: 7 at 8 rows, 5 at 12
@@ -413,14 +258,14 @@ __global__ void __launch_bounds__(256) mv_arm_xin(unsigned * dst, size_t n) {
     for (size_t i = (size_t) blockIdx.x * 256 + threadIdx.x; i < n; i += (size_t) gridDim.x * 256) dst[i] = MV_XARM;
 }
 
-// tail: 0 none, 1 mv_phase_g(il), 2 mv_phase_a(il) (the next layer's, after the down exchange)
-// snan: signaling-NaN data-as-flag lock-free P2P (eliminates __threadfence_system + flag write + flag poll)
+// tail: 0 none, 1 the post-attention norm of il, 2 mv_phase_a(il) (the next layer's, after the down exchange)
+// TP2: the peer's partials carry their own readiness (signaling-NaN data as the flag, the inbox
+// re-armed after the read: no __threadfence_system, flag write or flag poll); TP4 the hop exchange
 __global__ void __launch_bounds__(512) mv_xfin(qz_trunk_args A, unsigned int tok, int down,
-                                               int tail = 0, int il = 0, mv_gbar_st * gb = nullptr, int snan = 0) {
-    QZ_XWK(6);
+                                               int tail = 0, int il = 0, mv_gbar_st * gb = nullptr) {
     const int par = tok & 1;
 #if QZ_NC == 2
-    if (snan) {
+    {
         typedef unsigned mv_v4u __attribute__((ext_vector_type(4)));
         const size_t n4 = (size_t) MV_T * (QZ_D / 4);
         unsigned * dst = (unsigned *) (qz_xhop1_px(A) + (size_t) par * MV_T * QZ_D);
@@ -430,7 +275,7 @@ __global__ void __launch_bounds__(512) mv_xfin(qz_trunk_args A, unsigned int tok
         for (size_t idx = (size_t) blockIdx.x * blockDim.x + threadIdx.x; idx < n4; idx += (size_t) gridDim.x * blockDim.x) {
             const size_t o = idx * 4;
             float4 v = *(const float4 *)(A.y_part + o);
-            if (MV_GR && down) {
+            if (down) {
                 #pragma unroll
                 for (int c = 1; c < MV_DKC; c++) {
                     const float4 w = *(const float4 *)(A.y_part + (size_t) c * MV_T * QZ_D + o);
@@ -474,15 +319,15 @@ __global__ void __launch_bounds__(512) mv_xfin(qz_trunk_args A, unsigned int tok
 #endif
         }
         QZ_XCK(qz_xck_end(A.tp_card));
-    } else
-#endif
+    }
+#else
     {
         for (int g = blockIdx.x; g * 32 < QZ_D; g += gridDim.x)
             for (int i = threadIdx.x; i < 8 * MV_T; i += blockDim.x) {
                 const int t = i >> 3, q = i & 7;
                 const size_t o = (size_t) t * QZ_D + g * 32 + q * 4;
                 float4 v = *(const float4 *)(A.y_part + o);
-                if (MV_GR && down) {
+                if (down) {
                     #pragma unroll
                     for (int c = 1; c < MV_DKC; c++) {
                         const float4 w = *(const float4 *)(A.y_part + (size_t) c * MV_T * QZ_D + o);
@@ -495,29 +340,10 @@ __global__ void __launch_bounds__(512) mv_xfin(qz_trunk_args A, unsigned int tok
             }
         __threadfence_system();
         QZ_XCK(qz_xck_end(A.tp_card));
-#if QZ_NC == 2
-        __syncthreads();
-        if (threadIdx.x == 0) { qz_xflag_b(A, tok, blockIdx.x); qz_xwait_b(A, tok, blockIdx.x); }
-        __syncthreads();
-        {
-            const float * src = A.xin_mine + (size_t) par * MV_T * QZ_D;
-            float * y = down ? A.y_ffn : A.y_core;
-            for (int g = blockIdx.x; g * 32 < QZ_D; g += gridDim.x)
-                for (int i = threadIdx.x; i < 8 * MV_T; i += blockDim.x) {
-                    const int t = i >> 3, q = i & 7;
-                    const size_t o = (size_t) t * QZ_D + g * 32 + q * 4;
-                    const float4 own = *(const float4 *)(A.y_part + o);
-                    const float4 p = make_float4(
-                        __builtin_nontemporal_load(src + o + 0), __builtin_nontemporal_load(src + o + 1),
-                        __builtin_nontemporal_load(src + o + 2), __builtin_nontemporal_load(src + o + 3));
-                    *(float4 *)(y + o) = make_float4(own.x + p.x, own.y + p.y, own.z + p.z, own.w + p.w);
-                }
-        }
-#else
         int kb = 0;
         qz_xfinish_t<MV_T, MV_T, false>(nullptr, kb, A, tok, down ? A.y_ffn : A.y_core);
-#endif
     }
+#endif
     if (tail) {
         extern __shared__ char lds_raw[];
         mv_gbar(gb);
@@ -527,7 +353,6 @@ __global__ void __launch_bounds__(512) mv_xfin(qz_trunk_args A, unsigned int tok
 }
 
 __global__ void __launch_bounds__(256) mv_ffn_act(qz_trunk_args A, int il, const float * yg, const float * yu, int N) {
-    QZ_XWK(7);
     unsigned char * ffn_q = A.ffn_q;
     float * ffn_sc = A.ffn_sc;
     {   // the phase's residual promote, xin += y_core, vectorized float4 over the grid
@@ -598,7 +423,6 @@ inline void mv_fl9_reduce(const qz_trunk_args & A, hipStream_t s) {
                                                                               A.pl_vals, A.pl_scal);
 }
 __global__ void __launch_bounds__(512) mv_head_norm(qz_trunk_args A) {
-    QZ_XWK(11);
     extern __shared__ char lds_raw[];
     float * xn = (float *) lds_raw;
     float * red = (float *)(lds_raw + QZ_D * 4);
@@ -618,7 +442,6 @@ __global__ void __launch_bounds__(512) mv_head_norm(qz_trunk_args A) {
 
 
 __global__ void __launch_bounds__(512) mv_argmax(qz_trunk_args A, unsigned int htok) {
-    QZ_XWK(12);
     extern __shared__ char lds_raw[];
     float * part = (float *) lds_raw;                  // [512] + int [512]
     const int tid = threadIdx.x;
@@ -716,7 +539,7 @@ inline void mv_b_recr_g8(mv_ctx & m, int il, int par, int n_rep) {
     using Gr = qz_geo<MV_TR>;
     float * rcur = W.ring + (size_t) par * Gr::RING_PAR;
     const float * rprev = W.ring + (size_t) (par ^ 1) * Gr::RING_PAR;
-    mv_gemv8P_launch(m.st, A.nq_vals, A.nq_scal, QZ_D,
+    mv_gemv_launch(m.st, A.nq_vals, A.nq_scal, QZ_D,
                      { { W.qkv_vals, W.qkv_scal, Gm::CCH, rcur + Gr::RING_QKV, 0 },
                        { W.gat_vals, W.gat_scal, Gm::G, A.y_gate, 0 },
                        { W.bet_vals, W.bet_scal, Gm::HV, rcur + Gr::RING_BETA, 0 },
@@ -729,23 +552,20 @@ inline void mv_b_attn_g8(mv_ctx & m, int il) {
     using Gm = qz_geo<MV_T>;
     const qz_trunk_w & W = m.wh[il];
     const qz_trunk_args & A = m.Ah;
-    mv_gemv8P_launch(m.st, A.nq_vals, A.nq_scal, QZ_D,
+    mv_gemv_launch(m.st, A.nq_vals, A.nq_scal, QZ_D,
                      { { W.q_vals, W.q_scal, Gm::AQ, A.y_q, 0 },
                        { W.k_vals, W.k_scal, Gm::AKV, A.y_k, 0 },
                        { W.v_vals, W.v_scal, Gm::AKV, A.y_v, 0 } });
 }
-inline bool mv_fuse() { static const bool on = !qz_env_on("QZ_MV_NOFUSE"); return on; }
-inline bool mv_snan() { static const bool on = !qz_env_on("QZ_MV_NOSNAN"); return on; }
 inline void mv_xrow_g8(mv_ctx & m, int il, int down, unsigned int tok) {
     using Gm = qz_geo<MV_T>;
     const qz_trunk_w & W = m.wh[il];
     const qz_trunk_args & A = m.Ah;
-    if (down && MV_GR) mv_gemv_down_launch(m.st, A.ffn_q, A.ffn_sc, Gm::FF, W.fd_vals, W.fd_scal, QZ_D, A.y_part);
-    else if (down) mv_gemv8_launch(m.st, A.ffn_q, A.ffn_sc, Gm::FF, W.fd_vals, W.fd_scal, QZ_D, A.y_part);
-    else mv_gemv8_launch(m.st, A.pl_vals, A.pl_scal, Gm::G, W.out_vals, W.out_scal, QZ_D, A.y_part);
+    if (down) mv_gemv_down_launch(m.st, A.ffn_q, A.ffn_sc, Gm::FF, W.fd_vals, W.fd_scal, QZ_D, A.y_part);
+    else mv_gemv1_launch(m.st, A.pl_vals, A.pl_scal, Gm::G, W.out_vals, W.out_scal, QZ_D, A.y_part);
     // the next norm rides on the exchange: phase_g after the core one, the next layer's phase_a after down
-    const int tail = !mv_fuse() ? 0 : !down ? 1 : il + 1 < (int) m.wh.size() ? 2 : 0;
-    mv_xfin<<<dim3(60), dim3(512), tail ? QZ_D * 4 + 12 * 4 + 64 : 0, m.st>>>(A, tok, down, tail, down ? il + 1 : il, m.gb, mv_snan() ? 1 : 0);
+    const int tail = !down ? 1 : il + 1 < (int) m.wh.size() ? 2 : 0;
+    mv_xfin<<<dim3(60), dim3(512), tail ? QZ_D * 4 + 12 * 4 + 64 : 0, m.st>>>(A, tok, down, tail, down ? il + 1 : il, m.gb);
 }
 
 // the fl9 attention partials: FL9_NS slots per (row, head)
@@ -828,17 +648,15 @@ inline int mv_init(mv_ctx & m, qz_engine & eng, int c, float * ring_share = null
     const int ls[] = { (int) (QZ_D * 4 + 12 * 4 + 64),                         // phase a
                        (int) sizeof(qz_dn_rows_lds<MV_T, MV_TR>),               // dn scan
                        (int) (512 * 4 * 2),                                    // argmax fold
-                       (int) (QZ_D * 4 + 12 * 4 + 64),                         // phase g
                        (int) (QZ_D * 4 + 12 * 4 + 64) };                       // head norm
     const void * ks[] = { (const void *) mv_phase_a, (const void *) mv_phase_dn,
                          (const void *) mv_argmax,
-                         (const void *) mv_phase_g, (const void *) mv_head_norm };
+                         (const void *) mv_head_norm };
     static_assert(sizeof(ks) / sizeof(ks[0]) == sizeof(ls) / sizeof(ls[0]), "one LDS size per kernel");
     for (int i = 0; i < (int) (sizeof(ks) / sizeof(ks[0])); i++) {
         const hipError_t e_ = hipFuncSetAttribute(ks[i], hipFuncAttributeMaxDynamicSharedMemorySize, ls[i]);
         if (e_ != hipSuccess) { fprintf(stderr, "mv attr %d (size %d): %s\n", i, ls[i], hipGetErrorString(e_)); return 1; }
     }
-    CHECK(hipFuncSetAttribute((const void *) mv_gemv8P<MV_PS, MV_PW>, hipFuncAttributeMaxDynamicSharedMemorySize, 65536));
     // (the 12-row GEMV's max-LDS attributes: ds_gemvR_go1 sets them per instantiation on first use)
     mv_fl9_init();
     return 0;
@@ -896,7 +714,7 @@ inline void mv_round(mv_ctx * c, int pos, int cycle, int n_rep, int verify,
         for (int i = 0; i < QZ_NC; i++) {
             mv_ctx & m = c[i];
             CHECK(hipSetDevice(m.dev));
-            if (il == 0 || !mv_fuse())
+            if (il == 0)
             mv_phase_a<<<dim3(10, MV_T), dim3(512), lds_a, m.st>>>(m.Ah, m.toks_d, il);
             MV_LCHK();
             MV_LCHK();
@@ -976,16 +794,9 @@ inline void mv_round(mv_ctx * c, int pos, int cycle, int n_rep, int verify,
         for (int i = 0; i < QZ_NC; i++) {
             mv_ctx & m = c[i];
             CHECK(hipSetDevice(m.dev));
-            if (!mv_fuse())
-            mv_phase_g<<<dim3(10, MV_T), dim3(512), lds_a, m.st>>>(m.Ah, il);
-            MV_LCHK();
-        }
-        for (int i = 0; i < QZ_NC; i++) {
-            mv_ctx & m = c[i];
-            CHECK(hipSetDevice(m.dev));
             const qz_trunk_w & Wl = m.wh[il];
             const int N = qz_geo<>::FF;
-            mv_gemv8P_launch(m.st, m.Ah.nq_vals, m.Ah.nq_scal, QZ_D,
+            mv_gemv_launch(m.st, m.Ah.nq_vals, m.Ah.nq_scal, QZ_D,
                              { { Wl.fg_vals, Wl.fg_scal, N, m.g8a, 0 }, { Wl.fu_vals, Wl.fu_scal, N, m.g8b, 0 } });
             mv_ffn_act<<<dim3((MV_T * (N / 32) + 7) / 8), dim3(256), 0, m.st>>>(m.Ah, il, m.g8a, m.g8b, N);
             MV_LCHK();
@@ -1007,7 +818,7 @@ inline void mv_round(mv_ctx * c, int pos, int cycle, int n_rep, int verify,
     for (int i = 0; i < QZ_NC; i++) {
         mv_ctx & m = c[i];
         CHECK(hipSetDevice(m.dev));
-        mv_gemv8_launch(m.st, m.Ah.nq_vals, m.Ah.nq_scal, QZ_D, m.Ah.hd_vals, m.Ah.hd_scal, m.Ah.hrows, m.Ah.y_head);
+        mv_gemv1_launch(m.st, m.Ah.nq_vals, m.Ah.nq_scal, QZ_D, m.Ah.hd_vals, m.Ah.hd_scal, m.Ah.hrows, m.Ah.y_head);
             MV_LCHK();
     }
     for (int i = 0; i < QZ_NC; i++) {

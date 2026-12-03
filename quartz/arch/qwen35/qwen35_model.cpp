@@ -78,8 +78,8 @@ struct q35_ctx : qz_ctx {
     qz_dsrun ds;
     qz_seq_store seq;             // saved sequences swapped to host (kv sessions phase 1)
     bool live_ok = false;         // the live state sits at pc.keys' claim row (commit_tail ran)
-    int y_prev = -1;              // stage B: this request's previous yield snapshot's pos
-    bool res_yielded = false;     // stage B: the resident sequence yielded and will resume (always park it)
+    int y_prev = -1;              // this request's previous yield snapshot's pos
+    bool res_yielded = false;     // the resident sequence yielded and will resume (always park it)
     bool plain = false;   // QZ_PLAIN: decode plain autoregressive (no MTP, no DSpine)
     // drafter switch, on with DSpine unless QZ_NO_SWITCH: DSpine or MTP, mid-answer
     struct {
@@ -99,9 +99,9 @@ struct q35_ctx : qz_ctx {
         int p0 = 0;
         bool last_ds = false;              // the drafter the answer ended on (commit_tail)
     } sw;
-    // phase 3 prototype (mvs_test.h): sequences captured after their prefill, for the multi-stream verify
+    // the batched decode's streams (mvs_batch.h): each taken after its prefill, for the multi-stream verify
     struct mvs_slot { bool on = false; int pos = 0, anchor = 0; std::vector<int> pg;
-                      std::vector<int> tab;   // stage C: host logical page -> physical (-1 unmapped)
+                      std::vector<int> tab;   // host logical page -> physical (-1 unmapped)
                       int * ptab_d[QZ_NC] = {}; float * dn[QZ_NC] = {}, * cs[QZ_NC] = {}; } mvs[4];
     int mvs_cap = -1;   // >= 0: qz_run stops after the prefill and captures into this slot
 
@@ -113,14 +113,13 @@ struct q35_ctx : qz_ctx {
                   qz_stats * out, const qz_sampling_c * smp) override;
     void abort() override { eng.abort_flag = 1; }
     void clear_abort() override { eng.abort_flag = 0; }
-    // stage B: text requests yield (the decode loops and the batched prefill's chunk
+    // text requests yield (the decode loops and the batched prefill's chunk
     // boundaries); image requests ignore the flag (qz_run nulls eng.yflag for them).
     bool supports_yield() const override { return true; }
-    // stage C: the batched decode of 2-3 text requests, greedy or sampled. The multi-stream verify
-    // (its contexts: ds.vf) and the p2p link (as qz_mvs_decode); drafts from the MTP layer
-    // (DSpine with QZ_MVB_DSPINE=1, or without an MTP layer); the sequence pool must be on
-    // (a stream's pages and state park from its slot).
-    bool mvb_ok() const { return ds.vf && (ds.on || eng.C[0].m_d) && !plain && seq.npg && qz_link == QZ_LINK_P2P; }
+    // the batched decode of 2-3 text requests, greedy or sampled: the multi-stream verify (its
+    // contexts: ds.vf), the p2p link, drafts from the MTP layer, and the sequence pool (a
+    // stream's pages and state park from its slot).
+    bool mvb_ok() const { return ds.vf && eng.C[0].m_d && !plain && seq.npg && qz_link == QZ_LINK_P2P; }
     int  max_batch() const override { return mvb_ok() ? 3 : 1; }
     bool batchable(const qz_req & r) const override {
         // a prompt the batched prefill takes (the capture never runs the engine's own path)
@@ -438,7 +437,7 @@ static int qz_switch_run(q35_ctx * c, int pos, int32_t anchor, int max_new, cons
     };
     for (;;) {
         if (e.abort_flag) { tot.stop = 2; break; }      // qz_abort: before a segment
-        if (e.yflag && e.yflag->load()) {              // stage B yield: no segment of this
+        if (e.yflag && e.yflag->load()) {              // yield: no segment of this
             e.tail.clear(); ds.tail.clear();          // slice ran, no round is pending; the
             tot.stop = 5; break;                      // resume recomputes from the snapshots
         }
@@ -493,7 +492,7 @@ static int qz_switch_run(q35_ctx * c, int pos, int32_t anchor, int max_new, cons
         on_ds = !on_ds;
         nsw++;
         if (e.abort_flag) { tot.stop = 2; break; }      // qz_abort: after the switch's catch-up
-        if (e.yflag && e.yflag->load()) {              // stage B yield: the catch-up committed
+        if (e.yflag && e.yflag->load()) {              // yield: the catch-up committed
             e.tail.clear(); ds.tail.clear();          // everything, but no round is pending
             tot.stop = 5; break;                      // in either ring; recompute on resume
         }
@@ -521,7 +520,7 @@ static int qz_switch_run(q35_ctx * c, int pos, int32_t anchor, int max_new, cons
 // tokens, P the prompt length. The next turn's prompt then matches through the output,
 // and its prefill recomputes exactly one row of it. Returns whether the snapshot was
 // taken: false when no round ran (the tails are clear) or nothing was emitted, where
-// the live state is not at a claim row and stage B's resume recomputes from the
+// the live state is not at a claim row and a yield's resume recomputes from the
 // deepest surviving snapshot instead.
 static bool qz_commit_tail(q35_ctx * c, int tsrc, const std::vector<int32_t> & gen, int P) {
     const qz_tail & t = tsrc == 2 ? c->ds.tail : c->eng.tail;
@@ -577,13 +576,13 @@ static void qz_seq_swap_out(q35_ctx * c, const std::vector<uint64_t> & k) {
     for (uint64_t x : pc.keys)
         if (x >> 63) return;                    // image rows are not stored (phase 1)
     const int d = qz_seq_store::lcp(pc.keys, k);
-    // too little of its own to be worth a save, unless it yielded (stage B): it resumes for
+    // too little of its own to be worth a save, unless it yielded: it resumes for
     // sure, and a lost snapshot means its whole prefill again
     c->seq.min_rows = c->res_yielded ? 1 : 256;
     if ((int) pc.keys.size() - 1 - d < c->seq.min_rows) return;
     for (const auto & e : c->seq.entries)
         if (e.keys == pc.keys) return;          // an identical entry is already stored
-    // a yielded resident (stage B) resumes: a continuation, whether it yielded in decode
+    // a yielded resident resumes: a continuation, whether it yielded in decode
     // (live_ok) or at a prefill chunk (its deepest snapshot below)
     const int hint = c->res_yielded ? qz_seq_store::HINT_CONT
                    : c->live_ok ? qz_seq_store::HINT_DONE : qz_seq_store::HINT_ABORT;
@@ -645,7 +644,7 @@ static bool qz_seq_swap_in(q35_ctx * c, const std::vector<uint64_t> & k, int P) 
         // the swap must save rows. A VRAM bind is a table swap (~8 ms), cheaper than any
         // recompute, and exact: a recompute goes through the batched prefill, whose rows
         // differ in the last bits from the decode's, so a yielded or batched sequence
-        // (stage B / C) would not resume equal to its solo run at a near-tie.
+        // (a yield or a batch) would not resume equal to its solo run at a near-tie.
         if (pos - s_res < (e.vpg.empty() ? 256 : 1)) continue;
         if (!best || pos > bpos) { best = &e; bs = s; bpos = pos; bw = w; }
     }
@@ -690,7 +689,7 @@ static int qz_run(q35_ctx * c, const std::vector<int32_t> & p, int max_new, cons
                   const qz_mm_view * mm = nullptr, const std::vector<uint64_t> * row_hash = nullptr) {
     const int P = (int) p.size();
     c->last_cached = 0;
-    // stage B: this run yields where it reads the abort flag; image requests never do
+    // this run yields where it reads the abort flag; image requests never do
     // (their decode is MTP-only and the vision rows pin the prefill). A fresh request
     // has no slice snapshot to supersede.
     c->eng.yflag = mm ? nullptr : &c->yield_flag;
@@ -785,7 +784,7 @@ static int qz_run(q35_ctx * c, const std::vector<int32_t> & p, int max_new, cons
         return 0;
     };
     h.sync = [&] { c->eng.sync2(); };
-    h.aborted = [&] { return c->eng.abort_flag != 0 ||   // 0b: an abort or a stage B yield
+    h.aborted = [&] { return c->eng.abort_flag != 0 ||   // 0b: an abort or a yield
                              (c->eng.yflag && c->eng.yflag->load() != 0); };   // keeps the cache
     // message boundary: <|im_start|>
     // 0c: the owner of this request's snapshots, the server's session id or the prompt
@@ -842,7 +841,7 @@ static int qz_run(q35_ctx * c, const std::vector<int32_t> & p, int max_new, cons
         rc = c->eng.generate(std::vector<int32_t>{ p[P - 1] }, max_new, s, (qz_emit_fn) gcb, &gw, st, P - 1);
         tsrc = 1;
     }
-    // stage B: a yield (stop 5) ends like max_new for the commit and the live state, so
+    // a yield (stop 5) ends like max_new for the commit and the live state, so
     // the resume is exact; the core resubmits the continuation. The new slice snapshot
     // supersedes this request's previous one (y_prev, set below), which is dropped so N
     // slices of one request do not evict other sessions' snapshots. When no round ran
@@ -1094,7 +1093,7 @@ static qz_ctx * create(const char * model, const qz_create_opts & o) {
     }
     c->plain = qz_env_on("QZ_PLAIN");
     if (c->plain) fprintf(stderr, "quartz: plain decode on (QZ_PLAIN)\n");
-    // stage C without DSpine: the verify contexts alone, for batches drafted by MTP
+    // without DSpine: the verify contexts alone, for batches drafted by MTP
     if (!c->plain && !c->ds.on && c->pf_ok && c->eng.C[0].m_d && qz_link == QZ_LINK_P2P &&
         qz_env_int("QZ_SCHED_BATCH", 1) != 0) {
         qz_mem_scope mem("batch verify");
@@ -1136,7 +1135,6 @@ static qz_ctx * create(const char * model, const qz_create_opts & o) {
 
 }   // namespace q35
 
-#include "mvs_test.h"
 #include "mvs_batch.h"
 
 qz_ctx * qz_qwen35_create(const char * model, const qz_create_opts & o) { return q35::create(model, o); }

@@ -42,10 +42,10 @@ struct qz_dsrun {
     int qc_h[(DS_T - 1) * DS_TOPK];
     unsigned int xtok = 0;
 
-    bool vf = false;   // the verify contexts (mv / mw) are up: DSpine, or stage C's MTP batches alone
+    bool vf = false;   // the verify contexts (mv / mw) are up: DSpine, or the MTP-drafted batches alone
 
     // the 8- and 12-row verify contexts and their feature captures, without the drafter:
-    // what the multi-stream verify needs (stage C batches drafted by MTP)
+    // what the multi-stream verify needs (batches drafted by MTP)
     int init_verify(qz_engine & eng) {
         if (vf) return 0;
         for (int c = 0; c < QZ_NC; c++)
@@ -389,7 +389,7 @@ struct qz_dsrun {
         while (!done) {
             const auto tr0 = clk::now();
             if (eng.abort_flag) { st.stop = 2; break; }
-            if (eng.yflag && eng.yflag->load()) { st.stop = 5; break; }   // stage B yield: end like max_new
+            if (eng.yflag && eng.yflag->load()) { st.stop = 5; break; }   // yield: end like max_new
             if (pos + W > eng.steps) W = 8;
             if (pos + W > eng.steps) { st.stop = 0; break; }        // arena full: end like max_new
             nw12 += W > 8;

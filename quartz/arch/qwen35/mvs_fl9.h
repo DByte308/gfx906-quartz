@@ -1,4 +1,4 @@
-// mvs (phase 3 prototype): the verify attention over S streams x R rows, one K/V pass per stream.
+// mvs: the verify attention over S streams x R rows, one K/V pass per stream.
 // Rows s * R .. s * R + R - 1 are stream s. Per row the math is mv_fl9_k's (bit-equal per stream).
 #pragma once
 #include "qwen35_flash9.h"
@@ -12,7 +12,6 @@ __global__ void __launch_bounds__(512) mvs_fl9_k(const __half * __restrict__ kv_
                                                 const __half * __restrict__ q_f16,
                                                 float * __restrict__ pm, float * __restrict__ pl,
                                                 float * __restrict__ pacc, mvs_rows M, int ns) {
-    QZ_XWK(4);
     // blockIdx.y = stream: its R rows (global rows sq * R ..), position and page table
     const int sq = blockIdx.y, nrows = M.R, pos = M.pos[sq], nact = M.na[sq] > 0 ? M.na[sq] : nrows, T = nact;
     const int * __restrict__ ptab = M.ptab[sq];

@@ -1,4 +1,4 @@
-// mvs (phase 3 prototype): the verify round over MVS_S streams x MVS_R rows, MV_T = MVS_S * MVS_R.
+// mvs: the verify round over MVS_S streams x MVS_R rows, MV_T = MVS_S * MVS_R.
 // Included after dspine_verify.h in its namespace (mv8: 2 streams, mv12: 3). Rows s * R .. s * R + R - 1
 // are stream s. Row-agnostic phases (norms, weight GEMVs, exchange, FFN, head) are the verify's own; the
 // per-stream ones take the stream's state:
@@ -22,7 +22,6 @@ struct mvs_gdn {                                   // one recurrent layer, per s
 
 __global__ void __launch_bounds__(256) mvs_qkv_conv(const float * cq, const float * cb, const float * ca,
                                                     const float * conv1d, mvs_gdn G) {
-    QZ_XWK(1);
     using Gs = mvs_geo;
     const int s = blockIdx.y, c = blockIdx.x * 256 + threadIdx.x;
     float * rcur = G.ring[s] + (size_t) G.par[s] * Gs::RING_PAR;
@@ -261,7 +260,6 @@ template <int T, int CAP, int TR> __device__ __forceinline__ void mvs_dn_rows_wa
 }
 
 __global__ void __launch_bounds__(512, 4) mvs_phase_dn(qz_trunk_args A, int il, mvs_gdn G) {
-    QZ_XWK(2);
     using Gm = qz_geo<MV_T>;
     using Gs = mvs_geo;
     extern __shared__ char lds_raw[];
@@ -278,7 +276,6 @@ __global__ void __launch_bounds__(512, 4) mvs_phase_dn(qz_trunk_args A, int il, 
 
 // mv_phase_rope with per-stream positions and page tables
 __global__ void __launch_bounds__(512) mvs_phase_rope(qz_trunk_args A, int il, mvs_rows M) {
-    QZ_XWK(3);
     using Gm = qz_geo<MV_T>;
     extern __shared__ char lds_raw[];
     const qz_trunk_w * W = &A.w[il];
@@ -309,7 +306,6 @@ __global__ void __launch_bounds__(512) mvs_phase_rope(qz_trunk_args A, int il, m
 // mv_verify's merge, then a greedy accept per stream
 __global__ void __launch_bounds__(64) mvs_verify(qz_trunk_args A, const int * toks_d, unsigned int htok, mvs_rows M,
                                                  int * ctl_s) {
-    QZ_XWK(13);
     if (blockIdx.x != 0 || threadIdx.x != 0) return;
 #if QZ_NC == 2
     for (int b = 64; b < 64 + MV_T; b++) qz_xwait_b(A, htok, b);
@@ -374,23 +370,8 @@ inline void mvs_round(mv_ctx * c, mvs_card * k, const int32_t * toks_h, unsigned
         for (int i = 0; i < QZ_NC; i++) {
             mv_ctx & m = c[i];
             CHECK(hipSetDevice(m.dev));
-            if (il == 0 || !mv_fuse())
+            if (il == 0)
             mv_phase_a<<<dim3(10, MV_T), dim3(512), lds_a, m.st>>>(m.Ah, m.toks_d, il);
-        }
-        if (mv_cap_rows) {   // the drafter's feature rows, as mv_round ([MV_T][5][QZ_D], stream s from row s * R)
-            int fq = -1;
-            for (int q2 = 0; q2 < 5; q2++) if (mv_ldnk[q2] == il - 1) fq = q2;
-            if (fq >= 0) {
-                const int parn = ((il + 1) & 1);
-                for (int j = 0; j < QZ_NC; j++) {
-                    float * dst = j ? mv_cap_rows_c[j] : mv_cap_rows;
-                    if (!dst) continue;
-                    CHECK(hipSetDevice(qz_dev_of(j)));
-                    CHECK(hipMemcpy2DAsync(dst + (size_t) fq * QZ_D, (size_t) 5 * QZ_D * 4,
-                                           c[j].Ah.x_rows + (size_t) parn * MV_T * QZ_D, (size_t) QZ_D * 4,
-                                           (size_t) QZ_D * 4, MV_T, hipMemcpyDeviceToDevice, c[j].st));
-                }
-            }
         }
         for (int i = 0; i < QZ_NC; i++) {
             mv_ctx & m = c[i];
@@ -398,7 +379,7 @@ inline void mvs_round(mv_ctx * c, mvs_card * k, const int32_t * toks_h, unsigned
             const qz_trunk_w & W = m.wh[il];
             const qz_trunk_args & A = m.Ah;
             if (recr) {
-                mv_gemv8P_launch(m.st, A.nq_vals, A.nq_scal, QZ_D,
+                mv_gemv_launch(m.st, A.nq_vals, A.nq_scal, QZ_D,
                                  { { W.qkv_vals, W.qkv_scal, Gm::CCH, k[i].cq, 0 },
                                    { W.gat_vals, W.gat_scal, Gm::G, A.y_gate, 0 },
                                    { W.bet_vals, W.bet_scal, Gm::HV, k[i].cb, 0 },
@@ -424,11 +405,9 @@ inline void mvs_round(mv_ctx * c, mvs_card * k, const int32_t * toks_h, unsigned
         for (int i = 0; i < QZ_NC; i++) {
             mv_ctx & m = c[i];
             CHECK(hipSetDevice(m.dev));
-            if (!mv_fuse())
-            mv_phase_g<<<dim3(10, MV_T), dim3(512), lds_a, m.st>>>(m.Ah, il);
             const qz_trunk_w & Wl = m.wh[il];
             const int N = qz_geo<>::FF;
-            mv_gemv8P_launch(m.st, m.Ah.nq_vals, m.Ah.nq_scal, QZ_D,
+            mv_gemv_launch(m.st, m.Ah.nq_vals, m.Ah.nq_scal, QZ_D,
                              { { Wl.fg_vals, Wl.fg_scal, N, m.g8a, 0 }, { Wl.fu_vals, Wl.fu_scal, N, m.g8b, 0 } });
             mv_ffn_act<<<dim3((MV_T * (N / 32) + 7) / 8), dim3(256), 0, m.st>>>(m.Ah, il, m.g8a, m.g8b, N);
             MV_LCHK();
@@ -444,7 +423,7 @@ inline void mvs_round(mv_ctx * c, mvs_card * k, const int32_t * toks_h, unsigned
         mv_ctx & m = c[i];
         CHECK(hipSetDevice(m.dev));
         mv_head_norm<<<dim3(MV_T), dim3(512), lds_a, m.st>>>(m.Ah);
-        mv_gemv8_launch(m.st, m.Ah.nq_vals, m.Ah.nq_scal, QZ_D, m.Ah.hd_vals, m.Ah.hd_scal, m.Ah.hrows, m.Ah.y_head);
+        mv_gemv1_launch(m.st, m.Ah.nq_vals, m.Ah.nq_scal, QZ_D, m.Ah.hd_vals, m.Ah.hd_scal, m.Ah.hrows, m.Ah.y_head);
     }
     for (int i = 0; i < QZ_NC; i++) {
         mv_ctx & m = c[i];
@@ -625,7 +604,7 @@ inline void mvs_mtp_catchup(mv_ctx * c, const qz_mtp_w * mw, const mvs_mtp_in * 
         ds_gemvR_go<MV_T, MV_RS, MV_RW, MV_RL>(m.st, cat_v[i], cat_s[i], 2 * QZ_D, 2 * QZ_D, Geh,
                                                (QZ_D + RPG - 1) / RPG, 2, (size_t) MV_T * QZ_D, true);
         mvs_mtp_eh_norm_k<<<dim3(MV_T), dim3(512), lds_a, m.st>>>(A, W.attn_norm);
-        mv_gemv8P_launch(m.st, A.nq_vals, A.nq_scal, QZ_D,
+        mv_gemv_launch(m.st, A.nq_vals, A.nq_scal, QZ_D,
                          { { W.q_vals, W.q_scal, Gm::AQ, A.y_q, 0 },
                            { W.k_vals, W.k_scal, Gm::AKV, A.y_k, 0 },
                            { W.v_vals, W.v_scal, Gm::AKV, A.y_v, 0 } });
@@ -633,7 +612,7 @@ inline void mvs_mtp_catchup(mv_ctx * c, const qz_mtp_w * mw, const mvs_mtp_in * 
         mvs_fl9_k<Gm::HQ, Gm::HKV><<<dim3(Gm::HKV * FL9_NS, MVS_S), dim3(512), FL9_LDS, m.st>>>(
             W.kv_k, W.kv_v, A.q_f16, A.pm, A.pl, A.pacc, M_c[i], FL9_NS);
         mv_fl9_reduce(A, m.st);
-        mv_gemv8_launch(m.st, A.pl_vals, A.pl_scal, Gm::G, W.out_vals, W.out_scal, QZ_D, A.y_part);
+        mv_gemv1_launch(m.st, A.pl_vals, A.pl_scal, Gm::G, W.out_vals, W.out_scal, QZ_D, A.y_part);
         MV_LCHK();
     }
     ++xtok;
@@ -642,9 +621,9 @@ inline void mvs_mtp_catchup(mv_ctx * c, const qz_mtp_w * mw, const mvs_mtp_in * 
         const qz_trunk_args & A = m.Ah;
         const qz_trunk_w & W = mw[i].L;
         CHECK(hipSetDevice(m.dev));
-        mv_xfin<<<dim3(60), dim3(512), 0, m.st>>>(A, xtok, 0, 0, 0, m.gb, mv_snan() ? 1 : 0);
+        mv_xfin<<<dim3(60), dim3(512), 0, m.st>>>(A, xtok, 0, 0, 0, m.gb);
         mvs_mtp_add_norm_k<<<dim3(MV_T), dim3(512), lds_a, m.st>>>(A, W.post_norm);
-        mv_gemv8P_launch(m.st, A.nq_vals, A.nq_scal, QZ_D,
+        mv_gemv_launch(m.st, A.nq_vals, A.nq_scal, QZ_D,
                          { { W.fg_vals, W.fg_scal, Gm::FF, m.g8a, 0 }, { W.fu_vals, W.fu_scal, Gm::FF, m.g8b, 0 } });
         mv_ffn_act<<<dim3((MV_T * (Gm::FF / 32) + 7) / 8), dim3(256), 0, m.st>>>(A, 0, m.g8a, m.g8b, Gm::FF);
         mv_gemv_down_launch(m.st, A.ffn_q, A.ffn_sc, Gm::FF, W.fd_vals, W.fd_scal, QZ_D, A.y_part);
@@ -655,7 +634,7 @@ inline void mvs_mtp_catchup(mv_ctx * c, const qz_mtp_w * mw, const mvs_mtp_in * 
         mv_ctx & m = c[i];
         const qz_trunk_args & A = m.Ah;
         CHECK(hipSetDevice(m.dev));
-        mv_xfin<<<dim3(60), dim3(512), 0, m.st>>>(A, xtok, 1, 0, 0, m.gb, mv_snan() ? 1 : 0);
+        mv_xfin<<<dim3(60), dim3(512), 0, m.st>>>(A, xtok, 1, 0, 0, m.gb);
         mvs_mtp_shnorm_k<<<dim3(MVS_S), dim3(512), lds_a, m.st>>>(A, mw[i].shnorm, in_c[i], out_qv[i], out_qs[i], out_h[i]);
         MV_LCHK();
     }

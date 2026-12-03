@@ -24,14 +24,14 @@ struct qz_ctx {
     // submit: the caller's thread never touches owner_req, which the engine thread reads
     std::mutex owner_mu;
     std::string owner_next;
-    // stage B (time slicing): the scheduler's yield request. Set while a request runs
+    // time slicing: the scheduler's yield request. Set while a request runs
     // (the watchdog when its quantum is used up and another request waits, or the emit
     // wrapper's rounds knob); the arch reads it where it reads the abort flag and ends
     // the generate cleanly with stop 5. Cleared under the scheduler's mutex when the
     // next request starts, like the abort flag.
     std::atomic<int> yield_flag{0};
     int req_slice = 0;          // the running request's slice count (engine thread only)
-    // the engine's request queue (docs/concurrent-serving.md stage A): one engine thread
+    // the engine's request queue (docs/concurrent-serving.md): one engine thread
     // per ctx, one request at a time, to completion. qz_destroy joins the thread.
     qz_sched sched;
     qz_ctx() {
@@ -51,7 +51,7 @@ struct qz_ctx {
         sched.yield_ctx = [this] { yield_flag = 1; };
         sched.clear_yield_ctx = [this] { yield_flag = 0; };
         sched.can_yield_ctx = [this] { return supports_yield(); };
-        // stage C: the arch's batched decode behind the scheduler
+        // the arch's batched decode behind the scheduler
         sched.max_batch_ctx = [this] { return max_batch(); };
         sched.batchable_ctx = [this](const qz_req & r) { return batchable(r); };
         sched.decode_batch_ctx = [this](qz_req * const * rs, int n) { decode_batch(rs, n); };
@@ -66,10 +66,10 @@ struct qz_ctx {
                           qz_stats * out, const qz_sampling_c * smp) = 0;
     virtual void abort() = 0;         // any thread: ends the generate in progress
     virtual void clear_abort() = 0;   // the scheduler's, when a request starts (not at generate entry)
-    // stage B: whether this arch ends a generate on the yield flag (stop 5). False: the
-    // request runs to completion, as in stage A.
+    // whether this arch ends a generate on the yield flag (stop 5). False: every
+    // request runs to completion.
     virtual bool supports_yield() const { return false; }
-    // stage C (batched decode): how many requests share one decode quantum, and which
+    // batched decode: how many requests share one decode quantum, and which
     // requests may join. max_batch() > 1 is what enables batching at all; the scheduler
     // only groups requests past their prefill (a resumed continuation). decode_batch
     // runs one batch slice of n in [2, max_batch()] requests: it restores each stream
