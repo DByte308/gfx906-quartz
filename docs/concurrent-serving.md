@@ -61,8 +61,10 @@ move to a host pool (`QZ_KV_HOST_GB`) when the pages are needed.
   however few rows it has of its own, because it will resume.
 - **Prefill progress.** A request that yields mid-prefill is saved at its last chunk
   even when the next prompt extends every row of it (a sibling with the same head).
-  A later save that extends that entry replaces it only when it comes from the same
-  request, so the resume starts where the prefill stopped.
+  The entry of any request that will resume (a yield in decode or mid-prefill) is
+  replaced by a later save that extends it only when that save comes from the same
+  request: a sibling with the same prompt, decoding greedily, writes the same history
+  and would otherwise take it.
 
 ## Batched decode
 

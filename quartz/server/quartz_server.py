@@ -308,9 +308,9 @@ class Engine:
         hold = max((len(s) for s in stop_strings), default=1) - 1
         state = {"text": "", "sent": 0, "ids": [], "stopped": None, "gone": False}
         # --progress N: every N s, the token count so far, the last window's tok/s and
-        # its tokens per round
+        # its tokens per round (PROGRESS: one line for all streams decoding at once)
         every = getattr(Handler.args, "progress", 0) or 0
-        lg = {"t0": None, "last": None, "n": 0, "wn": 0, "wr": 0}
+        lg = PROGRESS.join(rid_box := [])
 
         def flush(final):
             text = state["text"]
@@ -321,18 +321,10 @@ class Engine:
                 state["sent"] = end
 
         def cb(_user, toks, n):
-            lg["n"] += n
             if every > 0:
-                now = time.time()
-                if lg["t0"] is None:
-                    lg["t0"] = lg["last"] = now
-                else:
-                    lg["wn"] += n
-                    lg["wr"] += 1
-                    if now - lg["last"] >= every:
-                        log("  .. %d tok %.1f t/s %.2f/rnd" % (lg["n"], lg["wn"] / (now - lg["last"]),
-                                                                  lg["wn"] / lg["wr"]))
-                        lg["last"], lg["wn"], lg["wr"] = now, 0, 0
+                PROGRESS.add(lg, n, every)
+            else:
+                lg["n"] += n
             for i in range(n):
                 t = toks[i]
                 if want_ids:
@@ -356,10 +348,10 @@ class Engine:
         # the watcher aborts its own request id: the list fills right after submit, and
         # a disconnect seen before that is checked right after (a disconnect in between
         # is caught by one of the two)
-        rid = []
+        rid = rid_box
         w = watch or ClientWatch(None, None)
         w.abort = lambda: rid and self.L.qz_abort_id(self.ctx, rid[0])
-        with w:   # stopped and joined before this returns
+        with w, PROGRESS.held(lg):   # stopped and joined before this returns
             req = QzReqC()
             req.prompt, req.n_prompt = arr, len(prompt)
             req.images, req.n_images = ids, len(images)
@@ -396,6 +388,91 @@ TRACE = env_str("QZ_TRACE")
 ENGINE_STOP = {0: "max_new/arena", 1: "eog", 2: "abort", 3: "client gone", -1: "error"}
 ENGINE_ERROR = {"error": {"message": "the engine failed during generation (see the server log)",
                           "type": "server_error", "code": 500}}
+
+
+class Progress:
+    """--progress lines. Every N s of decoding, one line per window: the old per-request
+    line when one stream decoded, else, when the streams' rounds interleaved (a batch
+    slice: each round emits for every stream), one line with their sum and each stream's
+    id, count, tok/s and tokens per round. A pause in the callbacks (a prefill, a slice
+    change, a switch catch-up) restarts the window, so only decode time is in a rate. A
+    request's first callback is its prefill's token and is in no window."""
+    GAP = 0.3   # s without a callback: decode paused
+
+    def __init__(self):
+        self.mu = threading.Lock()
+        self.live = []
+        self.last = None       # window start
+        self.prev_t = None     # the last callback, any stream
+        self.prev = None
+        self.sw = 0            # stream changes between consecutive callbacks
+
+    def join(self, rid):
+        return {"rid": rid, "n": 0, "wn": 0, "wr": 0, "wn0": 0, "t0": None, "t1": None, "started": False}
+
+    def held(self, lg):
+        prog = self
+
+        class _Held:
+            def __enter__(self):
+                with prog.mu:
+                    prog.live.append(lg)
+
+            def __exit__(self, *a):
+                with prog.mu:
+                    prog.live.remove(lg)
+                    if prog.prev is lg:
+                        prog.prev = None
+        return _Held()
+
+    def _reset(self, now):
+        for x in self.live:
+            x["wn"] = x["wr"] = x["wn0"] = 0
+            x["t0"] = x["t1"] = None
+        self.last, self.sw = now, 0
+
+    def add(self, lg, n, every):
+        now = time.time()
+        with self.mu:
+            lg["n"] += n
+            gap = self.prev_t is None or now - self.prev_t > self.GAP
+            self.prev_t = now
+            if not lg["started"]:          # the prefill's token
+                lg["started"] = True
+                self._reset(now)
+                self.prev = None
+                return
+            # a pause, or a stream joining a running window (the next batch slice
+            # started right after the last): a new window
+            if gap or (lg["t0"] is None and now - self.last > self.GAP):
+                self._reset(now)
+            if self.prev is not None and self.prev is not lg:
+                self.sw += 1
+            self.prev = lg
+            if lg["t0"] is None:
+                lg["t0"], lg["wn0"] = now, n
+            lg["wn"] += n
+            lg["wr"] += 1
+            lg["t1"] = now
+            dt = now - self.last
+            if dt < every:
+                return
+            # the streams still decoding (one that left the batch stops calling back),
+            # each over its own span: its first callback's tokens are before the span
+            act = [x for x in self.live if x["wr"] >= 2 and now - x["t1"] <= self.GAP and x["t1"] > x["t0"]]
+            rate = {id(x): (x["wn"] - x["wn0"]) / (x["t1"] - x["t0"]) for x in act}
+            rounds = sum(x["wr"] for x in act)
+            if len(act) > 1 and self.sw * 2 >= rounds:
+                per = " | ".join("#%s %d tok %.1f t/s %.2f/rnd" % (x["rid"][0] if x["rid"] else "?", x["n"],
+                                                                  rate[id(x)], x["wn"] / x["wr"]) for x in act)
+                log("  .. batch S=%d %.1f t/s | %s" % (len(act), sum(rate.values()), per))
+            else:   # one stream, or solo slices taking turns
+                for x in act:
+                    log("  .. %d tok %.1f t/s %.2f/rnd" % (x["n"], rate[id(x)], x["wn"] / x["wr"]))
+            self._reset(now)
+
+
+PROGRESS = Progress()
 
 
 KFD_NODES = "/sys/class/kfd/kfd/topology/nodes"

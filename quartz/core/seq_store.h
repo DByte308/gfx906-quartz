@@ -93,9 +93,10 @@ public:
         // reference each); the host block then holds the blobs only. Empty: host form.
         std::vector<int> vpg;
         // the request that saved it, and whether it is that request's prefill progress
-        // (a yield mid-prefill). A later entry whose keys extend a prefill entry replaces
-        // it only when the same request saved both: a sibling that shares the prefix and
-        // decodes past it must not drop the rows the yielded request resumes from.
+        // (a yield mid-prefill). A later entry whose keys extend a yielded request's entry
+        // (pf, or hint HINT_CONT) replaces it only when the same request saved both: a
+        // sibling that shares the prefix and decodes past it must not drop the rows the
+        // yielded request resumes from.
         int req = 0;
         bool pf = false;
     };
@@ -502,11 +503,14 @@ private:
         const double mb = entry_mb(e);
         // a later turn of a stored history replaces it: the new keys run through the old
         // entry's whole history. Not the owner tag: an agent's subagents often share the
-        // first messages the tag hashes, and each must keep its own entry. A prefill
-        // entry goes only to its own request's later save (entry::pf).
+        // first messages the tag hashes, and each must keep its own entry. The entry of a
+        // request that resumes (a yield, in decode or mid-prefill) goes only to its own
+        // request's later save: a sibling with the same history so far (the same prompt,
+        // greedy) must not take the rows the yielded request resumes from.
         for (auto it = entries.begin(); it != entries.end();) {
             auto nx = std::next(it);
-            if (lcp(it->keys, e.keys) == (int) it->keys.size() && (!it->pf || it->req == e.req)) evict(*it);
+            const bool resumes = it->pf || it->hint == HINT_CONT;
+            if (lcp(it->keys, e.keys) == (int) it->keys.size() && (!resumes || it->req == e.req)) evict(*it);
             it = nx;
         }
         entries.push_back(std::move(e));
