@@ -91,4 +91,5 @@ struct qz_ctx {
 
 // arch entry points, nullptr on failure with a message printed
 qz_ctx * qz_qwen35_create(const char * path, const qz_create_opts & o);
+qz_ctx * qz_qwen4_create(const char * path, const qz_create_opts & o);
 qz_ctx * qz_inkling2_create(const char * path, const qz_create_opts & o);

@@ -5,6 +5,14 @@ everything below the PR facts is config-level and provisional until the checkpoi
 Scope of this plan: the **dense** Qwen4 (`qwen4`) on two MI50s. The MoE family (`qwen4_moe`,
 Qwen4-Exp/Qwen3.8-Flash-Next) is assessed and ruled out for this hardware (§6).
 
+Progress: **phase 1 (skeleton) built on `qwen4-dev`** — `quartz/arch/qwen4/` registers the
+`qwen4` architecture in `qz_archs[]` with the `Qwen` server dialect; `create()` probes the
+GGUF (every `qwen4.*` metadata key, and the layer tensor families — backbone vs GR vs QSA
+vs MTP vs MoE-only, each with a sample shape) and then refuses: the engine is phases 2-3.
+The hparams parser was deliberately **not** written against guessed key names — the probe
+output is what it will be written against once llama.cpp pins the GGUF spec.
+`scripts/fake_qwen4_gguf.py` writes a minimal fake `qwen4` GGUF to exercise the probe.
+
 ## 1. What PR 51678 is
 
 [Add qwen4](https://github.com/huggingface/transformers/pull/51678) · huggingface/transformers
@@ -159,8 +167,10 @@ the GGUF (hparam keys and tensor names as merged in llama.cpp), memory preflight
 (new FFN width, gate, GR mixers; the slice callback pattern from `qwen35_tp.h` stands).
 Tokenizer: expect the same BPE/pre as qwen35 (vocab is identical); verify with llama.cpp's
 `test-tokenizer-0` — add a `TOK_PRES[]` row only if the pre changed.
-Bring-up ladder for the rest: the layer math is gated by phases 2–3; until then the arch
-loads and refuses at the memory check, not with wrong output.
+*Built (2026-12-03, `qwen4-dev`): prelude, namespace `q40`, `qz_qwen4_create`, the
+`qz_archs[]` row and the `Qwen` dialect alias; `create()` probes the file and refuses.
+Hparams, preflight and TP slice wait inside phase 2, written against the probe's output —
+parsing keys or slicing tensors that no real GGUF has pinned yet would just be rewritten.*
 
 **Phase 2 — GatedResidual.** The residual stream becomes 4 streams mixed by a low-rank
 (320) learned input mixer before each block, block output injected back into each stream
