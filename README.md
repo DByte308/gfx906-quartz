@@ -75,6 +75,7 @@ between them is recommended; without it they exchange through host memory and it
 | **Batched prefill** | 2048-token chunks, grouped expert GEMMs |
 | **Prefix cache** | Conv history snapshots in host memory; a snapshot is used while its sliding-window rows are still on the cards |
 | **Vision** | Image input at the image's own resolution, up to 4096 tokens |
+| **Concurrent requests** | Requests take turns in 2 s slices; each conversation's KV pages, conv history and sliding window stay parked between turns; up to 8 decoding requests share one verify round, each with its own DSpark drafts ([concurrent serving](docs/concurrent-serving.md)) |
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/bench/inkling-2-mini-dark.svg">

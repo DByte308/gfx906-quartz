@@ -206,7 +206,14 @@ struct ink2_ctx : qz_ctx {
     struct bslot { bool on = false; std::vector<int> tab; };   // tab: its page references (-1 none)
     bslot bs[INK_SLOTS + 1];          // 1 .. E.nslot; 0 is the live sequence's
     int ms_cap = -1;                  // >= 0: generate stops after the prefill and takes into batch slot ms_cap
-    int max_batch() const override { return seq.npg && E.nslot >= 2 ? E.nslot : 1; }
+    // the verify runs a chain group of CG blocks per row, so a card with fewer than VR * CG
+    // blocks (a virtual card: 30) caps the rows of a round, solo or batched
+    int rows_cap() const {
+        int r = VR;
+        for (int c = 0; c < QZ_NC; c++) r = std::min(r, E.C[c].ncu / CG);
+        return r;
+    }
+    int max_batch() const override { return seq.npg && E.nslot >= 2 ? std::min(E.nslot, rows_cap()) : 1; }
     bool batchable(const qz_req & r) const override {
         if (r.n_images || !seq.npg) return false;
         if (std::find(r.prompt.begin(), r.prompt.end(), IMG_PAD) != r.prompt.end()) return false;
@@ -586,8 +593,7 @@ struct ink2_ctx : qz_ctx {
         const int rows_fixed = qz_env_int("QZ_DS_ROWS", 0);
         // the verify runs one chain group of CG blocks per row in a grid of ncu blocks, so a
         // card with fewer than VR * CG blocks (a virtual card: 30) caps the rows
-        int rows_cap = VR;
-        for (int c = 0; c < QZ_NC; c++) rows_cap = std::min(rows_cap, E.C[c].ncu / CG);
+        const int rows_cap = ink2_ctx::rows_cap();
         static constexpr double RT_SEED[VR + 1] = { 0.0, 0.0, 0.51, 0.61, 0.66, 0.84, 0.90, 0.95, 1.00 };
         static double rt_ms[VR + 1] = {0};               // per n round time (ms), across requests
         static int rt_n[VR + 1] = {0};                   // its samples

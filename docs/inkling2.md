@@ -155,7 +155,11 @@ logits = 30 * tanh((h · output) / 30), first 200058 ids
 A prefix-cache snapshot therefore needs the conv history and the SWA rows of
 the last 1024 positions. quartz snapshots the conv history only and keeps each
 SWA ring 8192 rows long; a snapshot is used while its last 1024 rows are still
-in the ring.
+in the ring. A parked sequence (the sequence store) carries both: the conv
+history and the last 1023 SWA rows go to its host blob, and the full-attention
+K/V stay on its pages ([concurrent serving](concurrent-serving.md)). A batch
+slot has its own conv history and 2048-row SWA rings: it never prefills, so
+its rings hold only the window and a verify round.
 
 ## quartz's TP layout (`quartz/arch/inkling2/ink2_tp.h`)
 

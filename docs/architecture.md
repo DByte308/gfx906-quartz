@@ -136,5 +136,7 @@ forward pass is in [inkling2.md](inkling2.md).
   replace the image placeholder in the prefill, without the embedding norm.
   Image prompts decode like text, DSpark included.
 - **Memory** is checked before the load by `ink2_preflight.h`.
-- **Concurrent requests** queue and run to completion one at a time: Inkling
-  has no time slicing, sequence store or batched decode yet.
+- **Concurrent requests** take 2 s slices, park in the sequence store between
+  slices and turns, and up to 8 decoding requests share one multi-stream
+  verify, each with its own DSpark drafts (`ink2_batch.h` on the core driver
+  `core/batch.h`, [concurrent serving](concurrent-serving.md)).

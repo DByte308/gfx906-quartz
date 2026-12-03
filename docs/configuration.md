@@ -61,17 +61,17 @@ Edit that file and rebuild to add or remove triggers.
 
 ### Sessions and concurrent requests
 
-Qwen keeps several conversations on the cards at once and serves concurrent requests
-by time slicing and batched decode ([concurrent serving](concurrent-serving.md)).
-Inkling runs each request to completion, in arrival order.
+Both models keep several conversations on the cards at once and serve concurrent
+requests by time slicing and batched decode ([concurrent serving](concurrent-serving.md)).
 
 | Variable | Default | Effect |
 |---|---|---|
-| `QZ_KV_STORE` | on | Qwen: the sequence store. A sequence another prompt is about to overwrite parks its KV pages and recurrent state, and comes back when a later prompt extends it. `0` keeps one resident sequence (the prefix cache alone) and turns off batched decode |
-| `QZ_KV_POOL` | `1` | Qwen: parked sequences keep their KV pages in VRAM (a refcounted page pool) until the space is needed. `0` moves every parked sequence to host memory and turns off batched decode |
+| `QZ_KV_STORE` | on | The sequence store. A sequence another prompt is about to overwrite parks its KV pages and recurrent state, and comes back when a later prompt extends it. `0` keeps one resident sequence (the prefix cache alone) and turns off batched decode |
+| `QZ_KV_POOL` | `1` | Parked sequences keep their KV pages in VRAM (a refcounted page pool) until the space is needed. `0` moves every parked sequence to host memory and turns off batched decode |
 | `QZ_KV_HOST_GB` | `16` | Host memory for sequences paged out of VRAM; when it is full, stored entries are dropped to make room. `0` turns the sequence store off |
 | `QZ_SCHED_QUANTUM_MS` | `2000` | Time slice. A running request that used its quantum while another waits ends its slice at the next decode round or prefill chunk and goes to the back of the queue; it resumes from where it stopped, invisibly to the client. `0` runs every request to completion |
-| `QZ_SCHED_BATCH` | `1` | Qwen: 2-3 requests that are decoding share one verify round. `0` turns batching off (time slicing only) |
+| `QZ_SCHED_BATCH` | `1` | Requests that are decoding share one verify round (Qwen 2-3, Inkling up to 8). `0` turns batching off (time slicing only) |
+| `QZ_INK_SLOTS` | `8` | Inkling: batch slots allocated at start (2048-row SWA rings, 160 MB per slot and card), the most requests one batch takes. `0` or `1`: no batching |
 
 ### Testing and logs
 
@@ -82,6 +82,9 @@ Inkling runs each request to completion, in arrival order.
 | `QZ_ROUND_LOG` | unset | Path of a JSONL file: a line per request, per decode round (drafter, rows, accepted, ms, tokens) and per answer end, for requests that run through the batched prefill (`quartz/core/round_log.h`) |
 | `QZ_PLAIN` | off | Qwen: decode plain autoregressive (one target forward per token, no MTP head and no DSpine draft/verify) for the whole answer, a reference for A/B runs; with `--drafter`, DSpine's feature context rings are still kept filled |
 | `QZ_DS_ROWS` | unset | Inkling: `2`..`8` fixes the DSpark round's rows, the anchor and its drafts. Unset, each round picks its width from the recent acceptance and the measured round times |
+| `QZ_INK_BROWS` | unset | Inkling: `2`..`8` fixes each batched stream's rows (within 8 in all). Unset, they follow each stream's acceptance and the measured round times |
+| `QZ_INK_BPROF` | off | Inkling: after each batch slice, the round's ms per part (drafts, verify, picks, commit, drafter fill, page growth); syncs between parts |
+| `QZ_INK_MSCHK` | off | Inkling: the multi-stream verify's unit test. The first request is copied into batch slot 1 after 8 tokens; every round of later requests also runs a 2-stream verify and checks its rows bit-equal to the solo verify's and slot 1's picks against its own run. No batching |
 | `QZ_SCHED_LOG` | off | One `qz_sched:` line per prefill, slice end (`yield`), `resume`, batch slice and finished request, with ids, positions and times |
 | `QZ_SCHED_QUANTUM_ROUNDS` | `0` | End a slice after every N emitted chunks instead of by time, so slice boundaries are the same on every run (A/B tests of the time slicing and batches) |
 | `QZ_KV_POOL_PAGES` | all | Cap the VRAM pages the pool hands out, to test the page-out path |

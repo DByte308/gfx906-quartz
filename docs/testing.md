@@ -50,6 +50,10 @@ slice boundaries with `QZ_SCHED_QUANTUM_ROUNDS=16` (and a large
 `QZ_SCHED_QUANTUM_MS`): the same requests then batch the same way on every run,
 and the two builds must give the same tokens.
 
+On Inkling the switch does not matter: its decode step and its verify rows are
+bit-identical, so a batched greedy stream gives its solo tokens either way. The
+multi-stream verify has a unit test, `QZ_INK_MSCHK=1` ([configuration](configuration.md#testing-and-logs)).
+
 ## Changes to shared code
 
 A change in `quartz/core`, `quartz/kernels` or the loader must leave every

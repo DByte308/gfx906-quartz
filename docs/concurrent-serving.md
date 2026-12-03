@@ -1,15 +1,14 @@
 # Concurrent serving
 
-An agent and its subagents send several requests at once. On Qwen, quartz serves them
-together:
+An agent and its subagents send several requests at once. quartz serves them together,
+on both models:
 
 - **Time slicing.** Requests take turns in 2 s slices, so one long prefill or answer does
   not hold the others for its whole length.
 - **Sequence store.** Each conversation keeps its KV pages and recurrent state between
   turns and between slices, so a resumed request does not prefill again.
-- **Batched decode.** When 2-3 requests are decoding, they share one verify round.
-
-Inkling queues its requests and runs each one to completion.
+- **Batched decode.** When several requests are decoding, they share one verify round:
+  2-3 on Qwen, up to 8 on Inkling.
 
 ## The queue
 
@@ -39,7 +38,9 @@ sampler's distribution, but each slice reseeds it, so its draws differ from an u
 run with the same seed.
 
 An arch opts in with `supports_yield()`. Qwen yields from every decode loop (MTP, DSpine,
-the switch, plain) and between prefill chunks. Image requests never yield.
+the switch, plain) and between prefill chunks. Inkling yields after a round's anchor (DSpark
+or a single step) and between prefill chunks; its resume computes the last row with the
+decode step, which is bit-identical to a verify row. Image requests never yield.
 
 ## Sequence store
 
@@ -49,6 +50,13 @@ table. When a prompt is about to replace the resident sequence, that sequence is
 a later prompt extends a parked history, it is **bound** again: its page table comes back
 and its state is copied in. Parked sequences stay in VRAM while there are free pages, and
 move to a host pool (`QZ_KV_HOST_GB`) when the pages are needed.
+
+What a sequence carries differs per model:
+
+| | On pages (VRAM, refcounted) | Blob (host) |
+|---|---|---|
+| Qwen | full-attention K/V | the DeltaNet and conv states |
+| Inkling | the 8 full-attention slots' K/V and the DSpark drafter's context K/V (22 buffers per page) | the conv history, and the SWA window: the 40 SWA slots' last 1023 rows |
 
 - **Keys.** An entry is keyed by its whole token history, so a later turn of the same
   conversation replaces it.
@@ -74,8 +82,17 @@ move to a host pool (`QZ_KV_HOST_GB`) when the pages are needed.
 
 ## Batched decode
 
-`arch/qwen35/mvs_batch.h`. The scheduler hands 2-3 requests to the arch as one **batch
-slice** when:
+The scheduler hands 2 or more requests (up to the arch's `max_batch()`) to the arch as one
+**batch slice**. The slice's driver is model agnostic (`core/batch.h`): each request enters
+through the arch's own generate, which restores its sequence and stops before decoding;
+rounds run while 2 or more streams remain; a stream that ends leaves at once, parked, and
+its request completes; the last one standing yields and resumes solo. Each stream emits
+with the solo rules (`max_tokens`, stop ids, a refused callback). The arch supplies the
+round and the moves into and out of its batch slots.
+
+### Qwen
+
+`arch/qwen35/mvs_batch.h`. 2-3 requests batch when:
 
 - the requests are past their first slice (a new request always gets a solo slice first,
   which carries its prefill);
@@ -111,6 +128,33 @@ short, and MTP accepted more per round. DSpine still drafts for a request that d
 alone. Its rings do not see the rows decoded in a batch, which costs it some acceptance
 afterwards but never changes the output.
 
+### Inkling
+
+`arch/inkling2/ink2_batch.h`. Up to 8 requests batch (`QZ_INK_SLOTS`, 8 batch slots
+allocated at start) when the page pool is on and each request is greedy or uses a
+supported sampler chain and has no images. The link may be P2P or host memory.
+
+1. **Enter.** The request restores its sequence and prefills up to its last prompt row,
+   then moves into a batch slot: its conv history and SWA window are copied into the
+   slot's own (each slot has 2048-row SWA rings, 160 MB per card), and its page table
+   takes a reference on the live table's pages.
+2. **Rounds.** One multi-stream verify (`ink2_verify.h`) runs every stream's rows, 8 rows
+   at most in all (7 on a `QZ_VIRT=2` card, whose 30 blocks hold 7 rows' chain groups): one pass over the weights, with attention per stream through its own
+   page table and rings. Each stream's rows are its anchor plus its own DSpark drafts.
+   - **Rows per stream** follow each stream's acceptance over its last 32 rounds: the extra
+     rows go to the streams whose next draft is most likely to be accepted, and the total
+     is the one with the most expected tokens per round time (measured per row count, plus
+     a draft per drafting stream). A stream's first round, and sampled streams, take one row.
+   - **Drafts** run per stream, on the stream's own drafter context and Markov state.
+     Every verified row is written into its stream's drafter context, so a stream that
+     returns to solo drafts with its whole history.
+   - **Greedy streams** accept their leading drafts that match their rows' picks;
+     **sampled streams** pick their one row through their own sampler.
+   - **Growth.** A stream's pages grow from the pool as it advances.
+3. **Leave.** Every accepted row is committed in its round, so a stream that ends is
+   parked as it is: the slot's conv history and SWA window become the entry's blob, and
+   its page references move into the entry.
+
 ### Output
 
 Each row of the multi-stream verify does the same arithmetic, in the same order, as the
@@ -126,15 +170,36 @@ path decoded that token. A batched stream matches the DSpine path.
 To compare batched with solo, start the server with `QZ_NO_SWITCH=1`, and use
 `QZ_SCHED_QUANTUM_ROUNDS` so the slice boundaries don't depend on timing.
 
+On Inkling a row's arithmetic depends neither on the round's row count nor on the other
+streams, and the decode step is bit-identical to a verify row. A batched greedy stream
+gives exactly its solo tokens, with or without the drafter switch.
+
 ### Speed
 
-Measured on two MI50s, Qwen3.8-27B Q8_0, at about 17-20k context:
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="images/bench/concurrent-dark.svg">
+  <img src="images/bench/concurrent-light.svg" alt="Total tok/s against decoding streams on 2x MI50: Qwen3.8-27B 1-3 streams, Inkling-2-Mini 1-8 streams" width="880">
+</picture>
+
+Qwen, measured on two MI50s, Qwen3.8-27B Q8_0, at about 17-20k context:
 
 | | ms per round | Tokens per round per stream | Total |
 |---|---|---|---|
 | Solo, MTP | — | 3.2-3.6 | 90-100 t/s |
 | S=2 | 45.5 | 3.2 | 130-160 t/s |
 | S=3 | 58 | 3.3 | 165-171 t/s |
+
+Inkling-2-Mini Q8_0 with DSpark, long answers (1200-1500 tokens), total tokens per second:
+
+| Streams | Code | Essays |
+|---|---|---|
+| 1 (solo) | 171 | 113 |
+| 2 | 220 | 146 |
+| 4 | 233 | 177-191 |
+| 8 | 246 | 239 |
+
+The round is almost all verify: about 24-28 ms for 3-4 streams with drafts, 33 ms for 8
+single rows, plus 2-4 ms of drafting. With 8 streams no rows are left for drafts.
 
 ## Logs
 
@@ -147,7 +212,8 @@ finished request ([configuration](configuration.md#log)).
   position, so its resume recomputes a few hundred rows.
 - Prefill slices take turns like decode slices, so a short request's first token can wait
   behind other requests' prefill chunks.
-- The verify gives each stream 4 rows. A stream in a long run of accepted drafts would go
+- Qwen's verify gives each stream 4 rows. A stream in a long run of accepted drafts would go
   faster alone on DSpine.
-- Inkling has no time slicing, sequence store or batched decode yet. Its arch has to yield
-  (`supports_yield()`) before the scheduler can batch it.
+- Inkling's sampled streams do not draft in a batch, and its drafts run one stream at a time.
+- Requests that finish within their first 2 s slice never batch: a new request always
+  decodes alone first.

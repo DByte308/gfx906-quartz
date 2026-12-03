@@ -120,7 +120,7 @@ void ink2_ctx::decode_batch(qz_req * const * rs, int n) {
         t = u;
     };
     // Rows per stream: each stream's expected tokens E(n) = (1 - a^n) / (1 - a) from its own
-    // acceptance a; for every total R (S .. 8) the extra rows go one at a time to the stream
+    // acceptance a; for every total R (S .. the row cap, 8 on a whole GPU) the extra rows go one at a time to the stream
     // whose next row adds the most (a^n), and the R with the most tokens per estimated round
     // time wins: the verify's time at R rows (an EMA per R, else the nearest measured R
     // scaled by the solo tier table) plus one draft per drafting stream (an EMA).
@@ -129,6 +129,7 @@ void ink2_ctx::decode_batch(qz_req * const * rs, int n) {
     static double tv_ms[VR + 1] = {}, td_ms = 0.0;      // across batch slices
     static int tv_n[VR + 1] = {}, td_n = 0;
     const int rows_fixed = qz_env_int("QZ_INK_BROWS", 0);
+    const int RC = rows_cap();                          // rows per round at most
     auto tv_est = [&](int R) {
         if (tv_n[R]) return tv_ms[R];
         int best = -1;
@@ -146,9 +147,9 @@ void ink2_ctx::decode_batch(qz_req * const * rs, int n) {
             nrow[j] = 1;
         }
         if (rows_fixed >= 2) {
-            for (int j = 0; j < S; j++) if (can[j]) nrow[j] = std::min({rows_fixed, cap[j], VR - (S - 1)});
-            for (int tot = 0, j = 0; j < S; j++) {   // the total stays within VR
-                nrow[j] = std::max(1, std::min(nrow[j], VR - tot - (S - 1 - j)));
+            for (int j = 0; j < S; j++) if (can[j]) nrow[j] = std::min({rows_fixed, cap[j], RC - (S - 1)});
+            for (int tot = 0, j = 0; j < S; j++) {   // the total stays within RC
+                nrow[j] = std::max(1, std::min(nrow[j], RC - tot - (S - 1 - j)));
                 tot += nrow[j];
             }
             return;
@@ -159,7 +160,7 @@ void ink2_ctx::decode_batch(qz_req * const * rs, int n) {
         double e = 0.0;
         int k = 0;
         for (int j = 0; j < S; j++) e += 1.0;
-        for (int R = S; R <= VR; R++) {
+        for (int R = S; R <= RC; R++) {
             if (R > S) {   // one more row to the stream it helps most
                 int bj = -1;
                 double bg = 0.0;
@@ -307,7 +308,7 @@ void ink2_ctx::decode_batch(qz_req * const * rs, int n) {
     ops.tag = [&] {
         int nsmp = 0;
         for (ink_bstream & b : B) nsmp += b.smp;
-        return "plain, " + std::to_string(nsmp) + " sampled";
+        return std::string(ds_on ? "dspark, " : "plain, ") + std::to_string(nsmp) + " sampled";
     };
     ops.room = [&, room = ops.room](ink_bstream & b) {
         auto t = bclk::now();
