@@ -94,7 +94,8 @@ which tracks our target model:
 | Gated DeltaNet | 48 V / 16 K heads, dim 128, conv 4 | same (QKVZ 8192, BA 48/rank at TP2) | **reuse as-is** |
 | Full attention | 24 Q / 4 KV, head dim 256 | same (local Q12/KV2 at TP2) | **reuse as-is** |
 | Layer layout | (i+1) % interval attention, 3:1 | expected same; layer count unconfirmed | hparams table only |
-| Attention output gate | swish (`attn_gate`) | **sigmoid** (fp8 gated linear, K3072→N5120) | one epilogue change |
+| Attention output gate | sigmoid (`attn_gate`) | sigmoid, unchanged (`attn_q` holds [q\|gate] interleaved per head) | **reuse as-is** |
+| GDN output gate | silu (`y_gate silu`) | **sigmoid** — "the one numerical difference from Qwen3.5's GDN" | one epilogue change |
 | Hyper-connections | none | **4 streams [M, 20480], low-rank 320** | new: state, prefill, kernels |
 | QSA / indexer | none | **kernels exist; no QSA weights seen yet** | new: biggest item |
 | FFN | 17408 | likely 14336 (inferred, unconfirmed) | hparams |
@@ -121,33 +122,46 @@ combine:q  = 2 * sigmoid(W_inject · hn / hc)   # [hc*hs] -> [hc], per-stream ga
 ```
 
 TP2: `W_down` splits rowwise along hc*hs (partial sums), `W_up`/`W_inject` columnwise per
-stream. The **final mixer** after the last block is a mix-only GR (no injection): the
-final hidden state is `mix(R)`, then the final RMSNorm and the lm_head.
+stream. The **final mixer** after the last block is a mix-only GR (no injection): the final
+hidden state is `mix(R)` fed straight to the lm_head — the mixer's own grouped norm *is*
+the output norm, there is no separate final RMSNorm (llama.cpp: "the final mixer is the
+output norm: there is no separate one").
 
-**QSA** — on every `indexed_attention` layer. `index_qk_proj`: hidden → (n_idx_heads + 1)
-× 256. Query side RMSNorm'd + RoPE'd; key side packs each token's index key **with its
-rope cos/sin** into 4-token groups; the incomplete tail is carried across decode steps by
-the cache. Compressed key = RMSNorm(mean of group) re-roped at the **group-start**
-position, appended to a per-layer side cache. Scores: `relu(q·k).sum over the chunk's
-query positions / sqrt(256)`; selection takes the top `budget/4 = 512` **complete** groups
-(incomplete groups never compete), expands them to physical KV indices, and always appends
-the trailing partial group outside the budget. Attention then runs only over the gathered
-KV. At seq ≤ budget every group is selected — full attention, scores irrelevant — which
-is the phase-2 validation ladder.
+**QSA** — on every `indexed_attention` layer, and on the MTP block. `indexer.q_proj` +
+`indexer.k_proj` (the HF `index_qk_proj` split): hidden → (n_idx_heads + 1) × 256. Query
+side RMSNorm'd + RoPE'd. Key side: the side cache stores **two rows per 4-token group —
+raw key | pooled key** (`indexer_kpool_row = 2`); the incomplete tail is carried across
+decode steps by the cache, and the raw row is what re-pooling reads. Compressed key =
+RMSNorm(mean of the group's **raw** keys), then roped once at the **group-start**
+position — mean-then-rope, the raw keys get no per-token rope. Scores are **per query
+token**: `relu(q·k)` summed unweighted over the indexer heads, scaled 1/√256; selection
+takes the top `budget/4 = 512` **complete** groups **per token** (incomplete groups never
+compete; `top_k` counts tokens, enforced % kpool == 0), expands them to physical KV
+indices, and always appends the trailing partial group outside the budget. At seq ≤
+budget every group is selected — full attention, scores irrelevant — which is the
+phase-2 validation ladder. Reference note: llama.cpp implements the selection as a -inf
+mask over a full scan (`ggml_top_k_mask` replaces the kq mask), not a gather — a flash9c
+gather variant is a legitimate optimisation with identical semantics, but A/B debugging
+must remember llama.cpp always scans full length.
 
-**Attention layer** — `q_proj` outputs **2× heads·head_dim, chunked into query + gate**
-(the same 2× q pattern qwen35's `attn_qkv` carries today), per-head RMSNorm (`q_norm`,
-`k_norm`) on head_dim, RoPE, GQA KV, and `attn_output *= sigmoid(gate)`. So vs Qwen3.8:
-the gate path already exists in quartz; the change is the activation (swish → sigmoid) and
-the indexer. This settles §3's gate unknown: the checkpoint's `output_gate_type` is
-sigmoid in code; `attn_gate` GGUF tensors may fold into `attn_qkv` (the probe will say).
+**Attention layer** — `attn_q` holds **[q|gate] interleaved per head** (2× head_dim per
+head, stride-interleaved — not two concatenated halves; the epilogue kernel indexes the
+gate at a head-stride offset), per-head RMSNorm (`attn_q_norm`, `attn_k_norm`) on
+head_dim, RoPE, GQA KV, and `attn_output *= sigmoid(gate)` before `attn_output`. The
+attention gate is sigmoid in qwen35 too — nothing changes there. The `attn_qkv` /
+`attn_gate` / merged `attn_qkv_gate` tensors belong to the **GDN layers' input
+projection**, not to attention.
 
-**Gated DeltaNet** — same family as quartz's `ssm_*`: in_proj_qkv/z/b/a, out_proj, causal
-conv1d (kernel 4), l2norm q/k, UT-transform chunked delta rule, value heads interleaved
-from key heads. Reuse as-is; read head counts from the GGUF.
+**Gated DeltaNet** — same family as quartz's `ssm_*`: in_proj_qkv/z/b/a (GGUF:
+`attn_qkv[_gate]` input pair, `ssm_*`, merged `ssm_beta_alpha`), out_proj, causal conv1d
+(kernel 4), l2norm q/k, UT-transform chunked delta rule, value heads interleaved from key
+heads. One numerical change from qwen35: **the GDN output gate is sigmoid, not silu**
+(llama.cpp: "the one numerical difference from Qwen3.5's GDN"). `ssm.inner_size` is the
+value width (v_head_dim × v_heads), not the conv width.
 
-Still unknown until weights ship: layer count, FFN size, whether the checkpoint ships the
-QSA indexer weights at all, MTP head layout, and the GGUF-side names for all of the above
+Still unknown until weights ship: layer count and FFN size of the actual release
+checkpoints, and whether they ship the QSA indexer weights at all (§3's other unknowns
+are settled above; the MTP head layout is now pinned — §7 phase 6).
 (the probe prints them).
 
 ## 4. Release and ecosystem status (updated 2026-12-03, after the llama.cpp merge)
@@ -159,21 +173,32 @@ QSA indexer weights at all, MTP head layout, and the GGUF-side names for all of 
   `n_expert == 0`; `case 40: LLM_TYPE_35B_A3B`. The graph keeps one shared
   implementation for dense and MoE.
 - **GGUF spec pinned** (from the merged tree, verified in the local llama.cpp clone):
-  - keys: `qwen4exp.{embedding_length, block_count, attention.head_count[_kv],
-    attention.key_length, attention.layer_norm_rms_epsilon, ssm.{conv_kernel, inner_size,
-    state_size, time_step_rank, group_count}, hyper_connection.{count, low_rank},
-    attention.indexer.{head_count, key_length, top_k}, attention.compress_ratios
-    (per-layer array, ratio on the indexed/full-attention layers, 0 on linear),
+  - keys: `qwen4exp.{embedding_length, block_count (= n_layer_all, MTP included),
+    nextn_predict_layers, feed_forward_length, attention.head_count[_kv],
+    attention.key_length, attention.layer_norm_rms_epsilon, attention.recurrent_layers
+    (the linear-attention layer ids), attention.compress_ratios (per-layer array, ratio
+    on the indexed/full-attention layers, 0 on linear, plus one MTP entry), rope.
+    dimension_sections (4-section M-RoPE, required), ssm.{conv_kernel, inner_size (the
+    value width, v_dim × v_heads), state_size, time_step_rank (= v_heads),
+    group_count (= k_heads)}, hyper_connection.{count, low_rank},
+    attention.indexer.{head_count, key_length, top_k (= the token budget)},
     expert_count / expert_used_count / expert_feed_forward_length /
-    expert_shared_feed_forward_length (MoE only), ple.* (MoE only; dense writes
-    no ple_layer_ids)}`. QSA layers must share one compress ratio; `top_k` % ratio == 0.
+    expert_shared_feed_forward_length (MoE only; the latter two may be per-layer
+    arrays), ple.layers / ple.ngram_size / ple.heads_per_ngram / ple.conv_kernel /
+    ple.eos_token_id / ple.image_token_id / ple.layer_multipliers / ple.head_offsets /
+    ple.head_vocab_sizes / embedding_length_per_layer_input (all MoE only; dense writes
+    no PLE keys at all — `ple.layers` is 0-based in the GGUF, 1-based in HF; the
+    multipliers/offsets/vocab-sizes are int64 hash constants straight from the
+    checkpoint)}. `compress_rope_freq_base` is a DeepSeek-V4 key, not ours. QSA layers
+    must share one compress ratio; `top_k` counts tokens, % ratio == 0.
   - tensors: GR per layer `blk.N.hc_{attn,ffn}_{norm,down,up,inject}.weight` plus the
     merged `hc_*_down_inject` pair (one matmul for the low-rank rows then the inject
     rows, both scaled 1/hc); final mixer `output_hc_{norm,down,up}` (**no output_norm**:
     the final HC mixer carries it); QSA `blk.N.indexer.{q,k}_proj.weight` + `indexer.{q,k}_norm`;
-    attention `attn_qkv` + `attn_qkv_gate` (the qkv gate) or the split `attn_q` (2× q)
-    + `attn_gate` + `attn_{q,k}_norm`; GDN `ssm_{conv1d,a,dt,norm,out}` + `ssm_beta` +
-    `ssm_alpha` or merged `ssm_beta_alpha`; MTP `blk.N.nextn.{eh_proj, enorm, hnorm,
+    full-attention layers `attn_q` (holds [q|gate] **interleaved per head**, 2× head_dim)
+    + `attn_{q,k}_norm` + `attn_k`/`attn_v` + `attn_output`; GDN input `attn_qkv` +
+    `attn_gate` or the merged `attn_qkv_gate`, with `ssm_{conv1d,a,dt,norm,out}` +
+    `ssm_beta` + `ssm_alpha` or merged `ssm_beta_alpha`; MTP `blk.N.nextn.{eh_proj, enorm,
     hc_head_norm, hc_head_down, hc_head_up}` (MTP has its own HC mixer); MoE adds
     `ffn_gate_inp[_shexp]`, `ffn_{gate,up,down}_shexp`, `ffn_{gate_up,down}_exps`; PLE
     adds `per_layer_token_embd` + `blk.N.ple_{key,value,norm_key,norm_query,norm_conv,
@@ -198,8 +223,8 @@ QSA indexer weights at all, MTP head layout, and the GGUF-side names for all of 
   read from GGUF, as `qz_hparams::load` already does).
 - Full attention: flash9/9c kernels, GQA 24/4, head_dim 256, KV pages (64-position pages,
   34 subpages incl. MTP), ptab indirection.
-- Attention output gate: `attn_gate` already in the tensor set (swish today; Qwen4 wants
-  sigmoid — configurable epilogue).
+- Attention output gate: `attn_gate` already in the tensor set, **sigmoid in both** —
+  no change; the one activation change is the GDN output gate (silu → sigmoid, §3a).
 - MTP drafter: nextn block + speculative sampling (Leviathan) over cross-card top-16;
   drafter switching (`stop` 4), trigger table, DSpine path as a model.
 - Prefill: 2048-token chunked, batched GEMM/quant; prefix cache blobs; concurrent serving
@@ -213,7 +238,8 @@ QSA indexer weights at all, MTP head layout, and the GGUF-side names for all of 
 - **`qwen4` dense 27B — feasible.** ≈27 B params ≈ 28–29 GB of Q8_0 weights ≈ 14.5 GB/card
   at TP2, same class as Qwen3.8-27B which quartz already serves at 262k ctx. KV cost is the
   attention layers only, same shape as today. QSA adds a compressed-block KV side cache
-  (1 KV head × 256, one entry per 4-token block): ~64 MB/layer at 262k — noise. GR's four
+  (2 rows per 4-token group — raw key | pooled key — at 1 KV head × 256, so ~67 MB/layer
+  at 262k, and the MTP layer has one too): still noise. GR's four
   residual streams add ~40 KB f16 per parked sequence (vs ~48 MB/layer-seq GDN state that
   seq_store already parks) — noise for state, but they widen every prefill activation row
   4× and change the residual math everywhere (§8 phase 2).
@@ -273,9 +299,14 @@ against llama.cpp on prompts ≤ 2048 tokens with QSA not yet active (next phase
 - **Phase G** (`h = x + core out`, post norm) and **Phase J** (ffn down + fused residual
   into `xprev`) become **combine**: `q = 2·sigmoid(W_inject·hn/hc)` (K=20480→N=4), inject
   `y` into every stream; the FFN block then takes its own mix.
-- **Per token**: 2 mixes + 2 combines per layer × ~64 layers — 256 small GEMV pairs
-  riding the existing phase structure, no new synchronisation; `h_nextn` (the MTP
-  catch-up input) becomes the **final mix-only mixer**'s output (§3a), then the last norm.
+- **Per token**: 2 mixes + 2 combines per layer × ~40 layers — the small GEMV pairs ride
+  the existing phase structure, no new synchronisation. `h_nextn` (the MTP catch-up
+  input) changes shape and semantics: it is the **raw hc-wide residual *before* the final
+  mixer** (`n_embd * hc` wide, un-normed — llama.cpp: "the MTP head reads the hc-wide
+  residual, before the final mixer"), reshaped per stream inside the block where
+  `nextn.hnorm` [n_embd, hc] applies the per-stream norm. Not the mixed, normed final
+  hidden that qwen35's `A.h_nextn` carries — phase 2's state layout must widen it 4× and
+  move the norm into the MTP block.
 - **Weights ledger**: per GR instance W_down + W_up are 20480×320 each → ~13.2 M params;
   2 instances per layer + the final mixer ≈ **1.7-1.8 GB extra Q8_0** across the trunk,
   ~0.9 GB/card at TP2 — preflight and `docs/requirements.md` must carry it.
@@ -289,7 +320,8 @@ against llama.cpp on prompts ≤ 2048 tokens with QSA not yet active (next phase
 **Phase 3 — QSA indexer + sparse attention.** Key property for bring-up: with
 `indexer_budget=2048`, any sequence ≤ 2048 tokens selects **every** block, so QSA output
 equals plain full attention — phases 1–2 validate without any selection logic. Then:
-- maintain the compressed-block KV side cache (1 KV head, 256 dim, 4-token blocks) in
+- maintain the compressed-block KV side cache (2 rows per 4-token block — raw key |
+  pooled key — 1 KV head, 256 dim) in
   prefill chunks and decode;
 - score blocks with `index_qk_proj` (indexer heads × q heads), top-k blocks
   (512 = budget/ratio) with `quartz/kernels/topk.h`, contiguous-block gather;
@@ -322,7 +354,7 @@ start, with `n_expert == 0` as the plain-SwiGLU fallback that shares the same ep
 **Phase 5 — PLE, if the 35B-A3B config carries it (the one genuinely new subsystem).**
 The converter writes PLE only when `ple_layer_ids` is present (dense writes none);
 until the 35B-A3B config.json lands this phase is provisional:
-- `per_layer_token_embd`: the ~2.8 GB hashed n-gram table (Flash-Next numbers), row-
+- `per_layer_token_embd`: the hashed n-gram table, row-
   sharded across the cards (transformers shards it along the vocabulary), gathered per
   token through the `ple_{key,value}` projections; the `ple_{norm_key,norm_query,
   norm_conv}` norms and `ple_conv1d` dilated conv.
@@ -330,15 +362,27 @@ until the 35B-A3B config.json lands this phase is provisional:
   blobs per PLE layer; `ple_eos_token_id` / `ple_image_token_id` handling at message
   boundaries (the prefix cache's `restored` hook) — the same slot the GDN conv state
   already occupies, new contents.
-- PLE enriches the *block input*, i.e. it feeds the GR mix output (see §3a), not the
-  residual directly — wire it at phase 2's mix site.
+- PLE adds into the **raw residual streams before the attention GR mix** (llama.cpp:
+  `res_hc = build_ple(...)` sits ahead of `build_hc_mix`, and returns `hidden + gated +
+  conv_out`), not into the mixed block input — wiring it at the mix output would
+  double-count through the mix norm and break the `ple_norm_query` per-stream grouping.
 
 **Phase 6 — MTP + drafter.** Reuse the qwen35 MTP machinery (nextn block, Leviathan
-speculative sampling, drafter switch, trigger table) against the confirmed MTP layout —
-the nextn block carries its own HC mixer (`nextn.hc_head_{norm,down,up}`), so the draft
-head's GR math is the phase-2 code at three tensors. DSpine-style drafters trained on
-Qwen3.8-27B hidden states will not transfer — GR changes the residual stream; a Qwen4
-drafter must be trained, or a fine-tune that keeps the MTP block used as-is.
+speculative sampling, drafter switch, trigger table) against the confirmed MTP layout.
+The nextn block is a **full layer**, not an add-on: the loader runs the same
+`load_block` with MTP flags — GR ×2, full attention **with the QSA indexer** (the
+converter appends its compress ratio), the FFN (dense, or for MoE its **own expert bank**:
+`ffn_gate_inp` + `ffn_down_exps` + `ffn_gate_up_exps` + its own shared expert, model-wide
+`n_expert`), plus the six `nextn.*` head tensors — and its HC mixer
+(`nextn.hc_head_{norm,down,up}`) with `nextn.hnorm` [n_embd, hc] replacing qwen35's
+`nextn.shared_head_norm` (the QWEN4EXP tensor list drops NEXTN_SHARED_HEAD; quartz's
+qwen35 MTP loads it — do not assume it exists). The head input is the raw hc-wide
+residual (§7 phase 2's corrected `h_nextn`): `enorm(e)` repeated ×hc concatenated with
+`hnorm(h)` per stream, projected per stream by `eh_proj`. Memory: the MTP block's own
+expert bank ≈ 2.8 GB Q8_0 at Flash-Next scale — preflight must carry it. DSpine-style
+drafters trained on Qwen3.8-27B hidden states will not transfer — GR changes the residual
+stream; a Qwen4 drafter must be trained, or a fine-tune that keeps the MTP block used
+as-is.
 
 **Phase 7 — vision, dialect, polish.** mmproj encoder under its `clip.projector_type`
 (expect a qwen4-family projector next to `qwen3vl`); the server dialect is **not** the

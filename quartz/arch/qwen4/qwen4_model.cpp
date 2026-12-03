@@ -12,21 +12,32 @@ namespace q40 {
 // The tensor families of the qwen4exp GGUF, as pinned by llama.cpp's MODEL_TENSORS
 // (merged #33626, gguf-py constants.py). Matched loosely over layer-name suffixes so a
 // first file can be told at a glance: the Qwen4 additions first, then the qwen35
-// backbone. Specific before general: hc_attn_down lands in GR, not attention.
-// Top-level GR (output_hc_norm/down/up, per_layer_token_embd) prints under top-level.
+// backbone. Specific before general. The GDN input projections are `attn_*`-named —
+// `attn_qkv`, `attn_gate` or the merged `attn_qkv_gate` (the #33626 merge pairs) live on
+// the linear-attention layers, so they must be claimed before the attention row; the
+// full-attention layers carry `attn_q` holding [q|gate] interleaved per head, not a
+// separate gate. Top-level GR (output_hc_norm/down/up) and PLE (per_layer_token_embd)
+// print under top-level with a tag.
 static const char * const FAMILIES[][2] = {
     {"hc_",     "GatedResidual / hyper-connection (new, phase 2)"},
     {"indexer", "QSA indexer (new, phase 3)"},
     {"ple",     "per-layer embedding (MoE only, dense must not have it)"},
     {"exps",    "MoE experts (MoE only, dense must not have it)"},
     {"gate_inp", "MoE router (MoE only, dense must not have it)"},
-    {"attn_",   "full attention (backbone, qwen35 has it)"},
+    {"shexp",   "MoE shared expert (MoE only, dense must not have it)"},
+    {"attn_qkv", "GDN input projections (linear layers, merged pair)"},
+    {"attn_gate", "GDN input projections (linear layers, split form)"},
+    {"attn_",   "full attention (attn_q holds [q|gate] interleaved per head)"},
     {"ssm_",    "gated delta net (backbone, qwen35 has it)"},
     {"ffn_",    "dense FFN (dense Qwen4's own path, #33626)"},
 };
+// top-level names worth a tag next to the bare print
+static const char * const TOP_TAGS[][2] = {
+    {"output_hc_",  "final GR mixer (mix-only, replaces output_norm)"},
+    {"per_layer_token_embd", "PLE n-gram table (MoE only)"},
+};
 static const char NEXTN_FAM[]    = "MTP block (nextn, reuse from qwen35)";
 static const char OTHER_FAM[]   = "unmatched (no known family yet)";
-static const char TOPLEVEL_MSG[] = "top-level";
 
 static const char * type_name(gguf_type t) {
     switch (t) {
@@ -40,11 +51,12 @@ static const char * type_name(gguf_type t) {
     }
 }
 
-// One scalar value out of a kv, or [n x type] for arrays. The element count is what
-// gguf_get_arr_n counts (gguf_lite.h): strings live in strs, scalars pack their bytes
-// into data, so data.size() alone is a byte count, not an element count.
-static std::string kv_value(const gguf_kv & kv) {
-    char buf[64];
+// One scalar value out of a kv, or [n x type] {first values...} for arrays: the layer
+// layout (compress_ratios, recurrent_layers, ple hash constants) lives in small arrays
+// phase 2 parses, so print their heads, not just their shapes. Strings live in strs,
+// scalars pack their bytes into data (gguf_get_arr_n's counting).
+static std::string kv_value(const gguf_kv & kv, size_t max_elems = 24) {
+    char buf[96];
     const uint8_t * d = kv.data.data();
     switch (kv.type) {
         case GGUF_TYPE_STRING:  return kv.strs.empty() ? std::string() : kv.strs[0];
@@ -52,8 +64,25 @@ static std::string kv_value(const gguf_kv & kv) {
             const size_t sz = gguf_scalar_size(kv.arr_type);
             const size_t n = kv.arr_type == GGUF_TYPE_STRING ? kv.strs.size()
                                                             : (sz ? kv.data.size() / sz : 0);
-            snprintf(buf, sizeof(buf), "[%zu x %s]", n, type_name(kv.arr_type));
-            return buf;
+            std::string out = "[" + std::to_string(n) + " x " + type_name(kv.arr_type) + "]";
+            const size_t show = n < max_elems ? n : max_elems;
+            if (show) out += " {";
+            for (size_t i = 0; i < show; i++) {
+                if (i) out += ", ";
+                if (kv.arr_type == GGUF_TYPE_STRING) { out += kv.strs[i]; continue; }
+                const uint8_t * e = d + i * sz;
+                switch (kv.arr_type) {
+                    case GGUF_TYPE_UINT32:  snprintf(buf, sizeof(buf), "%u", *(const uint32_t *) (const void *) e); out += buf; break;
+                    case GGUF_TYPE_INT32:   snprintf(buf, sizeof(buf), "%d", *(const int32_t *) (const void *) e); out += buf; break;
+                    case GGUF_TYPE_FLOAT32: snprintf(buf, sizeof(buf), "%g", *(const float *) (const void *) e); out += buf; break;
+                    case GGUF_TYPE_BOOL:    out += e[0] ? "true" : "false"; break;
+                    case GGUF_TYPE_UINT64:  snprintf(buf, sizeof(buf), "%llu", (unsigned long long) *(const uint64_t *) (const void *) e); out += buf; break;
+                    case GGUF_TYPE_INT64:   snprintf(buf, sizeof(buf), "%lld", (long long) *(const int64_t *) (const void *) e); out += buf; break;
+                    default: out += "?"; break;
+                }
+            }
+            if (show) out += n > show ? ", ...}" : "}";
+            return out;
         }
         case GGUF_TYPE_BOOL:    return d && d[0] ? "true" : "false";
         case GGUF_TYPE_FLOAT32: snprintf(buf, sizeof(buf), "%g", *(const float *) (const void *) d); return buf;
@@ -126,7 +155,12 @@ static void probe(const qz_gguf & g) {
                 qz_type_name(F.ty));
         for (const std::string & s : F.suf) fprintf(stderr, "    %s\n", s.c_str());
     }
-    for (const std::string & s : other) fprintf(stderr, "  %s: %s\n", TOPLEVEL_MSG, s.c_str());
+    for (const std::string & s : other) {
+        const char * tag = "";
+        for (const auto & t : TOP_TAGS)
+            if (s.rfind(t[0], 0) == 0) { tag = t[1]; break; }
+        fprintf(stderr, "  top-level: %-24s %s\n", s.c_str(), tag);
+    }
 }
 
 // qz_archs[] entry: recognise qwen4exp, probe, refuse. The engine is phases 2-3. qz_create
