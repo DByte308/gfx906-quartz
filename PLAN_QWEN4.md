@@ -225,7 +225,8 @@ QSA indexer weights at all, MTP head layout, and the GGUF-side names for all of 
   MI50s**, the exact class inkling2 already serves (grouped expert GEMMs, shared expert,
   top-k router). PLE adds the n-gram table (`per_layer_token_embd`, ~20M entries) and a
   per-layer hashed-n-gram + conv state to the cache, which is the real new work.
-  Plan: dense first (§7), then a scoped phase 6 for 35B-A3B once weights land.
+  Plan: the engine is built qwen4exp-first — the MoE FFN is phase 4 and PLE phase 5 of
+  §7 (dense is the trivial variant inside phase 4), not a later add-on.
 
 ## 7. Plan (dense `qwen4` only)
 
@@ -303,19 +304,48 @@ equals plain full attention — phases 1–2 validate without any selection logi
 Validate long-context (> 2048, then ≫ budget) against llama.cpp: greedy tokens, then
 per-layer hidden states at the first divergence.
 
-**Phase 4 — MTP + drafter.** Reuse the qwen35 MTP machinery (nextn block, Leviathan
-speculative sampling, drafter switch, trigger table) against the confirmed MTP layout.
-DSpine-style drafters trained on Qwen3.8-27B hidden states will not transfer — GR changes
-the residual stream (flagged in llama.cpp#31072); a Qwen4 drafter must be trained or a
-fine-tune that keeps the MTP block used as-is. Until one exists, ship target + MTP only.
+**Phase 4 — MoE FFN (the 35B-A3B path; dense FFN is the trivial variant).** The first
+real file is the MoE 35B-A3B, so the engine's FFN block is built for experts from the
+start, with `n_expert == 0` as the plain-SwiGLU fallback that shares the same epilogues:
+- router `ffn_gate_inp` → top-k softmax (`norm_topk_prob`), shared expert
+  (`ffn_*_shexp`) always on, grouped expert GEMVs in the persistent decode kernel and
+  grouped GEMMs in the chunked prefill — the pattern inkling2 already runs
+  (`ink2_engine.h`/`ink2_prefill.h`); merged `ffn_gate_up_exps` pairs where the GGUF
+  carries them (one read, two GEMMs, as llama.cpp's merged-pair tensors do).
+- TP2 split of experts follows inkling2's (per-card expert banks; the router is
+  replicated, the top-k gather crosses the link only when the chosen experts do).
+- Memory: 35B-A3B ≈ 37 GB Q8_0 ≈ 18.5 GB/card at TP2, plus KV for the attention layers
+  and the GR state — preflight against the real config's layer mix.
+- Dense (`ffn_gate/up/down`, the #33626 path) rides the same block with one expert list
+  and no router, so a Qwen4-27B dense, if it ships, needs no new engine work here.
 
-**Phase 5 — vision + polish.** mmproj encoder under its `clip.projector_type` (expect a
-`qwen4`-family projector next to `qwen3vl`), `img_pad` = image token id, video token
-handling if the projector exposes it, requirements/docs/README rows, bench graphs.
+**Phase 5 — PLE, if the 35B-A3B config carries it (the one genuinely new subsystem).**
+The converter writes PLE only when `ple_layer_ids` is present (dense writes none);
+until the 35B-A3B config.json lands this phase is provisional:
+- `per_layer_token_embd`: the ~2.8 GB hashed n-gram table (Flash-Next numbers), row-
+  sharded across the cards (transformers shards it along the vocabulary), gathered per
+  token through the `ple_{key,value}` projections; the `ple_{norm_key,norm_query,
+  norm_conv}` norms and `ple_conv1d` dilated conv.
+- Cache state: the hashed n-gram context and the conv state join the snapshot/park
+  blobs per PLE layer; `ple_eos_token_id` / `ple_image_token_id` handling at message
+  boundaries (the prefix cache's `restored` hook) — the same slot the GDN conv state
+  already occupies, new contents.
+- PLE enriches the *block input*, i.e. it feeds the GR mix output (see §3a), not the
+  residual directly — wire it at phase 2's mix site.
 
-**Phase 6 — explicitly not done.** `qwen4_moe` (§6): no CPU-offload engine in quartz.
-Reassess only against a fitting checkpoint; the PLE n-gram tables (20M-entry) and grouped
-experts would additionally need the inkling2 prefill GEMM path, not the dense one.
+**Phase 6 — MTP + drafter.** Reuse the qwen35 MTP machinery (nextn block, Leviathan
+speculative sampling, drafter switch, trigger table) against the confirmed MTP layout —
+the nextn block carries its own HC mixer (`nextn.hc_head_{norm,down,up}`), so the draft
+head's GR math is the phase-2 code at three tensors. DSpine-style drafters trained on
+Qwen3.8-27B hidden states will not transfer — GR changes the residual stream; a Qwen4
+drafter must be trained, or a fine-tune that keeps the MTP block used as-is.
+
+**Phase 7 — vision, dialect, polish.** mmproj encoder under its `clip.projector_type`
+(expect a qwen4-family projector next to `qwen3vl`); the server dialect is **not** the
+qwen35 one — #33626 ships a new Qwen4-35B-A3B jinja (media parts, tool calls, reasoning
+blocks), so `dialects.py` gets its own class against that template, and the `qwen4`
+tokenizer pre gets its `TOK_PRES[]` row (tiktoken `ignore_merges`, §4);
+requirements/docs/README rows, bench graphs.
 
 ## 8. Risks and unknowns
 
