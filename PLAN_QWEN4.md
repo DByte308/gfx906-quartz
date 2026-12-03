@@ -13,7 +13,10 @@ converter writes for every Qwen4 model, dense and MoE) with the `Qwen` server di
 the engine is phases 2-3. After the llama.cpp merge (#33626) the GGUF key and tensor
 names are pinned (§4), so the hparams parser of phase 2 is written against §4 and the
 probe, not against guesses. `scripts/fake_qwen4_gguf.py` writes a minimal dense qwen4exp
-GGUF (751 tensors, merged weight pairs, both nextn conventions) to exercise the probe.
+GGUF (768 tensors, merged weight pairs, the MTP block as a full layer) to exercise the probe.
+The implementation inventory — what qwen35 and inkling2 already provide per phase, what
+is new, what waits on the first file, and the validation ladder — lives in
+**PLAN_QWEN4_ENGINE.md** (written after the second adversarial review round, `1f761dd`).
 
 ## 1. What PR 51678 is
 
