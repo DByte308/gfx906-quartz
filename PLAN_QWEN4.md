@@ -93,10 +93,54 @@ which tracks our target model:
 | MTP | 1 block | present (tested with 4 draft tokens) | reuse, layout to confirm |
 | PLE | none | not in the dense config — dense should have none | none |
 
-Config-level unknowns until weights ship (flagged upstream too): layer count, FFN size,
-whether the release checkpoint ships the QSA indexer weights at all, MTP head layout,
-sigmoid-vs-swish gate in the checkpoint (transformers defaults `output_gate_type` to
-`hidden_act`=silu; the XPU kernels use sigmoid — the checkpoint config settles it).
+## 3a. Reference math — pinned from merged upstream (input to phases 2-3)
+
+Read out of the merged transformers `modeling_qwen4.py` (PR 51678) and sglang's
+`hyperconnection.py`/qwen4_exp wiring, which spell out what the transformers file's
+truncated tail does. Everything here is from code, not docs.
+
+**GatedResidual (GR)** — two instances per layer (`attn_hyper_connection`,
+`mlp_hyper_connection`), stateless. With hc streams of width hs (4 × 5120), low rank r
+(hc_lowrank = 320):
+
+```
+norm:   hn = GemmaRMSNorm_per_branch(R)        # x_norm * (1 + w), zero-init w, eps 1e-6
+mix:    t  = silu(W_down · hn / hc)           # [hc*hs] -> [r]
+        g  = sigmoid(W_up · t)                # [r] -> [hc*hs], unflattened [hc, hs]
+        y  = mean_over_streams(g * hn)        # the block's input, [hs]
+combine:q  = 2 * sigmoid(W_inject · hn / hc)   # [hc*hs] -> [hc], per-stream gates
+        R' = R + q ⊗ y                        # inject the block output into every stream
+```
+
+TP2: `W_down` splits rowwise along hc*hs (partial sums), `W_up`/`W_inject` columnwise per
+stream. The **final mixer** after the last block is a mix-only GR (no injection): the
+final hidden state is `mix(R)`, then the final RMSNorm and the lm_head.
+
+**QSA** — on every `indexed_attention` layer. `index_qk_proj`: hidden → (n_idx_heads + 1)
+× 256. Query side RMSNorm'd + RoPE'd; key side packs each token's index key **with its
+rope cos/sin** into 4-token groups; the incomplete tail is carried across decode steps by
+the cache. Compressed key = RMSNorm(mean of group) re-roped at the **group-start**
+position, appended to a per-layer side cache. Scores: `relu(q·k).sum over the chunk's
+query positions / sqrt(256)`; selection takes the top `budget/4 = 512` **complete** groups
+(incomplete groups never compete), expands them to physical KV indices, and always appends
+the trailing partial group outside the budget. Attention then runs only over the gathered
+KV. At seq ≤ budget every group is selected — full attention, scores irrelevant — which
+is the phase-2 validation ladder.
+
+**Attention layer** — `q_proj` outputs **2× heads·head_dim, chunked into query + gate**
+(the same 2× q pattern qwen35's `attn_qkv` carries today), per-head RMSNorm (`q_norm`,
+`k_norm`) on head_dim, RoPE, GQA KV, and `attn_output *= sigmoid(gate)`. So vs Qwen3.8:
+the gate path already exists in quartz; the change is the activation (swish → sigmoid) and
+the indexer. This settles §3's gate unknown: the checkpoint's `output_gate_type` is
+sigmoid in code; `attn_gate` GGUF tensors may fold into `attn_qkv` (the probe will say).
+
+**Gated DeltaNet** — same family as quartz's `ssm_*`: in_proj_qkv/z/b/a, out_proj, causal
+conv1d (kernel 4), l2norm q/k, UT-transform chunked delta rule, value heads interleaved
+from key heads. Reuse as-is; read head counts from the GGUF.
+
+Still unknown until weights ship: layer count, FFN size, whether the checkpoint ships the
+QSA indexer weights at all, MTP head layout, and the GGUF-side names for all of the above
+(the probe prints them).
 
 ## 4. Release and ecosystem status (2026-12-03)
 
