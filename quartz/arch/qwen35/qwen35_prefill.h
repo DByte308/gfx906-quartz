@@ -117,7 +117,7 @@ __device__ __forceinline__ void pf_dn_row(float (&s)[32], const pf_dn_in & a, fl
     float p = 0.f;
 #pragma unroll
     for (int i = 0; i < 32; i++) p = __builtin_fmaf(s[i], a.k[i], p);
-    const float sk = qz_wave4_sum(p);
+    const float sk = qz_band4_sum(p);
     const float d = (a.v - sk) * a.bt;
     float p2 = 0.f;
 #pragma unroll
@@ -125,7 +125,7 @@ __device__ __forceinline__ void pf_dn_row(float (&s)[32], const pf_dn_in & a, fl
         s[i] = __builtin_fmaf(a.k[i], d, s[i]);
         p2 = __builtin_fmaf(s[i], a.q[i], p2);
     }
-    const float oj = qz_wave4_sum(p2);
+    const float oj = qz_band4_sum(p2);
     if (r == 0) o[((size_t) m * PF_HV + h) * PF_S + j] = oj;
 }
 __global__ void __launch_bounds__(64) pf_dn_scan(

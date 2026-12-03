@@ -102,11 +102,13 @@ template <int C, bool BC = true> __device__ __forceinline__ float qz_dpp(float x
 template <int C> __device__ __forceinline__ float qz_dpp_mov(float x) {
     return __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), C, 0xF, 0xF, false));
 }
-// 4-band intra-wave sum across stride-16 lane groups (r = lane >> 4, jl = lane & 15)
-__device__ __forceinline__ float qz_wave4_sum(float v) {
-    v += __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(v), 0x401F));
-    v += __shfl_xor(v, 32, 64);
-    return v;
+// The 4 band partials of a wave (band r = lane >> 4, 16 columns each) summed in the decode
+// scan's order ((b0 + b1) + b2) + b3, the sum in every lane: prefill, the solo verify and the
+// batched verify give bit-equal DeltaNet states and outputs.
+__device__ __forceinline__ float qz_band4_sum(float v) {
+    const int c = threadIdx.x & 15;
+    const float b0 = __shfl(v, c, 64), b1 = __shfl(v, c + 16, 64), b2 = __shfl(v, c + 32, 64), b3 = __shfl(v, c + 48, 64);
+    return ((b0 + b1) + b2) + b3;
 }
 // wave sum in every lane, by the xor butterfly 32, 16, ..., 1
 __device__ __forceinline__ float qz_wsum(float x) {
