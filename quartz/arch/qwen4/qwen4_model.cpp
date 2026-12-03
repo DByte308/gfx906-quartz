@@ -106,7 +106,7 @@ static int layer_index(const char * s) {
     return v > INT_MAX ? INT_MAX : (int) v;
 }
 
-// What a first Qwen4 GGUF carries: every qwen4.* key, and the per-suffix set of layer
+// What a first Qwen4 GGUF carries: every qwen4exp.* key, and the per-suffix set of layer
 // tensors with a sample shape each, grouped by the family table above. Refuses after.
 // The MTP block is whatever carries the nextn marker: qwen35's convention is
 // blk.<n>.nextn.<suffix> (qwen35_hparams.cpp classifies by the suffix), so that comes

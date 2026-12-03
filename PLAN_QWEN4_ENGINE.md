@@ -1,6 +1,6 @@
 # Qwen4 engine plan — what qwen35 and inkling2 already give us
 
-Status: plan only, nothing built. Companion to PLAN_QWEN4.md (the spec, the math, the
+Status: plan only; the phase 1 skeleton (probe) is built, no engine code yet. Companion to PLAN_QWEN4.md (the spec, the math, the
 phases); this one is the implementation inventory: what to copy, what to port, what is
 genuinely new, what is blocked on the first real file, and how each piece gets tested.
 Written after a code-grounded pass over `quartz/arch/qwen35/` (the fast hybrid engine
@@ -74,7 +74,8 @@ this project is built around) and `quartz/arch/inkling2/` (the MoE engine).
 
 ## 4. To test (the validation ladder, in order)
 
-1. **Oracle first**: build the local llama.cpp clone (74e7f446+, it has qwen4exp) —
+1. **Oracle first**: fetch the local llama.cpp clone to 74e7f446+ (it is at 2026-09-12,
+   without qwen4exp) and rebuild —
    `llama-cli` greedy tokens + per-layer hidden dumps are the reference for every step.
 2. GR-only bring-up at ctx ≤ 2048, where QSA degenerates to full attention: greedy tokens
    and first-divergence hidden states vs llama.cpp on the same GGUF.

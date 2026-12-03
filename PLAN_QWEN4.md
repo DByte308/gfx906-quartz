@@ -1,9 +1,11 @@
 # Qwen4 (transformers PR #51678) — research and support plan for quartz
 
-Status: research only, nothing built. No Qwen4 open weights exist yet (as of 2026-12-03);
-everything below the PR facts is config-level and provisional until the checkpoint ships.
-Scope of this plan: the **dense** Qwen4 (`qwen4`) on two MI50s. The MoE family (`qwen4_moe`,
-Qwen4-Exp/Qwen3.8-Flash-Next) is assessed and ruled out for this hardware (§6).
+Status: phase 1 skeleton built, engine not started. No Qwen4 open weights exist yet (as of
+2026-12-03); the GGUF spec is merged (§4), but layer counts, FFN widths and the QSA/PLE
+question stay provisional until the checkpoint ships.
+Scope of this plan: the `qwen4exp` GGUF family on two MI50s, built **MoE-first** — the first
+file will be the Qwen4-35B-A3B (fits at TP2, §6); dense Qwen4-27B is the `n_expert == 0`
+variant of the same engine. Qwen3.8-Flash-Next (177B) is ruled out for this hardware (§6).
 
 Progress: **phase 1 (skeleton) built on `qwen4-dev`** — `quartz/arch/qwen4/` registers the
 GGUF architecture in `qz_archs[]` (as **`qwen4exp`**, the one arch llama.cpp's merged
@@ -164,8 +166,8 @@ value width (v_head_dim × v_heads), not the conv width.
 
 Still unknown until weights ship: layer count and FFN size of the actual release
 checkpoints, and whether they ship the QSA indexer weights at all (§3's other unknowns
-are settled above; the MTP head layout is now pinned — §7 phase 6).
-(the probe prints them).
+are settled above; the MTP head layout is now pinned — §7 phase 6). The probe prints
+all of them on the first file.
 
 ## 4. Release and ecosystem status (updated 2026-12-03, after the llama.cpp merge)
 
@@ -175,7 +177,9 @@ are settled above; the MTP head layout is now pinned — §7 phase 6).
   (+ ConditionalGeneration) → `qwen4exp`; dense layers take `ffn_gate/up/down` when
   `n_expert == 0`; `case 40: LLM_TYPE_35B_A3B`. The graph keeps one shared
   implementation for dense and MoE.
-- **GGUF spec pinned** (from the merged tree, verified in the local llama.cpp clone):
+- **GGUF spec pinned** (from the merged tree at `74e7f44`; note the local clone
+  `~/projects/llama.cpp` is still at 2026-09-12 and must be fetched and rebuilt before it
+  can serve as the oracle):
   - keys: `qwen4exp.{embedding_length, block_count (= n_layer_all, MTP included),
     nextn_predict_layers, feed_forward_length, attention.head_count[_kv],
     attention.key_length, attention.layer_norm_rms_epsilon, attention.recurrent_layers
@@ -234,7 +238,8 @@ are settled above; the MTP head layout is now pinned — §7 phase 6).
   with parked sequences (seq_store supplies state copies).
 - Vision: `qwen3vl` image support (Qwen4 vision is the same 27-depth/1152/merge-2 family —
   new `clip.projector_type` encoder, per `docs/adding-a-model.md`).
-- MoE experience exists in the repo (inkling2 grouped expert GEMMs) — not needed for dense.
+- MoE: inkling2's in-kernel router + grouped expert GEMVs/GEMMs and per-card expert banks —
+  the base for phase 4, since the first file (35B-A3B) is MoE.
 
 ## 6. Feasibility on two MI50s (Q8_0, quartz's only format)
 
@@ -257,7 +262,7 @@ are settled above; the MTP head layout is now pinned — §7 phase 6).
   Plan: the engine is built qwen4exp-first — the MoE FFN is phase 4 and PLE phase 5 of
   §7 (dense is the trivial variant inside phase 4), not a later add-on.
 
-## 7. Plan (dense `qwen4` only)
+## 7. Plan (`qwen4exp`, MoE-first; dense is the `n_expert == 0` path)
 
 Follows the nine steps of `docs/adding-a-model.md`. Order is chosen so each phase is
 A/B-checkable before the next.
@@ -268,15 +273,17 @@ what remains is the weights themselves:
    release is close). Config.json settles §3 unknowns; a Q8_0 GGUF converted with the
    merged converter gives the dense path a file to A/B against.
 2. A Q8_0 GGUF with the MTP block kept (unsloth or equivalent), later a DSpine-style drafter.
-Meanwhile: nothing in quartz to change beyond what is built. The probe output on the first
-real file corrects any residual §4 mismatch in one run.
+Meanwhile: the weight-independent work (oracle build, probing the on-disk Flash-Next
+qwen4exp file, standalone GR/QSA kernels) is listed in PLAN_QWEN4_ENGINE.md. The probe
+output on the first real file corrects any residual §4 mismatch in one run.
 
 **Phase 1 — skeleton (`quartz/arch/qwen4/`).** Copy the qwen35 layout: prelude, namespace,
 `qz_ctx`, `qz_qwen4_create`, `qz_archs[]` row, dialect class, README/docs rows. Hparams from
 the GGUF (hparam keys and tensor names as merged in llama.cpp), memory preflight, TP slice
 (new FFN width, gate, GR mixers; the slice callback pattern from `qwen35_tp.h` stands).
-Tokenizer: expect the same BPE/pre as qwen35 (vocab is identical); verify with llama.cpp's
-`test-tokenizer-0` — add a `TOK_PRES[]` row only if the pre changed.
+Tokenizer: same vocab as qwen35, but the pre is the new `qwen4` (qwen35 regexes +
+tiktoken `ignore_merges`, §4) — add its `TOK_PRES[]` row and verify with llama.cpp's
+`test-tokenizer-0`.
 *Built (2026-12-03, `qwen4-dev`): prelude, namespace `q40`, `qz_qwen4_create`, the
 `qz_archs[]` row and the `Qwen` dialect alias; `create()` probes the file and refuses.
 Hparams, preflight and TP slice wait inside phase 2, written against the probe's output —
@@ -396,9 +403,9 @@ requirements/docs/README rows, bench graphs.
 
 ## 8. Risks and unknowns
 
-- **Everything is provisional until weights + merged GGUF support exist.** §3 numbers come
-  from kernel-repo inference; layer count, FFN width, gate activation and MTP layout are
-  unconfirmed upstream.
+- **Sizes are provisional until weights exist.** The GGUF spec is merged (§4) and the gate
+  activations and MTP layout are pinned (§3a, phase 6); layer count, FFN/expert widths and
+  the PLE table size still come from inference until a config.json ships.
 - **QSA weights might not ship** in the release checkpoint (the XPU PR had none to test).
   If the checkpoint ships without indexer weights, `indexed_attention` layers run as plain
   full attention and phase 3 collapses to a side-cache-free simplification — cheaper for us.
@@ -408,7 +415,8 @@ requirements/docs/README rows, bench graphs.
   sized like qwen35.
 - Speculative decode under QSA: acceptance-rate measurement will tell whether the verify
   round's extra indices offset the win; the fallback (one token per step) already exists.
-- Tokenizer: assume qwen35-identical until the GGUF says otherwise.
+- Tokenizer: vocab qwen35-identical, pre `qwen4` with `ignore_merges` (§4) — tokapi's
+  handling of `ignore_merges` is the one thing to test.
 
 ## 9. Sources
 
