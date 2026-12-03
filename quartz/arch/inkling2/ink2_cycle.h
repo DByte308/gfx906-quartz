@@ -650,7 +650,7 @@ CYC_NI void c_head_post(CK hpost * e, int pos, float tau, int v, int tid) {
         return;
     }
     hpost h = *e;
-    const int row = e->dk ? pos : pos % PF_RING;          // dk: full layers only
+    const size_t row = e->dk ? ink_kv_row(pos) : (size_t) (pos % PF_RING);   // dk: full layers only
     h.qr = qz_gp(h.qr); h.rr = qz_gp(h.rr); h.sk = qz_gp(h.sk); h.kr = qz_gp(h.kr); h.vr = qz_gp(h.vr);
     h.dk = h.dk ? qz_gp(h.dk) : nullptr; h.dv = h.dv ? qz_gp(h.dv) : nullptr;
     h.qclip = qz_gp(h.qclip); h.rclip = qz_gp(h.rclip); h.relb = qz_gp(h.relb); h.kconv = qz_gp(h.kconv); h.vconv = qz_gp(h.vconv);

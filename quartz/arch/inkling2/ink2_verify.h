@@ -27,7 +27,7 @@ constexpr int VBS_SL = (CYC_NBMAX + VR * CG + 1) & ~1, VBS_N = VBS_SL + 2 * VR *
 #define VG_S 2
 #endif
 
-struct vtok { int t[VR]; float tau[VR]; };        // tau from the host's tau_at
+struct vtok { int t[VR]; float tau[VR]; int krow[VR]; };   // tau from the host's tau_at; krow: the row's full-attention cache row (ink_kv_row, host side)
 
 // The verify arguments: the decode args with tab at the VR-row table, aq3 / hq / ... at
 // row 0, plus the row-replicated buffers.
@@ -186,10 +186,10 @@ VR_NI void d_head_post_v(const hpost & a, int b, int t, bool act, int dmax, int 
     }
 }
 // c_head_post with the verify window (nper = 1, 2, or 4 units per 512-thread block)
-VR_NI void v_head_post(CK hpost * e, int pos, float tau, int v, int tid, int r, float * uh, int rsf, const float * hb, int nper) {
+VR_NI void v_head_post(CK hpost * e, int pos, int krow, float tau, int v, int tid, int r, float * uh, int rsf, const float * hb, int nper) {
     asm volatile ("" : "+v"(tid));
     hpost h = *e;
-    const int row = e->dk ? pos : pos % PF_RING;          // dk: full layers only
+    const size_t row = e->dk ? (size_t) krow : (size_t) (pos % PF_RING);   // dk: full layers only; krow from the host (a table read here breaks the kernel's codegen)
     h.qr = qz_gp(h.qr); h.rr = qz_gp(h.rr); h.sk = qz_gp(h.sk); h.kr = qz_gp(h.kr); h.vr = qz_gp(h.vr);
     h.dk = h.dk ? qz_gp(h.dk) : nullptr; h.dv = h.dv ? qz_gp(h.dv) : nullptr;
     h.qclip = qz_gp(h.qclip); h.rclip = qz_gp(h.rclip); h.relb = qz_gp(h.relb); h.kconv = qz_gp(h.kconv); h.vconv = qz_gp(h.vconv);
@@ -1194,7 +1194,7 @@ __global__ __launch_bounds__(512) void ink2_verify(unsigned int * vbst, const va
             const int nu = (HQL + 2 * HKVL) / nper, tb_st = 512 / nper;
             for (int v = blockIdx.x; v < nr * nu; v += nb) {
                 const int r = v / nu, u = (v % nu) * nper + (tid / tb_st);
-                v_head_post(&VROW(Av.tab, r, ai)->hp, pos + r, tv.tau[r], u, tid, r, Vq->uh, rsf, Vq->hist, nper);
+                v_head_post(&VROW(Av.tab, r, ai)->hp, pos + r, tv.krow[r], tv.tau[r], u, tid, r, Vq->uh, rsf, Vq->hist, nper);
             }
         }
         cyc_barrier(vbst, ++kb);

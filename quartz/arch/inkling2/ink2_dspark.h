@@ -311,8 +311,16 @@ static __global__ __launch_bounds__(128) void k_ds_hnorm_rope(float * xq, const 
 static __global__ void k_ds_store(const float * k, const float * v, __half * ck, __half * cv, int pos0, int m) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= m * DS_KVL) return;
-    ck[(size_t) pos0 * DS_KVL + i] = __float2half(k[i]);
-    cv[(size_t) pos0 * DS_KVL + i] = __float2half(v[i]);
+    const size_t o = ink_kv_row(pos0 + i / DS_KVL) * DS_KVL + i % DS_KVL;   // paged rows
+    ck[o] = __float2half(k[i]);
+    cv[o] = __float2half(v[i]);
+}
+// f16 rows [m][DS_KVL] (the batched fill's V) into the paged cache at rows pos0 ..
+static __global__ void k_ds_vscatter(const __half * src, __half * cv, int pos0, int m) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= m * (DS_KVL / 8)) return;
+    const int r = i / (DS_KVL / 8), c = i % (DS_KVL / 8);
+    *(uint4 *) (cv + ink_kv_row(pos0 + r) * DS_KVL + c * 8) = *(const uint4 *) (src + (size_t) r * DS_KVL + c * 8);
 }
 // batched context K: per-(row, kv head) RMSNorm, NeoX rope at pos0 + row, and f16 cache store
 static __global__ __launch_bounds__(128) void k_ds_knorm_rope_store(const float * xk, const float * wk, __half * ck,
@@ -335,7 +343,7 @@ static __global__ __launch_bounds__(128) void k_ds_knorm_rope_store(const float 
         float sn, cs;
         sincosf(ang, &sn, &cs);
         const float x0 = s[e], x1 = s[e + HD / 2];
-        __half * dst = ck + ((size_t) (pos0 + row) * DS_NKVL + h) * HD;
+        __half * dst = ck + ink_kv_row(pos0 + row) * DS_KVL + (size_t) h * HD;
         dst[e] = __float2half(x0 * cs - x1 * sn);
         dst[e + HD / 2] = __float2half(x0 * sn + x1 * cs);
     }
@@ -458,7 +466,7 @@ static __global__ __launch_bounds__(DS_ATT_T) void k_ds_attn(const float * q, co
     const int lds = lt * DS_TROW + (ldq >> 4) * DS_TPAD + (ldq & 15);
     uint4 kc, vc;
     auto fetch = [&](int t0, int n) {
-        const size_t so = (size_t) (lo + t0 + min(lt, n - 1)) * DS_KVL + kh * HD + ldq;
+        const size_t so = ink_kv_row(lo + t0 + min(lt, n - 1)) * DS_KVL + kh * HD + ldq;
         kc = *(const uint4 *) (ck + so); vc = *(const uint4 *) (cv + so);
     };
     if (jb < je) fetch(jb, min(DS_TILE, je - jb));
@@ -823,7 +831,8 @@ struct ink2_dspark {
         const uint16_t * how = nullptr;
         __half * ck[DS_NL] = {}, * cv[DS_NL] = {};   // [ctx][DS_KVL]
         unsigned char * fq = nullptr; float * fs = nullptr;   // context fill: the 3 layers' mixed rows, int8 [3][m][D]
-        float * ckf = nullptr, * cvf = nullptr, * ckf_pf = nullptr;   // context fill: k / v [8][DS_KVL], batched k [3][PF_M][DS_KVL]
+        float * ckf = nullptr, * cvf = nullptr, * ckf_pf = nullptr;
+        __half * cvh_pf = nullptr;                   // context fill: k / v [8][DS_KVL], batched k [3][PF_M][DS_KVL], batched v staged [3][PF_M][DS_KVL] (the cache rows are paged)
         float * X = nullptr, * Y = nullptr;          // residual [8][D], this card's partial
         float * Yp[2][QZ_NC - 1] = {};               // the others' partials: parity, slot k - 1 from card (c + k) % NC
         float * Q = nullptr, * Kb = nullptr, * Vb = nullptr, * O = nullptr, * G = nullptr, * U = nullptr;
@@ -956,7 +965,9 @@ struct ink2_dspark {
         for (int c = 0; c < QZ_NC; c++) {
             card & k = K[c];
             ICHECK(hipSetDevice(qz_dev_of(c)));
-            for (int l = 0; l < DS_NL; l++) { al(&k.ck[l], (size_t) ctx * DS_KVL); al(&k.cv[l], (size_t) ctx * DS_KVL); }
+            // the context K / V live on the engine's page pool (subpages 16 .. 21)
+            for (int l = 0; l < DS_NL; l++) { k.ck[l] = E->kv_sub(c, 16 + 2 * l); k.cv[l] = E->kv_sub(c, 17 + 2 * l); }
+            al(&k.cvh_pf, (size_t) DS_NL * PF_M * DS_KVL);
             al(&k.fq, (size_t) DS_NL * PF_M * D); al(&k.fs, (size_t) DS_NL * PF_M * D / 32);
             al(&k.ckf, 8 * DS_KVL); al(&k.cvf, 8 * DS_KVL);
             al(&k.ckf_pf, (size_t) DS_NL * PF_M * DS_KVL);
@@ -1149,7 +1160,7 @@ struct ink2_dspark {
                     const int8_t * q = (const int8_t *) (k.fq + (size_t) l * m * D);
                     const float * s = k.fs + (size_t) l * m * (D / 32);
                     float * ko = k.ckf_pf + (size_t) l * m * DS_KVL;
-                    __half * vo = k.cv[l] + (size_t) p0 * DS_KVL;
+                    __half * vo = k.cvh_pf + (size_t) l * m * DS_KVL;   // staged: the cache rows are paged
                     Jk.j[l] = dgjob{k.L[l].kc.v, k.L[l].kc.s, q, s, ko, DS_KVL, DS_KVL, D, nullptr};
                     Jv.j[l] = dgjob{k.L[l].vc.v, k.L[l].vc.s, q, s, vo, DS_KVL, DS_KVL, D, nullptr};
                     Jk.off[l + 1] = Jk.off[l] + (DS_KVL + 63) / 64;
@@ -1159,6 +1170,8 @@ struct ink2_dspark {
                 const int yt = (m + 63) / 64;
                 k_pf_dgemm<false><<<dim3(Jk.off[DS_NL], yt), 256, 0, st>>>(Jk, m, m);
                 k_pf_dgemm<true><<<dim3(Jv.off[DS_NL], yt), 256, 0, st>>>(Jv, m, m);
+                for (int l = 0; l < DS_NL; l++)
+                    k_ds_vscatter<<<(m * (DS_KVL / 8) + 255) / 256, 256, 0, st>>>(k.cvh_pf + (size_t) l * m * DS_KVL, k.cv[l], p0, m);
                 for (int l = 0; l < DS_NL; l++)
                     k_ds_knorm_rope_store<<<dim3(DS_NKVL, m), 128, 0, st>>>(
                             k.ckf_pf + (size_t) l * m * DS_KVL, k.L[l].kcn, k.ck[l], p0, DS_EPS);

@@ -41,7 +41,10 @@ struct ink2_card {
     float * apart = nullptr; int * acnt = nullptr;   // attention split partials / counters
     unsigned char * hq; float * hs;           // expert activation planes [NE_USED][FFL]
     float2 * tk;                              // head top-K [QZ_TOPK_NB][QZ_TOPK]
-    __half * kc[NAPP], * vc[NAPP];            // per slot: full [ctx][KVL], SWA ring [WIN][KVL]
+    __half * kc[NAPP], * vc[NAPP];            // per slot: full = its subpage of the pool (ink_kv_row), SWA ring [PF_RING][KVL]
+    __half * pool = nullptr;                  // full-attention pages [pool_pages][INK_KV_SUB][64][KVL]
+    int pool_pages = 0;                       // the last one is the unmapped rows' sink
+    int * ptab_d = nullptr;                   // this card's ink_ptab
     float * hist;                             // [NAPP][3][CHL]
     int nvalid = 0, id0 = 0;                  // head rows that are real vocab ids, the first id
     // verify (ink2_verify.h): the VR row replicas of the activations, rs bytes apart
@@ -172,10 +175,8 @@ struct ink2_engine {
         K.rs = (aneed + 255) & ~(size_t) 255;
         size_t cneed = 0;
         auto addc = [&](size_t bytes) { sz.push_back(bytes); cneed += bytes; };
-        for (int s = 0; s < NAPP; s++) {
-            const size_t rows = is_full(slot_phys(s)) ? (size_t) ctx : (size_t) PF_RING;
-            addc(f32(rows * KVL / 2)); addc(f32(rows * KVL / 2));
-        }
+        for (int s = 0; s < NAPP; s++)             // the full slots are on the page pool
+            if (!is_full(slot_phys(s))) { addc(f32((size_t) PF_RING * KVL / 2)); addc(f32((size_t) PF_RING * KVL / 2)); }
         addc(f32((size_t) NAPP * 3 * CHL));
         need = K.rs * VR + cneed;
         char * base = nullptr;
@@ -200,8 +201,22 @@ struct ink2_engine {
         K.hq = (unsigned char *) nx_(); K.hs = (float *) nx_();
         K.tk = (float2 *) nx_();
         o = K.rs * VR;                             // the KV caches / histories are not replicated
-        for (int s = 0; s < NAPP; s++) { K.kc[s] = (__half *) nx_(); K.vc[s] = (__half *) nx_(); }
+        for (int s = 0; s < NAPP; s++)
+            if (!is_full(slot_phys(s))) { K.kc[s] = (__half *) nx_(); K.vc[s] = (__half *) nx_(); }
         K.hist = (float *) nx_();
+        {   // the page pool: ctx rows plus the sink page, identity table
+            K.pool_pages = (ctx + 63) / 64 + 1;
+            const size_t pb = (size_t) K.pool_pages * INK_KV_SUB * 64 * KVL * sizeof(__half);
+            if (qz_dmalloc((void **) &K.pool, pb, "kv pool") != hipSuccess) { fprintf(stderr, "inkling2: card %d: no room for the %.2f GB KV pool\n", c, pb / 1e9); return false; }
+            ICHECK(hipMemset(K.pool, 0, pb));
+            for (int s = 0, f = 0; s < NAPP; s++)
+                if (is_full(slot_phys(s))) { K.kc[s] = kv_sub(c, 2 * f); K.vc[s] = kv_sub(c, 2 * f + 1); f++; }
+            ICHECK(hipGetSymbolAddress((void **) &K.ptab_d, HIP_SYMBOL(ink_ptab)));
+            std::vector<int> id(INK_PTAB_MAX);
+            for (int i = 0; i < INK_PTAB_MAX; i++) id[i] = std::min(i, K.pool_pages - 1) * INK_KV_SUB;
+            ICHECK(hipMemcpy(K.ptab_d, id.data(), id.size() * sizeof(int), hipMemcpyHostToDevice));
+            ptab_h = id;
+        }
         ICHECK(hipEventCreateWithFlags(&K.ev, hipEventDisableTiming));
         ICHECK(K.x.alloc(VR + 1, D, c, QZ_NC - 1));           // the verify rows' inbox past the decode's 2 D
         K.apsz = (size_t) HKVL * ATT_SPL * GQ * ATT_PW;
@@ -242,6 +257,11 @@ struct ink2_engine {
         ICHECK(hipHostMalloc((void **) &vtkp[c], ((size_t) VR * QZ_TOPK_NB * QZ_TOPK + 4) * sizeof(float2), 0));
         return true;
     }
+    // the host's copy of the page table (both cards hold the same): row of position p
+    std::vector<int> ptab_h;
+    int kv_row_h(int p) const { return ptab_h[p >> 6] * 64 + (p & 63); }
+    // subpage sub's buffer of card c: row p at ink_kv_row(p) * KVL from it
+    __half * kv_sub(int c, int sub) const { return C[c].pool + (size_t) sub * 64 * KVL; }
     void reset() {   // a fresh sequence: zero conv history (KV rows are written before they are read)
         for (int c = 0; c < QZ_NC; c++) {
             ICHECK(hipSetDevice(qz_dev_of(c)));
@@ -524,7 +544,7 @@ struct ink2_engine {
         vplan();
         nr = nr < 2 ? 2 : nr > VR ? VR : nr;
         vtok tv;
-        for (int r = 0; r < VR; r++) { tv.t[r] = r < nr ? toks[r] : 0; tv.tau[r] = tau_at(pos + r); }
+        for (int r = 0; r < VR; r++) { tv.t[r] = r < nr ? toks[r] : 0; tv.tau[r] = tau_at(pos + r); tv.krow[r] = kv_row_h(pos + r); }
         for (int c = 0; c < QZ_NC; c++) {
             ink2_card & K = C[c];
             ICHECK(hipSetDevice(qz_dev_of(c)));

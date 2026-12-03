@@ -60,7 +60,7 @@ __device__ __forceinline__ void fl_ld_k(const __half * kc, int tile, int lo, int
     for (int n = 0; n < FL_KI; n++) {
         const int i = tid + n * FL_ST, p = i / FL_CH, c = i - p * FL_CH;
         const int j = min(max(tile * FL_TP + p, lo), rp);       // clamped: no read past the row
-        const size_t row = full ? (size_t) j : (size_t) (j & (PF_RING - 1));
+        const size_t row = full ? ink_kv_row(j) : (size_t) (j & (PF_RING - 1));
         *(n ? &r1 : &r0) = *(const fl_v4 *) (kc + row * KVL + c * 8);
     }
 }
@@ -90,8 +90,8 @@ __device__ __forceinline__ void fl_ld_v(const __half * vc, int tile, int lo, int
                                        fl_v4 & a, fl_v4 & b) {
     const int i = tid, pk = i / FL_CH, c = i - pk * FL_CH;
     const int j0 = min(max(tile * FL_TP + 2 * pk, lo), rp), j1 = min(max(tile * FL_TP + 2 * pk + 1, lo), rp);
-    const size_t r0 = full ? (size_t) j0 : (size_t) (j0 & (PF_RING - 1));
-    const size_t r1 = full ? (size_t) j1 : (size_t) (j1 & (PF_RING - 1));
+    const size_t r0 = full ? ink_kv_row(j0) : (size_t) (j0 & (PF_RING - 1));
+    const size_t r1 = full ? ink_kv_row(j1) : (size_t) (j1 & (PF_RING - 1));
     a = *(const fl_v4 *) (vc + r0 * KVL + c * 8);
     b = *(const fl_v4 *) (vc + r1 * KVL + c * 8);
 }

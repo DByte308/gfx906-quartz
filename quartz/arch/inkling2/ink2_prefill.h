@@ -370,7 +370,7 @@ static __global__ __launch_bounds__(128) void k_pf_head_post(pfhp a) {
         float n2[1] = {y * y};
         bsum<1>(n2, red);
         const int pos = a.pos0 + row;
-        const int rrow = a.full ? pos : pos % PF_RING;
+        const size_t rrow = a.full ? ink_kv_row(pos) : (size_t) (pos % PF_RING);
         if (isk) {
             const float nr = sqrtf(n2[0]) + 1e-6f;
             y *= fminf(fmaxf(a.qk_clip / nr, 0.f), 1.f);
@@ -465,7 +465,7 @@ static __global__ __launch_bounds__(16 * FA_R / RPT) void k_pf_fattn(pfat a, int
         for (int u = 0; u < NLD; u++) {
             const int e = t + u * NTH, j = kb + e / (HD / 8), c8 = e % (HD / 8);
             r[u] = make_uint4(0, 0, 0, 0);
-            if (j <= plast) { const int rr = a.full ? j : j % PF_RING; r[u] = *(const uint4 *) (c + (size_t) rr * KVL + kvh * HD + c8 * 8); }
+            if (j <= plast) { const size_t rr = a.full ? ink_kv_row(j) : (size_t) (j % PF_RING); r[u] = *(const uint4 *) (c + rr * KVL + kvh * HD + c8 * 8); }
         }
     };
     auto st = [&](const uint4 * r) {
