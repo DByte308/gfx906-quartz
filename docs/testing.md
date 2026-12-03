@@ -41,12 +41,14 @@ token is not a bug.
 ## Concurrent requests
 
 Send the prompts one at a time: a request that waits behind another is sliced,
-and from its second slice on it can be batched. Batched rows can take the
-other token at a near tie, and with time-based slices the batches follow
-timing. To compare two builds with concurrent requests, fix the slice
-boundaries with `QZ_SCHED_QUANTUM_ROUNDS=16` (and a large
-`QZ_SCHED_QUANTUM_MS`): the same requests then batch the same way on every
-run, and the two builds must give the same tokens.
+and from its second slice on it can be batched. A batched greedy stream gives
+exactly the tokens of a solo run on the DSpine verify, so start the server with
+`QZ_NO_SWITCH=1`: with the switch, solo decode can also run on the MTP cycle,
+which may take the other token at a near tie. With time-based slices, the
+batches follow timing. To compare two builds with concurrent requests, fix the
+slice boundaries with `QZ_SCHED_QUANTUM_ROUNDS=16` (and a large
+`QZ_SCHED_QUANTUM_MS`): the same requests then batch the same way on every run,
+and the two builds must give the same tokens.
 
 ## Changes to shared code
 
