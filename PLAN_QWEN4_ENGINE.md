@@ -62,6 +62,12 @@ this project is built around) and `quartz/arch/inkling2/` (the MoE engine).
 
 ## 3. To discover (blocked on the first real GGUF; the probe answers in one run)
 
+Partly answered by the Flash-Next probe (PLAN_QWEN4.md §4a): QSA weights ship in this
+family (4 × 128 indexer heads, BF16); the layer layout may come as
+`full_attention_interval` instead of `recurrent_layers`; tensors may come split or merged;
+the tokenizer pre may be `qwen35` or `qwen4`; the PLE table is ~320 M × 160 (host-resident,
+lazy gather — never VRAM). Still open for the 35B-A3B itself:
+
 - The 35B-A3B config: layer count (40 in llama.cpp's type table, but confirm), hidden,
   heads, GDN dims, expert count/used, FFN widths, indexer head count / budget / ratio,
   PLE present? (community reporting says a large PLE table), hc params (4/320 expected).

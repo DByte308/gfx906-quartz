@@ -215,11 +215,58 @@ all of them on the first file.
     quartz `tokapi.cpp` needs a `TOK_PRES[]` row for it (phase 1's tokenizer step).
 - **Qwen3.8-Flash-Next** (177B, open weights since Aug): same GGUF arch, MoE + PLE +
   MTP; unsloth GGUFs exist — a real qwen4exp file the probe can be pointed at, at
-  177B too big to be more than a probe target on this hardware.
+  177B too big to be more than a probe target on this hardware. The local
+  `UD-Q3_K_XL` copy has been probed (§4a); it has no MTP block.
 - **Qwen4-27B / Qwen4-35B-A3B weights**: still none on HF as of 2026-12-03 (the
   35B-A3B chat template in #33626 says the release is close). Until they land there is
   no file whose *dense* path (n_expert 0) can be validated against.
 - **Qwen4-Max**: closed API since 2026-11-16 (2.4T total, 71B active); never open.
+
+## 4a. First real file — the on-disk Qwen3.8-Flash-Next probe (2026-12-03)
+
+The probe (now split-aware: it opens every `-0000N-of-0000M.gguf` shard for its tensor
+map) was run host-only on `Qwen3.8-Flash-Next-UD-Q3_K_XL` (unsloth, 4 shards, 67 keys,
+1224 tensors), cross-checked with llama.cpp's gguf-py at `8c9895f1b` (includes #33626).
+What it settles or changes for phases 2-6 — sizes are this model's (hidden 2560), the
+35B-A3B will differ, but the key/tensor shapes and forms carry over:
+
+- **Layer layout key**: no `attention.recurrent_layers`; the file has
+  `full_attention_interval = 4` instead. llama.cpp reads `recurrent_layers` and falls back
+  to the interval (`(i+1) % interval != 0` → linear) — the phase-2 parser must do both.
+- **No MTP in this file**: `block_count = 48` = trunk layers, no `nextn_predict_layers`,
+  `compress_ratios` has 48 entries (no MTP entry), no `nextn.*` tensors. Phase 6 still
+  waits on a file that keeps the block.
+- **QSA indexer weights ship** (12 layers, blk 3, 7, …, 47): `indexer.q_proj` [2560 → 512]
+  = 4 heads × 128, `indexer.k_proj` [2560 → 128] (1 key head), `indexer.{q,k}_norm` [128],
+  **BF16**. Head count and dim are 4 × 128 here, not the 16 × 256 transformers defaults —
+  read both from the GGUF. §8's "QSA weights might not ship" is answered for this family.
+  BF16 is a type quartz does not load today: convert to Q8_0/f16 at load, or require it in
+  the Q8_0 conversion.
+- **Partial RoPE**: `rope.dimension_count = 64` of head_dim 256, M-RoPE sections
+  `[11, 11, 10, 0]` (pairs, ×2 = 64); freq_base 1e7. Same shape of rope as qwen35.
+- **Split tensor forms, no merged pairs**: `attn_qkv` [2560 → 10240 = 2·16·128 + 48·128]
+  + `attn_gate` [→ 6144], `ssm_alpha` + `ssm_beta` (F32), `hc_*_down` + `hc_*_inject`
+  separate, `ffn_gate_exps` + `ffn_up_exps` separate. The loader must accept both the
+  split and the merged (#33626) forms.
+- **GR tensors**: `hc_{attn,ffn}_norm` F32 [10240 = 4 × 2560], `_down` Q8_0 [10240 → 320],
+  `_up` Q8_0 [320 → 10240], `_inject` **F32** [10240 → 4]; final `output_hc_{norm,down,up}`,
+  no `output_norm`, untied `output.weight`. Matches §3a.
+- **Full attention**: `attn_q` [2560 → 12288 = 24 × 2 × 256] ([q|gate]), `attn_k/v` [→ 512 =
+  2 KV × 256], `attn_output` [6144 → 2560], q/k norms [256].
+- **MoE**: 512 experts, top-10, expert FFN 640, shared expert 640 with a sigmoid gate
+  `ffn_gate_inp_shexp` [2560] (F32), router `ffn_gate_inp` F32 [2560 → 512].
+- **Tokenizer pre is `qwen35`** in this file (it predates the `qwen4` pre of #33626):
+  quartz must accept both names for the same tokenizer.
+- **PLE is one layer (blk.1) and its table is huge**: `per_layer_token_embd` [160 ×
+  320,001,536] = 16 n-gram heads × ~20 M rows × 160 dims. Here IQ4_NL ≈ 29 GB; at Q8_0 it
+  would be ≈ 54 GB — it cannot sit in 2 × 32 GB VRAM next to the model. llama.cpp loads it
+  `TENSOR_READ_LAZY` (mmap + prefetch, rows gathered on demand); per token the lookup is
+  16 rows × 160 = 2560 values, so **host-resident (mmap'd) table, CPU gather per token /
+  prefill chunk, upload 2560 values** is the plan for phase 5, and the table can stay in
+  the file's own quant (a gather, not a matmul). The rest of PLE is small: `ple_key`
+  Q8_0 [2560 → 10240], `ple_value` Q8_0 [2560 → 2560], `ple_conv1d` [4 × 10240],
+  `ple_norm_{key,query,conv}` [10240]. Whether the 35B-A3B carries PLE (and a table this
+  size) is still open.
 
 ## 5. What quartz already has that maps onto `qwen4`
 
@@ -364,9 +411,10 @@ start, with `n_expert == 0` as the plain-SwiGLU fallback that shares the same ep
 **Phase 5 — PLE, if the 35B-A3B config carries it (the one genuinely new subsystem).**
 The converter writes PLE only when `ple_layer_ids` is present (dense writes none);
 until the 35B-A3B config.json lands this phase is provisional:
-- `per_layer_token_embd`: the hashed n-gram table, row-
-  sharded across the cards (transformers shards it along the vocabulary), gathered per
-  token through the `ple_{key,value}` projections; the `ple_{norm_key,norm_query,
+- `per_layer_token_embd`: the hashed n-gram table — on Flash-Next ~320 M × 160, ≈ 54 GB
+  at Q8_0 (§4a), so **host-resident and mmap'd, never VRAM** (llama.cpp: lazy read +
+  prefetch); the 16 rows per token are gathered on the CPU and uploaded (2560 values),
+  then go through the `ple_{key,value}` projections; the `ple_{norm_key,norm_query,
   norm_conv}` norms and `ple_conv1d` dilated conv.
 - Cache state: the hashed n-gram context and the conv state join the snapshot/park
   blobs per PLE layer; `ple_eos_token_id` / `ple_image_token_id` handling at message
