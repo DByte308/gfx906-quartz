@@ -269,9 +269,13 @@ typedef _Float16 pf_h2 __attribute__((ext_vector_type(2)));
 #define PF2_KS 264                                         // K / V row stride in halves, 256 + 8 so rows kg + G j hit distinct banks
 #define PF2_QKP 1                                          // QK: how many steps ahead the K reads are issued (2 or more spill)
 #define PF2_NW 8                                           // waves: wave w holds dims w * DW .. w * DW + DW - 1 of the QB = 64 queries
+static __device__ __forceinline__ void qz_lds_barrier() {
+    asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+}
+
 __global__ void __launch_bounds__(PF2_NW * 64, 1) pf_flash2(
         const __half * __restrict__ q16, const __half * __restrict__ kv_k, const __half * __restrict__ kv_v,
-        const float * __restrict__ yq, int p0, int n, float * __restrict__ out, int mb = 0) {
+        const float * __restrict__ yq, const int * __restrict__ ptab, int p0, int n, float * __restrict__ out, int mb = 0) {
     constexpr int NW = PF2_NW, NT = NW * 64, DW = 256 / NW, QB = 8 * NW, QL = 2, KG = 2;
     constexpr int KL = PF2_KT / KG;                        // keys per lane in QK, kg + KG j
     static_assert((QB / QL) * KG == 64, "QK lane tile");
@@ -284,8 +288,8 @@ __global__ void __launch_bounds__(PF2_NW * 64, 1) pf_flash2(
     // QK lane kg's keys are kg * KL + j. kcol swizzles K rows onto distinct banks.
     auto qkey = [](int kg, int j) { return kg * KL + j; };
     auto kcol = [](int row, int col) { return col ^ ((row / KL) * 8); };
-    __shared__ __attribute__((aligned(16))) float Pt[PF2_KT][QB + 4];   // probabilities [key][query]
-    __shared__ __attribute__((aligned(16))) float cr[QB], ls[QB];       // per query: this tile's rescale and the final l
+    __shared__ __attribute__((aligned(16))) pf_h2 Pt[PF2_KT / 2][QB + 4]; // probabilities [pair][query]
+    __shared__ __attribute__((aligned(16))) float cr[QB], ls[QB];         // per query: this tile's rescale and the final l
     const int h = blockIdx.y, kh = h / 6, t = threadIdx.x, w = t >> 6, lane = t & 63;
     const int m0 = mb + (gridDim.x - 1 - blockIdx.x) * QB;   // longest causal blocks dispatched first
     const int kmax = p0 + min(m0 + QB - 1, n - 1);
@@ -315,9 +319,7 @@ __global__ void __launch_bounds__(PF2_NW * 64, 1) pf_flash2(
     // V is loaded as key pairs, so the pair dwords are built in-lane with no shuffle.
     static_assert(NT == 8 * 64, "V load: 8 key pairs x 64 lanes");
     uint2 ve = make_uint2(0, 0), vo = make_uint2(0, 0);
-    auto load = [&](int kt) {
-        // keys kt .. kt + 15 sit in one 64-position page: its table entry once
-        const size_t pg = qz_kv_pg(kt);
+    auto load = [&](int kt, size_t pg) {
 #pragma unroll
         for (int u = 0; u < LPT; u++) {
             const int idx = t + u * NT, kp = kt + (idx >> 5), lc = (idx & 31) * 8;
@@ -338,9 +340,10 @@ __global__ void __launch_bounds__(PF2_NW * 64, 1) pf_flash2(
             *(uint4 *) &Ks[lk * PF2_KS + kcol(lk, lc)] = nk[u];
         }
     };
-    load(0);
+    size_t pg = (size_t) ptab[0];
+    load(0, pg);
     for (int kt = 0; kt <= kmax; kt += PF2_KT) {
-        __syncthreads();                                   // the last tile's QK and PV are done with Ks, Vs and Pt
+        qz_lds_barrier();                                  // the last tile's QK and PV are done with Ks, Vs and Pt
         {   // V as key pairs: dword (key 2j, key 2j + 1) of one dim, at pair row j
             auto lo = [](uint32_t a, uint32_t b) { return __builtin_amdgcn_perm(b, a, 0x05040100u); };
             auto hi = [](uint32_t a, uint32_t b) { return __builtin_amdgcn_perm(b, a, 0x07060302u); };
@@ -348,8 +351,12 @@ __global__ void __launch_bounds__(PF2_NW * 64, 1) pf_flash2(
                 make_uint4(lo(ve.x, vo.x), hi(ve.x, vo.x), lo(ve.y, vo.y), hi(ve.y, vo.y));
         }
         storeK();
-        __syncthreads();
-        if (kt + PF2_KT <= kmax) load(kt + PF2_KT);        // the next tile's global loads, in flight behind QK
+        qz_lds_barrier();
+        const int kn = kt + PF2_KT;
+        if (kn <= kmax) {
+            if ((kn & 63) == 0) pg = (size_t) ptab[kn >> 6];
+            load(kn, pg);                                  // the next tile's global loads, in flight behind QK + Softmax + PV
+        }
         {   // QK partials over dims w * DW .. + DW - 1
             float s[QL][KL];
 #pragma unroll
@@ -381,57 +388,57 @@ __global__ void __launch_bounds__(PF2_NW * 64, 1) pf_flash2(
 #pragma unroll
                 for (int j = 0; j < KL; j += 4) *(float4 *) &Sp[w][qg + (QB / QL) * r][4 * spc(qg + (QB / QL) * r, (kg * KL + j) >> 2)] = make_float4(s[r][j], s[r][j + 1], s[r][j + 2], s[r][j + 3]);
         }
-        __syncthreads();
+        qz_lds_barrier();
         {   // softmax: query sq, keys sk and sk + 1
             // indices rebuilt from the lane id: kept live they spill
             int lid = __lane_id();
             asm volatile("" : "+v"(lid));
             const int sk = (lid & 7) * 2, sq = __builtin_amdgcn_readfirstlane(w) * 8 + (lid >> 3);
-            float x[2], a2[2] = { 0.f, 0.f };
+            const int sp_col = 4 * spc(sq, sk >> 2) + (sk & 3);
+            float a2[2] = { 0.f, 0.f };
 #pragma unroll
-            for (int v = 0; v < NW; v++) {                // the waves' partials, in wave order
-                const float2 f = *(const float2 *) &Sp[v][sq][4 * spc(sq, sk >> 2) + (sk & 3)];
-                a2[0] += f.x; a2[1] += f.y;
+            for (int v = 0; v < NW; v += 4) {             // 2 batches of 4 waves -> 2 ds_read2st64_b64 waits instead of 4
+                const float2 f0 = *(const float2 *) &Sp[v + 0][sq][sp_col];
+                const float2 f1 = *(const float2 *) &Sp[v + 1][sq][sp_col];
+                const float2 f2 = *(const float2 *) &Sp[v + 2][sq][sp_col];
+                const float2 f3 = *(const float2 *) &Sp[v + 3][sq][sp_col];
+                a2[0] = (((a2[0] + f0.x) + f1.x) + f2.x) + f3.x;
+                a2[1] = (((a2[1] + f0.y) + f1.y) + f2.y) + f3.y;
             }
+            float x[2];
 #pragma unroll
             for (int u = 0; u < 2; u++)                   // softmax in base 2: scores in log2 units, then v_exp_f32
                 x[u] = kt + sk + u > sqpos ? -INFINITY : a2[u] * (1.4426950408889634f / 16.f);
             float tm = fmaxf(x[0], x[1]);
-            // max over the query's 8 lanes on DPP; the three steps can run in any order
             tm = fmaxf(tm, qz_dpp<0xb1, false>(tm)); tm = fmaxf(tm, qz_dpp<0x4e, false>(tm)); tm = fmaxf(tm, qz_dpp<0x141, false>(tm));
-            const float nm = fmaxf(mx, tm);               // finite: key 0 is in tile 0 and visible to every query
-            const float corr = mx == -INFINITY ? 0.f : __builtin_amdgcn_exp2f(mx - nm);
+            const float nm = fmaxf(mx, tm);
+            const float corr = kt == 0 ? 0.f : __builtin_amdgcn_exp2f(mx - nm);
             float ps = 0.f, pr[2];
 #pragma unroll
             for (int u = 0; u < 2; u++) {
                 float p = x[u] == -INFINITY ? 0.f : __builtin_amdgcn_exp2f(x[u] - nm);
-                p = (float) (_Float16) p;                 // P x V takes p rounded to f16, so l sums the rounded values
+                p = (float) (_Float16) p;
                 pr[u] = p;
                 ps += p;
             }
-            // the lane's key pair (sk, sk + 1) as one f16 pair at [pair][query] in Pt
-            ((pf_h2 *) &Pt[0][0])[(sk / 2) * (QB + 4) + sq] = pf_h2{ (_Float16) pr[0], (_Float16) pr[1] };
-            // the xor 1 / 2 / 4 butterfly on DPP gives the same sums. After xor 2 the
-            // quad agrees, so row_half_mirror (lane 7 - i) supplies lane i ^ 4.
+            Pt[sk >> 1][sq] = pf_h2{ (_Float16) pr[0], (_Float16) pr[1] };
             ps += qz_dpp<0xb1, false>(ps); ps += qz_dpp<0x4e, false>(ps); ps += qz_dpp<0x141, false>(ps);
             l = l * corr + ps;
             mx = nm;
             if ((t & 7) == 0) cr[sq] = corr;
         }
-        __syncthreads();
+        qz_lds_barrier();
         {   // PV
             const float4 c4 = *(const float4 *) &cr[pq];
             const float cc[4] = { c4.x, c4.y, c4.z, c4.w };
-            // lazy rescale: once the running max settles, corr is exactly 1, so a wave in
-            // which no lane's queries moved skips the multiplies and keeps the same bits.
-            if (__any(cc[0] != 1.f || cc[1] != 1.f || cc[2] != 1.f || cc[3] != 1.f))
+            if (__any(fminf(fminf(cc[0], cc[1]), fminf(cc[2], cc[3])) != 1.f))
 #pragma unroll
                 for (int i = 0; i < 4; i++)
 #pragma unroll
                     for (int d = 0; d < 8; d++) o[i][d] *= cc[i];
 #pragma unroll 2
             for (int j = 0; j < PF2_KT / 2; j++) {
-                const uint4 pp = *(const uint4 *) ((const pf_h2 *) &Pt[0][0] + j * (QB + 4) + pq);   // queries pq .. pq + 3, keys 2j, 2j + 1
+                const uint4 pp = *(const uint4 *) &Pt[j][pq];   // queries pq .. pq + 3, keys 2j, 2j + 1
                 const pf_h2 p2[4] = { __builtin_bit_cast(pf_h2, pp.x), __builtin_bit_cast(pf_h2, pp.y),
                                       __builtin_bit_cast(pf_h2, pp.z), __builtin_bit_cast(pf_h2, pp.w) };
                 const uint4 va = *(const uint4 *) ((const uint32_t *) Vs + j * PF2_KS + pd);
@@ -445,7 +452,7 @@ __global__ void __launch_bounds__(PF2_NW * 64, 1) pf_flash2(
         }
     }
     if ((t & 7) == 0) ls[sq] = l;
-    __syncthreads();
+    qz_lds_barrier();
 #pragma unroll
     for (int i = 0; i < 4; i++) {
         const int m = m0 + pq + i;
@@ -861,7 +868,7 @@ struct qz_prefill {
                         if (h == 0 && nh == 2) ev(e, i, h, EV_KV);
                         if (h == 1) wait(e, i, h, EV_KV);    // keys of half 0
                         if (H.rp > n) CHECK(hipMemsetAsync(k.o + (size_t) n * PF_HQ * PF_HD, 0, (size_t) (H.rp - n) * PF_HQ * PF_HD * 4, st));
-                        hipLaunchKernelGGL(pf_flash2, dim3((nr + 63) / 64, PF_HQ), dim3(512), 0, st, k.q16, W.kv_k, W.kv_v, k.y, p0, H.r1, k.o, H.r0);
+                        hipLaunchKernelGGL(pf_flash2, dim3((nr + PF2_NW * 8 - 1) / (PF2_NW * 8), PF_HQ), dim3(PF2_NW * 64), 0, st, k.q16, W.kv_k, W.kv_v, k.y, K.ptab_d, p0, H.r1, k.o, H.r0);
                         hipLaunchKernelGGL(pf_quant, dim3(np), dim3(256), 0, st, k.o, PF_HQ * PF_HD, PF_HQ * PF_HD, k.aq, k.as, Mp, H.r0);
                     }
                 }

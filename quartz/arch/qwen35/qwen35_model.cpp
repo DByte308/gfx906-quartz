@@ -794,7 +794,7 @@ static int qz_run(q35_ctx * c, const std::vector<int32_t> & p, int max_new, cons
                                        : qz_pcache::owner_hash(c->owner_req.data(), c->owner_req.size());
     qz_seq_swap_in(c, k, P);
     const auto tp0 = std::chrono::steady_clock::now();
-    const int start = c->pc.prefill(p.data(), P, k, QZ_IM_START, 2048, c->tail, h);
+    const int start = c->pc.prefill(p.data(), P, k, QZ_IM_START, 1920, c->tail, h);
     if (qz_sched_log())
         fprintf(stderr, "qz_sched: prefill P=%d cached=%d %.1f ms\n", P, start,
                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count());
