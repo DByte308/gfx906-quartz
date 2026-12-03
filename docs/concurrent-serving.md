@@ -65,6 +65,12 @@ move to a host pool (`QZ_KV_HOST_GB`) when the pages are needed.
   replaced by a later save that extends it only when that save comes from the same
   request: a sibling with the same prompt, decoding greedily, writes the same history
   and would otherwise take it.
+- **Restore points.** Besides its claim (the whole history), an entry can restore at
+  the end of its prompt, for a regenerate or a template that drops old reasoning, and at
+  the end of the messages it shares with its siblings. An entry that replaces another
+  keeps the old one's points where it has none of its own: a stream that leaves a batch
+  has no prefix-cache snapshots to take them from, so without this a regenerate of a
+  request that ended in a batch prefilled its whole prompt again.
 
 ## Batched decode
 

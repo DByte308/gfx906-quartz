@@ -1080,8 +1080,7 @@ class Handler(BaseHTTPRequestHandler):
                                                   sampling, imgs, chat and self.eng.dialect.special_pieces, watch=watch,
                                                   session=self.headers.get("x-session-id"))
         gone = watch.gone or st.stop == 2
-        usage = {"prompt_tokens": len(prompt), "completion_tokens": st.n_gen,
-                 "total_tokens": len(prompt) + st.n_gen}
+        usage = self._usage(prompt, st)
         complete = finish == "stop"              # the model ended on its own, not cut at max_new
         if chat:
             reasoning, content, calls = self.eng.dialect.parse(text, think_open, req.get("tools"), complete)
@@ -1147,6 +1146,15 @@ class Handler(BaseHTTPRequestHandler):
         log("%d tok %.1f t/s %.2f/rnd %s | prompt %d, %d cached, %.1f s%s" % (
             t["predicted_n"], t["predicted_per_second"], t["tokens_per_cycle"], self.eng.drafter_name(st.dspine),
             st.n_prompt, t["cache_n"], t["prompt_ms"] / 1000, "" if why == "stop" else " | " + why))
+
+    @staticmethod
+    def _usage(prompt, st):
+        """OpenAI usage; prompt_tokens_details.cached_tokens: the prompt rows the prefix
+        cache or the sequence store put back (the request's first slice)."""
+        cached = max(0, min(st.n_cached, len(prompt)))
+        return {"prompt_tokens": len(prompt), "completion_tokens": st.n_gen,
+                "total_tokens": len(prompt) + st.n_gen,
+                "prompt_tokens_details": {"cached_tokens": cached}}
 
     def _timings(self, st):
         # llama-server's convention: prompt_n processed, cache_n taken from the prefix cache
@@ -1222,8 +1230,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         last = {"index": 0, "finish_reason": finish}
         last["delta" if chat else "text"] = {} if chat else ""
-        extra = {"usage": {"prompt_tokens": len(prompt), "completion_tokens": st.n_gen,
-                           "total_tokens": len(prompt) + st.n_gen}, "timings": self._timings(st)}
+        extra = {"usage": self._usage(prompt, st), "timings": self._timings(st)}
         if want_ids:
             extra["tokens"] = ids
         if notes:

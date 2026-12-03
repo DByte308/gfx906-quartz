@@ -76,6 +76,9 @@ server log, not a dropped connection.
   requests do not wait on it. An image request is never sliced or batched.
 - `timings` follows llama-server: tokens from the prefix cache, prompt and
   decode counts, times and speeds.
+- `usage.prompt_tokens_details.cached_tokens` is the number of prompt tokens put back
+  from the prefix cache or the sequence store instead of being prefilled (the
+  OpenAI field; for a sliced request, the request's first slice).
 - A client that disconnects ends only its own request; the others keep running.
 - Bad requests get HTTP 400, a body over the limit 413. If the engine fails
   mid-answer, a normal request gets HTTP 500 and a streaming one an `error` event

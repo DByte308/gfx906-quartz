@@ -499,6 +499,25 @@ private:
         for (int p : held.vpg) ref[p]++;   // only now: a failed entry holds nothing
         return true;
     }
+    // A replacing entry keeps the restore points of the one it replaces where it has none
+    // of its own: a batch park (no pcache snapshots), or a resume's save whose pcache no
+    // longer holds the prompt's end. The old keys are a prefix of the new ones, and the
+    // new entry maps the rows below those points (VRAM form, or a host block from pg0).
+    void inherit(entry & e, const entry & o) {
+        const auto ok = [&](int p) { return p >= 0 && p < e.claim && p >= e.pg0 * 64; };
+        const bool two = e.pos2 < 0 && ok(o.pos2);
+        const int p2 = two ? o.pos2 : e.pos2;
+        const bool three = e.pos3 < 0 && ok(o.pos3) && (p2 < 0 || o.pos3 < p2);
+        if (!two && !three) return;
+        for (int c = 0; c < ncard; c++)
+            if (!e.blk[c] || !o.blk[c]) return;
+        for (int c = 0; c < ncard; c++) {
+            if (two) memcpy(entry_blob2(e, c), entry_blob2(o, c), h.blob_bytes(c));
+            if (three) memcpy(entry_blob3(e, c), entry_blob3(o, c), h.blob_bytes(c));
+        }
+        if (two) e.pos2 = o.pos2;
+        if (three) e.pos3 = o.pos3;
+    }
     void insert(entry & e, std::chrono::steady_clock::time_point t0, int d0) {
         const double mb = entry_mb(e);
         // a later turn of a stored history replaces it: the new keys run through the old
@@ -510,7 +529,10 @@ private:
         for (auto it = entries.begin(); it != entries.end();) {
             auto nx = std::next(it);
             const bool resumes = it->pf || it->hint == HINT_CONT;
-            if (lcp(it->keys, e.keys) == (int) it->keys.size() && (!resumes || it->req == e.req)) evict(*it);
+            if (lcp(it->keys, e.keys) == (int) it->keys.size() && (!resumes || it->req == e.req)) {
+                inherit(e, *it);
+                evict(*it);
+            }
             it = nx;
         }
         entries.push_back(std::move(e));
