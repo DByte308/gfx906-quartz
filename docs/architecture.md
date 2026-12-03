@@ -55,17 +55,23 @@ half mask leaves the barrier short of a CU and hangs; the alternating one does n
 
 1. **Template.** The server renders the chat with the template from the GGUF
    and tokenizes it (`server/quartz_server.py`, `tokapi.cpp`).
-2. **Prefix cache.** If the prompt starts like a recent one, decoding resumes
-   from the deepest saved point (`core/prefix_cache.h`). Attention K/V stay on
-   the cards; the recurrent state is saved in up to 8 snapshots in host
-   memory, at chunk ends and at message boundaries.
-3. **Prefill.** The rest of the prompt runs as int8 GEMMs in 2048-token chunks
+2. **Queue.** The request joins the engine's queue (`core/sched.h`). One engine
+   thread runs requests in turns of 2 s, and 2-3 decoding requests can share a
+   round ([concurrent serving](concurrent-serving.md)).
+3. **Prefix cache and sequence store.** If the prompt starts like a recent one,
+   decoding resumes from the deepest saved point (`core/prefix_cache.h`). The
+   recurrent state is saved in up to 12 snapshots in host memory, at chunk ends,
+   message boundaries and answer ends. K/V live in a pool of 64-row pages
+   addressed through a page table; a conversation that another prompt displaces
+   is parked with its pages and state (`core/seq_store.h`) and bound again when
+   its next turn arrives, in VRAM while there is room, then in host memory.
+4. **Prefill.** The rest of the prompt runs as int8 GEMMs in 2048-token chunks
    (`arch/qwen35/qwen35_prefill.h`). Text prompts under 16 tokens go straight to decode.
-4. **Decode.** One persistent kernel per card runs the whole model for a few
+5. **Decode.** One persistent kernel per card runs the whole model for a few
    rows per round and checks the drafted tokens on the device
    (`arch/qwen35/qwen35_cycle.hip`, `arch/qwen35/qwen35_engine.h`). Its blocks
    synchronize through a grid barrier, so all of them must be resident at once.
-5. **Images.** With `--mmproj`, images are encoded on both cards
+6. **Images.** With `--mmproj`, images are encoded on both cards
    (`vision/qwen3vl.cpp`) and their rows replace the image placeholder tokens.
 
 ### Drafters
@@ -89,6 +95,10 @@ trigger table (`arch/qwen35/qwen35_triggers.h`), such as a tool call's file cont
 or a fenced code block. DSpine stays while its measured tok/s keeps up with MTP's,
 and goes back on the entry's close string; outside the triggers MTP probes DSpine
 rarely ([configuration](configuration.md)). Image prompts decode on MTP.
+
+When 2-3 requests decode at the same time, they share one verify round of 4 rows
+each (8 or 12 rows in all, `arch/qwen35/mvs_batch.h`), drafted by MTP; DSpine is
+used only while a request decodes alone.
 
 ### Memory
 
@@ -126,3 +136,5 @@ forward pass is in [inkling2.md](inkling2.md).
   replace the image placeholder in the prefill, without the embedding norm.
   Image prompts decode like text, DSpark included.
 - **Memory** is checked before the load by `ink2_preflight.h`.
+- **Concurrent requests** queue and run to completion one at a time: Inkling
+  has no time slicing, sequence store or batched decode yet.

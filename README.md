@@ -45,6 +45,7 @@ between them is recommended; without it they exchange through host memory and it
 | **Persistent decode** | One kernel per card runs the whole model for each round |
 | **Batched prefill** | 2048-token chunks |
 | **Prefix cache** | Recurrent state snapshots in host memory |
+| **Concurrent requests** | Requests take turns in 2 s slices; each conversation's KV pages and state stay parked between turns; 2-3 decoding requests share one verify round ([concurrent serving](docs/concurrent-serving.md)) |
 | **Vision** | Image input through the projector |
 
 <picture>
@@ -178,6 +179,7 @@ endpoints and request fields.
 - [Troubleshooting](docs/troubleshooting.md): start-up failures
 - [Architecture](docs/architecture.md): how a request becomes tokens on two cards
 - [Server](docs/server.md): endpoints, request fields, responses, traces
+- [Concurrent serving](docs/concurrent-serving.md): the request queue, time slicing, parked sequences, batched decode
 - [Testing](docs/testing.md): checking a change
 - [Adding a model](docs/adding-a-model.md): the per-architecture layout
 

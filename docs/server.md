@@ -1,7 +1,10 @@
 # Server
 
-`quartz/server/quartz_server.py` is an OpenAI-compatible HTTP server. It runs
-one generation at a time; concurrent requests wait.
+`quartz/server/quartz_server.py` is an OpenAI-compatible HTTP server. Every
+request joins the engine's queue. On Qwen, concurrent requests take turns in 2 s
+slices, and 2-3 that are decoding share their rounds
+([concurrent serving](concurrent-serving.md)); on Inkling they run one after the
+other.
 
 ## Endpoints
 
@@ -26,6 +29,11 @@ one generation at a time; concurrent requests wait.
 | `chat_template_kwargs` | Passed to the template, e.g. `{"enable_thinking": false}` (thinking off, on every model); a `reasoning_effort` here wins, and is checked like the field above |
 | `ignore_eos` | Keep generating past the end-of-answer token |
 | `return_tokens` | Add the generated token ids to the response as `tokens` |
+
+The `x-session-id` header names the conversation a request belongs to. It tags the
+prefix cache's snapshots and the stored sequences, so concurrent sessions (an agent
+and its subagents) do not evict each other. Without it the server derives a tag from
+the start of the prompt.
 
 Accepted but not applied: `presence_penalty`, `frequency_penalty`,
 `repeat_penalty`, `typical_p`, `dry_multiplier`, `xtc_probability`,
@@ -63,10 +71,12 @@ server log, not a dropped connection.
   (`quartz/server/dialects.py`).
 - Images must be base64 `data:` URLs and need `--mmproj`; otherwise HTTP 400. A
   request carries at most 8 images, the size of the engine's image cache. Its
-  encode and its generate hold the generation lock together: another request's
-  encode cannot evict them, and more than 8 in one request is a 400.
+  encode and its generate hold the image lock together: another request's
+  encode cannot evict them, and more than 8 in one request is a 400. Text-only
+  requests do not wait on it. An image request is never sliced or batched.
 - `timings` follows llama-server: tokens from the prefix cache, prompt and
   decode counts, times and speeds.
+- A client that disconnects ends only its own request; the others keep running.
 - Bad requests get HTTP 400, a body over the limit 413. If the engine fails
   mid-answer, a normal request gets HTTP 500 and a streaming one an `error` event
   before `[DONE]`. A device error is more than that: the engine ends the process,

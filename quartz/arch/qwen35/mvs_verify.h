@@ -72,9 +72,16 @@ template <int T, int CAP> struct mvs_dn_lds {
 
 // Zero-barrier intra-wave 4-band DeltaNet recurrence (r = lane >> 4, j = wave*16 + (lane & 15)):
 // - 16 consecutive columns per band -> 64B coalesced nontemporal (aux=3) dn_state loads/stores.
-// - 4-band sum via ds_swizzle(xor16) + shfl_xor(32) in registers: 0 __syncthreads() across
-//   the entire replay + new-row recurrence.
+// - 4-band sum in registers (mvs_band4_sum): 0 __syncthreads() across the entire replay +
+//   new-row recurrence.
 // - Split Loop 1 (replay, no q/p2) -> async nontemporal state commit -> Loop 2 (T new rows).
+// The 4 band partials (band r = lane >> 4) summed in qz_dn_rows' order ((b0 + b1) + b2) + b3, in
+// every lane, so a batched stream's state and output equal its solo ones bit for bit.
+__device__ __forceinline__ float mvs_band4_sum(float v) {
+    const int c = threadIdx.x & 15;
+    const float b0 = __shfl(v, c, 64), b1 = __shfl(v, c + 16, 64), b2 = __shfl(v, c + 32, 64), b3 = __shfl(v, c + 48, 64);
+    return ((b0 + b1) + b2) + b3;
+}
 template <int T, int CAP, int TR> __device__ __forceinline__ void mvs_dn_rows_wave(
         float * st, int n_rep, const float * rp, const float * rc, const float * y_gate,
         const float * dt_bias, const float * ssm_a, const float * ssm_norm_w,
@@ -139,7 +146,7 @@ template <int T, int CAP, int TR> __device__ __forceinline__ void mvs_dn_rows_wa
     if (tid < nr) {
         const int b = tid;
         const float l2i = 1.f / sqrtf(128.f);
-        if (b < T) L->inv[b][0] = 1.f / sqrtf((L->qr[b][0] + L->qr[b][1]) * (1.f / 128.f) + epsn) * l2i * l2i;
+        if (b < T) L->inv[b][0] = 1.f / sqrtf((L->qr[b][0] + L->qr[b][1]) * (1.f / 128.f) + epsn) * l2i;
         L->inv[b][1] = 1.f / sqrtf((L->qr[b][2] + L->qr[b][3]) * (1.f / 128.f) + epsn) * l2i;
     }
     __syncthreads();
@@ -149,7 +156,7 @@ template <int T, int CAP, int TR> __device__ __forceinline__ void mvs_dn_rows_wa
     }
     for (int i = tid; i < T * QZ_S; i += 512) {
         const int t = i >> 7, j = i & (QZ_S - 1);
-        L->q[t][j >> 5][j & 31] *= L->inv[t][0];
+        L->q[t][j >> 5][j & 31] = L->q[t][j >> 5][j & 31] * L->inv[t][0] * (1.f / sqrtf(128.f));   // qz_dn_rows' order
     }
     __syncthreads();
 
@@ -177,7 +184,7 @@ template <int T, int CAP, int TR> __device__ __forceinline__ void mvs_dn_rows_wa
             s[i * 4 + 2] *= dec; p += s[i * 4 + 2] * kv.z;
             s[i * 4 + 3] *= dec; p += s[i * 4 + 3] * kv.w;
         }
-        p = qz_wave4_sum(p);
+        p = mvs_band4_sum(p);
         const float dj = (L->v[b][j] - p) * beta_h;
         asm volatile("" ::: "memory");  // do not keep kv4[0..7] live across reduction
         #pragma unroll
@@ -211,7 +218,7 @@ template <int T, int CAP, int TR> __device__ __forceinline__ void mvs_dn_rows_wa
             s[i * 4 + 2] *= dec; p += s[i * 4 + 2] * kv.z;
             s[i * 4 + 3] *= dec; p += s[i * 4 + 3] * kv.w;
         }
-        p = qz_wave4_sum(p);
+        p = mvs_band4_sum(p);
         const float dj = (L->v[b][j] - p) * beta_h;
         asm volatile("" ::: "memory");  // do not keep kv4[0..7] live across reduction
         float p2 = 0.f;
@@ -224,7 +231,7 @@ template <int T, int CAP, int TR> __device__ __forceinline__ void mvs_dn_rows_wa
             s[i * 4 + 2] += kv.z * dj; p2 += s[i * 4 + 2] * qv.z;
             s[i * 4 + 3] += kv.w * dj; p2 += s[i * 4 + 3] * qv.w;
         }
-        p2 = qz_wave4_sum(p2);
+        p2 = mvs_band4_sum(p2);
         if (r == 0) L->op[t][j] = p2;
     }
     __syncthreads();

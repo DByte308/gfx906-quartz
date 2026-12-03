@@ -51,12 +51,27 @@ variable is on for any value but `0`.
 | `QZ_START_RETRIES` | `3` | Start attempts when the server crashes or hangs before it is ready; `0` runs without the supervisor. A peer check that hangs is its own case: one restart with `QZ_LINK=host`, in the default mode only |
 | `QZ_RUN_RESTARTS` | `5` | Restarts after the server dies once it is ready: a device error ends the process. Each wait is 5 s, doubled per consecutive quick death up to 60 s; a run of 10 minutes clears the count. `0` never restarts |
 | `QZ_START_TIMEOUT` | `180` | Seconds to wait for each start attempt |
+| `QZ_KEEP_PAGECACHE` | off | Keep the weights file in the page cache. Off, the loader drops it every 2 GB as it streams, so the load does not fill the cache; a full cache makes the kernel reclaim and migrate pages later, which stalls decode for 100+ ms at a time ([troubleshooting](troubleshooting.md#while-running)). Card 1 then reads the file from disk again |
 
 Qwen's switch starts each answer on MTP and moves to DSpine when the emitted text
 ends with an `open` string of `quartz/arch/qwen35/qwen35_triggers.h` (a written file,
 an edit, a fenced code block). DSpine stays while the speed rule holds and goes back
 to MTP at once on the entry's `close` string (an empty close leaves it to the rate).
 Edit that file and rebuild to add or remove triggers.
+
+### Sessions and concurrent requests
+
+Qwen keeps several conversations on the cards at once and serves concurrent requests
+by time slicing and batched decode ([concurrent serving](concurrent-serving.md)).
+Inkling runs each request to completion, in arrival order.
+
+| Variable | Default | Effect |
+|---|---|---|
+| `QZ_KV_STORE` | on | Qwen: the sequence store. A sequence another prompt is about to overwrite parks its KV pages and recurrent state, and comes back when a later prompt extends it. `0` keeps one resident sequence (the prefix cache alone) and turns off batched decode |
+| `QZ_KV_POOL` | `1` | Qwen: parked sequences keep their KV pages in VRAM (a refcounted page pool) until the space is needed. `0` moves every parked sequence to host memory and turns off batched decode |
+| `QZ_KV_HOST_GB` | `16` | Host memory for sequences paged out of VRAM; when it is full, stored entries are dropped to make room. `0` turns the sequence store off |
+| `QZ_SCHED_QUANTUM_MS` | `2000` | Time slice. A running request that used its quantum while another waits ends its slice at the next decode round or prefill chunk and goes to the back of the queue; it resumes from where it stopped, invisibly to the client. `0` runs every request to completion |
+| `QZ_SCHED_BATCH` | `1` | Qwen: 2-3 requests that are decoding share one verify round. `0` turns batching off (time slicing only) |
 
 ### Testing and logs
 
@@ -67,6 +82,9 @@ Edit that file and rebuild to add or remove triggers.
 | `QZ_ROUND_LOG` | unset | Path of a JSONL file: a line per request, per decode round (drafter, rows, accepted, ms, tokens) and per answer end, for requests that run through the batched prefill (`quartz/core/round_log.h`) |
 | `QZ_PLAIN` | off | Qwen: decode plain autoregressive (one target forward per token, no MTP head and no DSpine draft/verify) for the whole answer, a reference for A/B runs; with `--drafter`, DSpine's feature context rings are still kept filled |
 | `QZ_DS_ROWS` | unset | Inkling: `2`..`8` fixes the DSpark round's rows, the anchor and its drafts. Unset, each round picks its width from the recent acceptance and the measured round times |
+| `QZ_SCHED_LOG` | off | One `qz_sched:` line per prefill, slice end (`yield`), `resume`, batch slice and finished request, with ids, positions and times |
+| `QZ_SCHED_QUANTUM_ROUNDS` | `0` | End a slice after every N emitted chunks instead of by time, so slice boundaries are the same on every run (A/B tests of the time slicing and batches) |
+| `QZ_KV_POOL_PAGES` | all | Cap the VRAM pages the pool hands out, to test the page-out path |
 | `QZ_VIRT` | `1` | `2` runs two cards per GPU, each on alternate CUs (CU-masked streams), so `QZ_TP=4` runs on two GPUs. Correct, not fast. Needs P2P |
 
 The server sets `QZ_DRAFTER` and `QZ_MMPROJ` from `--drafter` and `--mmproj`, and
@@ -85,6 +103,16 @@ One line per finished request:
 Output tokens, decode speed, tokens per round, decode mode (`mtp`, `dspine`, or
 `plain` for Qwen, `plain` or `dspark` for Inkling), prompt tokens, tokens taken from the
 prefix cache, prefill time, and the finish reason when it is not `stop`.
+
+A batch slice adds one line when `QZ_SCHED_LOG` is set:
+
+```
+qz_sched: batch S=3 (mtp, 2 sampled) ids 4 2 3: enter 77.3 ms, 360 rounds, tokens 1201(3.34/rnd, stop 5) 1149(3.33/rnd, stop 1) 1231(3.42/rnd, stop 5), run 20939.6 ms (171.0 t/s), leave 101.9 ms
+```
+
+Streams, how many are sampled, the request ids, the time to bring them in, the rounds,
+each stream's tokens, tokens per round and stop (5: its slice ended, it continues), the
+decode time with the batch's total speed, and the time to park them again.
 
 On a machine with GPUs other than gfx906, a `devices:` line at start names the
 gfx906 cards the server kept.
