@@ -45,7 +45,12 @@ struct ink2_card {
     __half * pool = nullptr;                  // full-attention pages [INK_KV_SUB][pool_pages][64][KVL]
     int pool_pages = 0;                       // the last one is the unmapped rows' sink
     int * ptab_d = nullptr;                   // this card's ink_ptab
-    float * hist;                             // [NAPP][3][CHL]
+    float * hist;                             // [1 + INK_SLOTS][NAPP][3][CHL]: the live sequence's, then the batch slots'
+    // batch slots 1 .. nslot (ink2_verify.h's sequence slots): each its own SWA rings
+    // ([80 buffers][PF_RING][KVL], the 40 SWA slots' K and V in application order) and page
+    // table; slot 0 is the live sequence (kc / vc and ink_ptab)
+    __half * sring[INK_SLOTS + 1] = {};
+    int * spt_d[INK_SLOTS + 1] = {};
     int nvalid = 0, id0 = 0;                  // head rows that are real vocab ids, the first id
     // verify (ink2_verify.h): the VR row replicas of the activations, rs bytes apart
     size_t rs = 0;                            // one activation row's stride (bytes, 256-aligned)
@@ -177,7 +182,7 @@ struct ink2_engine {
         auto addc = [&](size_t bytes) { sz.push_back(bytes); cneed += bytes; };
         for (int s = 0; s < NAPP; s++)             // the full slots are on the page pool
             if (!is_full(slot_phys(s))) { addc(f32((size_t) PF_RING * KVL / 2)); addc(f32((size_t) PF_RING * KVL / 2)); }
-        addc(f32((size_t) NAPP * 3 * CHL));
+        addc(f32((size_t) (1 + INK_SLOTS) * NAPP * 3 * CHL));
         need = K.rs * VR + cneed;
         char * base = nullptr;
         if (qz_dmalloc((void **) &base, need, "state") != hipSuccess) { fprintf(stderr, "inkling2: card %d: no room for %.2f GB of state\n", c, need / 1e9); return false; }
@@ -472,6 +477,7 @@ struct ink2_engine {
     // pointer plus r * rs, and the attention partials and counters on their own strides.
     std::vector<appk> vtab[QZ_NC];
     appk * vtab_d[QZ_NC] = {};
+    size_t vtab_bytes[QZ_NC] = {};
     float * vtap = nullptr;                        // card 0: the rows' [4][D] drafter features
     bool vplanned = false;
     template <class T> static T * shp(T * p, size_t o) { return p ? (T *) ((char *) p + o) : nullptr; }
@@ -505,23 +511,105 @@ struct ink2_engine {
         sh_njob(e.nb.j[0], o);
         if (e.tap) e.tap = vtap + (size_t) r * 4 * D + (e.tap - dtap);
     }
+    // ---- batch slots: sequences the verify runs beside the live one
+    int nslot = 0;                                 // slots 1 .. nslot allocated
+    std::vector<int> spt_h[INK_SLOTS + 1];         // their page tables (host; slot 0 is ptab_h)
+    int swa_index[NAPP];                           // application slot -> its SWA ring pair (-1: full)
+    // ring buffer b (0 .. 79: SWA slot b / 2, K then V) of sequence slot sl on card c
+    __half * swa_buf(int c, int sl, int b) const {
+        if (sl == 0) {
+            int k = 0;
+            for (int s = 0; s < NAPP; s++) if (swa_index[s] == b / 2) { k = s; break; }
+            return b & 1 ? C[c].vc[k] : C[c].kc[k];
+        }
+        return C[c].sring[sl] + (size_t) b * PF_RING * KVL;
+    }
+    float * hist_of(int c, int sl) const { return C[c].hist + (size_t) sl * NAPP * 3 * CHL; }
+    void map_swa() { for (int s = 0, k = 0; s < NAPP; s++) swa_index[s] = is_full(slot_phys(s)) ? -1 : k++; }
+    // n batch slots on every card (rings 640 MB per slot and card); false: no room
+    bool alloc_slots(int n) {
+        map_swa();
+        n = std::min(n, INK_SLOTS);
+        for (int sl = nslot + 1; sl <= n; sl++) {
+            for (int c = 0; c < QZ_NC; c++) {
+                ink2_card & K = C[c];
+                ICHECK(hipSetDevice(qz_dev_of(c)));
+                qz_mem_scope mem("batch slots");
+                if (qz_dmalloc((void **) &K.sring[sl], (size_t) 2 * (NAPP - 8) * PF_RING * KVL * sizeof(__half)) != hipSuccess ||
+                    qz_dmalloc((void **) &K.spt_d[sl], INK_PTAB_MAX * sizeof(int)) != hipSuccess) {
+                    ICHECK(hipSetDevice(qz_dev_of(0)));
+                    return false;
+                }
+            }
+            spt_h[sl].assign(INK_PTAB_MAX, C[0].pool_pages - 1);   // unmapped: the sink page
+            set_slot_table(sl);
+            nslot = sl;
+        }
+        vplanned = false;                          // the row tables grow by the new slots
+        ICHECK(hipSetDevice(qz_dev_of(0)));
+        return true;
+    }
+    // slot sl's host page table to both cards
+    void set_slot_table(int sl) {
+        for (int c = 0; c < QZ_NC; c++) {
+            ICHECK(hipSetDevice(qz_dev_of(c)));
+            ICHECK(hipMemcpy(C[c].spt_d[sl], spt_h[sl].data(), INK_PTAB_MAX * sizeof(int), hipMemcpyHostToDevice));
+        }
+        ICHECK(hipSetDevice(qz_dev_of(0)));
+    }
+    // sequence slot sl's conv history and SWA window (positions s - 1023 .. s - 1) from the
+    // live sequence's (the full layers' rows go by page references, the caller's)
+    void slot_copy_live(int sl, int s) {
+        const int f0 = std::max(0, s - (WIN - 1));
+        for (int c = 0; c < QZ_NC; c++) {
+            ink2_card & K = C[c];
+            ICHECK(hipSetDevice(qz_dev_of(c)));
+            ICHECK(hipMemcpyAsync(hist_of(c, sl), K.hist, (size_t) NAPP * 3 * CHL * 4, hipMemcpyDeviceToDevice, K.st));
+            for (int b = 0; b < 2 * (NAPP - 8); b++)
+                for (int j = f0; j < s;) {
+                    const int r = j & (PF_RING - 1), n = std::min(s - j, PF_RING - r);
+                    const size_t o = (size_t) r * KVL;
+                    ICHECK(hipMemcpyAsync(swa_buf(c, sl, b) + o, swa_buf(c, 0, b) + o, (size_t) n * KVL * sizeof(__half),
+                                          hipMemcpyDeviceToDevice, K.st));
+                    j += n;
+                }
+        }
+        for (int c = 0; c < QZ_NC; c++) { ICHECK(hipSetDevice(qz_dev_of(c))); ICHECK(hipStreamSynchronize(C[c].st)); }
+        ICHECK(hipSetDevice(qz_dev_of(0)));
+    }
+    int kv_row_slot(int sl, int p) const { return sl == 0 ? kv_row_h(p) : spt_h[sl][p >> 6] * 64 + (p & 63); }
+    // a row table entry of the live sequence onto slot sl's history, rings and page table
+    void retarget(int c, appk & e, int sl) {
+        const size_t dh = (size_t) sl * NAPP * 3 * CHL;
+        e.hp.hist += dh; e.hsa += dh; e.hsf += dh;
+        if (e.full) e.at.pt = C[c].spt_d[sl];
+        else {
+            const int k = swa_index[e.slot];
+            __half * kb = swa_buf(c, sl, 2 * k), * vb = swa_buf(c, sl, 2 * k + 1);
+            e.hp.kc = kb; e.at.kc = kb; e.hp.vc = vb; e.at.vc = vb;
+        }
+    }
     void vplan() {
         if (vplanned) return;
         plan_all();
+        map_swa();
         vplanned = true;
         for (int c = 0; c < QZ_NC; c++) {
             const int napp = C[c].ca.napp;                 // the table rows follow the (possibly truncated) count
             const size_t o = C[c].rs;
-            vtab[c].resize((size_t) VR * napp);
-            for (int r = 0; r < VR; r++)
-                for (int a = 0; a < napp; a++) {
-                    appk & e = vtab[c][(size_t) r * napp + a];
-                    e = tab[c][a];
-                    shift_appk(e, r, (size_t) r * o);
-                }
+            vtab[c].resize((size_t) (1 + nslot) * VR * napp);
+            for (int sl = 0; sl <= nslot; sl++)
+                for (int r = 0; r < VR; r++)
+                    for (int a = 0; a < napp; a++) {
+                        appk & e = vtab[c][((size_t) sl * VR + r) * napp + a];
+                        e = tab[c][a];
+                        shift_appk(e, r, (size_t) r * o);
+                        if (sl) retarget(c, e, sl);
+                    }
             ICHECK(hipSetDevice(qz_dev_of(c)));
             const size_t bytes = vtab[c].size() * sizeof(appk);
-            if (!vtab_d[c]) ICHECK(hipMalloc((void **) &vtab_d[c], bytes));
+            if (vtab_d[c] && vtab_bytes[c] < bytes) { ICHECK(hipFree(vtab_d[c])); vtab_d[c] = nullptr; }
+            if (!vtab_d[c]) { ICHECK(hipMalloc((void **) &vtab_d[c], bytes)); vtab_bytes[c] = bytes; }
             ICHECK(hipMemcpy(vtab_d[c], vtab[c].data(), bytes, hipMemcpyHostToDevice));
             vargs V;
             memset(&V, 0, sizeof(V));
@@ -541,16 +629,36 @@ struct ink2_engine {
     // the round: launch both cards, then each card's top-K of the VR logit rows, then sync.
     // nr (2 .. VR) is the round's active rows: toks[0 .. nr-1], the rest of the table is idle.
     long long n_ver = 0;
+    // A stream of a multi-stream round: n rows of sequence slot sl, tokens toks at positions
+    // pos .. pos + n - 1. Its rows are consecutive in the launch, in the order given.
+    struct vstream { int sl, pos, n; const int * toks; };
     void verify(const int * toks, int pos, int nr) {
+        const vstream s = {0, pos, nr < 2 ? 2 : nr, toks};
+        verify_ms(&s, 1, nr);
+    }
+    // ntok: the tokens toks holds when a solo round pads to 2 rows (row 1 then reads token 0)
+    void verify_ms(const vstream * S, int ns, int ntok = -1) {
         vplan();
-        nr = nr < 2 ? 2 : nr > VR ? VR : nr;
         vtok tv;
-        for (int r = 0; r < VR; r++) { tv.t[r] = r < nr ? toks[r] : 0; tv.tau[r] = tau_at(pos + r); tv.krow[r] = kv_row_h(pos + r); }
+        memset(&tv, 0, sizeof(tv));
+        int nr = 0;
+        tv.ns = ns;
+        for (int s = 0; s < ns; s++) {
+            tv.sb[s] = nr;
+            for (int j = 0; j < S[s].n && nr < VR; j++, nr++) {
+                const int p = S[s].pos + j;
+                tv.t[nr] = (ntok < 0 || j < ntok) ? S[s].toks[j] : 0;
+                tv.tau[nr] = tau_at(p); tv.p[nr] = p; tv.krow[nr] = kv_row_slot(S[s].sl, p);
+                tv.sl[nr] = S[s].sl; tv.rb[nr] = tv.sb[s];
+            }
+        }
+        tv.sb[ns] = nr;
+        for (int r = nr; r < VR; r++) { tv.tau[r] = 1.f; tv.p[r] = tv.p[nr - 1]; }
         for (int c = 0; c < QZ_NC; c++) {
             ink2_card & K = C[c];
             ICHECK(hipSetDevice(qz_dev_of(c)));
             ICHECK(hipMemsetAsync(K.vbst, 0, VBS_N * sizeof(unsigned int), K.st));
-            hipLaunchKernelGGL(ink2_verify, dim3(K.ncu), dim3(512), VER_LDS, K.st, K.vbst, (const vargs *) K.vargs_d, tv, pos, 1, nr);
+            hipLaunchKernelGGL(ink2_verify, dim3(K.ncu), dim3(512), VER_LDS, K.st, K.vbst, (const vargs *) K.vargs_d, tv, 1, nr);
             ICHECK(hipGetLastError());
             qz_topk_rows<<<dim3(QZ_TOPK_NB, nr), 256, 0, K.st>>>(K.LOGV, K.nvalid, K.id0, K.vtk);
             const size_t n2 = (size_t) VR * QZ_TOPK_NB * QZ_TOPK;
@@ -578,11 +686,13 @@ struct ink2_engine {
         return bi;
     }
     // the conv histories of the m committed rows (both cards)
-    void commit(int m) {
+    void commit(int m) { commit_s(0, 0, m); }
+    // the m first rows of the stream at row rb (sequence slot sl) into its conv history
+    void commit_s(int sl, int rb, int m) {
         for (int c = 0; c < QZ_NC; c++) {
             ink2_card & K = C[c];
             ICHECK(hipSetDevice(qz_dev_of(c)));
-            k_vcommit<<<(NAPP * CHL + 255) / 256, 256, 0, K.st>>>(K.hist, K.uh, m);
+            k_vcommit<<<(NAPP * CHL + 255) / 256, 256, 0, K.st>>>(hist_of(c, sl), K.uh, m, rb);
         }
     }
 

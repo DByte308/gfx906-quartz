@@ -47,6 +47,16 @@ struct ink2_ctx : qz_ctx {
     // the engine. Pages: the 22 subpages of the pool. Blob: the conv history plus the SWA
     // window at the restore point ([80 ring buffers][WIN - 1 rows][KVL] f16).
     qz_seq_store seq;
+    // QZ_INK_MSCHK=1: the multi-stream verify's unit test. The first request is taken into
+    // batch slot 1 after 8 tokens (as a batched stream would enter) and its continuation
+    // recorded; each round of a later request first runs a 2-stream verify (its rows, then
+    // slot 1's anchor at its next position), checks slot 1's pick against that continuation,
+    // then the solo verify, whose rows' top-K must equal the 2-stream round's bit for bit.
+    struct mschk_t {
+        bool on = false, active = false;
+        int req = -1, bpos = 0, banc = 0, g0 = 0, bi = 0, rounds = 0, a_bad = 0, b_bad = 0;
+        std::vector<int> bref, pg;
+    } mk;
     bool live_ok = false;         // the resident sequence ended cleanly (its decode-end snapshot was taken)
     bool res_yielded = false;     // the resident yielded (it resumes for sure)
     int res_req = 0;              // the resident sequence's request id
@@ -691,7 +701,24 @@ struct ink2_ctx : qz_ctx {
             // a yield ends here like max_new: the anchor is emitted and its row is the
             // continuation's last prompt row, computed again by the resume's step
             if (yfl && yfl->load()) { st.stop = 5; break; }
-            const int nr = std::min(pick_rows(), rows_cap), nd = nr - 1;
+            if (mk.on && mk.req < 0 && dsr && spec && !pend && st.n_gen >= 8) {   // QZ_INK_MSCHK: take
+                const int sink = E.C[0].pool_pages - 1;
+                std::vector<int> & t = E.spt_h[1];
+                t.assign(INK_PTAB_MAX, sink);
+                for (size_t lp = 0; lp < seq.tab.size() && lp < (size_t) INK_PTAB_MAX; lp++) {
+                    const int ph = seq.npg ? seq.tab[lp] : (int) lp;
+                    if (ph < 0 || (int) lp > (pos >> 6)) continue;
+                    t[lp] = ph;
+                    if (seq.npg) { seq.ref[ph]++; mk.pg.push_back(ph); }
+                }
+                E.set_slot_table(1);
+                E.slot_copy_live(1, pos);
+                mk.req = req_id; mk.bpos = pos; mk.banc = anc; mk.g0 = (int) gen.size(); mk.bi = 0;
+                qz_stamp(stderr);
+                fprintf(stderr, "mschk: slot 1 takes request %d at pos %d (anchor %d)\n", req_id, pos, anc);
+            }
+            const bool mk_run = mk.active && mk.req != req_id && mk.bi < (int) mk.bref.size();
+            const int nr = std::min(std::min(pick_rows(), rows_cap), mk_run ? VR - 2 : VR), nd = nr - 1;
             if (seq.npg && pos + VR + 64 > wend && wend < wmax) {   // the next stretch of pages
                 const int to = std::min(wend + 2048, wmax);
                 if (!seq.ensure(wend + 1, to)) { st.stop = -1; break; }
@@ -727,7 +754,45 @@ struct ink2_ctx : qz_ctx {
             int toks[VR];
             toks[0] = anc;
             for (int r = 0; r < nd; r++) toks[r + 1] = dr[r];
+            std::vector<float2> mk_tk[QZ_NC];
+            if (mk_run) {
+                const int lp = (mk.bpos + 1) >> 6;
+                if (E.spt_h[1][lp] == E.C[0].pool_pages - 1 && seq.npg) {   // slot 1's next page
+                    const int ph = seq.page_fresh();
+                    if (ph >= 0) { E.spt_h[1][lp] = ph; mk.pg.push_back(ph); E.set_slot_table(1); }
+                }
+                const int bt[2] = {mk.banc, 0};
+                const ink2_engine::vstream S[2] = {{0, pos, nr, toks}, {1, mk.bpos, 2, bt}};
+                E.verify_ms(S, 2);
+                const size_t rb = (size_t) QZ_TOPK_NB * QZ_TOPK;
+                for (int c = 0; c < QZ_NC; c++) mk_tk[c].assign(E.vtkp[c], E.vtkp[c] + (size_t) nr * rb);
+                const int gb = E.greedy_row(nr);
+                E.commit_s(1, nr, 1);
+                if (gb != mk.bref[mk.bi]) {
+                    if (mk.b_bad++ < 4) fprintf(stderr, "mschk: slot 1 pos %d picks %d, its solo run %d\n", mk.bpos + 1, gb, mk.bref[mk.bi]);
+                }
+                mk.banc = mk.bref[mk.bi]; mk.bi++; mk.bpos++;
+            }
             E.verify(toks, pos, nr);
+            if (mk_run) {
+                const size_t rb = (size_t) QZ_TOPK_NB * QZ_TOPK;
+                bool same = true;
+                // a top-K block's entries come in atomic order: compare each block sorted by id
+                auto canon = [&](std::vector<float2> & v) {
+                    for (size_t o = 0; o < v.size(); o += QZ_TOPK)
+                        std::sort(v.begin() + o, v.begin() + o + QZ_TOPK, [](const float2 & x, const float2 & y) {
+                            int a, b; memcpy(&a, &x.y, 4); memcpy(&b, &y.y, 4); return a < b; });
+                };
+                for (int c = 0; c < QZ_NC; c++) {
+                    std::vector<float2> s2(E.vtkp[c], E.vtkp[c] + (size_t) nr * rb);
+                    mk_tk[c].resize((size_t) nr * rb);
+                    canon(mk_tk[c]); canon(s2);
+                    same = same && !memcmp(mk_tk[c].data(), s2.data(), s2.size() * sizeof(float2));
+                    if (!same) break;
+                }
+                if (!same && mk.a_bad++ < 4) fprintf(stderr, "mschk: pos %d (%d rows): batched rows differ from solo\n", pos, nr);
+                mk.rounds++;
+            }
             int g[VR], n = 0;
             // Without a sampler, or at temperature 0, the row's pick is an argmax, so the
             // drafts match it exactly or not at all.
@@ -813,6 +878,15 @@ struct ink2_ctx : qz_ctx {
             last_kind = 2; last_n = n + 1;
         }
         log_seg(st.stop == 2 ? "abort" : "end");
+        if (mk.on && mk.req == req_id && !mk.active) {   // QZ_INK_MSCHK: slot 1's continuation
+            mk.bref.assign(gen.begin() + std::min(mk.g0, (int) gen.size()), gen.end());
+            mk.active = true;
+        } else if (mk.on && mk.active && mk.rounds) {
+            qz_stamp(stderr);
+            fprintf(stderr, "mschk: request %d: %d rounds, %d with batched rows != solo; slot 1 %d / %d picks off its solo run\n",
+                    req_id, mk.rounds, mk.a_bad, mk.b_bad, mk.bi);
+            mk.rounds = mk.a_bad = 0;
+        }
         // 0e + 0a: the commit_tail. A round's rows reach the conv history lazily, so
         // flush the pending ones, then take the snapshot at the last row the request
         // can speak for, with keys extended by the emitted tokens (+ the stop id that
@@ -908,6 +982,7 @@ static qz_ctx * create(const char * path, const qz_create_opts & o) {
         fprintf(stderr, "inkling2: DSpark drafter %s\n", dp);
     }
     c->store_init();
+    if (qz_env_int("QZ_INK_MSCHK", 0)) c->mk.on = c->E.alloc_slots(1);
     ICHECK(hipSetDevice(qz_dev_of(0)));
     qz_mem_report(stderr, QZ_NC);
     return c;

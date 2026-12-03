@@ -29,6 +29,7 @@ static_assert(PF_RING >= WIN + PF_M, "the SWA ring holds a window plus a chunk")
 // from the buffer's pointer. The SWA rings stay positional.
 #define INK_KV_SUB 22
 #define INK_PTAB_MAX 4160         // logical pages: 262144 positions plus the overhang
+#define INK_SLOTS 8                // batch sequence slots at most (ink2_engine.h), beside the live one
 static __constant__ int ink_ptab[INK_PTAB_MAX];   // the bound sequence's page table, per card
 __device__ __forceinline__ size_t ink_kv_row(int p) { return (size_t) ink_ptab[p >> 6] * 64 + (size_t) (p & 63); }
 constexpr int CHL = 2 * KVL + 2 * D;                   // local conv history channels: K | V | attn post | ffn post
@@ -368,6 +369,7 @@ struct attn_args {
     const __half * qh;            // q as f16 * log2(e)/sqrt(HD), pre-scaled by head post
     const __half * kc, * vc;      // cache base: row r at r * KVL
     int pos, full;
+    const int * pt;               // full layers: the sequence's page table (null: ink_ptab, the live one)
     unsigned char * oq; float * os;
     float * part;                 // [HKVL][ATT_SPL][GQ][ATT_PW]
     int * cnt;                    // [HKVL], zero between uses (the merger resets it)

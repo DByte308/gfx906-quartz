@@ -55,10 +55,11 @@ constexpr int FL_KI = FL_TP * FL_CH / FL_ST;     // K items per thread (2)
 static_assert(FL_TP * FL_CH % FL_ST == 0 && FL_VP * FL_CH == FL_ST, "staging items per thread");
 static_assert(FL_TP == 64, "a full layer's key tile is one KV page");
 
-__device__ __forceinline__ void fl_ld_k(const __half * kc, int tile, int lo, int rp, int full, int tid,
+__device__ __forceinline__ int fl_page(const int * pt, int tile) { return pt ? qz_gp(pt)[tile] : ink_ptab[tile]; }
+__device__ __forceinline__ void fl_ld_k(const __half * kc, int tile, int lo, int rp, int full, const int * pt, int tid,
                                        fl_v4 & r0, fl_v4 & r1) {
     // a full layer's tile is one page (lo = 0, keys tile * 64 .. min(+63, rp)): one table read
-    const size_t pg = full ? (size_t) ink_ptab[tile] * 64 : 0;
+    const size_t pg = full ? (size_t) fl_page(pt, tile) * 64 : 0;
     #pragma unroll
     for (int n = 0; n < FL_KI; n++) {
         const int i = tid + n * FL_ST, p = i / FL_CH, c = i - p * FL_CH;
@@ -89,11 +90,11 @@ __device__ __forceinline__ void fl_pair8(fl_v4 a, fl_v4 b, __half * dst) {
 // [lo, rp] are zeroed at the store: their p is 0, so they would add nothing anyway, but the
 // cache row past a row's position may hold anything. The mask goes on the store and not on
 // the load: a masked load would still wait for its data at the next barrier.
-__device__ __forceinline__ void fl_ld_v(const __half * vc, int tile, int lo, int rp, int full, int tid,
+__device__ __forceinline__ void fl_ld_v(const __half * vc, int tile, int lo, int rp, int full, const int * pt, int tid,
                                        fl_v4 & a, fl_v4 & b) {
     const int i = tid, pk = i / FL_CH, c = i - pk * FL_CH;
     const int j0 = min(max(tile * FL_TP + 2 * pk, lo), rp), j1 = min(max(tile * FL_TP + 2 * pk + 1, lo), rp);
-    const size_t pg = full ? (size_t) ink_ptab[tile] * 64 : 0;     // the tile's page (fl_ld_k)
+    const size_t pg = full ? (size_t) fl_page(pt, tile) * 64 : 0;     // the tile's page (fl_ld_k)
     const size_t r0 = full ? pg + (size_t) (j0 & 63) : (size_t) (j0 & (PF_RING - 1));
     const size_t r1 = full ? pg + (size_t) (j1 & 63) : (size_t) (j1 & (PF_RING - 1));
     a = *(const fl_v4 *) (vc + r0 * KVL + c * 8);
@@ -289,8 +290,8 @@ __device__ __forceinline__ void fl_plain_run(const attn_args & a, const fl_lds &
     // the barriers are inside it, so every wave of the block takes the same side.
     if (t <= t1) {
         fl_v4 rk0, rk1, rva, rvb;
-        fl_ld_k(kc, t, lo, rp, a.full, tid, rk0, rk1);
-        fl_ld_v(vc, t, lo, rp, a.full, tid, rva, rvb);
+        fl_ld_k(kc, t, lo, rp, a.full, a.pt, tid, rk0, rk1);
+        fl_ld_v(vc, t, lo, rp, a.full, a.pt, tid, rva, rvb);
         fl_lds_wait();                                           // the prologue's q is in LDS
         fl_st_k(L.k, tid, rk0, rk1);                             // K(t0) -> buffer 0
         for (int buf = 0;; buf ^= 1) {
@@ -298,8 +299,8 @@ __device__ __forceinline__ void fl_plain_run(const attn_args & a, const fl_lds &
             fl_st_v(L.v, t, lo, rp, tid, rva, rvb);
             __syncthreads();                                     // K(t) and V(t) are in LDS
             const int tn = min(t + FL_NS, t1);
-            fl_ld_k(kc, tn, lo, rp, a.full, tid, rk0, rk1);       // in flight during the math
-            fl_ld_v(vc, tn, lo, rp, a.full, tid, rva, rvb);
+            fl_ld_k(kc, tn, lo, rp, a.full, a.pt, tid, rk0, rk1);       // in flight during the math
+            fl_ld_v(vc, tn, lo, rp, a.full, a.pt, tid, rva, rvb);
             __half * kb = buf ? L.k2 : L.k;                       // this tile's K buffer
             if (live) fl_tile<1>(st, kb, L.v, prow, qb, tb, rp, lo, t, lane);
             if (t + FL_NS > t1) break;
@@ -362,16 +363,16 @@ __device__ __forceinline__ void fl_attn_rows(const attn_args * at0, size_t ast, 
         // K and V of the next tile are in flight during this tile's math. The tile index is
         // clamped, never branched on, so the loads are unconditional.
         fl_v4 rk0, rk1, rva, rvb;
-        fl_ld_k(kc, t, lo0, rp1, a0.full, tid, rk0, rk1);
-        fl_ld_v(vc, t, lo0, rp1, a0.full, tid, rva, rvb);
+        fl_ld_k(kc, t, lo0, rp1, a0.full, a0.pt, tid, rk0, rk1);
+        fl_ld_v(vc, t, lo0, rp1, a0.full, a0.pt, tid, rva, rvb);
         for (; t <= t1; t += FL_NS) {
             __syncthreads();                                     // the previous tile is done
             fl_st_k(L.k, tid, rk0, rk1);
             fl_st_v(L.v, t, lo0, rp1, tid, rva, rvb);
             __syncthreads();                                     // staged: every wave may read
             const int tn = min(t + FL_NS, t1);
-            fl_ld_k(kc, tn, lo0, rp1, a0.full, tid, rk0, rk1);
-            fl_ld_v(vc, tn, lo0, rp1, a0.full, tid, rva, rvb);
+            fl_ld_k(kc, tn, lo0, rp1, a0.full, a0.pt, tid, rk0, rk1);
+            fl_ld_v(vc, tn, lo0, rp1, a0.full, a0.pt, tid, rva, rvb);
             if (live) fl_tile<GQ>(st, L.k, L.v, prow, qb, tb, rp, lo, t, lane);
         }
     }

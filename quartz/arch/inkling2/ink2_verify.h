@@ -27,7 +27,15 @@ constexpr int VBS_SL = (CYC_NBMAX + VR * CG + 1) & ~1, VBS_N = VBS_SL + 2 * VR *
 #define VG_S 2
 #endif
 
-struct vtok { int t[VR]; float tau[VR]; int krow[VR]; };   // tau from the host's tau_at; krow: the row's full-attention cache row (ink_kv_row, host side)
+// The launch's rows, per row: token, tau (the host's tau_at), position, the full-attention
+// cache row (its sequence's page table, host side), the sequence slot (0: the live one,
+// 1 ..: the batch slots, whose row tables point at their own history, SWA rings and page
+// table) and the first row of its stream. Streams are runs of consecutive rows of one
+// slot, sb[s] .. sb[s + 1] - 1; a solo round is one stream in slot 0.
+struct vtok {
+    int t[VR]; float tau[VR]; int krow[VR]; int p[VR]; int sl[VR]; int rb[VR];
+    int sb[VR + 1]; int ns;
+};
 
 // The verify arguments: the decode args with tab at the VR-row table, aq3 / hq / ... at
 // row 0, plus the row-replicated buffers.
@@ -37,25 +45,29 @@ struct vargs {
     float * uh;                           // [NAPP][VR][CHL], each row's conv input
     float * LOGV;                         // [VR][nvalid], the head logits per row
     float * vtap;                         // card 0's [VR][4][D] drafter features, else null
-    float * hist;                         // base of the histories [NAPP][3][CHL]. Table pointers per slot.
+    float * hist;                         // base of the histories [slots][NAPP][3][CHL]. Table pointers per slot.
     float * ws;                           // the wave states of v_attn_a and v_attn_b
 };
 
-#define VROW(tab, r, ai) ((CK appk *) (tab) + (size_t) (r) * napp + (ai))
+// row r's entry of application ai in sequence slot sl's row table
+#define VROW(tab, sl, r, ai) ((CK appk *) (tab) + ((size_t) (sl) * VR + (r)) * napp + (ai))
+// the application slot of a history pointer (every sequence slot's histories are NAPP apart)
+#define VSLOT(h, hb) ((int) (((h) - (hb)) / (3 * CHL)) % NAPP)
 
 // The conv history sequence of a verify row: s[0..2] are the slot's history, oldest
-// first, s[3 + k] is row k's conv input u_k. Row r reads h0 = s[r], h1 = s[r + 1] and
-// h2 = s[r + 2], so it needs rows r - 3 .. r - 1 at most. Their u is still in memory, so
-// no row waits: the raw projection for the K and V convs, the TP2 sums for the post convs.
-VR_NI float v_s3(const float * hbase, const float * own0, const qz_xinbox<QZ_NC> & peer0, int i, int k, int rsf) {
+// first, s[3 + k] is its stream's row k's conv input u_k. Row lr of a stream (rb its first
+// row) reads h0 = s[lr], h1 = s[lr + 1] and h2 = s[lr + 2], so it needs the stream's rows
+// lr - 3 .. lr - 1 at most. Their u is still in memory, so no row waits: the raw
+// projection for the K and V convs, the TP2 sums for the post convs.
+VR_NI float v_s3(const float * hbase, const float * own0, const qz_xinbox<QZ_NC> & peer0, int i, int k, int rsf, int rb) {
     if (k < 3) return hbase[(size_t) k * CHL + i];
-    const int q = k - 3;
+    const int q = rb + k - 3;
     return peer0.add(own0[(size_t) q * rsf + i], (size_t) q * D + i);
 }
 
 // c_cxconv with the verify window: no history write, row r's u into its uh row
 VR_NI void v_cxconv(const float * own0, const qz_xinbox<QZ_NC> & peer0, const float * w, float * hbase, float * x, float * blk, int cw, int tid,
-                    int r, int rsf, float * uhrow, float * tap = nullptr) {
+                    int r, int lr, int rb, int rsf, float * uhrow, float * tap = nullptr) {
     own0 = qz_gp(own0); w = qz_gp(w); hbase = qz_gp(hbase);
     x = qz_gp(x); blk = blk ? qz_gp(blk) : nullptr; tap = tap ? qz_gp(tap) : nullptr; uhrow = qz_gp(uhrow);
     #pragma unroll
@@ -64,8 +76,8 @@ VR_NI void v_cxconv(const float * own0, const qz_xinbox<QZ_NC> & peer0, const fl
         if (m == 0 || q < CQ) {
             const int i = ccol(cw, q);
             const float u = peer0.add(own0[(size_t) r * rsf + i], (size_t) r * D + i);
-            const float h0 = v_s3(hbase, own0, peer0, i, r, rsf), h1 = v_s3(hbase, own0, peer0, i, r + 1, rsf),
-                        h2 = v_s3(hbase, own0, peer0, i, r + 2, rsf);
+            const float h0 = v_s3(hbase, own0, peer0, i, lr, rsf, rb), h1 = v_s3(hbase, own0, peer0, i, lr + 1, rsf, rb),
+                        h2 = v_s3(hbase, own0, peer0, i, lr + 2, rsf, rb);
             const float4 wi = *(const float4 *) (w + (size_t) i * NCONV);
             const float xv = x[i];
             const float o = wi.x * h0 + wi.y * h1 + wi.z * h2 + wi.w * u;
@@ -80,7 +92,7 @@ VR_NI void v_cxconv(const float * own0, const qz_xinbox<QZ_NC> & peer0, const fl
 
 // d_xconv_blk<512> with the verify window, one block per row for the last ffn sum
 VR_NI void v_xconv_b0(const float * own0, const qz_xinbox<QZ_NC> & peer0, const float * w, const float * hbase, float * x, float * blk,
-                      int tid, int r, int rsf, float * uhrow) {
+                      int tid, int r, int lr, int rb, int rsf, float * uhrow) {
     constexpr int NT = 512, NEL = (D + NT - 1) / NT;
     own0 = qz_gp(own0); w = qz_gp(w); hbase = qz_gp(hbase); x = qz_gp(x); blk = blk ? qz_gp(blk) : nullptr; uhrow = qz_gp(uhrow);
     float u[NEL], h0[NEL], h1[NEL], h2[NEL], xv[NEL];
@@ -89,9 +101,9 @@ VR_NI void v_xconv_b0(const float * own0, const qz_xinbox<QZ_NC> & peer0, const 
     for (int k = 0; k < NEL; k++) {
         const int i = min(tid + NT * k, D - 1);          // clamped: unconditional loads, guarded stores
         u[k] = peer0.add(own0[(size_t) r * rsf + i], (size_t) r * D + i);
-        h0[k] = v_s3(hbase, own0, peer0, i, r, rsf);
-        h1[k] = v_s3(hbase, own0, peer0, i, r + 1, rsf);
-        h2[k] = v_s3(hbase, own0, peer0, i, r + 2, rsf);
+        h0[k] = v_s3(hbase, own0, peer0, i, lr, rsf, rb);
+        h1[k] = v_s3(hbase, own0, peer0, i, lr + 1, rsf, rb);
+        h2[k] = v_s3(hbase, own0, peer0, i, lr + 2, rsf, rb);
         wi[k] = *(const float4 *) (w + (size_t) i * NCONV);
         xv[k] = x[i];
     }
@@ -120,7 +132,7 @@ VR_NI float v_gsum2(float x, float * red, int grp, bool act) {
     for (int i = 0; i < 2; i++) s += red[grp * 2 + i];
     return s;
 }
-VR_NI void d_head_post_v(const hpost & a, int b, int t, bool act, int dmax, int r, float * uh, int rsf, const float * hb,
+VR_NI void d_head_post_v(const hpost & a, int b, int t, bool act, int dmax, int r, int lr, float * uh, int rsf, const float * hb,
                          int grp, int tb_t, int tb_st) {
     __shared__ float red[4 * 2];
     __shared__ float rvs[4][DREL];
@@ -151,15 +163,15 @@ VR_NI void d_head_post_v(const hpost & a, int b, int t, bool act, int dmax, int 
     const bool isk = b < HQL + HKVL;
     const int hk = isk ? b - HQL : b - HQL - HKVL, ch = hk * HD + t;
     const float * raw = isk ? a.kr : a.vr;               // this row's raw projection
-    const float * raw0 = raw - (size_t) r * rsf;                    // the same channel in row 0
+    const float * raw0 = raw - (size_t) lr * rsf;                   // the same channel in the stream's first row
     const float * dyn = isk ? a.dk : a.dv;
     const float * w = (isk ? a.kconv : a.vconv) + (size_t) ch * NCONV;
     const float * hs = a.hist + (isk ? H_K : H_V);        // the slot's [3][CHL] at this channel group
-    const int slot = (int) ((hs - hb) / (3 * CHL));
+    const int slot = VSLOT(hs, hb);
     float y = 0.f;
     if (act) {
         const float u = raw[ch];
-        const int k0 = r;
+        const int k0 = lr;
         const float h0 = k0 < 3 ? hs[(size_t) k0 * CHL + ch] : raw0[(size_t) (k0 - 3) * rsf + ch];
         const float h1 = k0 + 1 < 3 ? hs[(size_t) (k0 + 1) * CHL + ch] : raw0[(size_t) (k0 - 2) * rsf + ch];
         const float h2 = k0 + 2 < 3 ? hs[(size_t) (k0 + 2) * CHL + ch] : raw0[(size_t) (k0 - 1) * rsf + ch];
@@ -186,7 +198,7 @@ VR_NI void d_head_post_v(const hpost & a, int b, int t, bool act, int dmax, int 
     }
 }
 // c_head_post with the verify window (nper = 1, 2, or 4 units per 512-thread block)
-VR_NI void v_head_post(CK hpost * e, int pos, int krow, float tau, int v, int tid, int r, float * uh, int rsf, const float * hb, int nper) {
+VR_NI void v_head_post(CK hpost * e, int pos, int krow, float tau, int v, int tid, int r, int lr, float * uh, int rsf, const float * hb, int nper) {
     asm volatile ("" : "+v"(tid));
     hpost h = *e;
     const size_t row = e->dk ? (size_t) krow : (size_t) (pos % PF_RING);   // dk: full layers only; krow from the host (a table read here breaks the kernel's codegen)
@@ -197,7 +209,7 @@ VR_NI void v_head_post(CK hpost * e, int pos, int krow, float tau, int v, int ti
     h.kc = qz_gp(h.kc + (size_t) row * KVL); h.vc = qz_gp(h.vc + (size_t) row * KVL);
     h.tau = e->dk ? tau : 1.f;
     const int tb_st = 512 / nper, grp = tid / tb_st, tb_t = tid % tb_st;
-    d_head_post_v(h, v, tb_t & 127, tb_t < 128, min(TBW, pos + 1), r, uh, rsf, hb, grp, tb_t, tb_st);
+    d_head_post_v(h, v, tb_t & 127, tb_t < 128, min(TBW, pos + 1), r, lr, uh, rsf, hb, grp, tb_t, tb_st);
 }
 
 
@@ -1067,11 +1079,15 @@ template <int NJ, int T = VR> VR_NI void v_ctrl_up_norm(CK cjob * cj, CK njob * 
 // the splits merged in ascending order on top of the sink, then the gate and the quant.
 constexpr size_t VWS = (size_t) HKVL * FL_NS * GQ * ATT_PW;   // ws: [VR][HKVL][FL_NS][GQ][ATT_PW]
 static_assert(FL_LDS8 <= VER_LDS, "the attention fits the verify's dynamic LDS");
-VR_NI void v_attn_a(CK appk * tab, int napp, int ai, int pos, int v, float * ws, int tid, int nr) {
+// unit v: stream v / (HKVL * FL_NS) (its rows rb .. rb + n - 1, all of one slot, so its
+// row entries are napp apart), then KV head minor, so the units with keys spread over the grid
+VR_NI void v_attn_a(CK appk * tab, int napp, int ai, const vtok & tv, int v, float * ws, int tid) {
     asm volatile ("" : "+v"(tid));
-    const int kvh = v % HKVL, sp = v / HKVL;      // KV head minor, so the units with keys spread over the grid
-    const attn_args * at0 = &((CK appk *) tab + ai)->at;
-    fl_attn_rows(at0, (size_t) napp * sizeof(appk), qz_gp(ws), VWS, pos, kvh, sp, tid, nr, cyc_lds);
+    const int s = v / (HKVL * FL_NS), w = v % (HKVL * FL_NS);
+    const int kvh = w % HKVL, sp = w / HKVL;
+    const int rb = tv.sb[s], n = tv.sb[s + 1] - rb;
+    const attn_args * at0 = &VROW(tab, tv.sl[rb], rb, ai)->at;
+    fl_attn_rows(at0, (size_t) napp * sizeof(appk), qz_gp(ws) + (size_t) rb * VWS, VWS, tv.p[rb], kvh, sp, tid, n, cyc_lds);
 }
 VR_NI void v_attn_b(CK appk * tab, int napp, int ai, int u, const float * ws, int tid, int nr) {
     asm volatile ("" : "+v"(tid));
@@ -1083,13 +1099,14 @@ VR_NI void v_attn_b(CK appk * tab, int napp, int ai, int u, const float * ws, in
              qz_gp(ea->gate), qz_gp(ea->oq), qz_gp(ea->os), kvh * GQ, tid >> 7, tid & (HD - 1));
 }
 
-// The conv history commit: hist[k][ch] = s[m + k], with s[3 + j] row j's u from uh.
-static __global__ void k_vcommit(float * hist, const float * uh, int m) {
+// The conv history commit of a stream (rows rb ..): hist[k][ch] = s[m + k], with s[3 + j]
+// the stream's row j's u from uh. hist is the stream's slot's histories.
+static __global__ void k_vcommit(float * hist, const float * uh, int m, int rb) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= NAPP * CHL) return;
     const int slot = i / CHL, ch = i % CHL;
     float * h = hist + (size_t) slot * 3 * CHL + ch;
-    const float * u = uh + (size_t) slot * VR * CHL + ch;
+    const float * u = uh + ((size_t) slot * VR + rb) * CHL + ch;
     float nv[3];
     #pragma unroll
     for (int k = 0; k < 3; k++) {
@@ -1111,7 +1128,7 @@ template <class F> VR_NI void v_by_rows(int nr, F f) {
     else if (nr <= 4) f(std::integral_constant<int, 4>{});
     else f(std::integral_constant<int, VR>{});
 }
-__global__ __launch_bounds__(512) void ink2_verify(unsigned int * vbst, const vargs * Vg, vtok tv, int pos, int head, int nr_) {
+__global__ __launch_bounds__(512) void ink2_verify(unsigned int * vbst, const vargs * Vg, vtok tv, int head, int nr_) {
     __shared__ int sids[VR * NE_USED];
     __shared__ float swts[VR * NE_USED];
     __shared__ vdist dd;
@@ -1141,7 +1158,8 @@ __global__ __launch_bounds__(512) void ink2_verify(unsigned int * vbst, const va
         asm volatile ("" : "+s"(Vq));
         CK cyc_args & Av = Vq->A;
         CK appk * e0 = (CK appk *) Av.tab + ai;                      // the application's flags
-        CK appk * er = (CK appk *) Av.tab + (size_t) tr * napp + ai;  // this block's row
+        CK appk * er = VROW(Av.tab, tv.sl[tr], tr, ai);              // this block's row, in its sequence's table
+        const int lr = tr - tv.rb[tr], rb = tv.rb[tr];
         int tid = tid_k;
         asm volatile ("" : "+v"(tid));
         const int wave = tid >> 6, lane = tid & 63;
@@ -1155,9 +1173,9 @@ __global__ __launch_bounds__(512) void ink2_verify(unsigned int * vbst, const va
             if (ai > 0) {
                 CK appk * ep = er - 1;
                 cyc_xwait2(Av, xs, 2 * D + (size_t) (xs & 1) * VR * D, Av.PART1, rsf, nr, blockIdx.x, nr * CG);
-                const int slot = (int) ((ep->hsf - Vq->hist) / (3 * CHL));
+                const int slot = VSLOT(ep->hsf, Vq->hist);
                 v_cxconv(Av.PART1, INK_XSRC(Av, 2 * D + (size_t) (xs & 1) * VR * D), ep->fconv, ep->hsf, xr, nullptr, cw, tid,
-                         tr, rsf, Vq->uh + ((size_t) (slot * VR + tr)) * CHL + H_F, er->tap);
+                         tr, lr, rb, rsf, Vq->uh + ((size_t) (slot * VR + tr)) * CHL + H_F, er->tap);
             }
             if (pre) c_cpre(pre, pr, xr, er->pre_out, cw, tid);
             if (er->has_res && !msg) {
@@ -1194,11 +1212,11 @@ __global__ __launch_bounds__(512) void ink2_verify(unsigned int * vbst, const va
             const int nu = (HQL + 2 * HKVL) / nper, tb_st = 512 / nper;
             for (int v = blockIdx.x; v < nr * nu; v += nb) {
                 const int r = v / nu, u = (v % nu) * nper + (tid / tb_st);
-                v_head_post(&VROW(Av.tab, r, ai)->hp, pos + r, tv.krow[r], tv.tau[r], u, tid, r, Vq->uh, rsf, Vq->hist, nper);
+                v_head_post(&VROW(Av.tab, tv.sl[r], r, ai)->hp, tv.p[r], tv.krow[r], tv.tau[r], u, tid, r, r - tv.rb[r], Vq->uh, rsf, Vq->hist, nper);
             }
         }
         cyc_barrier(vbst, ++kb);
-        for (int v = blockIdx.x; v < HKVL * FL_NS; v += nb) v_attn_a((CK appk *) Av.tab, napp, ai, pos, v, Vq->ws, tid, nr);
+        for (int v = blockIdx.x; v < tv.ns * HKVL * FL_NS; v += nb) v_attn_a((CK appk *) Av.tab, napp, ai, tv, v, Vq->ws, tid);
         cyc_barrier(vbst, ++kb);
         for (int u = blockIdx.x; u < nr * HKVL; u += nb) v_attn_b((CK appk *) Av.tab, napp, ai, u, Vq->ws, tid, nr);
         cyc_barrier(vbst, ++kb);
@@ -1211,9 +1229,9 @@ __global__ __launch_bounds__(512) void ink2_verify(unsigned int * vbst, const va
         // ---- P1, the row's chain group: the attention sum and conv, the ffn mix and norm
         if (chain) {
             cyc_xwait2(Av, xs, 2 * D + (size_t) (xs & 1) * VR * D, Av.PART0, rsf, nr, blockIdx.x, nr * CG);
-            const int slot = (int) ((er->hsa - Vq->hist) / (3 * CHL));
+            const int slot = VSLOT(er->hsa, Vq->hist);
             v_cxconv(Av.PART0, INK_XSRC(Av, 2 * D + (size_t) (xs & 1) * VR * D), er->pconv, er->hsa, xr, er->blk, cw, tid,
-                     tr, rsf, Vq->uh + ((size_t) (slot * VR + tr)) * CHL + H_A);
+                     tr, lr, rb, rsf, Vq->uh + ((size_t) (slot * VR + tr)) * CHL + H_A);
             if (msg) c_cmix<1, false>(&er->mff, er->qff, (float *) ((char *) Av.F + (size_t) tr * rs), nullptr, 0.f, g, ce, tid);
             else c_cmix<1, true>(&er->mff, er->qff, (float *) ((char *) Av.F + (size_t) tr * rs), er->nb.j, Av.eps, g, ce, tid);
         }
@@ -1249,11 +1267,11 @@ __global__ __launch_bounds__(512) void ink2_verify(unsigned int * vbst, const va
     // the last ffn sum and conv, with the window, one block per active row
     if (blockIdx.x < (unsigned) nr) {
         const int r = blockIdx.x;
-        CK appk * ep = (CK appk *) Vp->A.tab + (size_t) r * napp + (napp - 1);
+        CK appk * ep = VROW(Vp->A.tab, tv.sl[r], r, napp - 1);
         cyc_xwait2(Vp->A, xs, 2 * D + (size_t) (xs & 1) * VR * D, Vp->A.PART1, rsf, nr, r, nr);
-        const int slot = (int) ((ep->hsf - Vp->hist) / (3 * CHL));
+        const int slot = VSLOT(ep->hsf, Vp->hist);
         v_xconv_b0(Vp->A.PART1, INK_XSRC(Vp->A, 2 * D + (size_t) (xs & 1) * VR * D), ep->fconv, ep->hsf,
-                   (float *) ((char *) Vp->A.X + (size_t) r * rs), nullptr, tid_k, r, rsf,
+                   (float *) ((char *) Vp->A.X + (size_t) r * rs), nullptr, tid_k, r, r - tv.rb[r], tv.rb[r], rsf,
                    Vp->uh + ((size_t) (slot * VR + r)) * CHL + H_F);
         if (blockIdx.x == 0 && tid_k == 0) *Vp->A.xseq = xs;
     }
