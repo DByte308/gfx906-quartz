@@ -11,27 +11,49 @@ namespace q40 {
 // The building blocks PLAN_QWEN4.md expects in a Qwen4 dense GGUF, matched loosely over
 // tensor-name suffixes so a first file can be told at a glance: the Qwen4 additions first
 // (GR hyper-connections, QSA indexer, MoE-only families), then the qwen35 backbone.
-// Specific before general: attn_hyper_connection lands in GR, not attention. The MTP
-// block is marked by its nextn. prefix, not by a suffix.
+// Specific before general: attn_hyper_connection lands in GR, not attention, and a mixer
+// name carrying "hyper" is claimed by the hyper row before the mix row can see it.
 static const char * const FAMILIES[][2] = {
     {"hyper",  "GatedResidual / hyper-connection (new, phase 2)"},
-    {"mix",    "GR input mixer (new, phase 2)"},
+    {"input_mix", "GR input mixer (new, phase 2)"},
     {"index",  "QSA indexer (new, phase 3)"},
-    {"ple",    "per-layer embedding (MoE only, must be absent in dense)"},
-    {"exp",    "MoE experts / router (MoE only, must be absent in dense)"},
+    {"ple",    "per-layer embedding (MoE only, dense must not have it)"},
+    {"exp",    "MoE experts / router (MoE only, dense must not have it)"},
     {"attn_",  "full attention (backbone, qwen35 has it)"},
     {"ssm_",   "gated delta net (backbone, qwen35 has it)"},
     {"ffn_",   "dense FFN (backbone, qwen35 has it)"},
 };
-static const char NEXTN_FAM[] = "MTP block (nextn., reuse from qwen35)";
+static const char NEXTN_FAM[]    = "MTP block (nextn, reuse from qwen35)";
+static const char OTHER_FAM[]   = "unmatched (no known family yet)";
+static const char TOPLEVEL_MSG[] = "top-level";
 
-// One scalar value out of a kv, or [n x type] for arrays.
+static const char * type_name(gguf_type t) {
+    switch (t) {
+        case GGUF_TYPE_UINT8: return "u8";       case GGUF_TYPE_INT8: return "i8";
+        case GGUF_TYPE_UINT16: return "u16";    case GGUF_TYPE_INT16: return "i16";
+        case GGUF_TYPE_UINT32: return "u32";    case GGUF_TYPE_INT32: return "i32";
+        case GGUF_TYPE_UINT64: return "u64";    case GGUF_TYPE_INT64: return "i64";
+        case GGUF_TYPE_FLOAT32: return "f32";   case GGUF_TYPE_FLOAT64: return "f64";
+        case GGUF_TYPE_BOOL: return "bool";     case GGUF_TYPE_STRING: return "str";
+        case GGUF_TYPE_ARRAY: return "array";   default: return "?";
+    }
+}
+
+// One scalar value out of a kv, or [n x type] for arrays. The element count is what
+// gguf_get_arr_n counts (gguf_lite.h): strings live in strs, scalars pack their bytes
+// into data, so data.size() alone is a byte count, not an element count.
 static std::string kv_value(const gguf_kv & kv) {
     char buf[64];
     const uint8_t * d = kv.data.data();
     switch (kv.type) {
         case GGUF_TYPE_STRING:  return kv.strs.empty() ? std::string() : kv.strs[0];
-        case GGUF_TYPE_ARRAY:   snprintf(buf, sizeof(buf), "[%zu x %d]", kv.data.size(), (int) kv.arr_type); return buf;
+        case GGUF_TYPE_ARRAY: {
+            const size_t sz = gguf_scalar_size(kv.arr_type);
+            const size_t n = kv.arr_type == GGUF_TYPE_STRING ? kv.strs.size()
+                                                            : (sz ? kv.data.size() / sz : 0);
+            snprintf(buf, sizeof(buf), "[%zu x %s]", n, type_name(kv.arr_type));
+            return buf;
+        }
         case GGUF_TYPE_BOOL:    return d && d[0] ? "true" : "false";
         case GGUF_TYPE_FLOAT32: snprintf(buf, sizeof(buf), "%g", *(const float *) (const void *) d); return buf;
         case GGUF_TYPE_FLOAT64: snprintf(buf, sizeof(buf), "%g", *(const double *) (const void *) d); return buf;
@@ -47,8 +69,18 @@ static std::string kv_value(const gguf_kv & kv) {
     }
 }
 
+// The layer index out of a name this code has not validated: strtol saturates instead of
+// atoi's undefined behaviour on overflow.
+static int layer_index(const char * s) {
+    const long v = strtol(s, nullptr, 10);
+    return v > INT_MAX ? INT_MAX : (int) v;
+}
+
 // What a first Qwen4 GGUF carries: every qwen4.* key, and the per-suffix set of layer
 // tensors with a sample shape each, grouped by the family table above. Refuses after.
+// The MTP block is whatever carries the nextn marker: qwen35's convention is
+// blk.<n>.nextn.<suffix> (qwen35_hparams.cpp classifies by the suffix), so that comes
+// first; a top-level nextn.<n>. form is kept as a fallback in case llama.cpp moves it.
 static void probe(const qz_gguf & g) {
     fprintf(stderr, "qwen4: probing %s\n", g.str("general.name").c_str());
     fprintf(stderr, "qwen4: %lld metadata keys, %lld tensors\n",
@@ -60,18 +92,19 @@ static void probe(const qz_gguf & g) {
         fprintf(stderr, "  %s = %s\n", kv.key.c_str(), kv_value(kv).c_str());
     }
 
-    // layer suffixes: blk.<n>.<suffix> and nextn.<n>.<suffix>, one sample shape each
     struct fam { std::set<std::string> suf; int first_il = -1; const char * pfx = "blk."; int64_t ne[4] = {0,0,0,0}; ggml_type ty = GGML_TYPE_COUNT; };
     std::map<std::string, fam> by_family;
     std::set<std::string> other;
     for (const gguf_tensor_info & t : g.ctx->tinfo) {
         const char * base = nullptr; int il = -1;
-        const bool nextn = strncmp(t.name.c_str(), "nextn.", 6) == 0;
-        if (strncmp(t.name.c_str(), "blk.", 4) == 0)       { base = strchr(t.name.c_str() + 4, '.'); il = atoi(t.name.c_str() + 4); }
-        else if (nextn)                                     { base = strchr(t.name.c_str() + 6, '.'); il = atoi(t.name.c_str() + 6); }
+        bool nextn = false;
+        if (strncmp(t.name.c_str(), "blk.", 4) == 0)        { base = strchr(t.name.c_str() + 4, '.'); il = layer_index(t.name.c_str() + 4); }
+        else if (strncmp(t.name.c_str(), "nextn.", 6) == 0) { base = strchr(t.name.c_str() + 6, '.'); il = layer_index(t.name.c_str() + 6); nextn = true; }
         if (!base) { other.insert(t.name); continue; }
         const std::string suffix = base + 1;
-        const char * into = nextn ? NEXTN_FAM : "other";
+        // blk.<n>.nextn.<...>: the suffix carries the marker, the way qwen35 classifies it
+        if (!nextn && suffix.rfind("nextn", 0) == 0) nextn = true;
+        const char * into = nextn ? NEXTN_FAM : OTHER_FAM;
         if (!nextn)
             for (const auto & f : FAMILIES)
                 if (suffix.find(f[0]) != std::string::npos) { into = f[1]; break; }
@@ -79,29 +112,28 @@ static void probe(const qz_gguf & g) {
         F.suf.insert(suffix);
         if (F.first_il < 0 || il < F.first_il) {
             F.first_il = il;
-            F.pfx = nextn ? "nextn." : "blk.";
+            F.pfx = nextn && t.name[0] != 'b' ? "nextn." : "blk.";
             for (int i = 0; i < 4; i++) F.ne[i] = t.ne[i];
             F.ty = t.type;
         }
     }
     fprintf(stderr, "qwen4: tensor families:\n");
     for (const auto & [name, F] : by_family) {
-        fprintf(stderr, "  %-46s %d suffixes, first %s%d: [%lld, %lld, %lld, %lld] %s\n",
+        fprintf(stderr, "  %-56s %d suffixes, first %s%d: [%lld, %lld, %lld, %lld] %s\n",
                 name.c_str(), (int) F.suf.size(), F.pfx, F.first_il,
                 (long long) F.ne[0], (long long) F.ne[1], (long long) F.ne[2], (long long) F.ne[3],
                 qz_type_name(F.ty));
         for (const std::string & s : F.suf) fprintf(stderr, "    %s\n", s.c_str());
     }
-    for (const std::string & s : other) fprintf(stderr, "  top-level: %s\n", s.c_str());
+    for (const std::string & s : other) fprintf(stderr, "  %s: %s\n", TOPLEVEL_MSG, s.c_str());
 }
 
-// qz_archs[] entry: recognise qwen4, probe, refuse. The engine is phases 2-3.
+// qz_archs[] entry: recognise qwen4, probe, refuse. The engine is phases 2-3. qz_create
+// dispatches here only on an exact general.architecture match, so the arch is qwen4.
 static qz_ctx * create(const char * model, const qz_create_opts & o) {
     (void) o;
     qz_gguf g;
     if (!g.open(model)) { fprintf(stderr, "qwen4: cannot open %s\n", model); return nullptr; }
-    const std::string arch = g.str("general.architecture");
-    if (arch != "qwen4") fprintf(stderr, "qwen4: general.architecture is '%s'\n", arch.c_str());
     probe(g);
     fprintf(stderr, "qwen4: the engine is not built yet (PLAN_QWEN4.md: phase 2 GatedResidual,"
                     " phase 3 QSA); refusing to load %s\n", model);
