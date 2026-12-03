@@ -468,6 +468,8 @@ static bool qz_mvb_leave(q35_ctx * c, mvb_stream & b) {
             std::vector<int> vpg(m.tab.begin(), m.tab.begin() + (f >> 6) + 1);
             const size_t dnb = qz_dn_bytes(c->eng), csb = qz_cs_bytes(c->eng);
             ss.min_rows = 1;   // it resumes for sure (a yield) or is the next turn's reuse
+            ss.cur_req = r.id;
+            ss.cur_pf = false;
             saved = ss.save_parked(keys, owner, hint, vpg, [&](int i, void * dst) {
                 CHECK(hipMemcpy(dst, m.dn[i], dnb, hipMemcpyDeviceToHost));
                 CHECK(hipMemcpy((char *) dst + dnb, m.cs[i], csb, hipMemcpyDeviceToHost));
@@ -506,6 +508,7 @@ void q35_ctx::decode_batch(qz_req * const * rs, int n) {
         const int j = (int) L.size();
         owner_req = r.owner;
         req_slice = r.slice;
+        req_id = r.id;
         mvs_cap = j;
         qz_stats st = {};
         const int rc = generate(r.prompt.data(), r.n_prompt, nullptr, 0, r.max_new,

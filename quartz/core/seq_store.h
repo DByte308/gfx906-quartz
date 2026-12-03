@@ -92,6 +92,12 @@ public:
         // phase 2: kept in VRAM, physical page of every logical page 0 .. claim >> 6 (one
         // reference each); the host block then holds the blobs only. Empty: host form.
         std::vector<int> vpg;
+        // the request that saved it, and whether it is that request's prefill progress
+        // (a yield mid-prefill). A later entry whose keys extend a prefill entry replaces
+        // it only when the same request saved both: a sibling that shares the prefix and
+        // decodes past it must not drop the rows the yielded request resumes from.
+        int req = 0;
+        bool pf = false;
     };
 
     hooks h;
@@ -100,6 +106,9 @@ public:
     // a swap below this saves nothing measurable; the arch lowers it to 1 for a sequence
     // that will resume for sure (a yield), whose lost snapshot costs its whole prefill
     int min_rows = 256;
+    // the saving request's id and whether the save is its prefill progress (entry::req, pf)
+    int cur_req = 0;
+    bool cur_pf = false;
     std::list<entry> entries;      // a list: eviction must not move the other entries
 
     bool init(const hooks & hk, int nc, const hipStream_t * streams) {
@@ -233,6 +242,8 @@ public:
         held.hint = hint;
         held.last_use = now_s();
         held.claim = claim;
+        held.req = cur_req;
+        held.pf = cur_pf;
         held.pg0 = 0; held.pg1 = claim >> 6;
         held.vpg = vpg;           // the references move: no ref++ here
         size_t need = 0;
@@ -457,6 +468,8 @@ private:
         held.hint = hint;
         held.last_use = now_s();
         held.claim = claim;
+        held.req = cur_req;
+        held.pf = cur_pf;
         held.pg0 = d0 >> 6;
         held.pg1 = claim >> 6;
         if (npg) {   // phase 2: a reference on the live pages, the block holds the blobs
@@ -489,10 +502,11 @@ private:
         const double mb = entry_mb(e);
         // a later turn of a stored history replaces it: the new keys run through the old
         // entry's whole history. Not the owner tag: an agent's subagents often share the
-        // first messages the tag hashes, and each must keep its own entry.
+        // first messages the tag hashes, and each must keep its own entry. A prefill
+        // entry goes only to its own request's later save (entry::pf).
         for (auto it = entries.begin(); it != entries.end();) {
             auto nx = std::next(it);
-            if (lcp(it->keys, e.keys) == (int) it->keys.size()) evict(*it);
+            if (lcp(it->keys, e.keys) == (int) it->keys.size() && (!it->pf || it->req == e.req)) evict(*it);
             it = nx;
         }
         entries.push_back(std::move(e));

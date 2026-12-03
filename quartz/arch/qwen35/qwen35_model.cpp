@@ -80,6 +80,7 @@ struct q35_ctx : qz_ctx {
     bool live_ok = false;         // the live state sits at pc.keys' claim row (commit_tail ran)
     int y_prev = -1;              // this request's previous yield snapshot's pos
     bool res_yielded = false;     // the resident sequence yielded and will resume (always park it)
+    int res_req = 0;              // the resident sequence's request id (seq_store entry::req)
     bool plain = false;   // QZ_PLAIN: decode plain autoregressive (no MTP, no DSpine)
     // drafter switch, on with DSpine unless QZ_NO_SWITCH: DSpine or MTP, mid-answer
     struct {
@@ -576,10 +577,18 @@ static void qz_seq_swap_out(q35_ctx * c, const std::vector<uint64_t> & k) {
     for (uint64_t x : pc.keys)
         if (x >> 63) return;                    // image rows are not stored (phase 1)
     const int d = qz_seq_store::lcp(pc.keys, k);
+    // a yield mid-prefill: the resident's chunks up to its deepest snapshot are the
+    // progress its resume starts from. Saved even when the next prompt extends every
+    // row of it (a sibling with the same head): that prompt runs past the snapshot,
+    // the sibling's own entries keep no restore point there, and the resume would
+    // prefill those chunks again.
+    const bool pf_yield = c->res_yielded && !c->live_ok;
+    c->seq.cur_req = c->res_req;
+    c->seq.cur_pf = pf_yield;
     // too little of its own to be worth a save, unless it yielded: it resumes for
     // sure, and a lost snapshot means its whole prefill again
-    c->seq.min_rows = c->res_yielded ? 1 : 256;
-    if ((int) pc.keys.size() - 1 - d < c->seq.min_rows) return;
+    c->seq.min_rows = pf_yield ? 0 : c->res_yielded ? 1 : 256;
+    if (!pf_yield && (int) pc.keys.size() - 1 - d < c->seq.min_rows) return;
     for (const auto & e : c->seq.entries)
         if (e.keys == pc.keys) return;          // an identical entry is already stored
     // a yielded resident resumes: a continuation, whether it yielded in decode
@@ -607,7 +616,13 @@ static void qz_seq_swap_out(q35_ctx * c, const std::vector<uint64_t> & k) {
     qz_pcache::slot * sn = nullptr;
     for (auto & x : pc.slots)
         if (x.pos >= 0 && (!sn || x.pos > sn->pos)) sn = &x;
-    if (sn) c->seq.save_slot(pc.keys, pc.owner, hint, d, *sn, pc.blobs);
+    if (!sn) return;
+    if (pf_yield) {
+        if (sn->pos <= 0) return;
+        for (const auto & e : c->seq.entries)   // an entry ending at this snapshot is stored
+            if (e.claim == sn->pos && qz_seq_store::lcp(e.keys, pc.keys) >= sn->pos + 1) return;
+    }
+    c->seq.save_slot(pc.keys, pc.owner, hint, pf_yield ? std::min(d, sn->pos) : d, *sn, pc.blobs);
 }
 
 // The phase 1 swap-in: a store entry whose whole history is a prefix of this prompt
@@ -724,6 +739,7 @@ static int qz_run(q35_ctx * c, const std::vector<int32_t> & p, int max_new, cons
     // resident snapshots
     qz_seq_swap_out(c, k);
     c->res_yielded = false;
+    c->res_req = c->req_id;
     if (!c->pf_ok || (P < c->pf_min && !mm)) {
         qz_cache_drop(c);   // the engine's own path resets the arena
         c->live_ok = false;

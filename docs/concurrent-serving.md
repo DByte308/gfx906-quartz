@@ -59,6 +59,10 @@ move to a host pool (`QZ_KV_HOST_GB`) when the pages are needed.
 - **Eviction.** When space runs out, entries of finished requests that have been idle for
   a minute go first, then the least recently used. A yielded request is always saved,
   however few rows it has of its own, because it will resume.
+- **Prefill progress.** A request that yields mid-prefill is saved at its last chunk
+  even when the next prompt extends every row of it (a sibling with the same head).
+  A later save that extends that entry replaces it only when it comes from the same
+  request, so the resume starts where the prefill stopped.
 
 ## Batched decode
 

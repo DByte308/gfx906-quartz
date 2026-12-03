@@ -31,6 +31,7 @@ struct qz_ctx {
     // next request starts, like the abort flag.
     std::atomic<int> yield_flag{0};
     int req_slice = 0;          // the running request's slice count (engine thread only)
+    int req_id = 0;             // the running request's id (engine thread only)
     // the engine's request queue (docs/concurrent-serving.md): one engine thread
     // per ctx, one request at a time, to completion. qz_destroy joins the thread.
     qz_sched sched;
@@ -41,6 +42,7 @@ struct qz_ctx {
         sched.generate = [this](qz_req & r) {
             owner_req = r.owner;
             req_slice = r.slice;
+            req_id = r.id;
             return generate(r.prompt.empty() ? nullptr : r.prompt.data(), r.n_prompt,
                             r.images.empty() ? nullptr : r.images.data(), r.n_images,
                             r.max_new, r.stop.empty() ? nullptr : r.stop.data(), r.n_stop,
