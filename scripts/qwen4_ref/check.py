@@ -8,6 +8,9 @@
 #   check.py gr     <dumpdir> <model.gguf>   GR norm / mix / inject / combine vs the hc_* dumps
 #                                            (Q8=0: no activation rounding; ALL=1: every layer)
 #   check.py diff   <dir_a> <dir_b>          every common .npy: max abs / relative error
+#   check.py cmp    <ref_dir> <quartz_dir>   M2: quartz's bring-up dumps vs llama.cpp's, in graph
+#                                            order, on the token rows both have (the last layer
+#                                            keeps only the output token in llama.cpp)
 #
 # <model.gguf> is the first file of the split; the others are found by name.
 import glob, os, re, struct, subprocess, sys
@@ -266,7 +269,43 @@ def cmd_diff(a, b):
         print(f'{n}: max abs {ab:.3g} rel {rel:.3g}')
     for n in sorted(fa ^ fb): print(f'{n}: only in {"a" if n in fa else "b"}')
 
+# ---------------------------------------------------------------- cmp ----
+CMP_ORDER = ['ple_embd', 'ple_gate', 'ple_gated_value', 'ple_conv_out', 'hc_norm', 'hc_inject', 'hc_gate', 'hc_mixed',
+             'linear_attn_out', 'attn_output', 'hc_combine', 'ffn_moe_topk', 'ffn_out', 'l_last', 'result_norm', 'result_output']
+
+def cmd_cmp(ref, mine, tol=float(os.environ.get('TOL', '2e-2'))):
+    rows = []
+    for name in CMP_ORDER:
+        a, b = dumps(ref, name), dumps(mine, name)
+        for key in b:
+            if key not in a: continue
+            x, y = a[key], b[key]
+            # one token per chunk drops the token axis: take the row shape from the side that has it
+            tail = max((x.shape[1:], y.shape[1:]), key=len) if name != 'ffn_moe_topk' else (8,)
+            row = max(1, int(np.prod(tail)))
+            if x.size % row or y.size % row: rows.append((key[0], name, key[1], f'shape {x.shape} vs {y.shape}', True)); continue
+            x, y = x.reshape(-1, *tail), y.reshape(-1, *tail)
+            n = min(len(x), len(y))
+            x, y = x[-n:], y[-n:]
+            if x.shape != y.shape: rows.append((key[0], name, key[1], f'shape {x.shape} vs {y.shape}', True)); continue
+            if name == 'ffn_moe_topk':
+                bad = int(sum(set(p) != set(q) for p, q in zip(x, y)))
+                rows.append((key[0], name, key[1], f'{bad} of {n} tokens with another expert set', bad > 0)); continue
+            ab, rel = err(y, x)
+            rows.append((key[0], name, key[1], f'rel {rel:.2g}  (abs {ab:.2g}, {n} tok)', rel > tol))
+    rows.sort(key=lambda r: (r[0] if r[0] >= 0 else (10**6 if r[1].startswith('result') or r[1].startswith('hc_') else -1), CMP_ORDER.index(r[1]), r[2]))
+    first = None
+    for il, name, occ, msg, bad in rows:
+        if bad and first is None: first = (il, name, occ)
+        print(f'{il:3d} {name:18s} o{occ}  {msg}' + ('  <-- over' if bad else ''))
+    if os.path.exists(os.path.join(ref, 'logits_last.npy')) and os.path.exists(os.path.join(mine, 'logits_last.npy')):
+        la, lb = np.load(os.path.join(ref, 'logits_last.npy')), np.load(os.path.join(mine, 'logits_last.npy'))
+        print(f'logits_last: argmax llama {la.argmax()} quartz {lb.argmax()}, rel err {err(lb, la)[1]:.2g}, '
+              f'top-5 llama {list(np.argsort(-la)[:5])} quartz {list(np.argsort(-lb)[:5])}')
+    print('cmp: first over tolerance:', first if first else 'none')
+    return first is None
+
 if __name__ == '__main__':
     cmd, args = sys.argv[1], sys.argv[2:]
-    r = {'ple-selftest': cmd_ple_selftest, 'ple': cmd_ple, 'router': cmd_router, 'gr': cmd_gr, 'diff': cmd_diff}[cmd](*args)
+    r = {'ple-selftest': cmd_ple_selftest, 'ple': cmd_ple, 'router': cmd_router, 'gr': cmd_gr, 'diff': cmd_diff, 'cmp': cmd_cmp}[cmd](*args)
     sys.exit(0 if r is None or r else 1)

@@ -5,11 +5,16 @@
 // the probe below: every qwen4exp.* key and the tensor families with a sample shape.
 #include "qwen4_prelude.h"
 
+#include <memory>
+
 namespace q40 {
 
 #include "qwen4_hparams.h"
 #include "qwen4_tp.h"
 #include "qwen4_preflight.h"
+#include "qwen4_ple.h"
+#include "qwen4_ref_kernels.h"
+#include "qwen4_ref.h"
 
 // The tensor families of the qwen4exp GGUF, as pinned by llama.cpp's MODEL_TENSORS
 // (merged #33626, gguf-py constants.py). Matched loosely over layer-name suffixes so a

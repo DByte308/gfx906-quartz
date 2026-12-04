@@ -182,6 +182,43 @@ temporarily as T-row decode. Bring-up layer by layer against the M1 dumps: layer
 (GDN + MoE + GR), layer 1 (+ PLE), layer 3 (attention), then all 40.
 *Check*: per-layer streams within tolerance, then greedy tokens identical to llama.cpp
 on the short prompts.
+*M2a, the bring-up engine, built 2026-12-04*:
+- Code: `qwen4_ref_kernels.h` and `qwen4_ref.h`.
+- Design: one plain kernel per operation of llama.cpp's graph, single token, on the
+  TP2 slices. Both cards run the replicated steps (GR, router, PLE), and block outputs are
+  summed through a peer copy. Activations are rounded to Q8 before every Q8_0 GEMV, as
+  llama.cpp does.
+- Why first: checking against the dumps one operation at a time is direct. The fused cycle
+  (M2b) is then checked against this engine bit for bit, op by op.
+- Running it: `qz_qwen4_m2_run` (libquartz) is driven by `scripts/qwen4_ref/m2_run.cpp`
+  (`m2_run <model> <ref dir> <out dir>`). It writes the same tensor names as `ref_dump`,
+  and `check.py cmp <ref dir> <out dir>` compares them in graph order.
+
+Results on the MI50s:
+
+| Prompt | Greedy tokens equal to llama.cpp |
+|---|---|
+| chat_short | 8 / 8 |
+| code | 64 / 64 |
+| chat_think | 64 / 64 |
+| eos_mid | 3, then a near-tie |
+
+- **eos_mid**: after "lazy dog." the choice is `\n` vs `\n\n`. llama.cpp itself picks
+  `\n` on that context batched (by 0.45 logits) and `\n\n` token by token. quartz picks
+  `\n`.
+- **PLE**: the gathered rows are exact. Gate, gated value and conv are within 5e-3.
+- **Drift**: per-layer error grows with depth, to about 10% on the final logits. llama.cpp
+  run token by token (`ref_dump -c 1`) drifts from its batched run by the same amount at
+  every layer (layers 0–6 identical to 2 digits; logits 0.087 vs quartz's 0.11).
+  - Against that token-by-token run, quartz's layer 0 is within 0.2%, with no
+    different expert choices.
+  - The GR gate amplifies rounding and the top-8 choice flips on near-ties, so neither
+    engine is closer to exact. No single operation adds a step.
+- **Speed**: about 20 tok/s. Each token makes about 2000 launches and 80 host syncs.
+  It's a reference, not a server path.
+
+*M2b, open*: fold the bring-up phases into the persistent cycle (qwen35's frame, inkling2's
+MoE and verify rows), checked against M2a per layer.
 
 **M3 — chunked prefill.** 2048-token chunks: GR on [M, 8192] rows, grouped expert GEMMs,
 PLE over a chunk with the carried 2 tokens and conv history, the GDN scan.

@@ -1,0 +1,421 @@
+// M2 bring-up engine (PLAN_QWEN4_ENGINE.md §5): the qwen4exp decode, one token at a time,
+// as a chain of the plain kernels in qwen4_ref_kernels.h on both cards. Every replicated
+// step (GatedResidual, router, PLE) runs on both cards with the same inputs, so both keep
+// the same streams; each block's partial output (TP2 rows or contraction slices,
+// qwen4_tp.h) is summed across the cards through a peer copy. Dense attention only:
+// QSA equals it up to IDX_TOPK positions, so prompts here stay at most that long.
+//
+// It writes the tensors llama.cpp's ref_dump writes, by the same names, so check.py
+// compares the two (check.py cmp). Entry point qz_qwen4_m2_run, driven by
+// scripts/qwen4_ref/m2_run.cpp. Included inside namespace q40, after the kernels.
+#pragma once
+
+#define QR_CHECK(x) do { hipError_t e_ = (x); if (e_ != hipSuccess) { \
+    fprintf(stderr, "qwen4 m2: %s failed: %s (%s:%d)\n", #x, hipGetErrorString(e_), __FILE__, __LINE__); abort(); } } while (0)
+
+constexpr int QR_MAXCTX = 4096;
+
+// tensors written as .npy rows, one row per token, under ref_dump's names
+struct qr_dump {
+    bool on = false;
+    struct ent { std::vector<int64_t> tail; std::vector<float> f; std::vector<int32_t> i; };
+    std::map<std::pair<std::string, int>, ent> m;   // (name, occurrence)
+    void addf(const std::string & name, int occ, const float * dev, std::vector<int64_t> tail) {
+        if (!on) return;
+        size_t n = 1;
+        for (int64_t t : tail) n *= (size_t) t;
+        ent & e = m[{name, occ}];
+        e.tail = tail;
+        const size_t o = e.f.size();
+        e.f.resize(o + n);
+        QR_CHECK(hipMemcpy(e.f.data() + o, dev, n * 4, hipMemcpyDeviceToHost));
+    }
+    void addh(const std::string & name, int occ, const float * h, std::vector<int64_t> tail) {
+        if (!on) return;
+        size_t n = 1;
+        for (int64_t t : tail) n *= (size_t) t;
+        ent & e = m[{name, occ}];
+        e.tail = tail;
+        e.f.insert(e.f.end(), h, h + n);
+    }
+    void addi(const std::string & name, int occ, const int * dev, int n) {
+        if (!on) return;
+        ent & e = m[{name, occ}];
+        e.tail = {n};
+        const size_t o = e.i.size();
+        e.i.resize(o + n);
+        QR_CHECK(hipMemcpy(e.i.data() + o, dev, (size_t) n * 4, hipMemcpyDeviceToHost));
+    }
+    static void npy(const std::string & path, const char * descr, const std::vector<int64_t> & shape, const void * data, size_t nbytes) {
+        std::string h = std::string("{'descr': '") + descr + "', 'fortran_order': False, 'shape': (";
+        for (size_t i = 0; i < shape.size(); i++) h += std::to_string(shape[i]) + (shape.size() == 1 || i + 1 < shape.size() ? ", " : "");
+        h += "), }";
+        const size_t total = 10 + h.size() + 1;
+        h.append((64 - total % 64) % 64, ' ');
+        h.push_back('\n');
+        FILE * f = fopen(path.c_str(), "wb");
+        if (!f) { fprintf(stderr, "qwen4 m2: cannot write %s\n", path.c_str()); return; }
+        const uint16_t hl = (uint16_t) h.size();
+        fwrite("\x93NUMPY\x01\x00", 1, 8, f);
+        fwrite(&hl, 2, 1, f);
+        fwrite(h.data(), 1, h.size(), f);
+        fwrite(data, 1, nbytes, f);
+        fclose(f);
+    }
+    void write(const std::string & dir) const {
+        for (const auto & [k, e] : m) {
+            size_t row = 1;
+            for (int64_t t : e.tail) row *= (size_t) t;
+            const bool isi = !e.i.empty();
+            const size_t n = isi ? e.i.size() : e.f.size();
+            std::vector<int64_t> shape = {(int64_t) (n / row)};
+            for (int64_t t : e.tail) shape.push_back(t);
+            const std::string p = dir + "/" + k.first + "__c0__o" + std::to_string(k.second) + ".npy";
+            if (isi) npy(p, "<i4", shape, e.i.data(), n * 4);
+            else npy(p, "<f4", shape, e.f.data(), n * 4);
+        }
+    }
+};
+
+struct qr_layer {
+    bool recr = true;
+    const float * hc_norm[2] = {};
+    qw hc_di[2], hc_up[2];
+    // GDN
+    qw qkvz, ba, ssm_out;
+    const float * conv = nullptr, * dt = nullptr, * a = nullptr, * ssm_norm = nullptr;
+    // attention
+    qw wq, wk, wv, wo;
+    const float * qn = nullptr, * kn = nullptr;
+    // MoE
+    const float * router = nullptr, * sgw = nullptr;
+    qw ge, ue, de, gs, us, ds;
+    // PLE
+    qw ple_key, ple_value;
+    const float * pnk = nullptr, * pnq = nullptr, * pnc = nullptr;
+    const __half * pconv = nullptr;
+};
+
+struct qr_card {
+    int c = 0, dev = 0;
+    qz_loader L;
+    qr_layer ly[NL];
+    qw out_w, head_down, head_up;
+    const float * head_norm = nullptr;
+    const int8_t * emb_v = nullptr; const __half * emb_s = nullptr; int64_t emb_ld = 0;
+    const int8_t * ple_v = nullptr; const __half * ple_s = nullptr; int64_t ple_ld = 0;
+    // activations
+    float * x, * R, * xn, * li, * lo, * inj, * gate, * mixed, * part, * peer, * blk;
+    int8_t * aq; float * as;
+    float * y, * bav, * conv, * core, * fo;            // GDN
+    float * qg, * kr, * vr, * ao;                       // attention
+    float * logits_r, * g, * u, * act, * yd, * g2, * u2, * act2, * ys, * sg; int * ids; float * wts;   // MoE
+    float * emb, * key, * val, * pgate, * gated, * pnorm, * pconv_out; int * rows;   // PLE
+    float * logits;
+    // state
+    float * gdn_hist[NL] = {}, * gdn_state[NL] = {}, * kc[NL] = {}, * vc[NL] = {};
+    float * ple_hist = nullptr;
+};
+
+static qw qr_q8(const qz_loader & L, const std::string & name) {
+    const qz_dev_tensor * t = L.get(name.c_str());
+    if (!t || t->type != GGML_TYPE_Q8_0) { fprintf(stderr, "qwen4 m2: %s missing or not Q8_0\n", name.c_str()); abort(); }
+    qw w;
+    w.v = (const int8_t *) t->vals; w.s = (const __half *) t->scal;
+    w.ldv = t->vstride ? t->vstride : t->ne0;
+    w.K = (int) t->ne0; w.N = (int) t->ne1;
+    return w;
+}
+static const void * qr_raw(const qz_loader & L, const std::string & name, ggml_type ty) {
+    const qz_dev_tensor * t = L.get(name.c_str());
+    if (!t || t->type != ty) { fprintf(stderr, "qwen4 m2: %s missing or not %s\n", name.c_str(), qz_type_name(ty)); abort(); }
+    return t->vals;
+}
+static const float * qr_f32(const qz_loader & L, const std::string & name) { return (const float *) qr_raw(L, name, GGML_TYPE_F32); }
+
+static float * qr_alloc(size_t n) { float * p; QR_CHECK(hipMalloc(&p, n * 4)); QR_CHECK(hipMemset(p, 0, n * 4)); return p; }
+
+struct qr_engine {
+    hparams hp;
+    qr_card C[2];
+    qr_dump dump;
+    std::vector<int32_t> toks;   // the sequence so far, for the PLE n-gram rows
+    int nvl = 0;                 // vocabulary rows per card
+
+    static int nb(int n) { return (n + QR_TPB - 1) / QR_TPB; }
+    void on(int c) { QR_CHECK(hipSetDevice(C[c].dev)); }
+
+    bool load(const char * model, const qz_gguf & g) {
+        for (int c = 0; c < 2; c++) {
+            qr_card & K = C[c];
+            K.c = c; K.dev = qz_dev_of(c);
+            q40_hooks(K.L, c);
+            if (!K.L.load(model, g, K.dev, c)) { fprintf(stderr, "qwen4 m2: card %d load failed\n", c); return false; }
+            for (const char * h : {"token_embd.weight", "per_layer_token_embd.weight"})
+                if (c > 0 && !qz_host_share(K.L, C[0].L, h)) { fprintf(stderr, "qwen4 m2: card %d: no host copy of %s\n", c, h); return false; }
+            fprintf(stderr, "qwen4 m2: card %d loaded in %.1f s\n", c, K.L.load_seconds);
+        }
+        (void) qz_peer_enable();
+        for (int c = 0; c < 2; c++) {
+            qr_card & K = C[c];
+            on(c);
+            const qz_loader & L = K.L;
+            auto bn = [](int il, const char * s) { return "blk." + std::to_string(il) + "." + s; };
+            for (int il = 0; il < NL; il++) {
+                qr_layer & l = K.ly[il];
+                l.recr = is_attn(il) ? false : true;
+                const char * br[2] = {"attn", "ffn"};
+                for (int b = 0; b < 2; b++) {
+                    l.hc_norm[b] = qr_f32(L, bn(il, (std::string("hc_") + br[b] + "_norm.weight").c_str()));
+                    l.hc_di[b] = qr_q8(L, bn(il, (std::string("hc_") + br[b] + "_down_inject.weight").c_str()));
+                    l.hc_up[b] = qr_q8(L, bn(il, (std::string("hc_") + br[b] + "_up.weight").c_str()));
+                }
+                if (l.recr) {
+                    l.qkvz = qr_q8(L, bn(il, "attn_qkv_gate.weight"));
+                    l.ba = qr_q8(L, bn(il, "ssm_beta_alpha.weight"));
+                    l.ssm_out = qr_q8(L, bn(il, "ssm_out.weight"));
+                    l.conv = qr_f32(L, bn(il, "ssm_conv1d.weight"));
+                    l.dt = qr_f32(L, bn(il, "ssm_dt.bias"));
+                    l.a = qr_f32(L, bn(il, "ssm_a"));
+                    l.ssm_norm = qr_f32(L, bn(il, "ssm_norm.weight"));
+                    K.gdn_hist[il] = qr_alloc((size_t) 3 * QR_CCHL);
+                    K.gdn_state[il] = qr_alloc((size_t) QR_HVL * SS * SS);
+                } else {
+                    l.wq = qr_q8(L, bn(il, "attn_q.weight"));
+                    l.wk = qr_q8(L, bn(il, "attn_k.weight"));
+                    l.wv = qr_q8(L, bn(il, "attn_v.weight"));
+                    l.wo = qr_q8(L, bn(il, "attn_output.weight"));
+                    l.qn = qr_f32(L, bn(il, "attn_q_norm.weight"));
+                    l.kn = qr_f32(L, bn(il, "attn_k_norm.weight"));
+                    K.kc[il] = qr_alloc((size_t) QR_MAXCTX * HD);
+                    K.vc[il] = qr_alloc((size_t) QR_MAXCTX * HD);
+                }
+                l.router = qr_f32(L, bn(il, "ffn_gate_inp.weight"));
+                l.sgw = qr_f32(L, bn(il, "ffn_gate_inp_shexp.weight"));
+                l.ge = qr_q8(L, bn(il, "ffn_gate_exps.weight"));
+                l.ue = qr_q8(L, bn(il, "ffn_up_exps.weight"));
+                l.de = qr_q8(L, bn(il, "ffn_down_exps.weight"));
+                l.gs = qr_q8(L, bn(il, "ffn_gate_shexp.weight"));
+                l.us = qr_q8(L, bn(il, "ffn_up_shexp.weight"));
+                l.ds = qr_q8(L, bn(il, "ffn_down_shexp.weight"));
+                if (il == PLE_LAYER) {
+                    l.ple_key = qr_q8(L, bn(il, "ple_key.weight"));
+                    l.ple_value = qr_q8(L, bn(il, "ple_value.weight"));
+                    l.pnk = qr_f32(L, bn(il, "ple_norm_key.weight"));
+                    l.pnq = qr_f32(L, bn(il, "ple_norm_query.weight"));
+                    l.pnc = qr_f32(L, bn(il, "ple_norm_conv.weight"));
+                    l.pconv = (const __half *) qr_raw(L, bn(il, "ple_conv1d.weight"), GGML_TYPE_F16);
+                }
+            }
+            K.out_w = qr_q8(L, "output.weight");
+            K.head_down = qr_q8(L, "output_hc_down.weight");
+            K.head_up = qr_q8(L, "output_hc_up.weight");
+            K.head_norm = qr_f32(L, "output_hc_norm.weight");
+            const qw e = qr_q8(L, "token_embd.weight");
+            K.emb_v = e.v; K.emb_s = e.s; K.emb_ld = e.ldv;
+            const qw p = qr_q8(L, "per_layer_token_embd.weight");
+            K.ple_v = p.v; K.ple_s = p.s; K.ple_ld = p.ldv;
+            nvl = K.out_w.N;
+            // shapes the kernels assume
+            const qr_layer & l0 = K.ly[0];
+            if (l0.qkvz.N != QR_CCHL + QR_HVL * SS || l0.ge.N != NE * FFE / 2 || l0.de.K != FFE / 2 || l0.de.N != NE * D || l0.ssm_out.K != QR_HVL * SS
+                || K.ly[3].wq.N != QR_HQL * 2 * HD || K.ly[3].wo.K != QR_HQL * HD) {
+                fprintf(stderr, "qwen4 m2: card %d slice shapes: qkvz %d ge %d de %dx%d ssm_out K %d wq %d wo K %d\n", c,
+                        l0.qkvz.N, l0.ge.N, l0.de.K, l0.de.N, l0.ssm_out.K, K.ly[3].wq.N, K.ly[3].wo.K);
+                return false;
+            }
+            // activations
+            K.x = qr_alloc(D); K.R = qr_alloc(HCD); K.xn = qr_alloc(HCD); K.li = qr_alloc(HCR + HC); K.lo = qr_alloc(HCR);
+            K.inj = qr_alloc(HC); K.gate = qr_alloc(HCD); K.mixed = qr_alloc(D); K.part = qr_alloc(D); K.peer = qr_alloc(D); K.blk = qr_alloc(D);
+            QR_CHECK(hipMalloc(&K.aq, HCD)); K.as = qr_alloc(HCD / 32);
+            K.y = qr_alloc(l0.qkvz.N); K.bav = qr_alloc(2 * QR_HVL); K.conv = qr_alloc(QR_CCHL); K.core = qr_alloc(QR_HVL * SS); K.fo = qr_alloc(QR_HVL * SS);
+            K.qg = qr_alloc(QR_HQL * 2 * HD); K.kr = qr_alloc(HD); K.vr = qr_alloc(HD); K.ao = qr_alloc(QR_HQL * HD);
+            K.logits_r = qr_alloc(NE); K.g = qr_alloc(NE_USED * FFE / 2); K.u = qr_alloc(NE_USED * FFE / 2); K.act = qr_alloc(NE_USED * FFE / 2);
+            K.yd = qr_alloc((size_t) NE_USED * D); K.g2 = qr_alloc(FFS / 2); K.u2 = qr_alloc(FFS / 2); K.act2 = qr_alloc(FFS / 2);
+            K.ys = qr_alloc(D); K.sg = qr_alloc(1); K.wts = qr_alloc(NE_USED);
+            QR_CHECK(hipMalloc(&K.ids, NE_USED * sizeof(int)));
+            K.emb = qr_alloc(PLE_HEADS * PLE_DIM); K.key = qr_alloc(HCD); K.val = qr_alloc(D); K.pgate = qr_alloc(HC);
+            K.gated = qr_alloc(HCD); K.pnorm = qr_alloc(HCD); K.pconv_out = qr_alloc(HCD);
+            QR_CHECK(hipMalloc(&K.rows, PLE_HEADS * sizeof(int)));
+            K.ple_hist = qr_alloc((size_t) 3 * NGRAM * HCD);
+            K.logits = qr_alloc(nvl);
+        }
+        return true;
+    }
+
+    // ---- per-card pieces (the current device is card c)
+    void quant(qr_card & K, const float * x, int n) {
+        qr_quant<<<(n / 32 + QR_TPB - 1) / QR_TPB, QR_TPB>>>(x, n, K.aq, K.as);
+    }
+    void gemv(qr_card & K, const qw & W, float * y, int nout, float scale = 1.f, const int * ids = nullptr, int nper = 0, int a_stride = 0) {
+        qr_gemv<<<(nout + 3) / 4, QR_TPB>>>(W, K.aq, K.as, y, nout, ids, nper, a_stride, scale);
+    }
+    // GatedResidual mix of R: xn, inject, mixed. W_di null: the head mixer (down only)
+    void mix(qr_card & K, const float * nw, const qw & di, const qw & up, bool has_inj) {
+        qr_rms<<<HC, QR_TPB>>>(K.R, nw, K.xn, D, hp.eps);
+        quant(K, K.xn, HCD);
+        gemv(K, di, K.li, di.N);
+        qr_hc_lo<<<nb(HCR + HC), QR_TPB>>>(K.li, 1.f / HC, HCR, K.lo, K.inj, has_inj ? HC : 0);
+        quant(K, K.lo, HCR);
+        gemv(K, up, K.gate, HCD);
+        qr_hc_mixed<<<nb(D), QR_TPB>>>(K.xn, K.gate, K.mixed);
+    }
+    void gdn(qr_card & K, int il) {
+        const qr_layer & l = K.ly[il];
+        quant(K, K.mixed, D);
+        gemv(K, l.qkvz, K.y, l.qkvz.N);
+        gemv(K, l.ba, K.bav, 2 * QR_HVL);
+        qr_gdn_conv<<<nb(QR_CCHL), QR_TPB>>>(K.y, K.gdn_hist[il], l.conv, K.conv);
+        qr_gdn_step<<<QR_HVL, SS>>>(K.conv, K.y + QR_CCHL, K.bav, l.dt, l.a, l.ssm_norm, K.gdn_state[il], hp.eps, K.core, K.fo);
+        quant(K, K.fo, QR_HVL * SS);
+        gemv(K, l.ssm_out, K.part, D);
+    }
+    void attn(qr_card & K, int il, int pos) {
+        const qr_layer & l = K.ly[il];
+        quant(K, K.mixed, D);
+        gemv(K, l.wq, K.qg, l.wq.N);
+        gemv(K, l.wk, K.kr, HD);
+        gemv(K, l.wv, K.vr, HD);
+        qr_attn_prep<<<QR_HQL + 1, HD>>>(K.qg, K.kr, K.vr, l.qn, l.kn, K.kc[il], K.vc[il], pos, hp.rope_base, hp.eps);
+        qr_attn<<<QR_HQL, HD, (size_t) (pos + 1) * 4>>>(K.qg, K.kc[il], K.vc[il], pos, K.ao);
+        quant(K, K.ao, QR_HQL * HD);
+        gemv(K, l.wo, K.part, D);
+    }
+    void ffn(qr_card & K, int il) {
+        const qr_layer & l = K.ly[il];
+        constexpr int FL = FFE / 2, FSL = FFS / 2;
+        qr_gemv_f32<<<NE / 4, QR_TPB>>>(l.router, K.mixed, K.logits_r, NE, D);
+        qr_moe_pick<<<1, NE>>>(K.logits_r, K.ids, K.wts, hp.expert_scale);
+        quant(K, K.mixed, D);
+        gemv(K, l.ge, K.g, NE_USED * FL, 1.f, K.ids, FL, 0);
+        gemv(K, l.ue, K.u, NE_USED * FL, 1.f, K.ids, FL, 0);
+        gemv(K, l.gs, K.g2, FSL);
+        gemv(K, l.us, K.u2, FSL);
+        qr_swiglu<<<nb(NE_USED * FL), QR_TPB>>>(K.g, K.u, K.act, NE_USED * FL);
+        quant(K, K.act, NE_USED * FL);
+        gemv(K, l.de, K.yd, NE_USED * D, 1.f, K.ids, D, FL);
+        qr_moe_sum<<<nb(D), QR_TPB>>>(K.yd, K.wts, K.part);
+        qr_swiglu<<<nb(FSL), QR_TPB>>>(K.g2, K.u2, K.act2, FSL);
+        quant(K, K.act2, FSL);
+        gemv(K, l.ds, K.ys, D);
+        qr_shexp_add<<<1, QR_TPB>>>(l.sgw, K.mixed, K.ys, K.part, K.sg);
+    }
+    void ple(qr_card & K, int pos, const int * rows_h) {
+        const qr_layer & l = K.ly[PLE_LAYER];
+        QR_CHECK(hipMemcpy(K.rows, rows_h, PLE_HEADS * sizeof(int), hipMemcpyHostToDevice));
+        qr_ple_gather<<<PLE_HEADS, PLE_DIM>>>(K.ple_v, K.ple_s, K.ple_ld, K.rows, K.emb);
+        quant(K, K.emb, PLE_HEADS * PLE_DIM);
+        gemv(K, l.ple_key, K.key, HCD);
+        gemv(K, l.ple_value, K.val, D);
+        qr_ple_gate<<<HC, QR_TPB>>>(K.key, K.R, l.pnk, l.pnq, K.val, hp.eps, K.pgate, K.gated);
+        qr_rms<<<HC, QR_TPB>>>(K.gated, l.pnc, K.pnorm, D, hp.eps);
+        qr_ple_conv<<<nb(HCD), QR_TPB>>>(K.pnorm, K.ple_hist, l.pconv, K.gated, K.R, K.pconv_out, pos);
+    }
+
+    // the cards' partials summed into blk on both: each card adds the other's copy
+    void allreduce() {
+        for (int c = 0; c < 2; c++) { on(c); QR_CHECK(hipDeviceSynchronize()); }
+        QR_CHECK(hipMemcpyPeer(C[1].peer, C[1].dev, C[0].part, C[0].dev, D * 4));
+        QR_CHECK(hipMemcpyPeer(C[0].peer, C[0].dev, C[1].part, C[1].dev, D * 4));
+        for (int c = 0; c < 2; c++) {
+            on(c);
+            QR_CHECK(hipMemcpy(C[c].blk, C[c].part, D * 4, hipMemcpyDeviceToDevice));
+            qr_add<<<nb(D), QR_TPB>>>(C[c].blk, C[c].peer, D);
+        }
+    }
+
+    static std::string nm(const char * s, int il) { return il < 0 ? std::string(s) : std::string(s) + "-" + std::to_string(il); }
+    void dump_mix(int il, int occ, bool inj) {
+        qr_card & K = C[0];
+        dump.addf(nm("hc_norm", il), occ, K.xn, {HCD});
+        if (inj) dump.addf(nm("hc_inject", il), occ, K.inj, {HC});
+        dump.addf(nm("hc_gate", il), occ, K.gate, {HCD});
+        dump.addf(nm("hc_mixed", il), occ, K.mixed, {D});
+    }
+
+    // one token at position pos; returns the greedy next token. The logits of the last
+    // call stay in last_logits.
+    std::vector<float> last_logits;
+    int step(int tok, int pos) {
+        toks.push_back(tok);
+        int rows_h[PLE_HEADS];
+        {
+            const int n = (int) toks.size();
+            q40_ple_rows(tok, n >= 2 ? toks[n - 2] : -1, n >= 3 ? toks[n - 3] : -1, hp, rows_h);
+        }
+        for (int c = 0; c < 2; c++) { on(c); qr_embed<<<1, QR_TPB>>>(C[c].emb_v, C[c].emb_s, C[c].emb_ld, tok, C[c].x, C[c].R); }
+        for (int il = 0; il < NL; il++) {
+            if (il == PLE_LAYER) {
+                for (int c = 0; c < 2; c++) { on(c); ple(C[c], pos, rows_h); }
+                on(0);
+                dump.addf("ple_embd", 0, C[0].emb, {PLE_HEADS * PLE_DIM});
+                dump.addf(nm("ple_gate", il), 0, C[0].pgate, {HC, 1});
+                dump.addf(nm("ple_gated_value", il), 0, C[0].gated, {HC, D});
+                dump.addf(nm("ple_conv_out", il), 0, C[0].pconv_out, {HC, D});
+            }
+            const qr_layer & l = C[0].ly[il];
+            for (int c = 0; c < 2; c++) { on(c); mix(C[c], C[c].ly[il].hc_norm[0], C[c].ly[il].hc_di[0], C[c].ly[il].hc_up[0], true); }
+            on(0); dump_mix(il, 0, true);
+            for (int c = 0; c < 2; c++) { on(c); if (l.recr) gdn(C[c], il); else attn(C[c], il, pos); }
+            allreduce();
+            on(0); dump.addf(nm(l.recr ? "linear_attn_out" : "attn_output", il), 0, C[0].blk, {D});
+            for (int c = 0; c < 2; c++) { on(c); qr_hc_combine<<<nb(HCD), QR_TPB>>>(C[c].R, C[c].inj, C[c].blk); }
+            on(0); dump.addf(nm("hc_combine", il), 0, C[0].R, {HC, D});
+            for (int c = 0; c < 2; c++) { on(c); mix(C[c], C[c].ly[il].hc_norm[1], C[c].ly[il].hc_di[1], C[c].ly[il].hc_up[1], true); }
+            on(0); dump_mix(il, 1, true);
+            for (int c = 0; c < 2; c++) { on(c); ffn(C[c], il); }
+            on(0); dump.addi(nm("ffn_moe_topk", il), 0, C[0].ids, NE_USED);
+            allreduce();
+            on(0); dump.addf(nm("ffn_out", il), 0, C[0].blk, {D});
+            for (int c = 0; c < 2; c++) { on(c); qr_hc_combine<<<nb(HCD), QR_TPB>>>(C[c].R, C[c].inj, C[c].blk); }
+            on(0); dump.addf(nm("l_last", il), 0, C[0].R, {HC, D});
+        }
+        // the head mixer (mix-only, it is the output norm), then the vocabulary halves
+        for (int c = 0; c < 2; c++) {
+            on(c);
+            mix(C[c], C[c].head_norm, C[c].head_down, C[c].head_up, false);
+            quant(C[c], C[c].mixed, D);
+            gemv(C[c], C[c].out_w, C[c].logits, nvl);
+        }
+        on(0); dump_mix(-1, 0, false);
+        dump.addf("result_norm", 0, C[0].mixed, {D});
+        last_logits.resize((size_t) 2 * nvl);
+        for (int c = 0; c < 2; c++) { on(c); QR_CHECK(hipMemcpy(last_logits.data() + (size_t) c * nvl, C[c].logits, (size_t) nvl * 4, hipMemcpyDeviceToHost)); }
+        dump.addh("result_output", 0, last_logits.data(), {2 * (int64_t) nvl});
+        int best = 0;
+        for (int v = 1; v < 2 * nvl; v++) if (last_logits[v] > last_logits[best]) best = v;
+        return best;
+    }
+};
+
+// M2's driver: the prompt one token at a time (dumping every token's tensors into
+// dump_dir when given), then n_gen greedy tokens. Returns the number generated, -1 on
+// failure. Stops at an EOS / EOG id of the GGUF.
+extern "C" int qz_qwen4_m2_run(const char * model, const int32_t * prompt, int n, int n_gen, int32_t * gen, const char * dump_dir) {
+    if (qz_dev_select()) return -1;
+    qz_gguf g;
+    if (!g.open(model)) { fprintf(stderr, "qwen4 m2: cannot open %s\n", model); return -1; }
+    auto E = std::make_unique<qr_engine>();
+    if (!parse(g, E->hp) || !check_tensors(g)) return -1;
+    if (n + n_gen > QR_MAXCTX) { fprintf(stderr, "qwen4 m2: %d tokens over the bring-up context %d\n", n + n_gen, QR_MAXCTX); return -1; }
+    if (!E->load(model, g)) return -1;
+    E->dump.on = dump_dir != nullptr;
+    const auto t0 = std::chrono::steady_clock::now();
+    int next = -1;
+    for (int i = 0; i < n; i++) next = E->step(prompt[i], i);
+    const double tp = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    if (dump_dir) {
+        E->dump.write(dump_dir);
+        qr_dump::npy(std::string(dump_dir) + "/logits_last.npy", "<f4", {(int64_t) E->last_logits.size()}, E->last_logits.data(), E->last_logits.size() * 4);
+        E->dump.on = false;
+    }
+    int k = 0;
+    for (; k < n_gen; k++) {
+        gen[k] = next;
+        if (next == E->hp.eos || next == E->hp.ple_eos) { k++; break; }
+        if (k + 1 < n_gen) next = E->step(next, n + k);
+    }
+    const double tt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    fprintf(stderr, "qwen4 m2: %d prompt tokens in %.2f s, %d generated, %.2f s total\n", n, tp, k, tt);
+    return k;
+}
