@@ -217,8 +217,44 @@ Results on the MI50s:
 - **Speed**: about 20 tok/s. Each token makes about 2000 launches and 80 host syncs.
   It's a reference, not a server path.
 
-*M2b, open*: fold the bring-up phases into the persistent cycle (qwen35's frame, inkling2's
-MoE and verify rows), checked against M2a per layer.
+*M2b, the persistent decode cycle, built 2026-12-04*:
+- Code: `qwen4_cycle.h`: kernel `q4_cycle`, engine `q4c_engine`, entry `qz_qwen4_m2b_run`.
+  `QWEN4_ENGINE=cycle m2_run ...` selects it.
+- Design: one launch per card per token, one block per CU (60 × 512 threads), separated
+  by `qz_grid_barrier`.
+  - Every block recomputes the replicated small work into its own LDS: stream norms,
+    each activation's Q8 rounding, the softmax top-8, the PLE gates. That costs no
+    barrier.
+  - GEMV rows are spread over every wave of the grid.
+  - TP2 partials are pushed into the peer's uncached inbox (`qz_xalloc`) as they are
+    made. Then one system-scope flag per exchange, a monotonic sequence with parity
+    double-buffering, and the sum is taken in card order.
+  - The host only passes the token, the position and the 16 PLE rows, and reads back
+    the per-card argmax.
+  - Per layer: GR mix 2 barriers + block 2–4 + exchange 2, twice. About 14 barriers
+    and 2 exchanges per layer.
+- Against M2a, op by op (`check.py cmp`, chat_short): bit-identical or within 1e-6
+  until the first Q8 rounding flip (layer 0, token 26: one 32-block of the GR `lo`).
+  From there it drifts like M2a vs llama.cpp: the cycle's GEMV sums run in another
+  order.
+- Greedy vs llama.cpp:
+
+| Prompt | Greedy tokens equal to llama.cpp |
+|---|---|
+| chat_short | 8 / 8 |
+| eos_mid | 16 / 16 |
+| code | 37, then a near-tie |
+| chat_think | 10, then a near-tie |
+
+  - Teacher-forced to the divergence point, M2a's top-2 margins there are 0.22
+    (`code`) and 0.52 logits (`chat_think`). The cycle flips both.
+  - eos_mid now takes llama.cpp's own `\n` vs `\n\n` choice.
+- **Speed**: 68 tok/s decode and 43 tok/s prompt (one token per launch), vs M2a's 20.
+  Not yet profiled. Candidates:
+  - The GDN step runs on 16 blocks with a serial 128-wide state row per thread.
+  - Attention runs on 8 blocks.
+  - Barrier count.
+  - The weights alone (about 1.6 GB per card per token) would allow several times this.
 
 **M3 — chunked prefill.** 2048-token chunks: GR on [M, 8192] rows, grouped expert GEMMs,
 PLE over a chunk with the carried 2 tokens and conv history, the GDN scan.

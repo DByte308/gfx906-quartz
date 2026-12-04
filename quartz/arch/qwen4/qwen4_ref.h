@@ -391,31 +391,38 @@ struct qr_engine {
 // M2's driver: the prompt one token at a time (dumping every token's tensors into
 // dump_dir when given), then n_gen greedy tokens. Returns the number generated, -1 on
 // failure. Stops at an EOS / EOG id of the GGUF.
-extern "C" int qz_qwen4_m2_run(const char * model, const int32_t * prompt, int n, int n_gen, int32_t * gen, const char * dump_dir) {
+template <class E> static int qr_drive(const char * model, const int32_t * prompt, int n, int n_gen, int32_t * gen, const char * dump_dir, const char * tag) {
     if (qz_dev_select()) return -1;
     qz_gguf g;
-    if (!g.open(model)) { fprintf(stderr, "qwen4 m2: cannot open %s\n", model); return -1; }
-    auto E = std::make_unique<qr_engine>();
-    if (!parse(g, E->hp) || !check_tensors(g)) return -1;
-    if (n + n_gen > QR_MAXCTX) { fprintf(stderr, "qwen4 m2: %d tokens over the bring-up context %d\n", n + n_gen, QR_MAXCTX); return -1; }
-    if (!E->load(model, g)) return -1;
-    E->dump.on = dump_dir != nullptr;
+    if (!g.open(model)) { fprintf(stderr, "qwen4 %s: cannot open %s\n", tag, model); return -1; }
+    auto E_ = std::make_unique<E>();
+    if (!parse(g, E_->hp) || !check_tensors(g)) return -1;
+    if (n + n_gen > QR_MAXCTX) { fprintf(stderr, "qwen4 %s: %d tokens over the bring-up context %d\n", tag, n + n_gen, QR_MAXCTX); return -1; }
+    if (!E_->load(model, g)) return -1;
+    E_->dump.on = dump_dir != nullptr;
     const auto t0 = std::chrono::steady_clock::now();
     int next = -1;
-    for (int i = 0; i < n; i++) next = E->step(prompt[i], i);
-    const double tp = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    for (int i = 0; i < n; i++) next = E_->step(prompt[i], i);
+    const auto t1 = std::chrono::steady_clock::now();
+    const double tp = std::chrono::duration<double>(t1 - t0).count();
     if (dump_dir) {
-        E->dump.write(dump_dir);
-        qr_dump::npy(std::string(dump_dir) + "/logits_last.npy", "<f4", {(int64_t) E->last_logits.size()}, E->last_logits.data(), E->last_logits.size() * 4);
-        E->dump.on = false;
+        E_->dump.write(dump_dir);
+        qr_dump::npy(std::string(dump_dir) + "/logits_last.npy", "<f4", {(int64_t) E_->last_logits.size()}, E_->last_logits.data(), E_->last_logits.size() * 4);
+        E_->dump.on = false;
     }
+    const auto t2 = std::chrono::steady_clock::now();
     int k = 0;
     for (; k < n_gen; k++) {
         gen[k] = next;
-        if (next == E->hp.eos || next == E->hp.ple_eos) { k++; break; }
-        if (k + 1 < n_gen) next = E->step(next, n + k);
+        if (next == E_->hp.eos || next == E_->hp.ple_eos) { k++; break; }
+        if (k + 1 < n_gen) next = E_->step(next, n + k);
     }
-    const double tt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    fprintf(stderr, "qwen4 m2: %d prompt tokens in %.2f s, %d generated, %.2f s total\n", n, tp, k, tt);
+    const double tg = std::chrono::duration<double>(std::chrono::steady_clock::now() - t2).count();
+    fprintf(stderr, "qwen4 %s: %d prompt tokens in %.2f s (%.1f tok/s), %d generated in %.2f s (%.1f tok/s)\n", tag, n, tp, n / tp,
+            k, tg, k > 1 ? (k - 1) / tg : 0.0);
     return k;
+}
+
+extern "C" int qz_qwen4_m2_run(const char * model, const int32_t * prompt, int n, int n_gen, int32_t * gen, const char * dump_dir) {
+    return qr_drive<qr_engine>(model, prompt, n, n_gen, gen, dump_dir, "m2");
 }
