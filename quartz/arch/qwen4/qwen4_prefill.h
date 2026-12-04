@@ -1352,7 +1352,7 @@ struct p4_card {
     hipStream_t st = nullptr, aux = nullptr;
     hipEvent_t evx[2] = {}, ev_sh0 = nullptr, ev_sh1 = nullptr;
     rocblas_handle index_blas = nullptr;
-    float * index_raw = nullptr, * index_q = nullptr;
+    float * index_raw = nullptr, * index_q = nullptr, * index_scores = nullptr;
     uint8_t * index_keep = nullptr;
     float * R, * INV, * LI, * INJ, * GATE, * MIX, * SG;
     p4_plane P8K, P256, P2K, PA, PS, PE;
@@ -1417,6 +1417,8 @@ struct q4p_engine : q4c_engine {
                 b.index_raw = alloc<float>(M * IDXD, false);
                 b.index_q = alloc<float>(M * NIDX * IDXD, false);
                 b.index_keep = alloc<uint8_t>(M * (capacity / CRATIO), false);
+                if (capacity / CRATIO > QSA_SHORT_POOLS)
+                    b.index_scores = alloc<float>(M * (capacity / CRATIO), false);
                 index_blas_check(rocblas_create_handle(&b.index_blas));
                 index_blas_check(rocblas_set_stream(b.index_blas, b.st));
             }
@@ -1459,7 +1461,15 @@ struct q4p_engine : q4c_engine {
         if (sparse_rows > 0) {
             project(layer.wq, b.MIX + (size_t) (first_sparse - p0) * D, b.index_q, NIDX * IDXD, sparse_rows);
             qsa_query_rows<<<sparse_rows, NIDX * 64, 0, b.st>>>(b.index_q, layer.qnorm, first_sparse, hp.rope_base, hp.eps);
-            qsa_mask_rows<<<sparse_rows, QSA_PF_THREADS, 0, b.st>>>(layer.pooled, b.index_q, b.index_keep, first_sparse, capacity / CRATIO);
+            const int stride = capacity / CRATIO;
+            const int complete = (p0 + m) / CRATIO;
+            if (complete <= QSA_SHORT_POOLS) {
+                qsa_mask_rows<<<sparse_rows, QSA_PF_THREADS, 0, b.st>>>(layer.pooled, b.index_q, b.index_keep, first_sparse, stride);
+            } else {
+                const int tiles = (complete + QSA_SCORE_TILE - 1) / QSA_SCORE_TILE;
+                qsa_score_tiles<<<dim3(tiles, sparse_rows), QSA_PF_THREADS, 0, b.st>>>(layer.pooled, b.index_q, b.index_scores, first_sparse, stride);
+                qsa_mask_large<<<sparse_rows, QSA_PF_THREADS, 0, b.st>>>(b.index_scores, b.index_keep, first_sparse, stride);
+            }
         }
     }
 

@@ -563,6 +563,7 @@ __global__ void __launch_bounds__(CY_T) q4_cycle(qz_barrier_state * bst, const q
             __half pw[QR_HQL * Q4_FL_TP];
         } fl;
         qsa_sort<CY_T>::storage_type index_sort;
+        qsa_radix_storage<CY_T> index_radix;
     } sm;
     int8_t * const s_aq = sm.w.aq;
     float * const s_as = sm.w.as;
@@ -1057,8 +1058,12 @@ __global__ void __launch_bounds__(CY_T) q4_cycle(qz_barrier_state * bst, const q
                 qsa_scores(L.index.pooled, A.index_q, A.index_scores, complete,
                            wave * nb + blockIdx.x, nb * CY_W);
                 bar();
-                if (blockIdx.x == 0)
-                    qsa_select<CY_T>(A.index_scores, A.index_keep, complete, sm.index_sort);
+                if (blockIdx.x == 0) {
+                    if (complete <= QSA_SHORT_POOLS)
+                        qsa_select<CY_T>(A.index_scores, A.index_keep, complete, sm.index_sort);
+                    else
+                        qsa_select_large<CY_T>(A.index_scores, A.index_keep, complete, sm.index_radix);
+                }
                 bar();
             }
             // Split-K flash-decoding across all 60 blocks (1 KV head x 60 splits, 1 Q head/wave)

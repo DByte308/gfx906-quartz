@@ -2,7 +2,7 @@
 // position order and mask out groups the indexer did not select.
 #pragma once
 
-constexpr int QSA_POOLS = QSA_MAXCTX / CRATIO;
+constexpr int QSA_POOLS = QSA_SHORT_POOLS;
 constexpr int QSA_KEEP = IDX_TOPK / CRATIO;
 constexpr int QSA_PF_THREADS = 256;
 
@@ -103,6 +103,81 @@ __device__ __forceinline__ void qsa_select(const float * scores, uint8_t * keep,
         if (tid * ITEMS + i < QSA_KEEP)
             keep[QSA_POOLS - (keys[i] & 4095u)] = 1;
     }
+}
+
+// At long context score in tiles, then select an exact global cutoff. A 48-bit
+// key orders nonnegative float scores first and earlier pool positions second.
+// Only the cutoff is needed because the flash kernels consume a keep mask.
+constexpr int QSA_SCORE_TILE = 512;
+constexpr int QSA_POOL_BITS = 16;
+constexpr int QSA_LAST_POOL = (1 << QSA_POOL_BITS) - 1;
+static_assert(QSA_MAXCTX / CRATIO <= QSA_LAST_POOL + 1);
+
+template <int THREADS> struct qsa_radix_storage {
+    unsigned int hist[THREADS / 64][256];
+    uint64_t cutoff;
+    int rank;
+};
+
+__device__ __forceinline__ uint64_t qsa_key(const float * scores, int p) {
+    return (uint64_t(__float_as_uint(scores[p])) << QSA_POOL_BITS) | (QSA_LAST_POOL - p);
+}
+
+template <int THREADS>
+__device__ __forceinline__ void qsa_select_large(const float * scores, uint8_t * keep, int complete,
+                                                 qsa_radix_storage<THREADS> & work) {
+    const int tid = threadIdx.x, wave = tid >> 6;
+    if (tid == 0) {
+        work.cutoff = 0;
+        work.rank = QSA_KEEP;
+    }
+    __syncthreads();
+    for (int shift = 40; shift >= 0; shift -= 8) {
+        for (int bin = tid; bin < THREADS / 64 * 256; bin += THREADS)
+            work.hist[bin / 256][bin % 256] = 0;
+        __syncthreads();
+        const uint64_t prefix = work.cutoff >> (shift + 8);
+        for (int p = tid; p < complete; p += THREADS) {
+            const uint64_t key = qsa_key(scores, p);
+            if ((key >> (shift + 8)) == prefix)
+                atomicAdd(&work.hist[wave][(key >> shift) & 255], 1u);
+        }
+        __syncthreads();
+        if (tid < 256) {
+            unsigned int n = work.hist[0][tid];
+            for (int w = 1; w < THREADS / 64; ++w) n += work.hist[w][tid];
+            work.hist[0][tid] = n;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            int bin = 255, rank = work.rank;
+            while (bin > 0 && rank > (int) work.hist[0][bin])
+                rank -= work.hist[0][bin--];
+            work.rank = rank;
+            work.cutoff |= uint64_t(bin) << shift;
+        }
+        __syncthreads();
+    }
+    for (int p = tid; p < complete; p += THREADS)
+        keep[p] = qsa_key(scores, p) >= work.cutoff;
+}
+
+__global__ void qsa_score_tiles(const __half * pooled, const float * q, float * scores,
+                                int first_pos, int stride) {
+    const int row = blockIdx.y;
+    const int first = blockIdx.x * QSA_SCORE_TILE;
+    const int end = min(first + QSA_SCORE_TILE, (first_pos + row + 1) / CRATIO);
+    if (first >= end) return;
+    qsa_scores(pooled, q + (size_t) row * NIDX * IDXD, scores + (size_t) row * stride,
+               end, first + (threadIdx.x >> 6), QSA_PF_THREADS / 64);
+}
+
+__global__ void qsa_mask_large(const float * scores, uint8_t * keep, int first_pos, int stride) {
+    __shared__ qsa_radix_storage<QSA_PF_THREADS> work;
+    const int row = blockIdx.x;
+    const size_t offset = (size_t) row * stride;
+    qsa_select_large<QSA_PF_THREADS>(scores + offset, keep + offset,
+                                      (first_pos + row + 1) / CRATIO, work);
 }
 
 __global__ void qsa_store_raw(const float * from, __half * raw, int count) {

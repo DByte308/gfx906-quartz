@@ -14,7 +14,8 @@ inline double q40_ctx_bytes(int ctx) {
     const int pools = ctx / CRATIO;
     const double keys = (double) layers * (ctx + pools) * IDXD * sizeof(__half);
     const double weights = (double) layers * (NIDX + 1) * IDXD * D * sizeof(float);
-    const double pf = (double) P4_M * ((NIDX + 1) * IDXD * sizeof(float) + pools * sizeof(uint8_t));
+    const double pf = (double) P4_M * ((NIDX + 1) * IDXD * sizeof(float) + pools * sizeof(uint8_t)
+                         + (pools > QSA_SHORT_POOLS ? pools * sizeof(float) : 0));
     const double decode = NIDX * IDXD * sizeof(float) + pools * (sizeof(float) + sizeof(uint8_t));
     return kv + keys + weights + pf + decode;
 }
