@@ -110,28 +110,17 @@ template <class F> __device__ __forceinline__ void cy_quant(int n, int8_t * aq, 
 // the weight row and the activation offset, out(r, v) takes the result (in one lane)
 template <class MAP, class OUT> __device__ __forceinline__ void cy_gemv(const qw & W, int n, const int8_t * aq, const float * as,
                                                                        MAP map, OUT out) {
-    const int nu = W.K / 32, lpr = nu < 64 ? nu : 64, rpw = 64 / lpr;
+    const int lpr = qr_mmvq_lpr(W.K), rpw = 64 / lpr, nu = W.K / 32;
     const int lane = threadIdx.x & 63, sub = lane / lpr, li = lane % lpr;
     const int gw = blockIdx.x * CY_W + (threadIdx.x >> 6), nw = gridDim.x * CY_W;
     for (int r0 = gw * rpw; r0 < n; r0 += nw * rpw) {
         const int r = r0 + sub;
-        float acc = 0.f;
-        if (r < n) {
+        if (r < n) {       // rows of a wave end together: n is a multiple of rpw
             int64_t prow; int aoff;
             map(r, prow, aoff);
-            const int8_t * w = W.v + prow * W.ldv;
-            const __half * ws = W.s + prow * nu;
-            for (int u = li; u < nu; u += lpr) {
-                const uint4 w0 = *(const uint4 *) (w + u * 32), w1 = *(const uint4 *) (w + u * 32 + 16);
-                const uint4 a0 = *(const uint4 *) (aq + aoff + u * 32), a1 = *(const uint4 *) (aq + aoff + u * 32 + 16);
-                int d = 0;
-                DOT4(d, w0.x, a0.x); DOT4(d, w0.y, a0.y); DOT4(d, w0.z, a0.z); DOT4(d, w0.w, a0.w);
-                DOT4(d, w1.x, a1.x); DOT4(d, w1.y, a1.y); DOT4(d, w1.z, a1.z); DOT4(d, w1.w, a1.w);
-                acc += (float) d * __half2float(ws[u]) * as[aoff / 32 + u];
-            }
+            const float acc = qr_mmvq(W.v + prow * W.ldv, W.s + prow * nu, aq + aoff, as + aoff / 32, W.K, li, lpr);
+            if (li == 0) out(r, acc);
         }
-        for (int o = lpr / 2; o > 0; o >>= 1) acc += __shfl_xor(acc, o, 64);
-        if (r < n && li == 0) out(r, acc);
     }
 }
 #define CY_ID [](int r, int64_t & p, int & a) { p = r; a = 0; }

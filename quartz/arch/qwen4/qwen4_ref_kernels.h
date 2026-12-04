@@ -68,27 +68,52 @@ __global__ void qr_quant(const float * x, int n, int8_t * q, float * s) {
 
 // y[r] = scale * W[row(r)] . a(r): a wave per output row. With ids, output r reads weight
 // row ids[r / nper] * nper + r % nper and activation r / nper (a_stride values apart).
+// One Q8_0 row . the Q8 activation, summed in the order of llama.cpp's mul_mat_vec_q on GCN
+// for one column (mmvq.cu, ncols_dst 1: 2 waves of 64 threads per row, VDR 2, so threads
+// 4m .. 4m+3 take the four 8-value quarters of 32-block m). Thread t adds its quarters of
+// blocks t/4, t/4 + 32, ... in order, tmp = fma(d_w * d_a, sumi, tmp); wave 1's tmp is added
+// to wave 0's (thread t + 64 to t), and the DPP reduction is a pairwise tree over the 64
+// lanes. Only that tree is fixed, not which lane computes what: here lane m plays threads
+// 4m .. 4m+3 and 4m+64 .. 4m+67 (blocks m + 32 i and m + 16 + 32 i, 32-byte loads), sums
+// its four leaves as the tree's first two levels, and a butterfly over lpr lanes does the
+// rest. Zero leaves keep the tree exact, so K <= 256 takes K / 32 lanes, else 16.
+__device__ __forceinline__ int qr_mmvq_lpr(int K) { return K <= 256 ? K / 32 : 16; }
+__device__ __forceinline__ float qr_mmvq(const int8_t * w, const __half * ws, const int8_t * a, const float * as, int K, int li, int lpr) {
+    #pragma clang fp contract(off)          // the accumulation's FMA is explicit; nothing else may fuse
+    const int nb = K / 32;
+    float t[2][4] = {{0.f, 0.f, 0.f, 0.f}, {0.f, 0.f, 0.f, 0.f}};
+    #pragma unroll
+    for (int h = 0; h < 2; h++)
+        for (int kb = li + 16 * h; kb < nb; kb += 32) {
+            const int4 w0 = *(const int4 *) (w + kb * 32), w1 = *(const int4 *) (w + kb * 32 + 16);
+            const int4 a0 = *(const int4 *) (a + kb * 32), a1 = *(const int4 *) (a + kb * 32 + 16);
+            const float d = __half2float(ws[kb]) * as[kb];
+            int s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+            DOT4(s0, w0.x, a0.x); DOT4(s0, w0.y, a0.y);
+            DOT4(s1, w0.z, a0.z); DOT4(s1, w0.w, a0.w);
+            DOT4(s2, w1.x, a1.x); DOT4(s2, w1.y, a1.y);
+            DOT4(s3, w1.z, a1.z); DOT4(s3, w1.w, a1.w);
+            t[h][0] = __builtin_fmaf(d, (float) s0, t[h][0]);
+            t[h][1] = __builtin_fmaf(d, (float) s1, t[h][1]);
+            t[h][2] = __builtin_fmaf(d, (float) s2, t[h][2]);
+            t[h][3] = __builtin_fmaf(d, (float) s3, t[h][3]);
+        }
+    float v = ((t[0][0] + t[1][0]) + (t[0][1] + t[1][1])) + ((t[0][2] + t[1][2]) + (t[0][3] + t[1][3]));
+    for (int o = 1; o < lpr; o <<= 1) v += __shfl_xor(v, o, 64);
+    return v;
+}
+
 __global__ void qr_gemv(qw W, const int8_t * aq, const float * as, float * y, int nout,
                         const int * ids, int nper, int a_stride, float scale) {
-    const int r = blockIdx.x * (blockDim.x >> 6) + (threadIdx.x >> 6), lane = threadIdx.x & 63;
+    const int lpr = qr_mmvq_lpr(W.K), lane = threadIdx.x & 63;
+    const int r = (blockIdx.x * (blockDim.x >> 6) + (threadIdx.x >> 6)) * (64 / lpr) + lane / lpr;
     if (r >= nout) return;
     const int sel = ids ? r / nper : 0;
     const int64_t prow = ids ? (int64_t) ids[sel] * nper + r % nper : r;
     const int8_t * a = aq + (size_t) sel * a_stride;
     const float * sa = as + (size_t) sel * (a_stride / 32);
-    const int8_t * w = W.v + prow * W.ldv;
-    const __half * ws = W.s + prow * (W.K / 32);
-    float acc = 0.f;
-    for (int u = lane; u < W.K / 32; u += 64) {
-        const int * w4 = (const int *) (w + u * 32);
-        const int * a4 = (const int *) (a + u * 32);
-        int d = 0;
-        #pragma unroll
-        for (int i = 0; i < 8; i++) DOT4(d, w4[i], a4[i]);
-        acc += (float) d * __half2float(ws[u]) * sa[u];
-    }
-    acc = qr_wsum(acc);
-    if (lane == 0) y[r] = acc * scale;
+    const float acc = qr_mmvq(W.v + prow * W.ldv, W.s + prow * (W.K / 32), a, sa, W.K, lane % lpr, lpr);
+    if (lane % lpr == 0) y[r] = scale == 1.f ? acc : acc * scale;
 }
 
 // y[r] = W[r] . x, W f32 [N][K]: a wave per row (the router, f32 as llama.cpp's)

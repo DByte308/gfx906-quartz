@@ -256,6 +256,26 @@ Results on the MI50s:
   - Barrier count.
   - The weights alone (about 1.6 GB per card per token) would allow several times this.
 
+*M2c, following llama.cpp's single-token path bit for bit (in progress)*. The batched and
+token-by-token runs of llama.cpp disagree with each other: on `code` `-c 1` leaves the batched
+generation after 8 tokens, and its logits differ from the batched run's by 0.087, as much as
+quartz's. So the reachable target for decode is the token-by-token path, mirrored operation
+by operation, checked against `ref_dump -c 1` dumps:
+- **Q8_0 GEMVs** (`qr_mmvq`, used by M2a and the cycle): mmvq's float order on GCN —
+  per-thread FMA chains over blocks t/4 + 32 i, wave 1 added to wave 0, a pairwise tree
+  over 64 lanes; FMA contraction off elsewhere (the compiler otherwise fuses a leaf into
+  the tree). GR down/inject and up are now bit-identical to llama.cpp on every token whose
+  input is (layer 0: 30/35 and 32/35, the others follow 1-ulp RMS-norm differences).
+  Cost: 68 → 63 tok/s.
+- Greedy after this step: chat_think 64/64 (was 10), eos_mid 64/64 vs `-c 1`; code still
+  splits at 37 (batched) / 8 (`-c 1`).
+- Open: RMS norm (vec path, block 512, `rsqrtf`), GDN conv / l2 norm / delta-net / gated
+  norm, attention (f16 KV, flash-attention vec kernel), softmax / top-k / renorm, the f32
+  GEMVs (router, shared gate), the fused hc_pre / hc_post kernels, PLE. Two need a TP
+  change: ssm_out and attn_output are split over K, and llama.cpp's per-thread chains cross
+  the cut, so bit-exactness needs them row-split with the input gathered (one more
+  exchange per block); the MoE needs per-expert partials exchanged before the weighting.
+
 **M3 — chunked prefill.** 2048-token chunks: GR on [M, 8192] rows, grouped expert GEMMs,
 PLE over a chunk with the carried 2 tokens and conv history, the GDN scan.
 Expert GEMMs: start from inkling2's `ink2_prefill.h` and take the routing/tiling of

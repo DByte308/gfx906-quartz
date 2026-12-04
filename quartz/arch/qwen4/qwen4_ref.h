@@ -328,6 +328,7 @@ struct qr_engine {
     void dump_mix(int il, int occ, bool inj) {
         qr_card & K = C[0];
         dump.addf(nm("hc_norm", il), occ, K.xn, {HCD});
+        dump.addf(nm("hc_lo", il), occ, K.lo, {HCR});
         if (inj) dump.addf(nm("hc_inject", il), occ, K.inj, {HC});
         dump.addf(nm("hc_gate", il), occ, K.gate, {HCD});
         dump.addf(nm("hc_mixed", il), occ, K.mixed, {D});
