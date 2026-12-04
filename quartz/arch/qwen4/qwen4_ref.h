@@ -107,8 +107,10 @@ constexpr size_t QR_RECURRENT = NRECR * (QR_GDN_HIST + QR_GDN_STATE) + QR_PLE_HI
 struct qr_card {
     int c = 0, dev = -1;
     qz_loader L;
-    qr_layer ly[NL];
-    qw out_w, head_down, head_up;
+    qr_layer ly[NLA];
+    qw out_w, head_down, head_up, mtp_eh, mtp_head_down, mtp_head_up;
+    const float * mtp_enorm = nullptr, * mtp_hnorm = nullptr, * mtp_head_norm = nullptr;
+    float * mtp_hidden = nullptr;
     const float * head_norm = nullptr;
     const int8_t * emb_v = nullptr; const __half * emb_s = nullptr; int64_t emb_ld = 0;
     const int8_t * ple_v = nullptr; const __half * ple_s = nullptr; int64_t ple_ld = 0;
@@ -122,7 +124,7 @@ struct qr_card {
     float * logits;
     // state
     float * gdn_hist[NL] = {}, * gdn_state[NL] = {};
-    __half * kc[NL] = {}, * vc[NL] = {};
+    __half * kc[NLA] = {}, * vc[NLA] = {};
     float * recurrent = nullptr, * ple_hist = nullptr;
 };
 
@@ -159,6 +161,7 @@ struct qr_engine {
     int nvl = 0;                 // vocabulary rows per card
     int capacity = QR_MAXCTX;
     bool sparse_attention = false;
+    bool use_mtp = false;
 
     struct allocation {
         int device;
@@ -223,7 +226,7 @@ struct qr_engine {
             K.recurrent = alloc<float>(QR_RECURRENT);
             float * recurrent = K.recurrent;
             auto bn = [](int il, const char * s) { return "blk." + std::to_string(il) + "." + s; };
-            for (int il = 0; il < NL; il++) {
+            for (int il = 0; il < (use_mtp ? NLA : NL); il++) {
                 qr_layer & l = K.ly[il];
                 l.recr = is_attn(il) ? false : true;
                 const char * br[2] = {"attn", "ffn"};
@@ -291,6 +294,15 @@ struct qr_engine {
             K.head_down = qr_q8(L, "output_hc_down.weight");
             K.head_up = qr_q8(L, "output_hc_up.weight");
             K.head_norm = qr_f32(L, "output_hc_norm.weight");
+            if (use_mtp) {
+                K.mtp_eh = qr_q8(L, bn(MTP, "nextn.eh_proj.weight"));
+                K.mtp_enorm = qr_f32(L, bn(MTP, "nextn.enorm.weight"));
+                K.mtp_hnorm = qr_f32(L, bn(MTP, "nextn.hnorm.weight"));
+                K.mtp_head_norm = qr_f32(L, bn(MTP, "nextn.hc_head_norm.weight"));
+                K.mtp_head_down = qr_q8(L, bn(MTP, "nextn.hc_head_down.weight"));
+                K.mtp_head_up = qr_q8(L, bn(MTP, "nextn.hc_head_up.weight"));
+                K.mtp_hidden = alloc<float>(HCD);
+            }
             const qw e = qr_q8(L, "token_embd.weight");
             K.emb_v = e.v; K.emb_s = e.s; K.emb_ld = e.ldv;
             const qw p = qr_q8(L, "per_layer_token_embd.weight");

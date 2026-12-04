@@ -735,13 +735,16 @@ __global__ void __launch_bounds__(SS) k4_gdn_out(const float * o, const float * 
 
 // ------------------------------------------------------------ attention ----
 // q (heads 0 .. HQL-1 -> q16) and k (head HQL -> kc, vc): RMS norm, rope, f16 store
+template <bool KV_ONLY = false>
 __global__ void __launch_bounds__(HD) k4_attn_prep(const float * __restrict__ qg, const float * __restrict__ kr,
                                                    const float * __restrict__ vr, const float * __restrict__ qnw,
                                                    const float * __restrict__ knw, __half * __restrict__ q16,
                                                    __half * __restrict__ kc, __half * __restrict__ vc,
                                                    int p0, float base, float eps) {
     __shared__ float sx[HD], red[HD / 64];
-    const int row = blockIdx.x / (QR_HQL + 1), h = blockIdx.x % (QR_HQL + 1), t = threadIdx.x, pos = p0 + row;
+    constexpr int heads = KV_ONLY ? 1 : QR_HQL + 1;
+    const int row = blockIdx.x / heads, h = KV_ONLY ? QR_HQL : blockIdx.x % heads;
+    const int t = threadIdx.x, pos = p0 + row;
     const float * src = h < QR_HQL ? qg + (size_t) row * QR_HQL * 2 * HD + (size_t) h * 2 * HD : nullptr;
     const float xv = h < QR_HQL ? src[t] : kr[(size_t) row * HD + t];
     float s = xv * xv;
@@ -1345,6 +1348,32 @@ __global__ void __launch_bounds__(256) k4_ple_hist(const float * xn, int p0, int
     for (int c = threadIdx.x; c < HCD; c += 256) hist[(size_t) ((p0 + row) % HIST) * HCD + c] = xn[(size_t) row * HCD + c];
 }
 
+// The draft cache at position p pairs token[p] with target residual[p-1].
+__global__ void k4_mtp_input(const int * tokens, const int8_t * emb, const __half * scale, int64_t ld,
+                             const float * previous, const float * batch_h, const float * enorm,
+                             const float * hnorm, float eps, int stream, float * out) {
+    const int row = blockIdx.x, t = threadIdx.x, tok = tokens[row];
+    const float * h = (row == 0 ? previous : batch_h + (size_t) (row - 1) * HCD) + stream * D;
+    auto e = [&](int i) {
+        return (float) emb[(int64_t) tok * ld + i] * __half2float(scale[(int64_t) tok * (D / 32) + i / 32]);
+    };
+    float es = 0.f, hs = 0.f;
+    for (int i = t; i < D; i += blockDim.x) { const float x = e(i); es += x * x; hs += h[i] * h[i]; }
+    const float ei = 1.f / sqrtf(qr_bsum(es) / D + eps);
+    const float hi = 1.f / sqrtf(qr_bsum(hs) / D + eps);
+    float * dst = out + (size_t) row * 2 * D;
+    for (int i = t; i < D; i += blockDim.x) {
+        dst[i] = e(i) * ei * enorm[i];
+        dst[D + i] = h[i] * hi * hnorm[stream * D + i];
+    }
+}
+
+__global__ void k4_mtp_put(const float * from, float * to, int stream) {
+    const int row = blockIdx.x;
+    for (int i = threadIdx.x; i < D; i += blockDim.x)
+        to[(size_t) row * HCD + stream * D + i] = from[(size_t) row * D + i];
+}
+
 // ---------------------------------------------------------------- host ----
 struct p4_plane { int8_t * q = nullptr; float * s = nullptr; };
 
@@ -1365,6 +1394,7 @@ struct p4_card {
     int * IDS, * PERM, * INV2, * START, * NTL; int4 * TM;
     p4_plane APQ;
     float * KEY, * VAL, * PG, * PXN;
+    float * mtp_R = nullptr;
     int * TOK, * RW;
 };
 
@@ -1405,7 +1435,8 @@ struct q4p_engine : q4c_engine {
             QR_CHECK(hipEventCreateWithFlags(&b.ev_sh0, hipEventDisableTiming));
             QR_CHECK(hipEventCreateWithFlags(&b.ev_sh1, hipEventDisableTiming));
             const size_t M = P4_M;
-            b.R = alloc<float>(M * HCD); b.INV = alloc<float>(M * HC); b.LI = alloc<float>(M * (HCR + HC)); b.INJ = alloc<float>(M * HC); b.GATE = alloc<float>(M * HCD);
+            b.R = alloc<float>(M * HCD);
+            if (use_mtp) b.mtp_R = alloc<float>(M * HCD, false); b.INV = alloc<float>(M * HC); b.LI = alloc<float>(M * (HCR + HC)); b.INJ = alloc<float>(M * HC); b.GATE = alloc<float>(M * HCD);
             b.MIX = alloc<float>(M * D); b.SG = alloc<float>(M);
             b.P8K = pa(HCD, P4_M); b.P256 = pa(HCR, P4_M); b.P2K = pa(D, P4_M); b.PA = pa(QR_HQL * HD > QR_HVL * SS ? QR_HQL * HD : QR_HVL * SS, P4_M);
             b.PS = pa(P4_FSL, P4_M); b.PE = pa(PLE_HEADS * PLE_DIM, P4_M);
@@ -1570,6 +1601,39 @@ struct q4p_engine : q4c_engine {
         for (int r = 0; r < m; r++) dump.addi(name, occ, dev + (size_t) r * ncols, ncols);
     }
 
+    // Fill only the draft K/V and indexer cache for known tokens. The FFN and
+    // vocabulary projection are needed for a proposal, never for catch-up.
+    void mtp_fill(const int32_t * tokens, int p0, int m, const float * const * input = nullptr) {
+        const int Mp = (m + PF_MT - 1) / PF_MT * PF_MT;
+        for (int c = 0; c < 2; ++c) {
+            on(c);
+            auto & b = P[c];
+            const auto & K = C[c];
+            const auto & l = K.ly[MTP];
+            if (input)
+                QR_CHECK(hipMemcpyAsync(b.TOK, tokens, (size_t) m * sizeof(int32_t), hipMemcpyHostToDevice, b.st));
+            const float * previous = input ? input[c] : K.mtp_hidden;
+            for (int stream = 0; stream < HC; ++stream) {
+                k4_mtp_input<<<m, 256, 0, b.st>>>(b.TOK, K.emb_v, K.emb_s, K.emb_ld,
+                    previous, b.R, K.mtp_enorm, K.mtp_hnorm, hp.eps, stream, b.Y);
+                pf_quant<<<m, 256, 0, b.st>>>(b.Y, 2 * D, 2 * D, b.P8K.q, b.P8K.s, Mp, 0);
+                gemm(c, b.P8K, K.mtp_eh, b.MIX, D, D, m, Mp);
+                k4_mtp_put<<<m, 256, 0, b.st>>>(b.MIX, b.mtp_R, stream);
+            }
+            std::swap(b.R, b.mtp_R);
+            mix(c, l.hc_norm[0], l.hc_di[0], l.hc_up[0], m, Mp, nullptr);
+            std::swap(b.R, b.mtp_R);
+            gemm(c, b.P2K, l.wk, b.KR, HD, HD, m, Mp);
+            gemm(c, b.P2K, l.wv, b.VR, HD, HD, m, Mp);
+            k4_attn_prep<true><<<m, HD, 0, b.st>>>(nullptr, b.KR, b.VR, nullptr, l.kn, nullptr,
+                K.kc[MTP], K.vc[MTP], p0, hp.rope_base, hp.eps);
+            if (sparse_attention) prefill_index(b, l.index, p0, m, p0 + m);
+            if (!input)
+                QR_CHECK(hipMemcpyAsync(K.mtp_hidden, b.R + (size_t) (m - 1) * HCD,
+                                         HCD * sizeof(float), hipMemcpyDeviceToDevice, b.st));
+        }
+    }
+
     // rows p0 .. p0 + m - 1 of the prompt
     void chunk(const int32_t * tok, int p0, int m) {
         const int Mp = (m + PF_MT - 1) / PF_MT * PF_MT;
@@ -1624,7 +1688,7 @@ struct q4p_engine : q4c_engine {
                     gemm(c, b.P2K, l.wq, b.QG, QR_HQL * 2 * HD, QR_HQL * 2 * HD, m, Mp);
                     gemm(c, b.P2K, l.wk, b.KR, HD, HD, m, Mp);
                     gemm(c, b.P2K, l.wv, b.VR, HD, HD, m, Mp);
-                    k4_attn_prep<<<m * (QR_HQL + 1), HD, 0, b.st>>>(b.QG, b.KR, b.VR, l.qn, l.kn, b.Q16, K.kc[il], K.vc[il], p0, hp.rope_base, hp.eps);
+                    k4_attn_prep<><<<m * (QR_HQL + 1), HD, 0, b.st>>>(b.QG, b.KR, b.VR, l.qn, l.kn, b.Q16, K.kc[il], K.vc[il], p0, hp.rope_base, hp.eps);
                     const int first_sparse = std::max(p0, QSA_FIRST);
                     if (sparse_attention) prefill_index(b, l.index, p0, m, first_sparse);
                     const bool masked = sparse_attention && p0 + m > first_sparse;
@@ -1679,6 +1743,7 @@ struct q4p_engine : q4c_engine {
                 drows(nm("l_last", il), 0, P[0].R, HCD, m);
             }
         }
+        if (use_mtp) mtp_fill(tok, p0, m);
         for (int c = 0; c < 2; c++) { on(c); QR_CHECK(hipStreamSynchronize(P[c].st)); QR_CHECK(hipGetLastError()); }
     }
 

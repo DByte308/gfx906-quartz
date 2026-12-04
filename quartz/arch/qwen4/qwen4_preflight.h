@@ -5,10 +5,14 @@
 // Included inside namespace q40, after qwen4_tp.h.
 #pragma once
 
+inline bool q40_mtp_enabled() {
+    return qz_env_on("QZ_QWEN4_MTP") && !qz_env_on("QZ_PLAIN") && qz_env_int("QWEN4_PREFILL", 1) != 0;
+}
+
 // Trunk KV, and for sparse attention the replicated raw and pooled keys, converted
 // indexer weights, and the query, score and keep buffers for prefill and decode.
 inline double q40_ctx_bytes(int ctx) {
-    constexpr int layers = NL / ATT_EVERY;
+    const int layers = NL / ATT_EVERY + (q40_mtp_enabled() ? 1 : 0);
     const double kv = (double) layers * (HKV / QZ_NC) * HD * 2 * sizeof(__half) * ctx;
     if (ctx <= QSA_FIRST) return kv;
     const int pools = ctx / CRATIO;
@@ -67,11 +71,14 @@ inline bool q40_ledger(const qz_gguf & g, int ctx, q40_plan & p) {
         if (c == 0) p.host = (double) L.host_bytes;
     }
     if (q40_prefix_enabled()) {
-        p.snapshots = Q40_PREFIX_SLOTS * QZ_NC * q40_state_bytes();
+        p.snapshots = Q40_PREFIX_SLOTS * QZ_NC *
+            (q40_state_bytes() + (q40_mtp_enabled() ? HCD * sizeof(float) : 0));
         p.host += p.snapshots;
     }
     p.ctx_b = q40_ctx_bytes(ctx);
     p.fixed = q40_state_bytes() + Q40_PF_FIXED + Q40_PF_HEADROOM;
+    if (q40_mtp_enabled())
+        p.fixed += q40_state_bytes() + (double) P4_M * HCD * sizeof(float) + 32e6;
     fprintf(stderr, "qwen4: memory per card: weights %.2f + context/indexer %.2f (ctx %d) + state and buffers %.2f = %.2f GB",
             p.w[0] / 1e9, p.ctx_b / 1e9, ctx, p.fixed / 1e9, p.need(0) / 1e9);
     for (int c = 1; c < QZ_NC; c++) fprintf(stderr, ", card %d %.2f GB", c, p.need(c) / 1e9);

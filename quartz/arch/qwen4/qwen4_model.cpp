@@ -1,7 +1,10 @@
 // Qwen4-35B-A3B (qwen4exp): the TP2 text engine and its GGUF shape probe.
 #include "qwen4_prelude.h"
 
+#include "core/spec_accept.h"
+
 #include <memory>
+#include <numeric>
 
 namespace q40 {
 
@@ -220,6 +223,7 @@ public:
     }
 
     bool load(const char * model, const qz_gguf & gguf) {
+        engine.use_mtp = q40_mtp_enabled();
         if (!engine.load(model, gguf) || !engine.pf_alloc()) return false;
         if (const int64_t key = gguf.key("tokenizer.ggml.tokens"); key >= 0) {
             const size_t count = gguf_get_arr_n(gguf.ctx, key);
@@ -231,12 +235,17 @@ public:
         if (q40_prefix_enabled()) {
             qz_blob state;
             state.bytes = QR_RECURRENT * sizeof(float);
+            qz_blob hidden;
+            hidden.bytes = HCD * sizeof(float);
             hipStream_t streams[2];
             for (int c = 0; c < 2; ++c) {
                 state.live[c] = engine.C[c].recurrent;
+                hidden.live[c] = engine.C[c].mtp_hidden;
                 streams[c] = engine.P[c].st;
             }
-            prefix.init({state}, Q40_PREFIX_SLOTS, streams, 2);
+            std::vector<qz_blob> blobs{state};
+            if (engine.use_mtp) blobs.push_back(hidden);
+            prefix.init(blobs, Q40_PREFIX_SLOTS, streams, 2);
         }
         for (int c = 0; c < 2; ++c) {
             engine.on(c);
@@ -282,17 +291,51 @@ public:
             const auto decode = clock::now();
             st.prefill_ms = std::chrono::duration<double, std::milli>(decode - start).count();
             if (next < 0) return finish(aborted ? 2 : -1);
-            int why = 0;
-            for (int i = 0; i < max_new; ++i) {
-                if (aborted) { why = 2; break; }
-                if (i > 0) next = engine.step(next, n_prompt + i - 1);
-                if (smp) next = sample(sampler);
-                ++st.decode_cycles;
+            const auto emit = [&](int32_t token) {
+                if (aborted) return 2;
                 ++st.decode_tok;
-                if (n_stop && std::find(stop, stop + n_stop, next) != stop + n_stop) { why = 1; break; }
-                const int32_t token = next;
+                if (n_stop && std::find(stop, stop + n_stop, token) != stop + n_stop) return 1;
                 ++st.n_gen;
-                if (cb && !cb(user, &token, 1)) { why = 3; break; }
+                return cb && !cb(user, &token, 1) ? 3 : 0;
+            };
+            int why = 0;
+            if (engine.use_mtp && max_new > 1) {
+                qz_sampler draft_sampler;
+                draft_sampler.set(smp ? &sampling : nullptr);
+                draft_sampler.rng.seed(sampling.seed ^ 0x5bd1e995u);
+                next = smp ? sample(sampler) : next;
+                ++st.decode_cycles;
+                int proposals = 0, accepted = 0;
+                while (st.n_gen < max_new && !(why = emit(next)) && st.n_gen < max_new) {
+                    const int32_t anchor = next;
+                    const int pos = (int) engine.toks.size();
+                    engine.launch<1, true>({{anchor, 0}, {}}, pos);
+                    const int32_t draft = smp ? sample(draft_sampler) : engine.best_token();
+                    engine.verify(anchor, draft, pos);
+                    ++st.decode_cycles;
+                    ++proposals;
+                    const qz_spec_out result = smp ? accept(sampler, draft_sampler, draft)
+                                                   : greedy_verify(draft);
+                    commit_round(anchor, draft, pos, result.accepted);
+                    if (result.accepted) {
+                        ++accepted;
+                        why = emit(draft);
+                        if (why || st.n_gen == max_new) break;
+                        next = smp ? sample(sampler, 1) : engine.best_token(1);
+                    } else {
+                        next = result.id;
+                    }
+                }
+                if (qz_env_on("QZ_RLOG")) fprintf(stderr, "qwen4: MTP accepted %d/%d proposals\n", accepted, proposals);
+            } else {
+                for (int i = 0; i < max_new; ++i) {
+                    if (aborted) { why = 2; break; }
+                    if (i > 0) next = engine.step(next, n_prompt + i - 1);
+                    if (smp) next = sample(sampler);
+                    ++st.decode_cycles;
+                    why = emit(next);
+                    if (why) break;
+                }
             }
             st.decode_ms = std::chrono::duration<double, std::milli>(clock::now() - decode).count();
             return finish(why);
@@ -317,6 +360,8 @@ private:
         for (int c = 0; c < 2; ++c) {
             engine.on(c);
             QR_CHECK(hipMemsetAsync(engine.C[c].recurrent, 0, QR_RECURRENT * sizeof(float), engine.P[c].st));
+            if (engine.use_mtp)
+                QR_CHECK(hipMemsetAsync(engine.C[c].mtp_hidden, 0, HCD * sizeof(float), engine.P[c].st));
         }
     }
 
@@ -374,16 +419,82 @@ private:
             if (!prefix.slots.empty()) prefix.take(b);
             a = b;
         }
+        if (engine.use_mtp && !aborted) {
+            const float * hidden[] = {engine.C[0].mtp_hidden, engine.C[1].mtp_hidden};
+            engine.mtp_fill(prompt + end, end, 1, hidden);
+        }
         sync_prefill();   // the final token runs on the decode streams
         if (aborted) return -1;
         ++st.prefill_cycles;
-        return engine.step(prompt[end], end);
+        const int next = engine.step(prompt[end], end);
+        if (engine.use_mtp) {
+            for (int c = 0; c < 2; ++c) {
+                engine.on(c);
+                QR_CHECK(hipMemcpyAsync(engine.C[c].mtp_hidden, engine.C[c].R, HCD * sizeof(float),
+                                        hipMemcpyDeviceToDevice, engine.P[c].st));
+            }
+            sync_prefill();
+        }
+        return next;
     }
 
-    int sample(qz_sampler & sampler) {
+    qz_spec_out greedy_verify(int draft) {
+        const int target = engine.best_token();
+        return {target, target == draft};
+    }
+
+    qz_spec_out accept(qz_sampler & sampler, qz_sampler & proposal, int draft) {
+        read_topk(sampler, 0);
+        std::vector<float> p, q;
+        const int np = sampler.row_chain(0, p);
+        const int nq = proposal.row_chain(0, q);
+        if (np == 1) p.assign(1, 1.0f);
+        if (nq == 1) q.assign(1, 1.0f);
+        const double sum_q = std::accumulate(q.begin(), q.end(), 0.0);
+        const auto probability = [&](int token) {
+            for (int j = 0; j < nq; ++j)
+                if (proposal.cand[j].second == token) return q[j] / sum_q;
+            return 0.0;
+        };
+        int ids[QZ_TOPK];
+        double qv[QZ_TOPK];
+        for (int i = 0; i < np; ++i) {
+            ids[i] = sampler.cand[i].second;
+            qv[i] = probability(ids[i]);
+        }
+        std::uniform_real_distribution<double> uniform(0.0, 1.0);
+        const double u = uniform(sampler.rng);
+        const double residual = uniform(sampler.rng);
+        return qz_spec_row(ids, p.data(), np, draft, probability(draft), qv, u, residual);
+    }
+
+    void commit_round(int32_t anchor, int32_t draft, int pos, bool accepted) {
+        // The rejected target K/V and QSA suffix is overwritten before its next
+        // read. Recurrent state must be restored immediately to the anchor.
+        if (accepted) {
+            const float * hidden[] = {engine.Y[0].h.R, engine.Y[1].h.R};
+            engine.mtp_fill(&draft, pos + 1, 1, hidden);
+        }
         for (int c = 0; c < 2; ++c) {
             engine.on(c);
-            qz_topk_rows<<<QZ_TOPK_NB, 256>>>(engine.C[c].logits, engine.nvl, c * engine.nvl, topk[c]);
+            const auto & state = engine.Y[c];
+            const hipStream_t stream = engine.P[c].st;
+            if (!accepted)
+                QR_CHECK(hipMemcpyAsync(engine.C[c].recurrent, state.h.rollback, QR_RECURRENT * sizeof(float),
+                                        hipMemcpyDeviceToDevice, stream));
+            QR_CHECK(hipMemcpyAsync(engine.C[c].mtp_hidden, accepted ? state.second.R : state.h.R,
+                                    HCD * sizeof(float), hipMemcpyDeviceToDevice, stream));
+        }
+        sync_prefill();
+        engine.toks.push_back(anchor);
+        if (accepted) engine.toks.push_back(draft);
+    }
+
+    void read_topk(qz_sampler & sampler, int row) {
+        for (int c = 0; c < 2; ++c) {
+            engine.on(c);
+            const float * logits = row == 0 ? engine.C[c].logits : engine.Y[c].second.logits;
+            qz_topk_rows<<<QZ_TOPK_NB, 256>>>(logits, engine.nvl, c * engine.nvl, topk[c]);
             QR_CHECK(hipGetLastError());
         }
         for (int c = 0; c < 2; ++c) {
@@ -392,6 +503,10 @@ private:
             candidates.resize(QZ_TOPK_NB * QZ_TOPK);
             QR_CHECK(hipMemcpy(candidates.data(), topk[c], candidates.size() * sizeof(float2), hipMemcpyDeviceToHost));
         }
+    }
+
+    int sample(qz_sampler & sampler, int row = 0) {
+        read_topk(sampler, row);
         return sampler.sample_row(0);
     }
 };
