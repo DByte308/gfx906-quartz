@@ -202,6 +202,8 @@ class Engine:
             if env_on("QZ_PLAIN"):
                 return "plain"
             return "dspine" if drafted else "mtp"
+        if self.arch == "qwen4exp":
+            return "mtp" if drafted else "plain"
         return "dspark" if drafted else "plain"
 
     def _load_template(self):
@@ -1178,9 +1180,10 @@ class Handler(BaseHTTPRequestHandler):
     def _summary(self, st, finish, gone=False):
         t = self._timings(st)
         why = "client gone" if gone else finish
-        log("%d tok %.1f t/s %.2f/rnd %s | prompt %d, %d cached, %.1f s%s" % (
+        log("%d tok %.1f t/s %.2f/rnd %s | prompt %d, %d cached, %.1f s, %.0f t/s%s" % (
             t["predicted_n"], t["predicted_per_second"], t["tokens_per_cycle"], self.eng.drafter_name(st.dspine),
-            st.n_prompt, t["cache_n"], t["prompt_ms"] / 1000, "" if why == "stop" else " | " + why))
+            st.n_prompt, t["cache_n"], t["prompt_ms"] / 1000, t["prompt_per_second"],
+            "" if why == "stop" else " | " + why))
 
     @staticmethod
     def _usage(prompt, st):
@@ -1488,7 +1491,7 @@ def main():
     Handler.args = args
     Handler.model_id = model_id(Handler.eng)
     log("ready in %.1f s | ctx %d | %s%s%s%s | %s:%d%s" % (
-        time.time() - t0, Handler.eng.max_ctx, Handler.eng.drafter_name(bool(args.drafter)), " + vision" if args.mmproj else "",
+        time.time() - t0, Handler.eng.max_ctx, Handler.eng.drafter_name(bool(args.drafter) or bool(Handler.eng.info.dspine)), " + vision" if args.mmproj else "",
         " | %d cards" % args.tp if args.tp != 2 else "",
         " | link " + start.link if start.link else "",
         args.host, args.port, " | trace " + TRACE if TRACE else ""))

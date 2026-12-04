@@ -207,6 +207,7 @@ public:
         snprintf(out->name, sizeof out->name, "%s", name.c_str());
         out->n_vocab = VOCAB;
         out->max_ctx = max_ctx();
+        out->dspine = engine.use_mtp;
     }
     void abort() override { aborted = true; }
     void clear_abort() override { aborted = false; }
@@ -291,15 +292,28 @@ public:
             const auto decode = clock::now();
             st.prefill_ms = std::chrono::duration<double, std::milli>(decode - start).count();
             if (next < 0) return finish(aborted ? 2 : -1);
+            // MTP hands a round's tokens to the callback together (the server's progress
+            // lines count callbacks as rounds); plain decode hands each one at once
+            int32_t pend[Q4_TMAX + 1];
+            int npend = 0;
+            bool per_round = false;
+            const auto flush = [&]() {
+                const int n = npend;
+                npend = 0;
+                return n && cb && !cb(user, pend, n) ? 3 : 0;
+            };
             const auto emit = [&](int32_t token) {
                 if (aborted) return 2;
                 ++st.decode_tok;
                 if (n_stop && std::find(stop, stop + n_stop, token) != stop + n_stop) return 1;
                 ++st.n_gen;
-                return cb && !cb(user, &token, 1) ? 3 : 0;
+                pend[npend++] = token;
+                return per_round ? 0 : flush();
             };
             int why = 0;
             if (engine.use_mtp && max_new > 1) {
+                per_round = true;
+                st.dspine = 1;
                 qz_sampler draft_sampler;
                 draft_sampler.set(smp ? &sampling : nullptr);
                 draft_sampler.rng.seed(sampling.seed ^ 0x5bd1e995u);
@@ -317,6 +331,7 @@ public:
                 q4c_mtp_cu prev_cu[2] = {};
                 const float * draft_hid[2] = {engine.Y[0].h.R, engine.Y[1].h.R};
                 while (st.n_gen < max_new && !(why = emit(next)) && st.n_gen < max_new) {
+                    if ((why = flush())) break;   // the last round's tokens + this anchor
                     const int32_t anchor = next;
                     const int pos = (int) engine.toks.size();
                     int vtoks[Q4_TMAX] = {anchor};
@@ -373,6 +388,10 @@ public:
                         for (int c = 0; c < 2; ++c) draft_hid[c] = engine.Y[c].rows[m].R;
                         next = target;
                     }
+                }
+                if (why != 2) {
+                    const int f = flush();
+                    if (!why) why = f;
                 }
                 if (qz_env_on("QZ_RLOG")) fprintf(stderr, "qwen4: MTP(T=%d) accepted %d/%d proposals\n", T, accepted, proposals);
             } else {
