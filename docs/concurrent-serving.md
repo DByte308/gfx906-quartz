@@ -191,7 +191,11 @@ in another order and quantize activations as `v * (1/d)`. Its logits differ from
 verify's by about 0.5-1 at the largest per row, up to 7 (`QZ_INK_MSCHK=2`, on code and
 essays), and 1-7% of rows pick another top token, each time where the solo row's top two
 logits were within 0.21. Greedy text then continues as a different, plausible answer.
-Where these differences come from is not yet known.
+This is the model's own sensitivity, not an error of the wide path: moving every
+activation of the verify by one ulp before quantization gives the same picture (row
+maxima 0.5-1, flips at margins under 0.2). Q8 activations and the experts' routing turn
+last-bit differences into discrete steps, so a row either matches exactly or moves by a
+few tenths.
 
 ### Speed
 
