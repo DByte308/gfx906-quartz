@@ -1,14 +1,14 @@
 # Concurrent serving
 
-An agent and its subagents send several requests at once. quartz serves them together,
-on both models:
+An agent and its subagents send several requests at once. quartz serves them together
+on Qwen3.8 and Inkling (Qwen4 runs requests one at a time, in order):
 
 - **Time slicing.** Requests take turns in 2 s slices, so one long prefill or answer does
   not hold the others for its whole length.
 - **Sequence store.** Each conversation keeps its KV pages and recurrent state between
   turns and between slices, so a resumed request does not prefill again.
 - **Batched decode.** When several requests are decoding, they share one verify round:
-  2-3 on Qwen, up to 8 on Inkling.
+  2-3 on Qwen3.8, up to 8 on Inkling.
 
 ## The queue
 

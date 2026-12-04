@@ -18,8 +18,11 @@ The server checks these first and exits with code 2.
 
 | Message | Cause and fix |
 |---|---|
-| `error: engine load failed …` | The engine refused the setup; the lines above say why. Usually a Qwen target without the MTP block, an unsupported model, or not enough free memory. |
-| `RuntimeError: projector load failed: <path>` | `--mmproj` is not the model's projector (`qwen3vl_merger` for Qwen, `inkling2v` for Inkling), or there is no memory left for it. |
+| `error: engine load failed …` | The engine refused the setup; the lines above say why. Usually a Qwen3.8 target without the MTP block, an unsupported model, or not enough free memory. |
+| `RuntimeError: projector load failed: <path>` | `--mmproj` is not the model's projector (`qwen3vl_merger` for Qwen3.8, `inkling2v` for Inkling), or there is no memory left for it. Qwen4 takes no projector. |
+| `qwen4: … is not the Qwen4-35B-A3B Q8_0 GGUF quartz supports` | A different conversion or quantisation of Qwen4. The lines after it list what the file carries. Pass the first file of unsloth's Q8_0 split. |
+| `qwen4: the model and prefix checkpoints need X GB of pinned host memory, Y GB is available` | Qwen4 pins its engram table in host RAM (22.7 GB with the checkpoints) and wants it under 90 % of the available memory. Close other programs or add RAM. |
+| `qwen4: TP2 only: …` | `--tp 4` or a TP4 library with Qwen4. It runs on two cards only. |
 | `card N (HIP n) has X of 34.3 GB free and this start needs about Y GB` | Not enough free VRAM. The next line gives the largest `--max-ctx` that fits and says whether another process holds memory. Lower `--max-ctx` or drop `--drafter`. `QZ_NO_PREFLIGHT=1` loads anyway. |
 | `HIP 0 and HIP 1 are not a usable pair (…); usable pairs: …` | With `QZ_LINK=p2p`: the two cards are not both gfx906 or have no peer access. Drop `QZ_LINK`, so the exchange goes through host memory, or pick a listed pair with `QZ_DEVICES=a,b`. |
 | `peer check: … did not finish` | Nothing was written across the link in 10 s, so the kernel may still be stuck and quartz stops. With `QZ_LINK` unset or `auto` the server restarts once with `QZ_LINK=host`; with `QZ_LINK=p2p` this is the end. Check the PCIe topology and the IOMMU. |

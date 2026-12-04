@@ -86,6 +86,40 @@ The forward pass quartz implements is in [docs/inkling2.md](docs/inkling2.md).
 
 </details>
 
+<br>
+
+<details>
+<summary><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/models/qwen4-35b-a3b-dark.svg"><img src="docs/images/models/qwen4-35b-a3b-light.svg" alt="Qwen4-35B-A3B · Q8_0" height="25" align="middle"></picture></summary>
+
+<br>
+
+| Role | Model |
+|:---|:---|
+| **Target** | [Qwen4-35B-A3B Q8_0](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/Q8_0) (`qwen4exp`): the 2-file split GGUF, the model and its engram table. Pass the first file (`…-00001-of-00002.gguf`) |
+
+| Feature | Details |
+|:---|:---|
+| **Speculative decode** | Off by default; `QZ_QWEN4_MTP=1` turns it on. The model's own MTP block drafts one token per round and the target verifies it with the anchor in one 2-row pass. Greedy output equals plain decoding; sampled output keeps the sampler's distribution |
+| **Sparse attention** | Past the first 2,051 positions the model's indexer keeps the best 2,048 keys for each query (QSA). Prefill skips the key tiles no query sees, and decode reads only the kept positions |
+| **Engram table** | The 21.8 GB n-gram embedding table stays in pinned host RAM; each token reads its 16 rows from there |
+| **Persistent decode** | One kernel per card runs the whole model for each token, or each MTP round |
+| **Batched prefill** | 2048-token chunks, grouped expert GEMMs |
+| **Prefix cache** | Up to six recurrent-state checkpoints in host memory; a prompt that extends one reuses its KV rows on the cards |
+| **Context** | Up to 262,144 tokens |
+| **Not supported** | Images, a separate drafter, four cards, concurrent batching: requests run one at a time |
+
+Measured on two MI50s with P2P:
+
+| | Short context | 36K | 71K |
+|:---|---:|---:|---:|
+| Prefill from empty, tok/s | ~2,800 (2K prompt) | 2,000 | 1,680 |
+| Decode, plain, tok/s | ~150 | 120 | 110 |
+| Decode, MTP, tok/s | ~170 | 141 | 125 |
+
+The forward pass is described in [docs/architecture.md](docs/architecture.md#qwen4-35b-a3b).
+
+</details>
+
 ## Install
 
 ### Requirements
@@ -94,6 +128,7 @@ The forward pass quartz implements is in [docs/inkling2.md](docs/inkling2.md).
   recommended: without it quartz runs through pinned host memory, roughly 5-20 % slower
 - A C++17 compiler, Python 3 with `jinja2`
 - The target model GGUF; optionally the draft and the vision projector
+- For Qwen4, about 25 GB of free host RAM: its engram table is pinned there
 
 Memory per model and context is in the [requirements guide](docs/requirements.md).
 
@@ -113,7 +148,12 @@ python3 quartz/server/quartz_server.py --model <target.gguf>
 ```
 
 ```bash
-# with drafter and vision
+# Qwen4: the first file of the split GGUF; QZ_QWEN4_MTP=1 turns on MTP decode
+QZ_QWEN4_MTP=1 python3 quartz/server/quartz_server.py --model Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf
+```
+
+```bash
+# with drafter and vision (Qwen3.8, Inkling)
 python3 quartz/server/quartz_server.py \
   --model  <target.gguf> \
   --drafter <draft.gguf> \
@@ -123,7 +163,7 @@ python3 quartz/server/quartz_server.py \
 The server listens on `127.0.0.1:8090` (`--host 0.0.0.0` exposes it). It has
 **no authentication**: keep it behind a firewall or a reverse proxy. Concurrent
 requests take turns in time slices and decode together in batches
-([concurrent serving](docs/concurrent-serving.md)).
+([concurrent serving](docs/concurrent-serving.md)); on Qwen4 they run one at a time.
 
 If it does not start, see [Troubleshooting](docs/troubleshooting.md).
 
@@ -157,7 +197,7 @@ curl http://127.0.0.1:8090/v1/chat/completions \
   }'
 ```
 
-Images (needs `--mmproj`) use OpenAI content parts:
+Images (needs `--mmproj`; Qwen3.8 and Inkling) use OpenAI content parts:
 
 ```bash
 curl http://127.0.0.1:8090/v1/chat/completions \

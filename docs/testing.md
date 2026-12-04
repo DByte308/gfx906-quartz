@@ -38,6 +38,15 @@ Qwen DSpine's 12-row rounds can differ from the 8-row ones at near-ties, where
 two tokens have almost the same score. A difference that starts at such a
 token is not a bug.
 
+Qwen4 greedy output is the same with `QZ_QWEN4_MTP=1` and without, so run both
+and compare them with each other as well as across builds (`QZ_QWEN4_MTP=3` is
+experimental and differs). Most of its long-context switches are bit-identical
+and can be A/B'd the same way: `QZ_QWEN4_TILESKIP=0`, `QZ_QWEN4_SCOREGEMM=0`
+(and `QZ_QWEN4_SCORECHK=1`, which counts the indexer scores that differ). The
+decode gather (`QZ_QWEN4_GATHER`) is not: past position 2,051 it can take the
+other token at a near tie, so check a change there by recall on a long prompt
+(a fact placed early in 30-70K tokens of text) rather than token for token.
+
 ## Concurrent requests
 
 Send the prompts concurrently (each from its own client): a request that has to

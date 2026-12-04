@@ -2,8 +2,8 @@
 
 `quartz/server/quartz_server.py` is an OpenAI-compatible HTTP server. Every
 request joins the engine's queue. Concurrent requests take turns in 2 s slices, and
-the ones that are decoding share their rounds, 2-3 on Qwen and up to 8 on Inkling
-([concurrent serving](concurrent-serving.md)).
+the ones that are decoding share their rounds, 2-3 on Qwen3.8 and up to 8 on Inkling
+([concurrent serving](concurrent-serving.md)). Qwen4 runs them one at a time, in order.
 
 ## Endpoints
 
@@ -11,7 +11,7 @@ the ones that are decoding share their rounds, 2-3 on Qwen and up to 8 on Inklin
 |:---|:---|:---|
 | `POST` | `/v1/chat/completions` | Chat, with tools, images and streaming |
 | `POST` | `/v1/completions` | Plain text, or a list of token ids as `prompt` |
-| `GET` | `/v1/models` | The loaded model, id `quartz-<general.name>` (slugged), the same rule for both architectures |
+| `GET` | `/v1/models` | The loaded model, id `quartz-<general.name>` (slugged), the same rule for every architecture |
 | `GET` | `/health`, `/v1/health` | Liveness |
 
 ## Request fields
@@ -24,7 +24,7 @@ the ones that are decoding share their rounds, 2-3 on Qwen and up to 8 on Inklin
 | `stop` | String or list of strings |
 | `stream` | Server-sent events, OpenAI format |
 | `tools` | Rendered by the chat template; calls come back as `tool_calls`, without `tools` the call text stays in `content` |
-| `reasoning_effort` | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, in any case, on both models. Qwen: `minimal`/`low` → `low`, `high`/`xhigh`/`max` → `xhigh`; Inkling takes the same names and also a number 0..0.99. `none` turns thinking off: the answer opens directly. Anything else is a 400 listing what the model takes. Default from `--reasoning-effort` |
+| `reasoning_effort` | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, in any case, on every model. Qwen3.8: `minimal`/`low` → `low`, `high`/`xhigh`/`max` → `xhigh`; Qwen4: `minimal`/`low` → `low`, `medium`/`high` → `high`, `xhigh`/`max` → `xhigh` (and `off`); Inkling takes the same names and also a number 0..0.99. `none` turns thinking off: the answer opens directly. Anything else is a 400 listing what the model takes. Default from `--reasoning-effort` |
 | `chat_template_kwargs` | Passed to the template, e.g. `{"enable_thinking": false}` (thinking off, on every model); a `reasoning_effort` here wins, and is checked like the field above |
 | `ignore_eos` | Keep generating past the end-of-answer token |
 | `return_tokens` | Add the generated token ids to the response as `tokens` |
@@ -87,20 +87,22 @@ server log, not a dropped connection.
 
 ## What stays per model
 
-Both architectures behave the same everywhere else. These come from the models
+The architectures behave the same everywhere else. These come from the models
 themselves, and from their templates in the GGUF:
 
-- The template: Qwen's needs a user message, and a system message when there is
+- The template: Qwen3.8's needs a user message, and a system message when there is
   one comes first; it takes `reasoning_effort` as one of `xhigh` / `medium` /
-  `low`. Inkling's takes the same names, mapped onto its own scale, and any
+  `low`. Qwen4's takes `xhigh` / `high` / `low` / `off`. Inkling's takes the same names, mapped onto its own scale, and any
   number 0..0.99. A request a template refuses is a 400 with its message.
-- Thinking off: `enable_thinking: false` in Qwen's template, `reasoning_effort:
+- Thinking off: `enable_thinking: false` in Qwen3.8's template, both
+  `enable_thinking: false` and `reasoning_effort: off` in Qwen4's, `reasoning_effort:
   none` in Inkling's. The server sets whichever the template takes, so
   `enable_thinking: false` and `reasoning_effort: none` work on both.
-- The generated text: `<tool_call>` blocks for Qwen, `<|content_...|>` blocks for
-  Inkling, each read by its own parser.
-- `--drafter` runs DSpine/MTP rounds for Qwen and DSpark rounds for Inkling; the log
-  line names them (`dspine` or `mtp`, `dspark` or `plain`).
+- The generated text: `<tool_call>` blocks for Qwen3.8 and Qwen4, `<|content_...|>`
+  blocks for Inkling, each read by its own parser.
+- `--drafter` runs DSpine/MTP rounds for Qwen3.8 and DSpark rounds for Inkling; the log
+  line names them (`dspine` or `mtp`, `dspark` or `plain`). Qwen4 has no drafter
+  file: `QZ_QWEN4_MTP=1` runs its MTP rounds (`mtp`, else `plain`).
 
 ## Chat template
 

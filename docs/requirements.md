@@ -10,9 +10,10 @@ commands are in the [README](../README.md), flags and environment variables in
 |---|---|---|
 | GPU | 2× AMD MI50/MI60 (gfx906) 32 GB, PCIe peer access recommended; or 4× with peer access on every pair (experimental, `--tp 4`) | all |
 | Toolchain | ROCm (`hipcc`, HIP runtime, rocBLAS, rocPRIM headers), a C++17 compiler. Tested on TheRock HIP 7.14 | build, run |
-| Model (`--model`) | Qwen3.8-27B or a fine-tune as Q8_0 GGUF with the nextn (MTP) block, ~28 GB; Inkling-2-Mini as Q8_0 GGUF, ~28 GB; or the TP2 Qwen4-35B-A3B Q8_0 model and engram shards | all |
-| Drafter (`--drafter`) | Qwen: DSpine draft GGUF, ~2.1 GB. Inkling: DSpark draft GGUF, ~0.4 GB | speculative decode |
-| Projector (`--mmproj`) | Qwen: `qwen3vl_merger` GGUF, ~0.9 GB. Inkling: `inkling2v` GGUF, ~0.6 GB | images |
+| Model (`--model`) | Qwen3.8-27B or a fine-tune as Q8_0 GGUF with the nextn (MTP) block, ~28 GB; Inkling-2-Mini as Q8_0 GGUF, ~28 GB; Qwen4-35B-A3B Q8_0 as a 2-file split GGUF (model 38.2 GB + engram table 21.8 GB), passed as its first file | all |
+| Drafter (`--drafter`) | Qwen3.8: DSpine draft GGUF, ~2.1 GB. Inkling: DSpark draft GGUF, ~0.4 GB. Qwen4: none (MTP is in the model) | speculative decode |
+| Projector (`--mmproj`) | Qwen3.8: `qwen3vl_merger` GGUF, ~0.9 GB. Inkling: `inkling2v` GGUF, ~0.6 GB. Qwen4: not supported | images |
+| Host RAM | Qwen4: about 25 GB free, for the 22.7 GB it pins | Qwen4 |
 | Runtime | Python 3 with `jinja2` | server |
 
 ## Hardware
@@ -27,7 +28,7 @@ commands are in the [README](../README.md), flags and environment variables in
   have peer access: the host-memory link is two cards only, and a pair without P2P
   refuses the start. The start checks each pair and prints a matrix of write
   bandwidth and flag round trip; the exchange is only as fast as the slowest
-  pair. Images (`--mmproj`) are two cards only. It has run on a 4x MI50 machine
+  pair. Images (`--mmproj`) and Qwen4 are two cards only. It has run on a 4x MI50 machine
   with PCIe P2P on every pair, and emulated on two cards (`QZ_VIRT=2`,
   [configuration](configuration.md#environment)).
 - **P2P is recommended, not required.** With peer access the cards write into
@@ -70,6 +71,13 @@ split over both cards. At the default context: 23.6 GB per card, with DSpark
 to 1.8 GB on card 0. The prefix cache takes
 about 0.1 GB of pinned host RAM.
 
+**Qwen4-35B-A3B**, per card: 19.1 GB of weights, 1.9 GB of state and buffers,
+and the KV cache with the indexer keys: 0.35 GB at 16384, about 4.6 GB at 262144
+(25.6 GB per card in all, the default and the maximum). The token embedding and
+the engram table are one copy in pinned host RAM, 22.3 GB, and the prefix
+checkpoints 0.4 GB more. The start refuses when the pinned total is over 90 % of
+the available host memory.
+
 With four cards each card holds about a quarter of the weights (Qwen 8.3 GB,
 Inkling 7.4 GB) plus its own share of the KV cache and the buffers, which do not
 shrink: about 1.8 GB per card.
@@ -96,11 +104,14 @@ Use Q8_0 target and draft files and F16 projectors. Qwen4 checks its split GGUF 
 shapes and types, including the BF16 indexer and Q8_0 engram table. Inkling also checks
 each tensor's shape and type. Qwen3.8's loader rejects tensors it cannot slice.
 
-- Qwen: the target must have the MTP block. Decode drafts with MTP or DSpine;
+- Qwen3.8: the target must have the MTP block. Decode drafts with MTP or DSpine;
   the plain token-by-token path (`QZ_PLAIN=1`) is a reference for A/B tests.
-- Qwen: the DSpine draft must come from the same base model; it reads the
+- Qwen3.8: the DSpine draft must come from the same base model; it reads the
   target's embeddings.
-- Qwen: images are resized to 8..4096 tokens and decode on MTP.
+- Qwen3.8: images are resized to 8..4096 tokens and decode on MTP.
+- Qwen4: pass the first file of the split GGUF; the loader opens the second
+  (the engram table) next to it. Decode is plain unless `QZ_QWEN4_MTP=1`. The
+  context is capped at 262,144 tokens.
 - Inkling: `general.architecture` must be `inkling2_loop` and the tensors must
   match [inkling2.md](inkling2.md); both are checked at load. Without a
   drafter, decode runs one token per step. The DSpark draft reads the target's

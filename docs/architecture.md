@@ -143,3 +143,60 @@ forward pass is in [inkling2.md](inkling2.md).
   (`QZ_INK_WMAX`) run in the wide verify (`ink2_wide.h`: prefill-style GEMMs and
   grouped MoE, not bit-equal to the verify kernel). The driver is `ink2_batch.h`
   on `core/batch.h` ([concurrent serving](concurrent-serving.md)).
+
+## Qwen4-35B-A3B
+
+`arch/qwen4/` (`qwen4exp`) has its own engine on the same request path. It is
+model-hardcoded: the start checks every GGUF key and tensor it depends on
+against `qwen4_hparams.h` and prints what the file carries when they differ.
+
+- **The model.** 40 layers and an MTP block (`blk.40`). Every fourth layer is
+  full attention (16 query heads, 2 KV heads, head dim 256, gated output); the
+  other 30 are Gated DeltaNet recurrent layers. The residual is four streams
+  mixed by GatedResidual hyper-connections. Each layer's FFN is 256 experts,
+  top 8, plus a shared expert. Layer 1 also adds a per-token n-gram embedding:
+  16 rows of a 160M-row table (the engram table), picked by hashes of the
+  token's 2- and 3-gram context (`qwen4_ple.h`).
+- **Two cards only** (`qwen4_tp.h`). Each card holds 8 of the 16 GDN key heads
+  with their value heads, 8 query heads and one of the two KV heads, half of
+  every expert's FFN rows, and half the vocabulary head. The GatedResidual
+  mixers, routers, norms and the indexer are on both cards. Its two KV heads do
+  not split four ways, so there is no `--tp 4`.
+- **Host memory.** The token embedding and the engram table (22.3 GB) are one
+  copy in pinned host RAM that both cards read row by row.
+- **Sparse attention (QSA,** `qwen4_qsa.h`**).** The indexer (4 heads of 128,
+  BF16) scores the past keys in pools of 4. Past the first 2,051 positions a
+  query sees only its best 512 pools (2,048 keys) and the open pool at the end.
+  Prefill scores 8 rows per block (`qsa_score_gemm`), and its attention
+  (`p4_flash2`) skips 16-key tiles that no row of a 64-row query tile can see.
+  Decode compacts the kept pools into a position list and attends over that
+  list only. Both prefill switches are bit-identical to the dense paths; the
+  decode gather is not, and can pick the other token at a near tie
+  ([configuration](configuration.md)).
+- **Prefill** runs in chunks of up to 2048 rows, one operation at a time over
+  all rows on both cards (`qwen4_prefill.h`): `pf_gemm` for the dense
+  projections, Inkling's grouped expert GEMM for the MoE, and one block per row
+  for the GatedResidual, GDN and attention prep. The last prompt token is left
+  to decode, which gives its logits.
+- **Prefix cache.** Up to six checkpoints of the recurrent state (GDN states,
+  conv windows, the engram conv ring) in pinned host memory, taken at message
+  starts and every 2048 positions. A prompt that extends one restores it and
+  reuses the KV and indexer rows still on the cards, so it resumes from the
+  last checkpoint before the prompts differ, not from the exact token.
+- **Decode** is one persistent kernel per card per token (`qwen4_cycle.h`): one
+  block per CU, phases separated by grid barriers, the TP2 partial sums pushed
+  into the peer's inbox and summed in card order. Attention is split-K over 60
+  splits of 64 positions.
+- **MTP** (`QZ_QWEN4_MTP=1`, off by default). A draft kernel (`q4_mtp_cycle`)
+  runs the MTP block to draft one token; the verify kernel (`q4_verify`) runs
+  the anchor and the draft as two rows through the trunk. A rejected draft costs
+  no rollback copy: the GDN state of the accepted rows is replayed lazily at the
+  start of the next round. Greedy keeps the draft only when it equals the
+  row's pick, so the output equals plain decoding. Under a sampler the draft is
+  sampled and accepted with probability `min(1, p / q)`. `QZ_QWEN4_MTP=3` drafts
+  two tokens and verifies three rows; it is experimental, and its greedy output
+  differs from plain decoding.
+- **One request at a time.** There is no sequence store, time slicing or
+  batched decode yet; requests wait in the queue. Image input is refused.
+- **Memory** is checked before the load by `qwen4_preflight.h`: VRAM per card,
+  and the pinned host memory, which must be under 90 % of what is available.
