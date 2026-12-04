@@ -773,11 +773,53 @@ typedef _Float16 p4_h2 __attribute__((ext_vector_type(2)));
 static __device__ __forceinline__ void p4_lds_barrier() {
     asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
 }
+// Sparse prefill: for each 64-row query tile, the 16-key tiles at least one of its rows can
+// see under p4_flash2's mask, in key order. p4_flash2 walks only these; a tile every row masks
+// adds exact zeros (p = 0, corr = 1), so skipping it leaves the output bit-identical.
+constexpr int P4_QB = 64, P4_KT = 16;
+__global__ void __launch_bounds__(256) p4_tile_list(const uint8_t * __restrict__ keep, int p0, int n,
+        int first_sparse, int index_stride, int * __restrict__ list, int * __restrict__ count, int list_stride) {
+    __shared__ int wsum[4];
+    const int qt = blockIdx.x, t = threadIdx.x, lane = t & 63, w = t >> 6;
+    const int m0 = qt * P4_QB, rows = min(P4_QB, n - m0);
+    const int kmax = p0 + m0 + rows - 1, ntk = kmax / P4_KT + 1;
+    const int q0 = p0 + m0;                       // the tile's first query position
+    const bool dense = q0 < first_sparse;          // a dense row sees every key tile
+    const int c0 = (q0 + 1) / CRATIO;              // pools from here on are visible to every row
+    int * out = list + (size_t) qt * list_stride;
+    int total = 0;
+    for (int base = 0; base < ntk; base += 256) {
+        const int k = base + t;
+        bool vis = false;
+        if (k < ntk) {
+            vis = dense || k * (P4_KT / CRATIO) + (P4_KT / CRATIO - 1) >= c0;
+            if (!vis) {
+                const uint8_t * kr = keep + (size_t) (q0 - first_sparse) * index_stride + k * (P4_KT / CRATIO);
+                for (int r = 0; r < rows && !vis; r++) {   // byte loads: the stride (max_ctx / 4) may be odd
+                    const uint8_t * kp = kr + (size_t) r * index_stride;
+                    vis = (kp[0] | kp[1] | kp[2] | kp[3]) != 0;
+                }
+            }
+        }
+        const unsigned long long b = __ballot(vis);
+        if (lane == 0) wsum[w] = __popcll(b);
+        __syncthreads();
+        int off = total;
+        for (int i = 0; i < w; i++) off += wsum[i];
+        const int blk = wsum[0] + wsum[1] + wsum[2] + wsum[3];
+        if (vis) out[off + __popcll(b & ((1ull << lane) - 1ull))] = k;
+        total += blk;
+        __syncthreads();
+    }
+    if (t == 0) count[qt] = total;
+}
+
 // p4_flash2: qwen35's register-tiled f16 causal attention (HD 256, 1 KV head/card, 8 Q heads/card)
 __global__ void __launch_bounds__(512, 1) p4_flash2(
         const __half * __restrict__ q16, const __half * __restrict__ kv_k, const __half * __restrict__ kv_v,
         const float * __restrict__ qg, int p0, int n, float * __restrict__ out,
-        const uint8_t * keep, int first_sparse, int index_stride) {
+        const uint8_t * keep, int first_sparse, int index_stride,
+        const int * __restrict__ tiles, const int * __restrict__ tcount, int tstride) {
     constexpr int KT = 16, KS = 264, QKP = 1, NW = 8, NT = 512, DW = 256 / NW, QB = 64, QL = 2, KG = 2, KL = KT / KG;
     __shared__ __attribute__((aligned(16))) __half Ks[KT * KS], Vs[KT * KS];
     __shared__ __attribute__((aligned(16))) float Sp[NW][QB][KT];
@@ -830,8 +872,11 @@ __global__ void __launch_bounds__(512, 1) p4_flash2(
             *(uint4 *) &Ks[lk * KS + kcol(lk, lc)] = nk[u];
         }
     };
-    load(0);
-    for (int kt = 0; kt <= kmax; kt += KT) {
+    const int * tl = tiles ? tiles + (size_t) (m0 / QB) * tstride : nullptr;
+    const int ntl = tl ? tcount[m0 / QB] : kmax / KT + 1;
+    load(tl ? tl[0] * KT : 0);
+    for (int i = 0; i < ntl; i++) {
+        const int kt = tl ? tl[i] * KT : i * KT;
         p4_lds_barrier();
         {
             auto lo = [](uint32_t a, uint32_t b) { return __builtin_amdgcn_perm(b, a, 0x05040100u); };
@@ -841,8 +886,7 @@ __global__ void __launch_bounds__(512, 1) p4_flash2(
         }
         storeK();
         p4_lds_barrier();
-        const int kn = kt + KT;
-        if (kn <= kmax) load(kn);
+        if (i + 1 < ntl) load(tl ? tl[i + 1] * KT : kt + KT);
         {
             float s[QL][KL];
             #pragma unroll
@@ -1383,6 +1427,7 @@ struct p4_card {
     rocblas_handle index_blas = nullptr;
     float * index_raw = nullptr, * index_q = nullptr, * index_scores = nullptr;
     uint8_t * index_keep = nullptr;
+    int * tile_list = nullptr, * tile_count = nullptr;   // p4_tile_list's output
     float * R, * INV, * LI, * INJ, * GATE, * MIX, * SG;
     p4_plane P8K, P256, P2K, PA, PS, PE;
     float * Y, * BA, * CONV, * QN, * KN, * BETA, * DEC, * O;
@@ -1448,6 +1493,8 @@ struct q4p_engine : q4c_engine {
                 b.index_raw = alloc<float>(M * IDXD, false);
                 b.index_q = alloc<float>(M * NIDX * IDXD, false);
                 b.index_keep = alloc<uint8_t>(M * (capacity / CRATIO), false);
+                b.tile_list = alloc<int>((size_t) (M / P4_QB + 1) * (capacity / P4_KT + 1), false);
+                b.tile_count = alloc<int>(M / P4_QB + 1, false);
                 if (capacity / CRATIO > QSA_SHORT_POOLS)
                     b.index_scores = alloc<float>(M * (capacity / CRATIO), false);
                 index_blas_check(rocblas_create_handle(&b.index_blas));
@@ -1692,9 +1739,15 @@ struct q4p_engine : q4c_engine {
                     const int first_sparse = std::max(p0, QSA_FIRST);
                     if (sparse_attention) prefill_index(b, l.index, p0, m, first_sparse);
                     const bool masked = sparse_attention && p0 + m > first_sparse;
+                    static const bool tile_skip = qz_env_int("QZ_QWEN4_TILESKIP", 1) != 0;
+                    const bool skip = masked && tile_skip;
+                    if (skip)
+                        p4_tile_list<<<(m + P4_QB - 1) / P4_QB, 256, 0, b.st>>>(
+                            b.index_keep, p0, m, first_sparse, capacity / CRATIO, b.tile_list, b.tile_count, capacity / P4_KT + 1);
                     p4_flash2<<<dim3((m + 63) / 64, QR_HQL), 512, 0, b.st>>>(
                         b.Q16, K.kc[il], K.vc[il], b.QG, p0, m, b.AO,
-                        masked ? b.index_keep : nullptr, first_sparse, capacity / CRATIO);
+                        masked ? b.index_keep : nullptr, first_sparse, capacity / CRATIO,
+                        skip ? b.tile_list : nullptr, b.tile_count, capacity / P4_KT + 1);
                     pf_quant<<<m, 256, 0, b.st>>>(b.AO, QR_HQL * HD, QR_HQL * HD, b.PA.q, b.PA.s, Mp, 0);
                     gemm_part(c, b.PA, l.wo, m, Mp);
                 }
