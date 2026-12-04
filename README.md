@@ -99,7 +99,7 @@ The forward pass quartz implements is in [docs/inkling2.md](docs/inkling2.md).
 
 | Feature | Details |
 |:---|:---|
-| **Speculative decode** | Off by default; `QZ_QWEN4_MTP=1` turns it on. The model's own MTP block drafts one token per round and the target verifies it with the anchor in one 2-row pass. Greedy output equals plain decoding; sampled output keeps the sampler's distribution |
+| **Speculative decode** | On by default (`QZ_QWEN4_MTP=0` turns it off). The model's own MTP block drafts one token per round and the target verifies it with the anchor in one 2-row pass. Greedy output equals plain decoding; sampled output keeps the sampler's distribution |
 | **Sparse attention** | Past the first 2,051 positions the model's indexer keeps the best 2,048 keys for each query (QSA). Prefill skips the key tiles no query sees, and decode reads only the kept positions |
 | **Engram table** | The 21.8 GB n-gram embedding table stays in pinned host RAM; each token reads its 16 rows from there |
 | **Persistent decode** | One kernel per card runs the whole model for each token, or each MTP round |
@@ -148,8 +148,8 @@ python3 quartz/server/quartz_server.py --model <target.gguf>
 ```
 
 ```bash
-# Qwen4: the first file of the split GGUF; QZ_QWEN4_MTP=1 turns on MTP decode
-QZ_QWEN4_MTP=1 python3 quartz/server/quartz_server.py --model Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf
+# Qwen4: the first file of the split GGUF
+python3 quartz/server/quartz_server.py --model Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf
 ```
 
 ```bash

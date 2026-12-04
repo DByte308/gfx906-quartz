@@ -187,7 +187,7 @@ against `qwen4_hparams.h` and prints what the file carries when they differ.
   block per CU, phases separated by grid barriers, the TP2 partial sums pushed
   into the peer's inbox and summed in card order. Attention is split-K over 60
   splits of 64 positions.
-- **MTP** (`QZ_QWEN4_MTP=1`, off by default). A draft kernel (`q4_mtp_cycle`)
+- **MTP** (on by default, `QZ_QWEN4_MTP=0` off). A draft kernel (`q4_mtp_cycle`)
   runs the MTP block to draft one token; the verify kernel (`q4_verify`) runs
   the anchor and the draft as two rows through the trunk. A rejected draft costs
   no rollback copy: the GDN state of the accepted rows is replayed lazily at the

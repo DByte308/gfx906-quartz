@@ -102,7 +102,7 @@ themselves, and from their templates in the GGUF:
   blocks for Inkling, each read by its own parser.
 - `--drafter` runs DSpine/MTP rounds for Qwen3.8 and DSpark rounds for Inkling; the log
   line names them (`dspine` or `mtp`, `dspark` or `plain`). Qwen4 has no drafter
-  file: `QZ_QWEN4_MTP=1` runs its MTP rounds (`mtp`, else `plain`).
+  file: it runs its own MTP rounds unless `QZ_QWEN4_MTP=0` (`mtp`, else `plain`).
 
 ## Chat template
 

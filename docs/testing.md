@@ -38,7 +38,7 @@ Qwen DSpine's 12-row rounds can differ from the 8-row ones at near-ties, where
 two tokens have almost the same score. A difference that starts at such a
 token is not a bug.
 
-Qwen4 greedy output is the same with `QZ_QWEN4_MTP=1` and without, so run both
+Qwen4 greedy output is the same with MTP (the default) and with `QZ_QWEN4_MTP=0`, so run both
 and compare them with each other as well as across builds (`QZ_QWEN4_MTP=3` is
 experimental and differs). Most of its long-context switches are bit-identical
 and can be A/B'd the same way: `QZ_QWEN4_TILESKIP=0`, `QZ_QWEN4_SCOREGEMM=0`

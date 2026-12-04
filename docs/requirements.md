@@ -110,7 +110,7 @@ each tensor's shape and type. Qwen3.8's loader rejects tensors it cannot slice.
   target's embeddings.
 - Qwen3.8: images are resized to 8..4096 tokens and decode on MTP.
 - Qwen4: pass the first file of the split GGUF; the loader opens the second
-  (the engram table) next to it. Decode is plain unless `QZ_QWEN4_MTP=1`. The
+  (the engram table) next to it. Decode drafts with MTP unless `QZ_QWEN4_MTP=0`. The
   context is capped at 262,144 tokens.
 - Inkling: `general.architecture` must be `inkling2_loop` and the tensors must
   match [inkling2.md](inkling2.md); both are checked at load. Without a
