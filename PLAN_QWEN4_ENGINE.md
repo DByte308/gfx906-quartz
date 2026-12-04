@@ -1,111 +1,175 @@
-# Qwen4 engine plan — what qwen35 and inkling2 already give us
+# Qwen4-35B-A3B in quartz — implementation plan
 
-Status: plan only; the phase 1 skeleton (probe) is built, no engine code yet. Companion to PLAN_QWEN4.md (the spec, the math, the
-phases); this one is the implementation inventory: what to copy, what to port, what is
-genuinely new, what is blocked on the first real file, and how each piece gets tested.
-Written after a code-grounded pass over `quartz/arch/qwen35/` (the fast hybrid engine
-this project is built around) and `quartz/arch/inkling2/` (the MoE engine).
+Status: plan, 2026-12-04. Target: **`unsloth/Qwen4-35B-A3B-GGUF` Q8_0** (two files: the
+model 38.2 GB, the engram table 21.8 GB) on two MI50s, TP2. The first Qwen4 quartz serves;
+dense Qwen4-27B, other quants and TP4 come after. Spec and math: PLAN_QWEN4.md (§3a GR/QSA,
+§4b config). This file replaces the earlier MoE-first inventory: it is the build order.
 
-## 1. Reuse inventory
+## 1. The file, as quartz will hard-code it
 
-| Component (file) | What it gives | Phase | Verdict |
-|---|---|---|---|
-| GDN cycle math (`qwen35_cycle.hip` phases A/B/F, `qz_dn_commit`, conv windows) | the recurrent layers end-to-end: conv1d(4), l2norm, chunked delta-rule state, commit | 2 | **copy, one activation change**: y_gate silu → sigmoid (§3a) |
-| GDN prefill (`qwen35_prefill.h`: `pf_conv_prep`, the DN scan, `pf_conv_snap`/`commit`) | batched recurrent prefill + mid-chunk snapshot staging | 2 | **copy**, widths from GGUF |
-| Full attention (`qwen35_flash9.h/9c.h`) | fl9 split-K attention with per-(row, head) partials, replay, sigmoid output gate epilogue | 2-3 | **copy as-is** (gate already sigmoid); QSA adds a selection mask/gather in front |
-| KV arena + 64-position pages + ptab (`qwen35_hparams.h` row layout, engine) | page tables, restore-by-position, the whole paged KV discipline | 2 | **copy**, new subpage count (~22 for 40 layers+MTP); 64 % 4 == 0 keeps QSA groups inside pages |
-| MTP verify + sampling (`mvs_fl9.h`, `mvs_verify.h`, `mvs_batch.h`, cross-card top-16 in `qwen35_engine.h`) | multi-stream verify, Leviathan speculative sampling, batched decode of 2-3 requests | 6 | **copy the machinery**, new nextn block content (full layer, own expert bank, raw hc-wide head input) |
-| Drafter switch + triggers (`qwen35_triggers.h`, `sw` in `qwen35_model.cpp`) | MTP/DSpine switching by content regions | 6 | **pattern reuse**; DSpine weights do not transfer (GR changed the residual) |
-| Prefix cache blobs (`core/prefix_cache.h` + the dn/cs staging pattern) | snapshot slots, `reset/restored/chunk/sync` hooks, message-boundary reuse | 2 | **copy the machinery**, new blob contents (below) |
-| Parked sequences / time slicing / scheduler (`core/seq_store.h`, `core/sched.h`) | concurrent serving, batch slices, park/restore | 2 | **as-is** (arch-neutral; we supply state copies) |
-| Chunked prefill GEMMs (`kernels/pf_gemm.h`, `pf_gemm_sm.h`) | batched Q8 GEMM/quant for 2048-token chunks | 2 | **as-is**; GR widens activation rows 4× |
-| MoE decode inside the persistent kernel (`ink2_cycle.h`: `c_router`, top-N rank in LDS, expert gate\|up GEMV with LDS staging, expert-pair quad downs) | experts served without leaving the persistent kernel — the inkling2 trick | 4 | **port**: retune widths (35B expert count/used), add shared expert + merged `ffn_gate_up_exps` pairs |
-| Grouped expert prefill (`ink2_prefill.h`) | grouped GEMM over experts per chunk | 4 | **port** |
-| Expert bank TP split (`ink2_tp.h`) | per-card expert banks, replicated router | 4 | **port**; MTP block gets its own bank (phase 6) |
-| Device primitives (`kernels/dev.h`, `gemv.h`, `topk.h`, `xchg.h`) | DPP/wave sums/int8 dot, small-K GEMVs, **top-k selection (the QSA block picker)**, peer exchange | 2-3 | **as-is**; `topk.h` is the QSA selection kernel we already own |
-| Vision (`vision/qwen3vl.h`) | the Qwen-family ViT encoder + resize | 7 | likely **near-copy** behind a new `clip.projector_type` |
-| Tokenizer (`tokapi.cpp` TOK_PRES) | byte BPE; qwen4 pre = qwen35 regexes + `ignore_merges`, clean_spaces off | 7 | one new `TOK_PRES[]` row |
-| Server dialect (`server/dialects.py` `Qwen` class) | reasoning/content/tool-call parsing | 7 | **subclass** against the merged Qwen4-35B-A3B jinja |
-| Preflight + mem ledger (`mem.h`, `preflight.h`, `qwen35_preflight.h`) | per-card estimate + refuse with the largest fitting ctx | 2 | **copy shape**, new terms (GR weights, MTP expert bank, PLE table, QSA pools) |
+Read off the Q8_0 header (2026-12-04, both split files; 911 + 1 tensors, pre `qwen4`).
+quartz arches are model-hardcoded by design (`qwen35_device.hip` `#define`s, inkling2's
+`constexpr`s): `parse()` checks every key against these, `check_tensors()` every tensor.
 
-## 2. To build (genuinely new — the delta no arch in the tree has)
+| | value | notes |
+|---|---|---|
+| D (hidden) | 2048 | HC = 4 streams → residual 8192 |
+| layers | 40 trunk + 1 MTP (blk.40) | `recurrent_layers` [41 bool], interval 4: 30 GDN, 10 attention (3, 7, …, 39) |
+| GDN | HK 16, HV 32, S 128, conv 4 | `attn_qkv_gate` [2048 → 12288 = qkv 8192 + z 4096], `ssm_beta_alpha` [→ 64] Q8_0, `ssm_out` [4096 → 2048]; output gate **sigmoid** |
+| attention | HQ 16, HKV 2, HD 256 | `attn_q` [→ 8192 = 16 × (q\|gate) 512], `attn_k/v` [→ 512], `attn_output` [4096 → 2048]; rope 64 of 256, M-RoPE [11,11,10] interleaved, θ 1e7 |
+| QSA | 4 idx heads × 128, 1 key head, top_k 2048, ratio 4 | `indexer.{q,k}_proj` **BF16** [2048 → 512 / 128], norms [128] |
+| GR | HC 4, rank 256 | merged `hc_{attn,ffn}_down_inject` [8192 → 260 = 256 + 4], `_up` [256 → 8192], `_norm` [8192]; final `output_hc_{norm,down,up}`, no output_norm |
+| MoE | 256 experts, top-8, FFE 512, shared 512 | `ffn_{gate,up}_exps` split (not merged), `ffn_down_exps`, `ffn_gate_inp` F32, `ffn_gate_inp_shexp` [2048] F32 (sigmoid gate on the shared expert) |
+| PLE | layer 1 only | table `per_layer_token_embd` [128 × 160,003,584] Q8_0 in file 2; `ple_key` [2048 → 8192], `ple_value` [2048 → 2048], `ple_conv1d` [4 × 8192] **F16**, 3 norms [8192] |
+| MTP | blk.40: full attention + QSA + **its own 256 experts** + GR ×2 | `nextn.{eh_proj [4096 → 2048], enorm, hnorm [8192], hc_head_{norm,down,up}}` |
+| vocab | 248320, untied | `token_embd`, `output` Q8_0 |
 
-1. **GR state and kernels** (phase 2, critical path, math verified in PLAN §3a + `qwen4_gr_check.py`):
-   - 4-stream residual state in the cycle: phase A (norm+mix for the attention block),
-     phase G and J (combine inject), phase-J's `xprev` becomes the stream set.
-   - mix = K 20480→320 GEMV + silu(/hc) + K 320→20480 GEMV + sigmoid + weighted mean;
-     combine = K 20480→4 GEMV + 2·sigmoid(/hc) + inject; per-branch Gemma norm with the
-     converter's (1+w) fold; the merged `hc_*_down_inject` tensor runs both GEMV's rows
-     in one pass (20480×324) — the same trick llama.cpp's graph uses.
-   - prefill: rows widen to [M, 4×D]; the mix down-proj is the only new large-K GEMM.
-   - the **final mix-only mixer** (`output_hc_*`) replaces output_norm.
-   - `h_nextn`: the raw hc-wide residual *before* the final mixer, 4×D wide, un-normed.
-2. **QSA** (phase 3):
-   - indexer q/k GEMVs (`indexer.{q,k}_proj`, per-head norms);
-   - the side pool: 2 rows (raw | pooled) per 4-token group per attention layer, plus the
-     MTP layer; maintained in prefill chunks and decode; joins the snapshot/park blobs;
-   - per-token scores (relu, summed over indexer heads, 1/√256) and top-512-complete-group
-     selection with `topk.h`; trailing partial group always appended;
-   - attention over the selection — **start with llama.cpp's approach** (a -inf mask over
-     the existing full scan, semantically identical, zero new flash9 surface), add the
-     gather variant as a measured optimisation.
-3. **MoE widths** (phase 4): inkling2 machinery retuned to the 35B config once known;
-   shared expert + router (`ffn_gate_inp[_shexp]`), merged gate|up expert pairs.
-4. **PLE** (phase 5, provisional): the hashed n-gram table (load, row-shard across cards,
-   VRAM-or-host decision from its real size), `ple_{key,value}` projections, dilated conv,
-   n-gram + conv state in the blobs, `ple_eos/image_token_id` at message boundaries;
-   applied to the raw streams *before* the attention GR mix.
-5. **nextn MTP head** (phase 6): `enorm(e)`×hc ‖ `hnorm(h)` per stream → `eh_proj` per
-   stream; the block's own HC mixer (`nextn.hc_head_*`); own expert bank on MoE.
-6. **hparams + TP slice + preflight** for the new tensor families (pinned names, PLAN §4).
-7. Vision encoder, dialect subclass, tokenizer pre row, docs/bench (phase 7).
+Everything is Q8_0 or F32 except the indexer projections (BF16, 14 M values) and the PLE
+conv (F16, 32 K values). 56.3 G Q8_0 values: 35.8 G model + 20.5 G table.
 
-## 3. To discover (blocked on the first real GGUF; the probe answers in one run)
+## 2. What we have
 
-Partly answered by the Flash-Next probe (PLAN_QWEN4.md §4a): QSA weights ship in this
-family (4 × 128 indexer heads, BF16); the layer layout may come as
-`full_attention_interval` instead of `recurrent_layers`; tensors may come split or merged;
-the tokenizer pre may be `qwen35` or `qwen4`; the PLE table is ~320 M × 160 (host-resident,
-lazy gather — never VRAM). Still open for the 35B-A3B itself:
+The base is **qwen35** (the same GDN + gated-attention hybrid, MTP, Qwen tokenizer/dialect
+family, the whole serving stack); **inkling2** donates the MoE.
 
-- The 35B-A3B config: layer count (40 in llama.cpp's type table, but confirm), hidden,
-  heads, GDN dims, expert count/used, FFN widths, indexer head count / budget / ratio,
-  PLE present? (community reporting says a large PLE table), hc params (4/320 expected).
-- Whether the checkpoint ships QSA indexer weights at all (issue #31072's open question).
-- PLE table size (pins the VRAM-vs-host decision), MTP expert bank size at 35B scale.
-- Q8_0 GGUF availability with the MTP block kept; mmproj projector type; video support.
-- Tokenizer: pre `qwen4` and vocab on the real file; `ignore_merges` behavior in tokapi.
-- The released HF chat template vs llama.cpp's compatibility jinja (dialect details).
-- Whether attention layers are the (i+1) % 4 == 0 pattern or `recurrent_layers` differs.
+| Piece | Source | Verdict |
+|---|---|---|
+| Persistent decode cycle, phases A–J, T ≤ 4 rows (`qwen35_cycle.hip`, `qwen35_engine.h`) | qwen35 | **copy, re-dimension**: every `QZ_*` define changes (D 5120→2048, HV 48→32, CCH 10240→8192, G 6144→4096, AQ 12288→8192, AKV 1024→512, HQ 24→16, HKV 4→2); phase J's dense FFN is replaced by MoE |
+| GDN decode + prefill scan, conv windows, `qz_dn_commit`, snapshots (`qwen35_prefill.h`) | qwen35 | **copy**, y-gate silu → sigmoid, 16 v heads/card |
+| Attention fl9 / fl9c split-K, gate epilogue, KV pages + ptab (`qwen35_flash9*.h`) | qwen35 | **copy**; HKV 1/card means one KV head per card, GQA 8:1 |
+| MTP verify, Leviathan sampling, cross-card top-16, drafter switch, batched verify (`mvs_*.h`) | qwen35 | **copy the machinery**; the nextn block content is new (§3.5) |
+| MoE in the persistent kernel: router (`c_router`), top-N in LDS, expert gate\|up GEMV, quad downs (`ink2_cycle.h`) | inkling2 | **port**: NE 128→256, top 8, FFE 1152→512, gate/up as two tensors; add the shared expert + its sigmoid gate; inkling2 uses an expert bias (`exp_probs_b`) and route scale — Qwen4 is softmax over 256, top-8, weights renormalised (llama.cpp `build_moe_ffn(..., norm_w = true, SOFTMAX)`), no bias |
+| Grouped expert prefill GEMMs (`ink2_prefill.h`) | inkling2 | **port** |
+| TP split of experts: every expert's FF split 1/nc per card (`ink2_tp.h`) | inkling2 | **reuse the pattern**: 256 rows/card per expert, router replicated, one all-reduce after the down as today |
+| Loader: Q8_0 repack into planes, slices, pinned-host placement (`qz_host_once`), plan-only mode | core | **as-is**, plus split files and BF16/F16 (§3.6) |
+| Chunked prefill GEMMs (`pf_gemm*.h`), device prims (`dev.h`, `gemv.h`, `topk.h`, `xchg.h`) | core | **as-is**; `topk.h` is the QSA picker |
+| Prefix cache blobs, seq_store parking, scheduler, time slicing (`core/`) | core | **as-is** (arch-neutral); we supply the blob list |
+| Tokenizer (`tokapi.cpp`) | core | one `TOK_PRES[]` row for pre `qwen4` (qwen35 regexes, `ignore_merges`) |
+| Server dialect (`dialects.py`) | server | `Qwen` alias today; needs a subclass for the new template (`reasoning_effort` levels) |
+| Probe, fake GGUF, GR numeric check (`qwen4_model.cpp`, `scripts/`) | qwen4-dev | in place; the GR check needs re-running at rank 256, D 2048 |
+| Reference: llama.cpp `8c9895f1b` built for gfx906 (`~/projects/llama.cpp-qwen4`) | — | ready; `llama-eval-callback` gives per-layer tensors |
 
-## 4. To test (the validation ladder, in order)
+## 3. What is missing
 
-1. **Oracle first**: fetch the local llama.cpp clone to 74e7f446+ (it is at 2026-09-12,
-   without qwen4exp) and rebuild —
-   `llama-cli` greedy tokens + per-layer hidden dumps are the reference for every step.
-2. GR-only bring-up at ctx ≤ 2048, where QSA degenerates to full attention: greedy tokens
-   and first-divergence hidden states vs llama.cpp on the same GGUF.
-3. MoE FFN on: same ladder (dense FFN if a dense file lands first — same block).
-4. Long context: QSA active (> 2048), first at ctx ~4k, then ≫ budget 2048; compare
-   against llama.cpp's masked-full-scan output (identical semantics, so mismatches are
-   our bugs, not tolerance).
-5. MTP: greedy equivalence of drafted vs plain decode; Leviathan distribution checks
-   with seeded sampling; acceptance-rate curves (the go/no-go for shipping spec decode).
-6. Prefix cache: snapshot/restore equality (cached row counts + identical tokens on a
-   repeated prompt); park/restore under concurrent serving.
-7. Shared-code discipline (docs/adding-a-model.md): ISA-identical `libquartz.so` builds
-   for qwen35/inkling2 across the port — `hipcc --cuda-device-only -S` per TU, normalised.
-8. Bench on 2×MI50: decode tok/s vs llama.cpp (plain, MTP, MoE), prefill MB/s, VRAM
-   ledger vs preflight; README + requirements rows from the measured numbers.
+1. **GatedResidual** — the 4-stream residual everywhere in the cycle and prefill.
+   Per layer: mix (norm 8192, `down_inject` GEMV 8192→260 giving the 256 low-rank rows and
+   the 4 inject logits in one pass, silu(/HC), `up` GEMV 256→8192, sigmoid, weighted mean)
+   before each block, combine (`2·sigmoid(inject/HC)`, add y into every stream) after it.
+   **Replicated on both cards** (all `hc_*` ≈ 41 × 2 × 4.3 MB ≈ 350 MB/card): the streams
+   live on both cards already after each all-reduce, so GR adds GEMVs but **no new
+   synchronisation**. Final mix-only mixer before the head; `h_nextn` becomes the raw
+   8192-wide streams.
+2. **MoE FFN** in decode and prefill (port, above), the MTP block included.
+3. **PLE on layer 1** (llama.cpp `build_ple`, read 2026-12-04):
+   - row ids: per token, n-gram context [tok, prev1, prev2] (an EOS or a missing
+     predecessor cuts the context to EOS; an image position hashes as the image token),
+     hashed with `ple.layer_multipliers` per n ∈ {2, 3} × 8 heads into the 16
+     `head_offsets`/`head_vocab_sizes` ranges → 16 rows × 128 = the 2048-wide `emb`;
+   - `key = norm_key(ple_key·emb)` [8192, grouped per stream], `query = norm_query(streams)`,
+     per-stream gate `sigmoid(sign(s)·sqrt(|s|))`, `s = Σ key·query / sqrt(2048)`;
+     `gated = gate · (ple_value·emb)` broadcast over the 4 streams;
+   - `conv_out = silu(depthwise causal conv(norm_conv(gated)))`, kernel 4 **dilated by 3**
+     → 9 positions × 8192 channels of conv history per sequence;
+   - `streams += gated + conv_out`, before the attention-block mix of layer 1.
+   Table placement: **pinned host, read by the GPU directly** (the `qz_host_once` path the
+   token embedding already uses), 21.8 GB pinned of 62 GB RAM. Per token the gather is
+   16 × 136 B. The table never enters VRAM (a VRAM table would leave ~2 GB/card).
+   Needs the previous 2 token ids on device (decode: the sampled/drafted tokens; prefill:
+   the chunk plus 2 carried tokens).
+4. **QSA** on the 10 attention layers + MTP: indexer q/k GEMVs (BF16 → f32 at load),
+   the side pool (2 rows × 128 per 4-token group per layer: raw | pooled), per-token scores
+   `relu(q·k)` summed over 4 heads / sqrt(128), top 512 complete groups + the partial tail.
+   Exact equivalence to dense attention at ≤ 2048 tokens; first implementation is
+   llama.cpp's (−inf mask over the full fl9 scan), a gather variant is a later optimisation.
+5. **MTP head**: blk.40 is a full layer (GR, attention + QSA, own experts) behind
+   `eh_proj` over [enorm(emb) ‖ hnorm(streams)] per stream, with its own HC head mixer.
+   ~0.9 GB of experts.
+6. **Loader**: tensors from two files (`raw_off` is per-file today; the table file holds
+   one tensor), BF16 and F16 conversion, a check of `split.count`. Later: a table file
+   in another type (IQ4_NL / Q5_1 from `engram/`) via a gather that dequantises.
+7. **State**: GDN 30 layers × 16 heads/card × 128² f32, conv windows, PLE conv history
+   (9 × 8192) + 2 n-gram tokens, QSA pools, KV pages — into the prefix-cache blobs and
+   seq_store parks. Page table grows past 262144 positions for long context.
+8. **hparams / tensor check / TP spec / preflight** for all of the above.
+9. **Vision**: `qwen4_moe_vision` mmproj (27-depth ViT, like qwen3vl). Last.
 
-## 5. Risks worth writing down now
+## 4. Memory per card (TP2, Q8_0)
 
-- **Phase 2 is the schedule**: GR touches every residual op in a 2500-line persistent
-  kernel; everything after it is additive. Budget it like the qwen35 port itself.
-- The 4× prefill row widening may hit the exchange-buffer sizing (`qz_xbufs`) and the
-  prefill GEMM tiling — measure early, in phase 2 not phase 4.
-- MTP with its own expert bank makes the draft head expensive at MoE scale (Flash-Next:
-  ~2.8 GB Q8_0); acceptance rate must justify it, and preflight must refuse gracefully.
-- PLE is the only subsystem with no in-tree precedent; prototype its state cost against
-  a synthetic table before wiring it into blobs.
-- No weights yet: every number above the merged spec is a placeholder until §3 resolves.
+| | GB/card |
+|---|---|
+| trunk + MTP weights, split (attention, GDN, experts, shared, head) | ≈ 18.6 |
+| replicated: GR ≈ 0.35, routers + norms ≈ 0.1, indexer f32 ≈ 0.06 | ≈ 0.5 |
+| token embedding + PLE table | 0 (pinned host: 0.54 + 21.8 GB RAM) |
+| KV: 11 layers × 1 kv head × 256 × K,V f16 = 11 KB/token/card | 2.95 at 262k, 11.8 at 1M |
+| QSA pools: 11 × 2 rows × 128 × f16 per 4 tokens = 1.4 KB/token, on each card | 0.37 at 262k |
+| GDN state + workspaces + prefill buffers | ≈ 1.5 |
+
+≈ 24 GB/card at 262k: fits with room for parked sequences. 1M fits only alone and tight —
+262k is the first target, 1M a preflight-gated stretch.
+
+## 5. Build order — each milestone ends in a check against llama.cpp
+
+GPU runs (the reference and quartz) are done on the MI50s by the user; everything else
+(host-only probes, numpy references, compile checks) runs anywhere.
+
+**M0 — load (host-checkable).** `parse()` + `check_tensors()` against §1, split-file
+loader, BF16/F16 conversion, TP spec, preflight + ledger. `create()` loads to VRAM and
+refuses at "engine not built". *Check*: plan-only mode on the CPU prints the §4 ledger;
+on GPU, the load completes and free VRAM matches the ledger.
+
+**M1 — references.** Fixed prompt set (short chat, code, an EOS mid-context, a 3k and a
+16k document). On GPU: llama.cpp greedy tokens and `llama-eval-callback` dumps of
+`ple_*`, per-layer streams after each combine, `hc` mix outputs, router top-8, final
+logits — stored as files. On CPU: numpy references for the pieces quartz implements
+alone (GR at 2048/256 via `qwen4_gr_check.py`, the PLE hash vs llama.cpp's row ids,
+the MoE router). *Check*: the numpy PLE row ids equal llama.cpp's on the prompt set.
+
+**M2 — decode trunk, ≤ 2048 tokens, no MTP.** The cycle copied from qwen35, re-dimensioned;
+GR mix/combine in phases A/G/J; GDN sigmoid gate; MoE in phase J; PLE ahead of layer 1's
+attention mix; dense attention (QSA = full at this length); final mixer + head; prefill
+temporarily as T-row decode. Bring-up layer by layer against the M1 dumps: layer 0
+(GDN + MoE + GR), layer 1 (+ PLE), layer 3 (attention), then all 40.
+*Check*: per-layer streams within tolerance, then greedy tokens identical to llama.cpp
+on the short prompts.
+
+**M3 — chunked prefill.** 2048-token chunks: GR on [M, 8192] rows, grouped expert GEMMs
+(ink2_prefill), PLE over a chunk with the carried 2 tokens and conv history, the GDN scan.
+*Check*: prefill + decode gives the same tokens as decode-only; chunk-boundary prompts
+(2047/2048/2049) included; prefill MB/s logged.
+
+**M4 — QSA beyond 2048.** Side pools in prefill and decode, indexer, top-512 selection
+(`topk.h`), −inf mask over the fl9 scan. *Check*: greedy equality vs llama.cpp at 3k and
+16k, then 64k; first-divergence dumps at the attention layers if not.
+
+**M5 — MTP.** blk.40 with its experts and HC head; reuse `mvs_verify`/Leviathan with a
+per-draft-token selection for its QSA (indices per verify row). *Check*: greedy output
+with MTP equals without; seeded sampling distribution checks; acceptance rate and tok/s.
+
+**M6 — serving.** Blobs for prefix cache and seq_store (§3.7), the scheduler's yield
+points, batched verify (`mvs_batch`) once single-stream MTP is right. *Check*: the KV
+sessions gates already used for qwen35 (cached rows, identical tokens on a repeat,
+park/restore under concurrency).
+
+**M7 — tokenizer, dialect, docs.** `TOK_PRES` row for `qwen4` (+ `test-tokenizer-0`
+compare), the dialect subclass from the shipped template, README / requirements /
+adding-a-model rows, bench numbers vs llama.cpp.
+
+**M8 — later.** Vision mmproj; engram tables in other types; long-context page table
+(1M); the QSA gather variant; dense Qwen4-27B when it ships (`n_expert` 0: same engine,
+dense FFN); TP4 (HKV 2 does not split over 4 cards — replicate KV or skip).
+
+## 6. Risks
+
+- **M2 is the schedule.** GR touches every residual op of a ~2500-line persistent kernel,
+  and MoE replaces its FFN in the same pass. Keep qwen35 untouched (separate copy in
+  `arch/qwen4/`, ISA-identical `libquartz.so` check for qwen35/inkling2 per
+  docs/adding-a-model.md).
+- **Pinned 21.8 GB** may be refused or slow to register on this box; fallback is a
+  host-side gather into a small pinned staging buffer per round (rows are known one
+  step ahead only for decode, so that costs a CPU round trip — measure first).
+- **PLE needs token ids on device ahead of the layer-1 mix**, including MTP drafts and
+  verify rows; the n-gram window must follow accepted, not drafted, tokens after a reject.
+- **QSA under MTP verify**: selection per verify row; upstream disabled compilation for
+  the same data-dependence. Fallback: MTP off beyond 2048 until verified.
+- **Speed**: 3B active means decode is bound by the per-layer sync and GEMV latency, not
+  bandwidth; GR's extra GEMVs (≈ 4 per layer) are on that path. Measure after M2.
