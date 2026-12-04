@@ -217,12 +217,12 @@ __global__ void qr_gdn_step(const float * conv, const float * z, const float * b
     const float a = ba[QR_HVL + j] + dt_bias[j];
     const float sp = a > 20.f ? a : log1pf(expf(a));
     const float dec = expf(sp * ssm_a[j]);
-    float * M = state + (size_t) j * SS * SS + (size_t) t * SS;
+    float * M = state + (size_t) j * SS * SS;
     float sk = 0.f;
-    for (int i = 0; i < SS; i++) { M[i] *= dec; sk += M[i] * k[i]; }
+    for (int i = 0; i < SS; i++) { M[i * SS + t] *= dec; sk += M[i * SS + t] * k[i]; }
     const float dl = (v - sk) * beta;
     float o = 0.f;
-    for (int i = 0; i < SS; i++) { M[i] += k[i] * dl; o += M[i] * q[i]; }
+    for (int i = 0; i < SS; i++) { M[i * SS + t] += k[i] * dl; o += M[i * SS + t] * q[i]; }
     o *= 1.f / sqrtf((float) SS);
     core_o[j * SS + t] = o;
     const float ms = qr_bsum(o * o) / SS;
@@ -236,7 +236,7 @@ constexpr int QR_HQL = HQ / 2;
 // (i, i + ROPE / 2) over the first ROPE dims), k and v into the cache at pos.
 // Blocks 0 .. QR_HQL - 1 the q heads, block QR_HQL the k head. HD threads.
 __global__ void qr_attn_prep(float * qg, const float * kr, const float * vr, const float * qnw, const float * knw,
-                             float * kc, float * vc, int pos, float base, float eps) {
+                             __half * kc, __half * vc, int pos, float base, float eps) {
     const int h = blockIdx.x, t = threadIdx.x;
     __shared__ float x[HD];
     float * src = h < QR_HQL ? qg + (size_t) h * 2 * HD : nullptr;
@@ -252,11 +252,11 @@ __global__ void qr_attn_prep(float * qg, const float * kr, const float * vr, con
         o = t < ROPE / 2 ? x[i] * c - x[i + ROPE / 2] * s : x[i] * s + x[i + ROPE / 2] * c;
     }
     if (h < QR_HQL) src[t] = o;
-    else { kc[(size_t) pos * HD + t] = o; vc[(size_t) pos * HD + t] = vr[t]; }
+    else { kc[(size_t) pos * HD + t] = __float2half(o); vc[(size_t) pos * HD + t] = __float2half(vr[t]); }
 }
 // a block per local q head, HD threads: softmax(q . k / sqrt(HD)) over 0 .. pos, times v,
 // times sigmoid(gate). out [QR_HQL][HD]
-__global__ void qr_attn(const float * qg, const float * kc, const float * vc, int pos, float * out) {
+__global__ void qr_attn(const float * qg, const __half * kc, const __half * vc, int pos, float * out) {
     extern __shared__ float sc[];   // [pos + 1]
     const int h = blockIdx.x, t = threadIdx.x;
     const float * q = qg + (size_t) h * 2 * HD;
@@ -264,7 +264,7 @@ __global__ void qr_attn(const float * qg, const float * kc, const float * vc, in
     const int w = t >> 6, lane = t & 63, nw = blockDim.x >> 6;
     for (int p = w; p <= pos; p += nw) {
         float s = 0.f;
-        for (int i = lane; i < HD; i += 64) s += q[i] * kc[(size_t) p * HD + i];
+        for (int i = lane; i < HD; i += 64) s += q[i] * __half2float(kc[(size_t) p * HD + i]);
         s = qr_wsum(s);
         if (lane == 0) sc[p] = s * scale;
     }
@@ -276,7 +276,7 @@ __global__ void qr_attn(const float * qg, const float * kc, const float * vc, in
     for (int p = t; p <= pos; p += blockDim.x) { const float e = expf(sc[p] - m); sc[p] = e; sum += e; }
     sum = qr_bsum(sum);
     float o = 0.f;
-    for (int p = 0; p <= pos; p++) o += sc[p] * vc[(size_t) p * HD + t];
+    for (int p = 0; p <= pos; p++) o += sc[p] * __half2float(vc[(size_t) p * HD + t]);
     out[h * HD + t] = o / sum * qr_sigm(q[HD + t]);
 }
 

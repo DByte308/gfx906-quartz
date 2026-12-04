@@ -113,7 +113,8 @@ struct qr_card {
     float * emb, * key, * val, * pgate, * gated, * pnorm, * pconv_out; int * rows;   // PLE
     float * logits;
     // state
-    float * gdn_hist[NL] = {}, * gdn_state[NL] = {}, * kc[NL] = {}, * vc[NL] = {};
+    float * gdn_hist[NL] = {}, * gdn_state[NL] = {};
+    __half * kc[NL] = {}, * vc[NL] = {};
     float * ple_hist = nullptr;
 };
 
@@ -134,6 +135,7 @@ static const void * qr_raw(const qz_loader & L, const std::string & name, ggml_t
 static const float * qr_f32(const qz_loader & L, const std::string & name) { return (const float *) qr_raw(L, name, GGML_TYPE_F32); }
 
 static float * qr_alloc(size_t n) { float * p; QR_CHECK(hipMalloc(&p, n * 4)); QR_CHECK(hipMemset(p, 0, n * 4)); return p; }
+static __half * qr_alloc_h(size_t n) { __half * p; QR_CHECK(hipMalloc(&p, n * 2)); QR_CHECK(hipMemset(p, 0, n * 2)); return p; }
 
 struct qr_engine {
     hparams hp;
@@ -187,8 +189,8 @@ struct qr_engine {
                     l.wo = qr_q8(L, bn(il, "attn_output.weight"));
                     l.qn = qr_f32(L, bn(il, "attn_q_norm.weight"));
                     l.kn = qr_f32(L, bn(il, "attn_k_norm.weight"));
-                    K.kc[il] = qr_alloc((size_t) QR_MAXCTX * HD);
-                    K.vc[il] = qr_alloc((size_t) QR_MAXCTX * HD);
+                    K.kc[il] = qr_alloc_h((size_t) QR_MAXCTX * HD);
+                    K.vc[il] = qr_alloc_h((size_t) QR_MAXCTX * HD);
                 }
                 l.router = qr_f32(L, bn(il, "ffn_gate_inp.weight"));
                 l.sgw = qr_f32(L, bn(il, "ffn_gate_inp_shexp.weight"));
