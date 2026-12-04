@@ -2,21 +2,29 @@
 // compares the memory each card needs for the requested context with what the card has
 // free. Included inside namespace ink2, after ink2_kernels.h and ink2_dspark.h.
 
-// what grows with the context, per card: the 8 full-attention slots' f16 K / V (ctx rows),
-// the 40 SWA slots' rings (PF_RING rows) and the conv histories. With the drafter, also its
-// 3 layers' f16 context K / V for the card's 4 kv heads.
-inline double ink2_ctx_bytes(int ctx, int card, bool ds) {
-    double b = 0;
-    for (int s = 0; s < NAPP; s++) b += 2.0 * (is_full(slot_phys(s)) ? ctx : PF_RING) * KVL * 2;
-    b += (double) NAPP * 3 * CHL * 4;
-    if (ds) b += 2.0 * DS_NL * ctx * DS_KVL * 2;
-    return b;
+// what grows with the context, per card, as ink2_engine::alloc carves it: the page pool (ctx
+// rows plus the sink page, rounded to 32 pages, INK_KV_SUB subpages: the 8 full-attention
+// slots' K / V and the DSpark context K / V, allocated with or without the drafter), the 40
+// SWA slots' rings (PF_RING rows) and the conv histories of the sequence and the batch slots.
+inline double ink2_ctx_bytes(int ctx) {
+    const double pages = (double) (((ctx + 63) / 64 + 1 + 31) / 32 * 32);
+    double b = pages * INK_KV_SUB * 64 * KVL * 2;
+    for (int s = 0; s < NAPP; s++)
+        if (!is_full(slot_phys(s))) b += 2.0 * PF_RING * KVL * 2;
+    return b + (double) (1 + INK_SLOTS) * NAPP * 3 * CHL * 4;
 }
-// the fixed part: the activations (VR rows), the batched prefill's buffers and the HIP
-// runtime's share. INK_PF_DS0 / DS1 cover the drafter's work buffers (the head fold on both
-// cards, the Markov chain on card 0); its weight slices are sized from the GGUF instead.
-// 256 MB of headroom on top. Measured at ctx 262144: 20.6 GB per card, this estimate 20.9
-// (before the batch slots and the wide verify, which come on top: 23.6 measured).
+// the batch slots (QZ_INK_SLOTS, ink2_engine::alloc_slots): per slot, the SWA rings of
+// SL_RING rows and the page table. The load allocates them after the weights from what is
+// left (fewer when it runs short); the check counts all of them.
+inline double ink2_slot_bytes() {
+    const int ns = std::min(qz_env_int("QZ_INK_SLOTS", 8), INK_SLOTS);
+    if (ns < 2) return 0;
+    return ns * (2.0 * (NAPP - 8) * SL_RING * KVL * 2 + INK_PTAB_MAX * 4.0);
+}
+// the fixed part: the activations (VR rows, the wide verify's VR_W rows), the batched
+// prefill's buffers and the HIP runtime's share. INK_PF_DS0 / DS1 cover the drafter's work
+// buffers (the head fold on both cards, the Markov chain on card 0); its weight slices are
+// sized from the GGUF instead. 256 MB of headroom on top.
 constexpr double INK_PF_FIXED = 1.5e9, INK_PF_DS0 = 0.25e9, INK_PF_DS1 = 0.2e9, INK_PF_HEADROOM = 0.25e9;
 
 // each card's copies of the other cards' two prefill partial slots (ink2_prefill.h PARTP),
@@ -58,7 +66,7 @@ inline int ink2_vram_check(const qz_gguf & g, int ctx, const char * dspark) {
         size_t fr = 0, tot = 0;
         if (hipSetDevice(qz_dev_of(c)) != hipSuccess || hipMemGetInfo(&fr, &tot) != hipSuccess) return 0;
         w[c] = (double) L.need_bytes; free_b[c] = (double) fr; total_b[c] = (double) tot;
-        need[c] = w[c] + ink2_ctx_bytes(ctx, c, ds) + INK_PF_FIXED + INK_PF_HEADROOM + ink2_partp_bytes() +
+        need[c] = w[c] + ink2_ctx_bytes(ctx) + ink2_slot_bytes() + INK_PF_FIXED + INK_PF_HEADROOM + ink2_partp_bytes() +
                   (ds ? ink2_ds_weight_bytes(dspark, c) + (c == 0 ? INK_PF_DS0 : INK_PF_DS1) : 0.0) +
                   (c == 0 ? ink2_vis_bytes() : 0.0);
     }
@@ -67,7 +75,7 @@ inline int ink2_vram_check(const qz_gguf & g, int ctx, const char * dspark) {
     const int ng = qz_nphys;
     auto gneed = [&](int g, int cx) {
         double t = 0;
-        for (int c = g; c < QZ_NC; c += ng) t += need[c] - ink2_ctx_bytes(ctx, c, ds) + ink2_ctx_bytes(cx, c, ds);
+        for (int c = g; c < QZ_NC; c += ng) t += need[c] - ink2_ctx_bytes(ctx) + ink2_ctx_bytes(cx);
         return t;
     };
     if (QZ_NC == 2 && ng == 2) {
@@ -76,14 +84,14 @@ inline int ink2_vram_check(const qz_gguf & g, int ctx, const char * dspark) {
         const double dsx = ds ? ink2_ds_weight_bytes(dspark, 0) + INK_PF_DS0 : 0.0, vis = ink2_vis_bytes();
         if (dsx > 0) snprintf(extra, sizeof(extra), " + DSpark %.1f", dsx / 1e9);
         if (vis > 0) snprintf(extra + strlen(extra), sizeof(extra) - strlen(extra), " + vision %.1f", vis / 1e9);
-        fprintf(stderr, "inkling2: memory per card: weights %.1f + context %.1f (ctx %d)%s + buffers %.1f%s = %.1f GB on card 0, %.1f on card 1; free %.1f and %.1f GB\n",
-                w[0] / 1e9, ink2_ctx_bytes(ctx, 0, ds) / 1e9, ctx, ds ? " with DSpark" : "",
+        fprintf(stderr, "inkling2: memory per card: weights %.1f + context %.1f (ctx %d) + batch slots %.1f + buffers %.1f%s = %.1f GB on card 0, %.1f on card 1; free %.1f and %.1f GB\n",
+                w[0] / 1e9, ink2_ctx_bytes(ctx) / 1e9, ctx, ink2_slot_bytes() / 1e9,
                 (INK_PF_FIXED + INK_PF_HEADROOM + ink2_partp_bytes()) / 1e9, extra,
                 need[0] / 1e9, need[1] / 1e9, free_b[0] / 1e9, free_b[1] / 1e9);
     }
     else {
-        fprintf(stderr, "inkling2: memory per card: weights %.1f + context %.1f (ctx %d)%s + buffers %.1f = %.1f GB on card 0; per GPU",
-                w[0] / 1e9, ink2_ctx_bytes(ctx, 0, ds) / 1e9, ctx, ds ? " with DSpark" : "",
+        fprintf(stderr, "inkling2: memory per card: weights %.1f + context %.1f (ctx %d) + batch slots %.1f + buffers %.1f = %.1f GB on card 0; per GPU",
+                w[0] / 1e9, ink2_ctx_bytes(ctx) / 1e9, ctx, ink2_slot_bytes() / 1e9,
                 (INK_PF_FIXED + INK_PF_HEADROOM + ink2_partp_bytes()) / 1e9, need[0] / 1e9);
         for (int g = 0; g < ng; g++) fprintf(stderr, " HIP %d %.1f / %.1f free", qz_dev_of(g), gneed(g, ctx) / 1e9, free_b[g] / 1e9);
         fprintf(stderr, "\n");
