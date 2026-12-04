@@ -294,11 +294,11 @@ struct ink2_ctx : qz_ctx {
     void store_init() {
         static_assert(NSWB == 80, "40 SWA slots (8 full of 48)");
         // a page is 22 subpages, one per buffer ([buffer][page] in the pool and in host blocks)
-        const size_t sb = (size_t) 64 * KVL * sizeof(__half);
+        constexpr size_t sb = (size_t) 64 * KVL * sizeof(__half);
         qz_seq_store::hooks sh;
-        sh.kv_page_bytes = [sb](int) { return INK_KV_SUB * sb; };
+        sh.kv_page_bytes = [](int) { return INK_KV_SUB * sb; };
         sh.kv_buffers = [](int) { return INK_KV_SUB; };
-        sh.kv_copy = [this, sb](int i, const int * phys, int np, void * host, int dir, hipStream_t stm) {
+        sh.kv_copy = [this](int i, const int * phys, int np, void * host, int dir, hipStream_t stm) {
             ICHECK(hipSetDevice(qz_dev_of(i)));
             const size_t bb = (size_t) E.C[i].pool_pages * sb;   // one buffer
             for (int j = 0; j < np;) {               // a run of consecutive physical pages per copy
@@ -314,7 +314,7 @@ struct ink2_ctx : qz_ctx {
                 j += n;
             }
         };
-        sh.page_dup = [this, sb](int i, int src, int dst, hipStream_t stm) {
+        sh.page_dup = [this](int i, int src, int dst, hipStream_t stm) {
             const size_t bb = (size_t) E.C[i].pool_pages * sb;
             for (int b = 0; b < INK_KV_SUB; b++)
                 ICHECK(hipMemcpyAsync((char *) E.C[i].pool + b * bb + (size_t) dst * sb,

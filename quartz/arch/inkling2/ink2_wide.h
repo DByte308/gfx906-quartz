@@ -276,7 +276,7 @@ static __global__ __launch_bounds__(256) void k_vw_router(
         float * __restrict__ part, int m) {
     const int wave = threadIdx.x >> 6, lane = threadIdx.x & 63;
     const int e = blockIdx.x * 4 + wave;
-    const int kl = blockIdx.y * (D / RT_S), kh = kl + D / RT_S;
+    const int kl = blockIdx.y * (D / RT_S);
     constexpr int KC = 9;   // (D / RT_S) / 64 = 576 / 64 = 9
     static_assert((D / RT_S) == KC * 64, "router K split");
     float wv[KC];

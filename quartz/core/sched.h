@@ -397,9 +397,10 @@ private:
                     // in between stay for their solo turn)
                     const int mb = batch_on && max_batch_ctx ? max_batch_ctx() : 1;
                     if (mb >= 2 && batchable_req(*queue.front()))
-                        for (auto it = queue.begin(); it != queue.end() && (int) batch.size() < mb; )
+                        for (auto it = queue.begin(); it != queue.end() && (int) batch.size() < mb; ) {
                             if (batchable_req(**it)) { batch.push_back(*it); it = queue.erase(it); }
                             else ++it;
+                        }
                     if (batch.size() < 2)   // not enough: back in their places, the head runs solo
                         for (int i = (int) batch.size() - 1; i >= 0; i--) { queue.push_front(batch[i]); batch.pop_back(); }
                     if (batch.size() >= 2) {

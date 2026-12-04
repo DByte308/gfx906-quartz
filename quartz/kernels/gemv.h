@@ -93,34 +93,6 @@ template <int T, int S, int RS = 0> __device__ __forceinline__ void qz_gemv_rows
     qz_gemv_core<T, S, RS>(a_vals, a_scal, K, K / 32, K / 32, w_vals, w_scal, K, K / 32, N, r0, lane, acc);
 }
 
-// T-row phase GEMV into y, which is [T][N]. off rotates the slab walk
-template <int T> __device__ __forceinline__ void qz_gemv_slice_t(
-        const unsigned char * a_vals, const float * a_scal, int K,
-        const char * w_vals, const __half * w_scal, int N, float * y, int off = 0) {
-    const int wave = threadIdx.x >> 6, lane = threadIdx.x & 63;
-    const int S = 4;
-    int g0 = (int) blockIdx.x - off;
-    while (g0 < 0) g0 += gridDim.x;      // off may pass the grid when it is under 60
-    for (int g = g0; g * (8 * S) < N; g += gridDim.x) {
-        const int r0 = g * (8 * S) + wave * S;
-        float acc[T][S];
-        qz_gemv_rows_t<T, S>(a_vals, a_scal, K, w_vals, w_scal, N, r0, lane, acc);
-        if (lane == 0)
-            #pragma unroll
-            for (int t = 0; t < T; t++)
-                #pragma unroll
-                for (int s = 0; s < S; s++)
-                    if (r0 + s < N) y[(size_t) t * N + r0 + s] = acc[t][s];
-    }
-}
-
-// qz_gemv_rows_t over n_uh units of a K slice, with pointers at the slice start
-template <int T, int S> __device__ __forceinline__ void qz_gemv_rows_tk(
-        const unsigned char * a_vals, const float * a_scal, int lda, int n_uh,
-        const char * w_vals, const __half * w_scal, int ldw, int N, int r0, int lane, float (&acc)[T][S]) {
-    qz_gemv_core<T, S>(a_vals, a_scal, lda, lda / 32, n_uh, w_vals, w_scal, ldw, ldw / 32, N, r0, lane, acc);
-}
-
 // ---- T=1 coalesced 16B/lane BIT-EXACT Q8_0 GEMV (gfx906) ----
 // Each 64-lane wave reads 1024 contiguous bytes (32 Q8_0 blocks = 16 full 64B cache lines)
 // per single buffer_load_dwordx4: even lane 2k loads the low 16B of block k, odd lane 2k+1

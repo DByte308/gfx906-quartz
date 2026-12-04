@@ -579,13 +579,6 @@ struct qz_prefill {
     // card's copies of the half have landed in every peer.
     static bool xq() { return QZ_NC > 2 && qz_link == QZ_LINK_P2P; }
 
-    // C = A x W over the half's token tiles. A is the grouped int8 input, aq by default.
-    void gemm(qz_engine & e, int i, int h, const char * W, const __half * sw, int N, int K, float * C, int ldc,
-              const int8_t * A = nullptr, const float * As = nullptr) {
-        const half & H = hv[h];
-        pf_gemm_sm_go<0>(H.nty, H.r1 - H.r0, dim3((N + 63) / 64, H.nty), hs(e, i, h), A ? A : c[i].aq, As ? As : c[i].as, Mp,
-                           W, sw, K, K, C, ldc, N, H.ty0, 0);
-    }
     void gemm_multi(qz_engine & e, int i, int h, int K, std::initializer_list<pf_seg> segs,
                     const int8_t * A = nullptr, const float * As = nullptr) {
         const half & H = hv[h];

@@ -90,67 +90,6 @@ template <class XA> __device__ __forceinline__ void qz_xflag_k(const XA & A, uns
 template <class XA> __device__ __forceinline__ void qz_xflag(const XA & A, unsigned int tok) { qz_xflag_b(A, tok, 0); }
 template <class XA> __device__ __forceinline__ void qz_xwait(const XA & A, unsigned int tok) { qz_xwait_b(A, tok, 0); }
 
-#ifdef QZ_PROF
-#define QZ_XPROF_MARK(prof_, pt_, slot_) do { if (blockIdx.x == 0 && threadIdx.x == 0 && (prof_) && (slot_) >= 0) { \
-    const uint64_t pn_ = __builtin_amdgcn_s_memrealtime(); (prof_)[slot_] += pn_ - (pt_); (pt_) = pn_; } } while (0)
-#else
-#define QZ_XPROF_MARK(prof_, pt_, slot_) do {} while (0)
-#endif
-
-// row-parallel GEMV over the card's K slice. The block's slabs stage in LDS and are
-// pushed after the loop, under one fence. CX is the row capacity of the exchange
-// buffers, the cycle's rows or the verify's. LX stages the activations in LDS
-// region 0, off for the verify, where they do not fit.
-template <int T, int CX, bool LX = T <= 4, class XA> __device__ __forceinline__ void qz_gemv_xpush_t(
-        const unsigned char * a_vals, const float * a_scal, int K,
-        const char * w_vals, const __half * w_scal, const XA & A, unsigned int tok, float * stage,
-        unsigned char * lds0
-#ifdef QZ_PROF
-        , uint64_t * prof_ = nullptr, uint64_t * pt_ = nullptr, int pbase_ = -1
-#endif
-        ) {
-    const int wave = threadIdx.x >> 6, lane = threadIdx.x & 63, tid = threadIdx.x;
-    const int S = 4;
-    const int par = tok & 1;
-    if constexpr (LX) {
-        unsigned char * lv = lds0;
-        float * ls = (float *)(lds0 + (size_t) T * K);
-        __syncthreads();
-        for (int i = tid; i < T * K / 16; i += blockDim.x) ((uint4 *) lv)[i] = ((const uint4 *) a_vals)[i];
-        for (int i = tid; i < T * (K / 32); i += blockDim.x) ls[i] = a_scal[i];
-        __syncthreads();
-        a_vals = lv;
-        a_scal = ls;
-    } else {
-        (void) lds0;
-    }
-    int ns = 0;
-    for (int g = blockIdx.x; g * 32 < XA::DM; g += gridDim.x, ns++) {
-        const int r0 = g * 32 + wave * S;
-        float acc[T][S];
-        qz_gemv_rows_tk<T, S>(a_vals, a_scal, K, K / 32, w_vals, w_scal, K, XA::DM, r0, lane, acc);
-        if (lane == 0)
-            #pragma unroll
-            for (int t = 0; t < T; t++)
-                #pragma unroll
-                for (int s = 0; s < S; s++) stage[(ns * T + t) * 32 + wave * S + s] = acc[t][s];
-    }
-    __syncthreads();
-#ifdef QZ_PROF
-    if (pt_) QZ_XPROF_MARK(prof_, *pt_, pbase_);
-#endif
-    for (int i = tid; i < ns * 8 * T; i += blockDim.x) {
-        const int k = i / (8 * T), t = (i >> 3) % T, q = i & 7;
-        const int g = blockIdx.x + k * gridDim.x;
-        const float4 v = *(const float4 *)(stage + (k * T + t) * 32 + q * 4);
-        const size_t o = (size_t) t * XA::DM + g * 32 + q * 4;
-        *(float4 *)(A.y_part + o) = v;
-        QZ_XCK(qz_xck_store(qz_xcard(A), qz_xkpair(A), XS_PUSH));
-        *(float4 *)(qz_xhop1_px(A) + (size_t) par * CX * XA::DM + o) = v;
-    }
-    __threadfence_system();
-    QZ_XCK(qz_xck_end(qz_xcard(A)));
-}
 
 // the NC partials of one element summed in card order, (p0 + p1) + (p2 + p3) at
 // NC = 4. own is this card's, peer k's sits in inbox slot k - 1 at offset o.
@@ -173,22 +112,13 @@ template <int CX, class XA> __device__ __forceinline__ float qz_xsum(const XA & 
 // this block's slabs. BX = false drops the trailing grid barrier.
 template <int T, int CX, bool BX = true, class XA> __device__ __forceinline__ void qz_xfinish_t(
         qz_barrier_state * bst, int & kb, const XA & A, unsigned int tok, float * y
-#ifdef QZ_PROF
-        , uint64_t * prof_ = nullptr, uint64_t * pt_ = nullptr, int pbase_ = -1
-#endif
         ) {
     const int tid = threadIdx.x;
     const int par = tok & 1;
     __syncthreads();                 // every thread's remote stores are fenced by the push
-#ifdef QZ_PROF
-    if (pt_) QZ_XPROF_MARK(prof_, *pt_, pbase_ >= 0 ? pbase_ + 1 : -1);
-#endif
     if constexpr (XA::NC == 2) {
         if (tid == 0) { qz_xflag_b(A, tok, blockIdx.x); qz_xwait_b(A, tok, blockIdx.x); }
         __syncthreads();
-#ifdef QZ_PROF
-        if (pt_) QZ_XPROF_MARK(prof_, *pt_, pbase_ >= 0 ? pbase_ + 2 : -1);
-#endif
         const float * src = A.xin_mine + (size_t) par * CX * XA::DM;
         for (int g = blockIdx.x; g * 32 < XA::DM; g += gridDim.x) {
             if (tid < 32 * T) {
@@ -198,10 +128,6 @@ template <int T, int CX, bool BX = true, class XA> __device__ __forceinline__ vo
                 y[o] = qz_xsum<CX>(A, own, src, o);
             }
         }
-#ifdef QZ_PROF
-        __syncthreads();
-        if (pt_) QZ_XPROF_MARK(prof_, *pt_, pbase_ >= 0 ? pbase_ + 3 : -1);
-#endif
     } else {
         constexpr size_t XS = qz_xin_slot<CX, XA::DM>();
         const int b = blockIdx.x, kp = qz_xkpair(A);
@@ -240,32 +166,6 @@ template <int T, int CX, bool BX = true, class XA> __device__ __forceinline__ vo
         }
     }
     if constexpr (BX) qz_grid_barrier(bst, ++kb);
-#ifdef QZ_PROF
-    if (pt_) QZ_XPROF_MARK(prof_, *pt_, pbase_ >= 0 ? pbase_ + 4 : -1);
-#endif
-}
-
-// one row-parallel phase with its exchange: the GEMV and the push, then the flag,
-// the wait and the combine
-template <int T, int CX, bool LX = T <= 4, bool BX = true, class XA> __device__ __forceinline__ void qz_xrow_t(
-        qz_barrier_state * bst, int & kb, const XA & A, unsigned int tok,
-        const unsigned char * a_vals, const float * a_scal, int K,
-        const char * w_vals, const __half * w_scal, float * stage, float * y, unsigned char * lds0
-#ifdef QZ_PROF
-        , uint64_t * prof_ = nullptr, uint64_t * pt_ = nullptr, int pbase_ = -1
-#endif
-        ) {
-    qz_gemv_xpush_t<T, CX, LX>(a_vals, a_scal, K, w_vals, w_scal, A, tok, stage, lds0
-#ifdef QZ_PROF
-        , prof_, pt_, pbase_
-#endif
-        );
-    // BX is forwarded, since a standalone launch has no barrier state
-    qz_xfinish_t<T, CX, BX>(bst, kb, A, tok, y
-#ifdef QZ_PROF
-        , prof_, pt_, pbase_
-#endif
-        );
 }
 
 // T=1 row-parallel GEMV + exchange: 8-row strided slabs across gridDim.x for peak HBM2
@@ -278,9 +178,6 @@ template <int K_C, int CX, int AUX = 3, class XA> __device__ __forceinline__ voi
         const unsigned char * a_vals, const float * a_scal,
         const char * w_vals, const __half * w_scal, float * stage,
         const float * x_src, float * x_dst, float * fcap_dst, unsigned char * lds0
-#ifdef QZ_PROF
-        , uint64_t * prof_ = nullptr, uint64_t * pt_ = nullptr, int pbase_ = -1
-#endif
         ) {
     const int tid = threadIdx.x;
     const int wave = __builtin_amdgcn_readfirstlane(tid >> 6), lane = tid & 63;
@@ -307,9 +204,6 @@ template <int K_C, int CX, int AUX = 3, class XA> __device__ __forceinline__ voi
         if (lane == 0) stage[ns * 8 + wave] = acc;
     }
     __syncthreads();
-#ifdef QZ_PROF
-    if (pt_) QZ_XPROF_MARK(prof_, *pt_, pbase_);
-#endif
     const int sq = NSLAB / gd, srem = NSLAB % gd;
     const int x_off = (b * sq + (b < srem ? b : srem)) * 8;
     const int n_q = ns * 2;
@@ -322,9 +216,6 @@ template <int K_C, int CX, int AUX = 3, class XA> __device__ __forceinline__ voi
     __threadfence_system();
     QZ_XCK(qz_xck_end(qz_xcard(A)));
     __syncthreads();
-#ifdef QZ_PROF
-    if (pt_) QZ_XPROF_MARK(prof_, *pt_, pbase_ >= 0 ? pbase_ + 1 : -1);
-#endif
     typedef float qz_v4f __attribute__((ext_vector_type(4)));
     auto emit_fused = [&](int q, float4 out) {
         const int idx = (b + (q >> 1) * gd) * 8 + (q & 1) * 4;
@@ -343,9 +234,6 @@ template <int K_C, int CX, int AUX = 3, class XA> __device__ __forceinline__ voi
             qz_xwait_b(A, tok, b);
         }
         __syncthreads();
-#ifdef QZ_PROF
-        if (pt_) QZ_XPROF_MARK(prof_, *pt_, pbase_ >= 0 ? pbase_ + 2 : -1);
-#endif
         const float * src = A.xin_mine + (size_t) par * CX * XA::DM + x_off;
         const bool c0 = (A.tp_card == 0);
         for (int q = tid; q < n_q; q += blockDim.x) {
@@ -361,10 +249,6 @@ template <int K_C, int CX, int AUX = 3, class XA> __device__ __forceinline__ voi
             }
             emit_fused(q, out);
         }
-#ifdef QZ_PROF
-        __syncthreads();
-        if (pt_) QZ_XPROF_MARK(prof_, *pt_, pbase_ >= 0 ? pbase_ + 3 : -1);
-#endif
     } else {
         constexpr size_t XS = qz_xin_slot<CX, XA::DM>();
         const int kp = qz_xkpair(A);
@@ -419,9 +303,6 @@ template <int K_C, int CX, int AUX = 3, class XA> __device__ __forceinline__ voi
         }
     }
     qz_grid_barrier(bst, ++kb);
-#ifdef QZ_PROF
-    if (pt_) QZ_XPROF_MARK(prof_, *pt_, pbase_ >= 0 ? pbase_ + 4 : -1);
-#endif
 }
 
 // Multi-row (T=2,3,4) coalesced 16B/lane GEMV + exchange: 8-row strided slabs across gridDim.x,
@@ -434,9 +315,6 @@ template <int T, int K_C, int CX, int AUX = 3, class XA> __device__ __forceinlin
         const char * w_vals, const __half * w_scal, float * stage,
         const float * x_src, float * x_dst,
         float * fcap_base, int fqn, int fpos, int fcap_cap, unsigned char * lds0
-#ifdef QZ_PROF
-        , uint64_t * prof_ = nullptr, uint64_t * pt_ = nullptr, int pbase_ = -1
-#endif
         ) {
     const int tid = threadIdx.x;
     const int wave = __builtin_amdgcn_readfirstlane(tid >> 6), lane = tid & 63;
@@ -473,9 +351,6 @@ template <int T, int K_C, int CX, int AUX = 3, class XA> __device__ __forceinlin
             for (int t = 0; t < T; t++) stage[(size_t) t * r_str + ns * 8 + wave] = acc[t];
     }
     __syncthreads();
-#ifdef QZ_PROF
-    if (pt_) QZ_XPROF_MARK(prof_, *pt_, pbase_);
-#endif
     const int x_off = (b * sq + (b < srem ? b : srem)) * 8;
     const int n_q = ns * 2;
     const int tot_q = T * n_q;
@@ -489,9 +364,6 @@ template <int T, int K_C, int CX, int AUX = 3, class XA> __device__ __forceinlin
     __threadfence_system();
     QZ_XCK(qz_xck_end(qz_xcard(A)));
     __syncthreads();
-#ifdef QZ_PROF
-    if (pt_) QZ_XPROF_MARK(prof_, *pt_, pbase_ >= 0 ? pbase_ + 1 : -1);
-#endif
     typedef float qz_v4f __attribute__((ext_vector_type(4)));
     auto emit_fused = [&](int t, int q, float4 out) {
         const int idx = (b + (q >> 1) * gd) * 8 + (q & 1) * 4;
@@ -515,9 +387,6 @@ template <int T, int K_C, int CX, int AUX = 3, class XA> __device__ __forceinlin
             qz_xwait_b(A, tok, b);
         }
         __syncthreads();
-#ifdef QZ_PROF
-        if (pt_) QZ_XPROF_MARK(prof_, *pt_, pbase_ >= 0 ? pbase_ + 2 : -1);
-#endif
         const float * src = A.xin_mine + (size_t) par * CX * XA::DM;
         const bool c0 = (A.tp_card == 0);
         for (int iq = tid; iq < tot_q; iq += blockDim.x) {
@@ -534,10 +403,6 @@ template <int T, int K_C, int CX, int AUX = 3, class XA> __device__ __forceinlin
             }
             emit_fused(t, q, out);
         }
-#ifdef QZ_PROF
-        __syncthreads();
-        if (pt_) QZ_XPROF_MARK(prof_, *pt_, pbase_ >= 0 ? pbase_ + 3 : -1);
-#endif
     } else {
         constexpr size_t XS = qz_xin_slot<CX, XA::DM>();
         const int kp = qz_xkpair(A);
@@ -594,17 +459,11 @@ template <int T, int K_C, int CX, int AUX = 3, class XA> __device__ __forceinlin
         }
     }
     qz_grid_barrier(bst, ++kb);
-#ifdef QZ_PROF
-    if (pt_) QZ_XPROF_MARK(prof_, *pt_, pbase_ >= 0 ? pbase_ + 4 : -1);
-#endif
 }
 
-// head merge. The larger value wins, and a tie goes to the lower token id: a total
-// order, so the NC-way merge is the same in any order.
-__device__ __forceinline__ int qz_xpick(float ov, int oi, float pv, int pi) {
-    return (pv > ov || (pv == ov && pi < oi)) ? pi : oi;
-}
-// fold one {value, id} pair into the running best, the same rule
+// fold one {value, id} pair into the running best (the head merge). The larger value
+// wins, and a tie goes to the lower token id: a total order, so the NC-way merge is
+// the same in any order.
 __device__ __forceinline__ void qz_xfold(float & bv, int & bi, float pv, int pi) {
     if (pv > bv || (pv == bv && pi < bi)) { bv = pv; bi = pi; }
 }

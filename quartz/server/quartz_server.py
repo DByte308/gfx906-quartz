@@ -1415,8 +1415,8 @@ def main():
     os.environ["QZ_TP"] = str(args.tp)           # read by the engine's device selection
     if args.reasoning_effort == "template":
         args.reasoning_effort = None
-    if args.drafter:                         # read by qz_create; QZ_DSPINE for libraries before QZ_DRAFTER
-        os.environ["QZ_DRAFTER"] = os.environ["QZ_DSPINE"] = args.drafter
+    if args.drafter:                         # read by qz_create
+        os.environ["QZ_DRAFTER"] = args.drafter
     if args.mmproj:                          # read by qz_create's memory check
         os.environ["QZ_MMPROJ"] = args.mmproj
     # read by the HIP runtime at libquartz's first device touch: with P2P the uncached

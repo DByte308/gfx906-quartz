@@ -18,8 +18,10 @@ before the implementation is written.
 
 ## The check
 
-`qz_graph_check()` runs from `qz_dsrun::init`, once per physical GPU, and
-reports only — it does not gate anything yet. It takes ~0.25 s. Per device
+`qz_graph_check()` runs once per physical GPU when a drafter loads (Qwen's
+`qz_dsrun::init`, Inkling's DSpark init). The drafter's rounds run as captured
+graphs only when every check passed and the link is p2p (`QZ_NO_GRAPHS=1` keeps
+them on direct launches). It takes ~0.25 s. Per device
 it verifies:
 
 - **capture**: stream capture of kernels, a memset and a device copy;

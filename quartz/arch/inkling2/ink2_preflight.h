@@ -15,7 +15,8 @@ inline double ink2_ctx_bytes(int ctx, int card, bool ds) {
 // the fixed part: the activations (VR rows), the batched prefill's buffers and the HIP
 // runtime's share. INK_PF_DS0 / DS1 cover the drafter's work buffers (the head fold on both
 // cards, the Markov chain on card 0); its weight slices are sized from the GGUF instead.
-// 256 MB of headroom on top. Measured at ctx 262144: 20.6 GB per card, this estimate 20.9.
+// 256 MB of headroom on top. Measured at ctx 262144: 20.6 GB per card, this estimate 20.9
+// (before the batch slots and the wide verify, which come on top: 23.6 measured).
 constexpr double INK_PF_FIXED = 1.5e9, INK_PF_DS0 = 0.25e9, INK_PF_DS1 = 0.2e9, INK_PF_HEADROOM = 0.25e9;
 
 // each card's copies of the other cards' two prefill partial slots (ink2_prefill.h PARTP),
@@ -69,11 +70,17 @@ inline int ink2_vram_check(const qz_gguf & g, int ctx, const char * dspark) {
         for (int c = g; c < QZ_NC; c += ng) t += need[c] - ink2_ctx_bytes(ctx, c, ds) + ink2_ctx_bytes(cx, c, ds);
         return t;
     };
-    if (QZ_NC == 2 && ng == 2)
-        fprintf(stderr, "inkling2: memory per card: weights %.1f + context %.1f (ctx %d)%s + buffers %.1f = %.1f / %.1f GB; free %.1f and %.1f GB\n",
+    if (QZ_NC == 2 && ng == 2) {
+        // the parts card 0 adds on top: the drafter's weights and work buffers, the vision encoder
+        char extra[96] = "";
+        const double dsx = ds ? ink2_ds_weight_bytes(dspark, 0) + INK_PF_DS0 : 0.0, vis = ink2_vis_bytes();
+        if (dsx > 0) snprintf(extra, sizeof(extra), " + DSpark %.1f", dsx / 1e9);
+        if (vis > 0) snprintf(extra + strlen(extra), sizeof(extra) - strlen(extra), " + vision %.1f", vis / 1e9);
+        fprintf(stderr, "inkling2: memory per card: weights %.1f + context %.1f (ctx %d)%s + buffers %.1f%s = %.1f GB on card 0, %.1f on card 1; free %.1f and %.1f GB\n",
                 w[0] / 1e9, ink2_ctx_bytes(ctx, 0, ds) / 1e9, ctx, ds ? " with DSpark" : "",
-                (INK_PF_FIXED + INK_PF_HEADROOM + ink2_partp_bytes()) / 1e9,
+                (INK_PF_FIXED + INK_PF_HEADROOM + ink2_partp_bytes()) / 1e9, extra,
                 need[0] / 1e9, need[1] / 1e9, free_b[0] / 1e9, free_b[1] / 1e9);
+    }
     else {
         fprintf(stderr, "inkling2: memory per card: weights %.1f + context %.1f (ctx %d)%s + buffers %.1f = %.1f GB on card 0; per GPU",
                 w[0] / 1e9, ink2_ctx_bytes(ctx, 0, ds) / 1e9, ctx, ds ? " with DSpark" : "",

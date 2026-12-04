@@ -70,7 +70,7 @@ requests by time slicing and batched decode ([concurrent serving](concurrent-ser
 | `QZ_KV_POOL` | `1` | Parked sequences keep their KV pages in VRAM (a refcounted page pool) until the space is needed. `0` moves every parked sequence to host memory and turns off batched decode |
 | `QZ_KV_HOST_GB` | `16` | Host memory for sequences paged out of VRAM; when it is full, stored entries are dropped to make room. `0` turns the sequence store off |
 | `QZ_SCHED_QUANTUM_MS` | `2000` | Time slice. A running request that used its quantum while another waits ends its slice at the next decode round or prefill chunk and goes to the back of the queue; it resumes from where it stopped, invisibly to the client. `0` runs every request to completion |
-| `QZ_SCHED_BATCH` | `1` | Requests that are decoding share one verify round (Qwen 2-3, Inkling up to 8). `0` turns batching off (time slicing only) |
+| `QZ_SCHED_BATCH` | `1` | Requests that are decoding share one verify round (Qwen 2-3, Inkling up to 8 requests in rounds of up to `QZ_INK_WMAX` rows). `0` turns batching off (time slicing only) |
 | `QZ_INK_SLOTS` | `8` | Inkling: batch slots allocated at start (2048-row SWA rings, 160 MB per slot and card), the most requests one batch takes. `0` or `1`: no batching |
 
 ### Testing and logs

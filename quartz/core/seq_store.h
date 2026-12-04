@@ -150,7 +150,6 @@ public:
         while (q < (int) a.size() && q < (int) b.size() && a[q] == b[q]) q++;
         return q;
     }
-    size_t page_bytes(int c) const { return h.kv_page_bytes(c); }
     // pages in the entry's host block
     static int host_pages(const entry & e) { return e.vpg.empty() ? e.pg1 - e.pg0 + 1 : 0; }
     size_t block_bytes(int c, const entry & e) const {

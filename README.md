@@ -70,12 +70,12 @@ between them is recommended; without it they exchange through host memory and it
 
 | Feature | Details |
 |:---|:---|
-| **Speculative decode** | Each DSpark round drafts up to 7 tokens and verifies them with the anchor in one pass, its width set by the recent acceptance. Greedy output equals plain decoding; sampled output keeps the sampler's distribution (speculative sampling). Decode runs one token per step while that is faster than the rounds |
+| **Speculative decode** | Each DSpark round drafts up to 7 tokens and verifies them with the anchor in one pass, its width set by the recent acceptance. Greedy output equals plain decoding (in a batch of streams too, unless its round runs in the wide verify: [concurrent serving](docs/concurrent-serving.md#output)); sampled output keeps the sampler's distribution (speculative sampling). Decode runs one token per step while that is faster than the rounds |
 | **Persistent decode** | One kernel per card runs the 48 layer applications (24 layers, 12 of them looped 3 times) |
 | **Batched prefill** | 2048-token chunks, grouped expert GEMMs |
 | **Prefix cache** | Conv history snapshots in host memory; a snapshot is used while its sliding-window rows are still on the cards |
 | **Vision** | Image input at the image's own resolution, up to 4096 tokens |
-| **Concurrent requests** | Requests take turns in 2 s slices; each conversation's KV pages, conv history and sliding window stay parked between turns; up to 8 decoding requests share one verify round, each with its own DSpark drafts ([concurrent serving](docs/concurrent-serving.md)) |
+| **Concurrent requests** | Requests take turns in 2 s slices; each conversation's KV pages, conv history and sliding window stay parked between turns; up to 8 decoding requests share one verify round of up to 48 rows, each with its own DSpark drafts ([concurrent serving](docs/concurrent-serving.md)) |
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/bench/inkling-2-mini-dark.svg">
@@ -121,8 +121,9 @@ python3 quartz/server/quartz_server.py \
 ```
 
 The server listens on `127.0.0.1:8090` (`--host 0.0.0.0` exposes it). It has
-**no authentication** and runs **one request at a time**: keep it behind a
-firewall or a reverse proxy.
+**no authentication**: keep it behind a firewall or a reverse proxy. Concurrent
+requests take turns in time slices and decode together in batches
+([concurrent serving](docs/concurrent-serving.md)).
 
 If it does not start, see [Troubleshooting](docs/troubleshooting.md).
 
@@ -183,6 +184,8 @@ endpoints and request fields.
 - [Concurrent serving](docs/concurrent-serving.md): the request queue, time slicing, parked sequences, batched decode
 - [Testing](docs/testing.md): checking a change
 - [Adding a model](docs/adding-a-model.md): the per-architecture layout
+- [Inkling-2-Mini](docs/inkling2.md): the forward pass quartz implements
+- [HIP graphs](docs/hip-graphs.md): the start-up graph check and the captured drafter rounds
 
 ## Credits
 

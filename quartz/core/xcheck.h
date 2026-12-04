@@ -38,8 +38,6 @@ __device__ __forceinline__ void qz_xck_store(int card, int k, int s) {
 }
 // the step ends: a system fence, or the thread's own flag store
 __device__ __forceinline__ void qz_xck_end(int card) { qz_xck_last[card][blockIdx.x & (QZ_XCK_B - 1)][threadIdx.x & 511] = 0; }
-// one store that goes to n peers at once (the Inkling push handle)
-__device__ __forceinline__ void qz_xck_fan(int card, int n, int s) { if (n > 1) atomicAdd(&qz_xck_cnt[s][card], 1ull); }
 #define QZ_XCK(x) x
 #else
 #define QZ_XCK(x)

@@ -635,100 +635,6 @@ template <int T, int K_C, int AUX = 3> __device__ __forceinline__ void qz_gemv_q
     __syncthreads();
 }
 
-// T-row qkv GEMV with conv1d and silu. The window commits the previous cycle's n_rep
-// rows, then the T new rows run without committing.
-template <int T> __device__ __forceinline__ void qz_gemv_qkv_conv_t(
-        const unsigned char * a_vals, const float * a_scal, int K,
-        const char * w_vals, const __half * w_scal, int N, float * y_qkv,
-        float * conv_state, const float * conv1d, float * conv_out,
-        const float * prev_qkv, int n_rep) {
-    const int wave = threadIdx.x >> 6, lane = threadIdx.x & 63;
-    const int S = 4;
-    for (int g = blockIdx.x; g * (8 * S) < N; g += gridDim.x) {
-        const int r0 = g * (8 * S) + wave * S;
-        float acc[T][S];
-        qz_gemv_rows_t<T, S>(a_vals, a_scal, K, w_vals, w_scal, N, r0, lane, acc);
-        float cur[T];
-        #pragma unroll
-        for (int t = 0; t < T; t++) {
-            cur[t] = 0.f;
-            #pragma unroll
-            for (int s = 0; s < S; s++) {
-                const float v = __shfl(acc[t][s], 0, 64);
-                if (lane == s) cur[t] = v;
-            }
-        }
-        const int c = r0 + lane;
-        if (lane < S && c < N) {
-            const float * w = conv1d + c * 4;
-            float c0_ = conv_state[c], c1_ = conv_state[N + c], c2_ = conv_state[2 * N + c];
-            // Replay: the previous cycle's accepted raw rows enter the committed window.
-            for (int t = 0; t < n_rep; t++) {
-                c0_ = c1_; c1_ = c2_; c2_ = prev_qkv[(size_t) t * N + c];
-            }
-            if (n_rep > 0) {
-                conv_state[c] = c0_;
-                conv_state[N + c] = c1_;
-                conv_state[2 * N + c] = c2_;
-            }
-            // New rows: the window advances in registers only, the commit is lazy.
-            #pragma unroll
-            for (int t = 0; t < T; t++) {
-                y_qkv[(size_t) t * N + c] = cur[t];
-                const float o = c0_ * w[0] + c1_ * w[1] + c2_ * w[2] + cur[t] * w[3];
-                conv_out[(size_t) t * N + c] = o / (1.f + expf(-o));
-                c0_ = c1_; c1_ = c2_; c2_ = cur[t];
-            }
-        }
-    }
-}
-
-// T-row fused ffn gate/up, silu*up and requant. slot is [T][64] floats in LDS, and
-// wave t requantizes row t.
-template <int T> __device__ __forceinline__ void qz_gemv_ffn_fused_t(
-        const unsigned char * a_vals, const float * a_scal, int K,
-        const char * gv, const __half * gs,
-        const char * uv, const __half * us, int N,
-        unsigned char * ffn_q, float * ffn_sc, float * slot) {
-    const int wave = threadIdx.x >> 6, lane = threadIdx.x & 63;
-    const int S = 4;
-    for (int g = blockIdx.x; g * (8 * S) < N; g += gridDim.x) {
-        const int r0 = g * (8 * S) + wave * S;
-        for (int m = 0; m < 2; m++) {
-            const char * w_vals = m ? uv : gv;
-            const __half * w_scal = m ? us : gs;
-            float acc[T][S];
-            qz_gemv_rows_t<T, S>(a_vals, a_scal, K, w_vals, w_scal, N, r0, lane, acc);
-            if (lane == 0)
-                #pragma unroll
-                for (int t = 0; t < T; t++)
-                    #pragma unroll
-                    for (int s = 0; s < S; s++)
-                        slot[t * 64 + m * 32 + wave * S + s] = acc[t][s];
-        }
-        __syncthreads();
-        if (wave < T) {
-            const float * sl = slot + wave * 64;
-            float xu = 0.f, ax = 0.f;
-            if (lane < 32) {
-                const float gg = sl[lane];
-                xu = (gg / (1.f + expf(-gg))) * sl[32 + lane];
-                ax = fabsf(xu);
-            }
-            #pragma unroll
-            for (int off = 32; off > 0; off >>= 1) ax = fmaxf(ax, __shfl_xor(ax, off, 64));
-            const float d = ax / 127.f;
-            const float id = qz_q8_inv(d);
-            if (lane < 32) {
-                int q = qz_q8_code(xu, id);
-                ffn_q[(size_t) wave * N + g * 32 + lane] = (unsigned char) q;
-            }
-            if (lane == 0) ffn_sc[(size_t) wave * (N / 32) + g] = qz_q8_scale(d);
-        }
-        __syncthreads();
-    }
-}
-
 // Residual row for a norm. Fills xn = a + b (b may be null) and st if given, returns ss.
 __device__ __forceinline__ float qz_res_row(const float * a, const float * b,
                                             float * xn, float * st, int tid) {
@@ -1442,14 +1348,6 @@ qz_cycle(qz_barrier_state * bst, qz_trunk_args A) {
     } else {
         if (blockIdx.x == 0 && tid_k < 2 * Gm::HV) ((unsigned int *)(A.y_part + 256))[tid_k] = 0u;
     }
-#ifdef QZ_PROF
-    uint64_t pt0 = 0, pt = 0;
-    if (blockIdx.x == 0 && tid_k == 0 && A.prof) pt0 = pt = __builtin_amdgcn_s_memrealtime();
-    #define QZ_PMARK(slot_) do { if (blockIdx.x == 0 && tid_k == 0 && A.prof) { \
-        const uint64_t pn_ = __builtin_amdgcn_s_memrealtime(); A.prof[slot_] += pn_ - pt; pt = pn_; } } while (0)
-#else
-    #define QZ_PMARK(slot_) do {} while (0)
-#endif
 
     for (int il = 0; il < A.n_layer; il++) {
         tid = tid_k;
@@ -1514,11 +1412,8 @@ qz_cycle(qz_barrier_state * bst, qz_trunk_args A) {
                 }
             }
         }
-        QZ_PMARK(W->recr ? 0 : 3);
         qz_grid_barrier(bst, ++kb);
-        QZ_PMARK(W->recr ? 1 : 4);
         qz_planes_to_lds<T, QZ_D>(A.nq_vals, A.nq_scal, act_vals, act_scales, tid);
-        QZ_PMARK(W->recr ? 2 : 5);
 
         // Phase B: core projections over T rows.
         if (W->recr) {
@@ -1526,50 +1421,39 @@ qz_cycle(qz_barrier_state * bst, qz_trunk_args A) {
                 qz_gemv_qkv_conv_t1_c16<QZ_D, 3>(act_vals, act_scales, W->qkv_vals, W->qkv_scal, Gm::CCH,
                                                  rcur + Gm::RING_QKV, W->conv_state, W->conv1d, rcur + Gm::RING_CONV,
                                                  rprev + Gm::RING_QKV, n_rep, fslot, A.verify == -1);
-                QZ_PMARK(6);
                 const int o1 = (Gm::CCH / 8) % gridDim.x;
                 qz_gemv_slice_t1_c16<QZ_D, 3>(act_vals, act_scales, W->gat_vals, W->gat_scal, Gm::G, A.y_gate, o1);
-                QZ_PMARK(7);
                 const int o2 = ((Gm::CCH + Gm::G) / 8) % gridDim.x;
                 const int o3 = ((Gm::CCH + Gm::G + Gm::HV) / 8) % gridDim.x;
                 qz_gemv_slice_t1_c16<QZ_D, 3>(act_vals, act_scales, W->bet_vals, W->bet_scal, Gm::HV, rcur + Gm::RING_BETA, o2);
                 qz_gemv_slice_t1_c16<QZ_D, 3>(act_vals, act_scales, W->alp_vals, W->alp_scal, Gm::HV, rcur + Gm::RING_ALPH, o3);
-                QZ_PMARK(8);
             } else {
                 qz_gemv_qkv_conv_t_c16<T, QZ_D, 3>(act_vals, act_scales, W->qkv_vals, W->qkv_scal, Gm::CCH,
                                                    rcur + Gm::RING_QKV, W->conv_state, W->conv1d, rcur + Gm::RING_CONV,
                                                    rprev + Gm::RING_QKV, n_rep, fslot);
-                QZ_PMARK(6);
                 const int o1 = (Gm::CCH / 8) % gridDim.x;
                 qz_gemv_slice_t_c16<T, QZ_D, 3>(act_vals, act_scales, W->gat_vals, W->gat_scal, Gm::G, A.y_gate, o1);
-                QZ_PMARK(7);
                 const int o2 = ((Gm::CCH + Gm::G) / 8) % gridDim.x;
                 const int o3 = ((Gm::CCH + Gm::G + Gm::HV + 7) / 8) % gridDim.x;
                 qz_gemv_slice_t_c16<T, QZ_D, 3>(act_vals, act_scales, W->bet_vals, W->bet_scal, Gm::HV, rcur + Gm::RING_BETA, o2);
                 qz_gemv_slice_t_c16<T, QZ_D, 3>(act_vals, act_scales, W->alp_vals, W->alp_scal, Gm::HV, rcur + Gm::RING_ALPH, o3);
-                QZ_PMARK(8);
             }
         } else {
             if constexpr (T == 1) {
                 qz_gemv_slice_t1_c16<QZ_D, 3>(act_vals, act_scales, W->q_vals, W->q_scal, Gm::AQ, A.y_q);
-                QZ_PMARK(10);
                 const int o1 = (Gm::AQ / 8) % gridDim.x;
                 const int o2 = ((Gm::AQ + Gm::AKV) / 8) % gridDim.x;
                 qz_gemv_slice_t1_c16<QZ_D, 3>(act_vals, act_scales, W->k_vals, W->k_scal, Gm::AKV, A.y_k, o1);
                 qz_gemv_slice_t1_c16<QZ_D, 3>(act_vals, act_scales, W->v_vals, W->v_scal, Gm::AKV, A.y_v, o2);
-                QZ_PMARK(11);
             } else {
                 qz_gemv_slice_t_c16<T, QZ_D, 3>(act_vals, act_scales, W->q_vals, W->q_scal, Gm::AQ, A.y_q);
-                QZ_PMARK(10);
                 const int o1 = (Gm::AQ / 8) % gridDim.x;
                 const int o2 = ((Gm::AQ + Gm::AKV) / 8) % gridDim.x;
                 qz_gemv_slice_t_c16<T, QZ_D, 3>(act_vals, act_scales, W->k_vals, W->k_scal, Gm::AKV, A.y_k, o1);
                 qz_gemv_slice_t_c16<T, QZ_D, 3>(act_vals, act_scales, W->v_vals, W->v_scal, Gm::AKV, A.y_v, o2);
-                QZ_PMARK(11);
             }
         }
         qz_grid_barrier(bst, ++kb);
-        QZ_PMARK(W->recr ? 9 : 12);
 
         if (W->recr) {
             // Phase D: replay the previous cycle's accepted rows and commit, then run
@@ -1608,9 +1492,7 @@ qz_cycle(qz_barrier_state * bst, qz_trunk_args A) {
                                   A.pl_vals, A.pl_scal, h, A.eps, (qz_dn_rows_lds<T> *) lds_raw, tid);
                 }
             }
-            QZ_PMARK(13);
             qz_grid_barrier(bst, ++kb);
-            QZ_PMARK(14);
         } else {
             // Phase C: q rows (norm and rope at pos + t) and the arena k/v rows.
             if constexpr (T == 1) {
@@ -1688,17 +1570,13 @@ qz_cycle(qz_barrier_state * bst, qz_trunk_args A) {
                     }
                 }
             }
-            QZ_PMARK(15);
             qz_grid_barrier(bst, ++kb);
-            QZ_PMARK(16);
 
             // Phase D: fl9c attention, split-K with FL9_NS partials per (row, head),
             // rows causal to pos + t.
             qz_fl9c_flash<T, Gm::HQ, Gm::HKV>(W->kv_k, W->kv_v, A.q_f16, A.pm, A.pl, A.pacc, A.pos,
                                               kt, (__half *) part, tid);
-            QZ_PMARK(17);
             qz_grid_barrier(bst, ++kb);
-            QZ_PMARK(18);
 
             // Phase E: per (row, head) merge, gate, requant.
             const int ns_act = min(FL9_NS, (A.pos + T + FL9_TP - 1) / FL9_TP);
@@ -1709,9 +1587,7 @@ qz_cycle(qz_barrier_state * bst, qz_trunk_args A) {
                                           A.pl_vals + (size_t) t * Gm::G, A.pl_scal + (size_t) t * (Gm::G / 32),
                                           rw2, it, tid, ns_act);
             }
-            QZ_PMARK(19);
             qz_grid_barrier(bst, ++kb);
-            QZ_PMARK(20);
 
         }
 
@@ -1719,16 +1595,10 @@ qz_cycle(qz_barrier_state * bst, qz_trunk_args A) {
         if constexpr (T == 1) {
             qz_xrow_t1_c16<Gm::G, QZ_TMAX, 3>(bst, kb, A, ++xs, A.pl_vals, A.pl_scal, W->out_vals, W->out_scal,
                                               fslot + 64, xin, xin, nullptr, (unsigned char *) lds_raw
-#ifdef QZ_PROF
-                , A.prof, &pt, 21
-#endif
                 );
         } else {
             qz_xrow_t_c16<T, Gm::G, QZ_TMAX, 3>(bst, kb, A, ++xs, A.pl_vals, A.pl_scal, W->out_vals, W->out_scal,
                                                 fslot + T * 64, xin, xin, nullptr, -1, 0, 0, (unsigned char *) lds_raw
-#ifdef QZ_PROF
-                , A.prof, &pt, 21
-#endif
                 );
         }
 
@@ -1740,11 +1610,8 @@ qz_cycle(qz_barrier_state * bst, qz_trunk_args A) {
             qz_norm_requant_par_t<T, QZ_D>(xin, W->post_norm, A.eps,
                                            A.nq_vals, A.nq_scal, red, tid);
         }
-        QZ_PMARK(26);
         qz_grid_barrier(bst, ++kb);
-        QZ_PMARK(27);
         qz_planes_to_lds<T, QZ_D>(A.nq_vals, A.nq_scal, act_vals, act_scales, tid);
-        QZ_PMARK(28);
 
         // Phases H and I: fused gate/up, silu*up and requant over T rows.
         if constexpr (T == 1) {
@@ -1769,7 +1636,6 @@ qz_cycle(qz_barrier_state * bst, qz_trunk_args A) {
                 const float au = qz_gemv_coal16_t1<QZ_D, 3>(act_vals, act_scales, fuv, fus, Gm::FF, r, lane);
                 if (lane == 0) A.y_u[r] = au;
             }
-            QZ_PMARK(29);
             qz_grid_barrier(bst, ++kb);
             const int hw = tid >> 5, l32 = tid & 31;
             for (int u = blockIdx.x + hw * gridDim.x; u < Gm::FF / 32; u += 16 * gridDim.x) {
@@ -1781,7 +1647,6 @@ qz_cycle(qz_barrier_state * bst, qz_trunk_args A) {
                 if (l32 == 0) A.ffn_sc[u] = qz_q8_scale(d);
             }
             qz_grid_barrier(bst, ++kb);
-            QZ_PMARK(30);
 
             // Phase J: ffn down GEMV + fused residual add into xprev (= xin of layer il+1) + fcap.
             const int iln = il + 1;
@@ -1789,9 +1654,6 @@ qz_cycle(qz_barrier_state * bst, qz_trunk_args A) {
             float * fcap_dst = fqn >= 0 ? A.fcap + ((size_t) fqn * A.fcap_cap + A.pos % A.fcap_cap) * QZ_D : nullptr;
             qz_xrow_t1_c16<Gm::FF, QZ_TMAX, 3>(bst, kb, A, ++xs, A.ffn_q, A.ffn_sc, W->fd_vals, W->fd_scal,
                                                fslot + 64, xin, xprev, fcap_dst, (unsigned char *) lds_raw
-#ifdef QZ_PROF
-                , A.prof, &pt, 31
-#endif
                 );
         } else {
             // Shifted 8-row coal16 gate + up -> A.y_g / A.y_u, grid_barrier, distributed
@@ -1819,7 +1681,6 @@ qz_cycle(qz_barrier_state * bst, qz_trunk_args A) {
                     #pragma unroll
                     for (int t = 0; t < T; t++) A.y_u[(size_t) t * Gm::FF + r] = au[t];
             }
-            QZ_PMARK(29);
             qz_grid_barrier(bst, ++kb);
             const int hw = tid >> 5, l32 = tid & 31;
             constexpr int NUF = Gm::FF / 32;
@@ -1834,7 +1695,6 @@ qz_cycle(qz_barrier_state * bst, qz_trunk_args A) {
                 if (l32 == 0) A.ffn_sc[(size_t) t * NUF + u] = qz_q8_scale(d);
             }
             qz_grid_barrier(bst, ++kb);
-            QZ_PMARK(30);
 
             // Phase J: ffn down GEMV + fused residual add into xprev (= xin of layer il+1) + wrap-safe fcap.
             const int iln = il + 1;
@@ -1842,9 +1702,6 @@ qz_cycle(qz_barrier_state * bst, qz_trunk_args A) {
             qz_xrow_t_c16<T, Gm::FF, QZ_TMAX, 3>(bst, kb, A, ++xs, A.ffn_q, A.ffn_sc, W->fd_vals, W->fd_scal,
                                                  fslot + T * 64, xin, xprev, A.fcap, fqn, A.pos, A.fcap_cap,
                                                  (unsigned char *) lds_raw
-#ifdef QZ_PROF
-                , A.prof, &pt, 31
-#endif
                 );
         }
     }
@@ -1867,7 +1724,6 @@ qz_cycle(qz_barrier_state * bst, qz_trunk_args A) {
                     A.h_nextn[(size_t) t * QZ_D + i] = xn[i];
         }
     }
-    QZ_PMARK(36);
     const int hn = A.hrows;
     if constexpr (T == 1) {
         // Fused lm_head GEMV (coal16 8-row slabs) + per-block local argmax (eliminates single-block
@@ -1901,9 +1757,7 @@ qz_cycle(qz_barrier_state * bst, qz_trunk_args A) {
             A.y_part[2 * blockIdx.x] = b0;
             A.y_part[2 * blockIdx.x + 1] = __int_as_float(i0 + A.tp_card * A.hrows);
         }
-        QZ_PMARK(37);
         qz_grid_barrier(bst, ++kb);
-        QZ_PMARK(38);
         const unsigned int htok = ++xs;
         if (blockIdx.x == 0 && tid == 0) {
             float b0 = A.y_part[0];
@@ -1913,7 +1767,6 @@ qz_cycle(qz_barrier_state * bst, qz_trunk_args A) {
                 const int ix = __float_as_int(A.y_part[2 * b + 1]);
                 qz_xfold(b0, gid, v, ix);
             }
-            QZ_PMARK(39);
 #if QZ_NC == 2
             #pragma unroll
             for (int k = 0; k < QZ_NC - 1; k++) {
@@ -1939,14 +1792,6 @@ qz_cycle(qz_barrier_state * bst, qz_trunk_args A) {
             A.ctl[1] = A.out_tok[0];
             A.ctl[2] = A.pos + 1;
             *A.xseq = xs;
-#ifdef QZ_PROF
-            if (A.prof) {
-                const uint64_t pn_ = __builtin_amdgcn_s_memrealtime();
-                A.prof[41] += pn_ - pt;
-                A.prof[42] += pn_ - pt0;
-                A.prof[43] += 1;
-            }
-#endif
         }
         return;
     }
@@ -1995,9 +1840,7 @@ qz_cycle(qz_barrier_state * bst, qz_trunk_args A) {
             A.y_part[dst + 1] = __int_as_float(i0 + A.tp_card * A.hrows);
         }
     }
-    QZ_PMARK(37);
     qz_grid_barrier(bst, ++kb);
-    QZ_PMARK(38);
     const unsigned int htok = ++xs;
     if (blockIdx.x == 0 && tid == 0) {
         const float * bp = A.y_part + 2 * QZ_TMAX;
@@ -2012,7 +1855,6 @@ qz_cycle(qz_barrier_state * bst, qz_trunk_args A) {
             A.y_part[2 * t] = b0;
             A.y_part[2 * t + 1] = __int_as_float(gid);
         }
-        QZ_PMARK(39);
 #if QZ_NC == 2
         #pragma unroll
         for (int k = 0; k < QZ_NC - 1; k++) {
@@ -2050,16 +1892,7 @@ qz_cycle(qz_barrier_state * bst, qz_trunk_args A) {
         A.ctl[1] = A.out_tok[m];
         A.ctl[2] = A.pos + m + 1;
         *A.xseq = xs;
-#ifdef QZ_PROF
-        if (A.prof) {
-            const uint64_t pn_ = __builtin_amdgcn_s_memrealtime();
-            A.prof[41] += pn_ - pt;
-            A.prof[42] += pn_ - pt0;
-            A.prof[43] += 1;
-        }
-#endif
     }
-    #undef QZ_PMARK
 }
 
 // MTP draft pass, run right after qz_cycle with no host sync. Catches up over the

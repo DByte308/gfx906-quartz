@@ -40,7 +40,6 @@ struct qz_rate_win {
     }
 
     double tps() const { return wms > 0.0 ? wtok * 1000.0 / wms : 0.0; }
-    double avg_round_ms() const { return rnds > 0 ? seg_ms / (double) rnds : 0.0; }
 };
 
 // Probe length with exponential back-off on relapse within relapse_mult * win tokens.

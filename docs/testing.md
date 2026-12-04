@@ -40,8 +40,10 @@ token is not a bug.
 
 ## Concurrent requests
 
-Send the prompts one at a time: a request that waits behind another is sliced,
-and from its second slice on it can be batched. A batched greedy stream gives
+Send the prompts concurrently (each from its own client): a request that has to
+wait behind another is sliced, and from its second slice on it can be batched.
+To get a solo reference, send the same prompts again one after the other, each
+once the previous has finished. A batched greedy stream gives
 exactly the tokens of a solo run on the DSpine verify, so start the server with
 `QZ_NO_SWITCH=1`: with the switch, solo decode can also run on the MTP cycle,
 which may take the other token at a near tie. With time-based slices, the

@@ -62,9 +62,13 @@ free after the load, batched prefill is off, and with it DSpine and image input.
 **Inkling-2-Mini**, per card: the weights take about half of the file. The 8
 full-attention slots' K/V take 16 KB per token (4.3 GB at 262144), the 40
 sliding-window rings a fixed 0.7 GB. The DSpark drafter is split over both
-cards; its context cache adds 6 KB per token (1.6 GB at 262144). At the
-default context: 20.6 GB per card, with DSpark 22.4 GB on card 0 and 22.2 GB on
-card 1. The vision encoder adds up to 1.8 GB on card 0. The prefix cache takes
+cards; its context cache adds 6 KB per token (1.6 GB at 262144). The 8 batch
+slots for concurrent requests (`QZ_INK_SLOTS`) take 1.3 GB per card more; they are
+allocated after the load from what is left, fewer when it runs short. At the
+default context: 23.6 GB per card, with DSpark 24.1 GB on card 0 and 23.9 GB on
+card 1 (measured; the start-up check's estimate leaves out the batch slots and the
+wide verify's buffers, so it reads about 2.5 GB lower). The vision encoder adds up
+to 1.8 GB on card 0. The prefix cache takes
 about 0.1 GB of pinned host RAM.
 
 With four cards each card holds about a quarter of the weights (Qwen 8.3 GB,
@@ -94,8 +98,8 @@ another quantisation at load, since every tensor's shape and type is checked
 (`ink2_hparams.h`); Qwen checks no tensor, so there the loader only refuses a
 tensor it has to slice (`cannot slice <name> (type)`).
 
-- Qwen: the target must have the MTP block. Decode always drafts, with MTP or
-  DSpine; there is no token-by-token path.
+- Qwen: the target must have the MTP block. Decode drafts with MTP or DSpine;
+  the plain token-by-token path (`QZ_PLAIN=1`) is a reference for A/B tests.
 - Qwen: the DSpine draft must come from the same base model; it reads the
   target's embeddings.
 - Qwen: images are resized to 8..4096 tokens and decode on MTP.

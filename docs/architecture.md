@@ -138,5 +138,8 @@ forward pass is in [inkling2.md](inkling2.md).
 - **Memory** is checked before the load by `ink2_preflight.h`.
 - **Concurrent requests** take 2 s slices, park in the sequence store between
   slices and turns, and up to 8 decoding requests share one multi-stream
-  verify, each with its own DSpark drafts (`ink2_batch.h` on the core driver
-  `core/batch.h`, [concurrent serving](concurrent-serving.md)).
+  verify, each with its own DSpark drafts, drafted together (`ink2_dsbatch.h`).
+  A round of up to 8 rows runs in the verify kernel; 9 to 48 rows
+  (`QZ_INK_WMAX`) run in the wide verify (`ink2_wide.h`: prefill-style GEMMs and
+  grouped MoE, not bit-equal to the verify kernel). The driver is `ink2_batch.h`
+  on `core/batch.h` ([concurrent serving](concurrent-serving.md)).
