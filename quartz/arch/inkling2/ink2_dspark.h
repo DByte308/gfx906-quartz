@@ -281,7 +281,7 @@ static __global__ __launch_bounds__(256) void k_ds_gemv_wide(const unsigned char
 // The rows of a fill that are not one sequence's consecutive positions (a batch round: one
 // row per stream): row r at position p[r], its cache row k[r] (the stream's page table).
 // n = 0: the rows are pos0 .. through the live table.
-struct ds_rowmap { int n; int p[8]; int k[8]; };
+struct ds_rowmap { int n; int p[VR_W]; int k[VR_W]; };
 // per (row, head) RMSNorm by w over 128 lanes, then NeoX rope at pos0 + row. x is
 // [rows][nh][128]; head blockIdx.x < nq reads q, the rest read k.
 static __global__ __launch_bounds__(128) void k_ds_hnorm_rope(float * xq, const float * wq, int nq, float * xk, const float * wk,
@@ -322,16 +322,17 @@ static __global__ void k_ds_store(const float * k, const float * v, __half * ck,
     ck[o] = __float2half(k[i]);
     cv[o] = __float2half(v[i]);
 }
-// f16 rows [m][DS_KVL] (the batched fill's V) into the paged cache at rows pos0 ..
-static __global__ void k_ds_vscatter(const __half * src, __half * cv, int pos0, int m) {
+// f16 rows [m][DS_KVL] (the batched fill's V) into the paged cache at rows pos0 .. (or rm.k)
+static __global__ void k_ds_vscatter(const __half * src, __half * cv, int pos0, int m, ds_rowmap rm = ds_rowmap{}) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= m * (DS_KVL / 8)) return;
     const int r = i / (DS_KVL / 8), c = i % (DS_KVL / 8);
-    *(uint4 *) (cv + ink_kv_row(pos0 + r) * DS_KVL + c * 8) = *(const uint4 *) (src + (size_t) r * DS_KVL + c * 8);
+    const size_t kr = rm.n ? (size_t) rm.k[r] : ink_kv_row(pos0 + r);
+    *(uint4 *) (cv + kr * DS_KVL + c * 8) = *(const uint4 *) (src + (size_t) r * DS_KVL + c * 8);
 }
-// batched context K: per-(row, kv head) RMSNorm, NeoX rope at pos0 + row, and f16 cache store
+// batched context K: per-(row, kv head) RMSNorm, NeoX rope at pos0 + row (or rm.p), and f16 cache store
 static __global__ __launch_bounds__(128) void k_ds_knorm_rope_store(const float * xk, const float * wk, __half * ck,
-                                                                    int pos0, float eps) {
+                                                                    int pos0, float eps, ds_rowmap rm = ds_rowmap{}) {
     __shared__ float red[4], s[HD];
     const int h = blockIdx.x, row = blockIdx.y, e = threadIdx.x;
     const float * xr = xk + ((size_t) row * DS_NKVL + h) * HD;
@@ -345,12 +346,14 @@ static __global__ __launch_bounds__(128) void k_ds_knorm_rope_store(const float 
     s[e] = v * r * wk[e];
     __syncthreads();
     if (e < HD / 2) {
+        const int pos = rm.n ? rm.p[row] : pos0 + row;
+        const size_t kr = rm.n ? (size_t) rm.k[row] : ink_kv_row(pos0 + row);
         const float inv = powf(DS_THETA, -2.f * e / HD);
-        const float ang = (float) (pos0 + row) * inv;
+        const float ang = (float) pos * inv;
         float sn, cs;
         sincosf(ang, &sn, &cs);
         const float x0 = s[e], x1 = s[e + HD / 2];
-        __half * dst = ck + ink_kv_row(pos0 + row) * DS_KVL + (size_t) h * HD;
+        __half * dst = ck + kr * DS_KVL + (size_t) h * HD;
         dst[e] = __float2half(x0 * cs - x1 * sn);
         dst[e + HD / 2] = __float2half(x0 * sn + x1 * cs);
     }
@@ -887,6 +890,26 @@ struct ink2_dspark {
         ICHECK(hipMemcpyAsync(g, g_of(sl), D * sizeof(float), hipMemcpyDeviceToDevice, E->C[0].st));
         for (int c = 0; c < QZ_NC; c++) cur_pt[c] = pts ? pts[c] : nullptr;
     }
+    // a sampled batch stream's draft state (base, lat1, the logsumexps), saved right after
+    // its draft so the qlog after the verify sees its own q while other streams draft
+    struct qsnap { float * base[QZ_NC] = {}; float * lat1[QZ_NC] = {}; float lse[QZ_NC][DS_BS * 2] = {}; };
+    qsnap qsn[1 + INK_SLOTS];
+    void q_save(int sl, int nd) {
+        qsnap & q = qsn[sl];
+        for (int c = 0; c < QZ_NC; c++) {
+            ICHECK(hipSetDevice(qz_dev_of(c)));
+            const size_t N = (size_t) E->C[c].head.N;
+            if (!q.base[c]) {
+                ICHECK(qz_dmalloc((void **) &q.base[c], (size_t) DS_BS * N * sizeof(float), "dspark"));
+                ICHECK(qz_dmalloc((void **) &q.lat1[c], (size_t) DS_BS * (DS_R + 1) * sizeof(float), "dspark"));
+            }
+            hipStream_t st = E->C[c].st;
+            ICHECK(hipMemcpyAsync(q.base[c], base[c], (size_t) nd * N * sizeof(float), hipMemcpyDeviceToDevice, st));
+            ICHECK(hipMemcpyAsync(q.lat1[c], lat1[c], (size_t) nd * (DS_R + 1) * sizeof(float), hipMemcpyDeviceToDevice, st));
+            memcpy(q.lse[c], lseh[c], (size_t) nd * 2 * sizeof(float));   // draft() synchronized
+        }
+        ICHECK(hipSetDevice(qz_dev_of(0)));
+    }
     float * tap = nullptr;                     // decode features [4][D] (the cycle writes them)
     float * vtap = nullptr;                    // verify features [VR][4][D] (the verify kernel writes them)
     float * joint = nullptr, * state = nullptr;
@@ -990,7 +1013,7 @@ struct ink2_dspark {
             }
         }
         qz_mem_scope mem("dspark state");
-        al(&g, D); al(&tap, 4 * D); al(&vtap, (size_t) VR * 4 * D); al(&joint, 3 * DS_R); al(&state, DS_R);
+        al(&g, D); al(&tap, 4 * D); al(&vtap, (size_t) VR_W * 4 * D); al(&joint, 3 * DS_R); al(&state, DS_R);
         ICHECK(hipMemset(g, 0, D * sizeof(float)));
         ICHECK(qz_dmalloc((void **) &out_d, 8 * sizeof(int), "dspark"));
         ICHECK(hipHostMalloc((void **) &out_h, (8 + QZ_NC) * sizeof(int), hipHostMallocPortable));
@@ -1161,7 +1184,7 @@ struct ink2_dspark {
         if (m > PF_M) { fprintf(stderr, "dspark: fill of %d rows (max %d)\n", m, PF_M); exit(1); }
         const bool batched = m > 8;
         const ds_rowmap rm0 = rm ? *rm : ds_rowmap{};
-        if (rm && m > 8) { fprintf(stderr, "dspark: a mapped fill of %d rows (max 8)\n", m); exit(1); }
+        if (rm && m > VR_W) { fprintf(stderr, "dspark: a mapped fill of %d rows (max %d)\n", m, VR_W); exit(1); }
         {
             ICHECK(hipSetDevice(qz_dev_of(0)));
             hipStream_t st = E->C[0].st;
@@ -1207,10 +1230,10 @@ struct ink2_dspark {
                 k_pf_dgemm<false><<<dim3(Jk.off[DS_NL], yt), 256, 0, st>>>(Jk, m, m);
                 k_pf_dgemm<true><<<dim3(Jv.off[DS_NL], yt), 256, 0, st>>>(Jv, m, m);
                 for (int l = 0; l < DS_NL; l++)
-                    k_ds_vscatter<<<(m * (DS_KVL / 8) + 255) / 256, 256, 0, st>>>(k.cvh_pf + (size_t) l * m * DS_KVL, k.cv[l], p0, m);
+                    k_ds_vscatter<<<(m * (DS_KVL / 8) + 255) / 256, 256, 0, st>>>(k.cvh_pf + (size_t) l * m * DS_KVL, k.cv[l], p0, m, rm0);
                 for (int l = 0; l < DS_NL; l++)
                     k_ds_knorm_rope_store<<<dim3(DS_NKVL, m), 128, 0, st>>>(
-                            k.ckf_pf + (size_t) l * m * DS_KVL, k.L[l].kcn, k.ck[l], p0, DS_EPS);
+                            k.ckf_pf + (size_t) l * m * DS_KVL, k.L[l].kcn, k.ck[l], p0, DS_EPS, rm0);
             } else {
                 for (int r0 = 0; r0 < m; r0 += 8) {
                     const int n = std::min(8, m - r0);
@@ -1510,7 +1533,7 @@ struct ink2_dspark {
     // list (-1 padded, row r's own candidates in its slots), lg the host's logits in the
     // same layout and lse the per-row logsumexp of the whole vocab. Each card evaluates
     // the ids it owns.
-    void qlog(const int * ids, float * lg, float * lse, int nd = DS_BS - 1) {
+    void qlog(const int * ids, float * lg, float * lse, int nd = DS_BS - 1, const qsnap * sn = nullptr) {
         const size_t nq = (size_t) nd * DS_QID;
         memcpy(qid_h, ids, nq * sizeof(int));
         for (int c = 0; c < QZ_NC; c++) {
@@ -1518,8 +1541,8 @@ struct ink2_dspark {
             ICHECK(hipSetDevice(qz_dev_of(c)));
             hipStream_t st = E->C[c].st;
             ICHECK(hipMemcpyAsync(qid_d[c], qid_h, nq * sizeof(int), hipMemcpyHostToDevice, st));
-            k_ds_qids<<<dim3(DS_QID, nd), 64, 0, st>>>(base[c], T.head.N, fold[c], nhp[c], T.nvalid, T.id0, qid_d[c],
-                                                       lat1[c], qs_d[c]);
+            k_ds_qids<<<dim3(DS_QID, nd), 64, 0, st>>>(sn ? sn->base[c] : base[c], T.head.N, fold[c], nhp[c], T.nvalid, T.id0, qid_d[c],
+                                                       sn ? sn->lat1[c] : lat1[c], qs_d[c]);
             ICHECK(hipMemcpyAsync(qs_h[c], qs_d[c], nq * sizeof(float), hipMemcpyDeviceToHost, st));
         }
         for (int c = 0; c < QZ_NC; c++) { ICHECK(hipSetDevice(qz_dev_of(c))); ICHECK(hipStreamSynchronize(E->C[c].st)); }
@@ -1531,11 +1554,13 @@ struct ink2_dspark {
                 for (int c = 1; c < QZ_NC; c++) if (id >= E->C[c].id0) o = c;
                 lg[r * DS_QID + j] = qs_h[o][r * DS_QID + j];
             }
+        const float * lh[QZ_NC];
+        for (int c = 0; c < QZ_NC; c++) lh[c] = sn ? sn->lse[c] : lseh[c];
         for (int r = 0; r < nd; r++) {          // logaddexp of the cards' shares, in card order
-            float m = lseh[0][2 * r];
-            for (int c = 1; c < QZ_NC; c++) m = fmaxf(m, lseh[c][2 * r]);
-            float t = lseh[0][2 * r + 1] * expf(lseh[0][2 * r] - m);
-            for (int c = 1; c < QZ_NC; c++) t += lseh[c][2 * r + 1] * expf(lseh[c][2 * r] - m);
+            float m = lh[0][2 * r];
+            for (int c = 1; c < QZ_NC; c++) m = fmaxf(m, lh[c][2 * r]);
+            float t = lh[0][2 * r + 1] * expf(lh[0][2 * r] - m);
+            for (int c = 1; c < QZ_NC; c++) t += lh[c][2 * r + 1] * expf(lh[c][2 * r] - m);
             lse[r] = m + logf(t);
         }
     }

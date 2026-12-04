@@ -21,8 +21,8 @@
 #pragma clang fp contract(on)
 
 #define VR_NI __device__ __forceinline__
-constexpr int VR = 8;
-constexpr int VBS_SL = (CYC_NBMAX + VR * CG + 1) & ~1, VBS_N = VBS_SL + 2 * VR * CP_SZ;   // vbst words: the flags, then the groups' 64-bit slots
+constexpr int VR = 8, VR_W = 64;
+constexpr int VBS_SL = (CYC_NBMAX + VR * CG + 1) & ~1, VBS_DYN = VBS_SL + 2 * VR * CP_SZ, VBS_N = VBS_DYN + NAPP;   // vbst words: flags, chain slots, per-layer dynamic counters
 #ifndef VG_S
 #define VG_S 2
 #endif
@@ -183,7 +183,7 @@ VR_NI void d_head_post_v(const hpost & a, int b, int t, bool act, int dmax, int 
             o += h1 * tp[2];
             o += h0 * tp[3];
         }
-        qz_gp(uh)[((size_t) (slot * VR + r)) * CHL + (isk ? H_K : H_V) + ch] = u;
+        qz_gp(uh)[((size_t) (slot * VR_W + r)) * CHL + (isk ? H_K : H_V) + ch] = u;
         y = (u + o) * (dyn ? 1.f / sqrtf(2.f * NCONV + 1.f) : 1.f / sqrtf((float) NCONV + 1.f));
     }
     float n2[1] = {v_gsum2(y * y, red, grp, act)};
@@ -284,8 +284,8 @@ template <int T, int S, int RS = 0> VR_NI void v_core_acc(
             const float sa = a_scal[(size_t) t * lsa + u];
             #pragma unroll
             for (int s = 0; s < S; s++) {
-                int d = 0;
-                DOT4(d, w0[s].x, a0.x);
+                int d;
+                DOT4Z(d, w0[s].x, a0.x);
                 DOT4(d, w0[s].y, a0.y);
                 DOT4(d, w0[s].z, a0.z);
                 DOT4(d, w0[s].w, a0.w);
@@ -312,8 +312,8 @@ template <int T, int S, int RS = 0> VR_NI void v_core_acc(
                 const qz_gu4 * wr = (const qz_gu4 *)(w_vals + (size_t) r * ldw + u * 32);
                 const qz_v4u w0 = wr[0], w1 = wr[1];
                 const float sw = __half2float(__ushort_as_half(((const qz_gh *) w_scal)[(size_t) r * lsw + u]));
-                int d = 0;
-                DOT4(d, w0.x, a0.x); DOT4(d, w0.y, a0.y); DOT4(d, w0.z, a0.z); DOT4(d, w0.w, a0.w);
+                int d;
+                DOT4Z(d, w0.x, a0.x); DOT4(d, w0.y, a0.y); DOT4(d, w0.z, a0.z); DOT4(d, w0.w, a0.w);
                 DOT4(d, w1.x, a1.x); DOT4(d, w1.y, a1.y); DOT4(d, w1.z, a1.z); DOT4(d, w1.w, a1.w);
                 q[s] = (float) d * sw;
             }
@@ -362,8 +362,8 @@ template <int T = VR> VR_NI float v_wdot(const v_wbuf & b, const unsigned char *
         const float sa = ls[t * NU + lane];
         #pragma unroll
         for (int s = 0; s < 2; s++) {
-            int d = 0;
-            DOT4(d, b.w0[s].x, a0.x); DOT4(d, b.w0[s].y, a0.y); DOT4(d, b.w0[s].z, a0.z); DOT4(d, b.w0[s].w, a0.w);
+            int d;
+            DOT4Z(d, b.w0[s].x, a0.x); DOT4(d, b.w0[s].y, a0.y); DOT4(d, b.w0[s].z, a0.z); DOT4(d, b.w0[s].w, a0.w);
             DOT4(d, b.w1[s].x, a1.x); DOT4(d, b.w1[s].y, a1.y); DOT4(d, b.w1[s].z, a1.z); DOT4(d, b.w1[s].w, a1.w);
             acc[t][s] = 0.f;
             acc[t][s] += (float) d * b.sw[s] * sa;
@@ -375,8 +375,8 @@ template <int T = VR> VR_NI float v_wdot(const v_wbuf & b, const unsigned char *
     float q[2];
     #pragma unroll
     for (int s = 0; s < 2; s++) {
-        int d = 0;
-        DOT4(d, b.t0[s].x, a0.x); DOT4(d, b.t0[s].y, a0.y); DOT4(d, b.t0[s].z, a0.z); DOT4(d, b.t0[s].w, a0.w);
+        int d;
+        DOT4Z(d, b.t0[s].x, a0.x); DOT4(d, b.t0[s].y, a0.y); DOT4(d, b.t0[s].z, a0.z); DOT4(d, b.t0[s].w, a0.w);
         DOT4(d, b.t1[s].x, a1.x); DOT4(d, b.t1[s].y, a1.y); DOT4(d, b.t1[s].z, a1.z); DOT4(d, b.t1[s].w, a1.w);
         q[s] = (float) d * b.tw[s];
     }
@@ -393,6 +393,34 @@ template <int T = VR> VR_NI float v_wdot(const v_wbuf & b, const unsigned char *
     float (&fv)[NV] = *(float (*)[NV]) &acc[0][0];
     return v_tsum<NV>(fv, lane);
 }
+VR_NI float v_wdot_r1(const v_wbuf & b, const unsigned char * la, const float * ls,
+                      int r0, int lane) {
+    constexpr int NU = D / 32;
+    const uint4 a0 = *(const uint4 *) (la + r0 * D + lane * 32), a1 = *(const uint4 *) (la + r0 * D + lane * 32 + 16);
+    const float sa = ls[r0 * NU + lane];
+    float acc[2];
+    #pragma unroll
+    for (int s = 0; s < 2; s++) {
+        int d;
+        DOT4Z(d, b.w0[s].x, a0.x); DOT4(d, b.w0[s].y, a0.y); DOT4(d, b.w0[s].z, a0.z); DOT4(d, b.w0[s].w, a0.w);
+        DOT4(d, b.w1[s].x, a1.x); DOT4(d, b.w1[s].y, a1.y); DOT4(d, b.w1[s].z, a1.z); DOT4(d, b.w1[s].w, a1.w);
+        acc[s] = 0.f;
+        acc[s] += (float) d * b.sw[s] * sa;
+    }
+    if (lane < 8) {
+        const int ut = 64 + lane;
+        const uint4 t0 = *(const uint4 *) (la + r0 * D + ut * 32), t1 = *(const uint4 *) (la + r0 * D + ut * 32 + 16);
+        const float sat = ls[r0 * NU + ut];
+        #pragma unroll
+        for (int s = 0; s < 2; s++) {
+            int d;
+            DOT4Z(d, b.t0[s].x, t0.x); DOT4(d, b.t0[s].y, t0.y); DOT4(d, b.t0[s].z, t0.z); DOT4(d, b.t0[s].w, t0.w);
+            DOT4(d, b.t1[s].x, t1.x); DOT4(d, b.t1[s].y, t1.y); DOT4(d, b.t1[s].z, t1.z); DOT4(d, b.t1[s].w, t1.w);
+            acc[s] += ((float) d * b.tw[s]) * sat;
+        }
+    }
+    return v_tsum<2>(acc, lane);
+}
 VR_NI float v_wdot_r4(const v_wbuf & b, const unsigned char * la, const float * ls,
                       int r0, int r1, int r2, int r3, int lane, float (&acc)[4][2]) {
     constexpr int NU = D / 32;
@@ -403,8 +431,8 @@ VR_NI float v_wdot_r4(const v_wbuf & b, const unsigned char * la, const float * 
         const float sa = ls[r * NU + lane];
         #pragma unroll
         for (int s = 0; s < 2; s++) {
-            int d = 0;
-            DOT4(d, b.w0[s].x, a0.x); DOT4(d, b.w0[s].y, a0.y); DOT4(d, b.w0[s].z, a0.z); DOT4(d, b.w0[s].w, a0.w);
+            int d;
+            DOT4Z(d, b.w0[s].x, a0.x); DOT4(d, b.w0[s].y, a0.y); DOT4(d, b.w0[s].z, a0.z); DOT4(d, b.w0[s].w, a0.w);
             DOT4(d, b.w1[s].x, a1.x); DOT4(d, b.w1[s].y, a1.y); DOT4(d, b.w1[s].z, a1.z); DOT4(d, b.w1[s].w, a1.w);
             acc[t][s] = 0.f;
             acc[t][s] += (float) d * b.sw[s] * sa;
@@ -417,8 +445,8 @@ VR_NI float v_wdot_r4(const v_wbuf & b, const unsigned char * la, const float * 
     float q[2];
     #pragma unroll
     for (int s = 0; s < 2; s++) {
-        int d = 0;
-        DOT4(d, b.t0[s].x, a0.x); DOT4(d, b.t0[s].y, a0.y); DOT4(d, b.t0[s].z, a0.z); DOT4(d, b.t0[s].w, a0.w);
+        int d;
+        DOT4Z(d, b.t0[s].x, a0.x); DOT4(d, b.t0[s].y, a0.y); DOT4(d, b.t0[s].z, a0.z); DOT4(d, b.t0[s].w, a0.w);
         DOT4(d, b.t1[s].x, a1.x); DOT4(d, b.t1[s].y, a1.y); DOT4(d, b.t1[s].z, a1.z); DOT4(d, b.t1[s].w, a1.w);
         q[s] = (float) d * b.tw[s];
     }
@@ -616,12 +644,13 @@ template <int T = VR> VR_NI void v_up_dd(const char * wv, const __half * ws, con
         __builtin_amdgcn_wave_barrier();                                    // the tile is rewritten by the next group
     }
 }
-// For nr > 4, pack each expert's picking rows in groups of up to 4 and run v_wdot_r4
-// instead of computing all 8 rows: >95% of experts have <= 4 picking rows, so they stay
-// memory-bandwidth-bound at T=4 cost while the rare >4-row expert runs a second pass.
+// For nr > 2, pack each expert's picking rows and dispatch to v_wdot_r1 (1 row, ~60-80% of
+// experts in multi-stream batches), v_wdot_r2 (2 rows), or v_wdot_r4 (3-4 rows, second pass
+// if >4). First pass is static (0 atomic contention, heaviest experts at u=0 start first);
+// tail tasks past nw are dynamically work-stolen per wave from ctr.
 VR_NI void v_up_dd_r4(const char * wv, const __half * ws, const int * sids, const vdist & dd,
                       const unsigned char * av0, const float * as0, float beta, float lb,
-                      unsigned char * hq0, float * hs0, int tid, int rs, int rsf, int nr) {
+                      unsigned char * hq0, float * hs0, unsigned int * ctr, int tid, int rs, int rsf, int nr) {
     asm volatile ("" : "+v"(tid));
     av0 = qz_gp(av0); as0 = qz_gp(as0); hq0 = qz_gp(hq0); hs0 = qz_gp(hs0);
     const int wave = tid >> 6, lane = tid & 63, nw = gridDim.x * 8;
@@ -638,16 +667,12 @@ VR_NI void v_up_dd_r4(const char * wv, const __half * ws, const int * sids, cons
     }
     __syncthreads();
     float * lq = ls + VR * D / 32 + wave * VR * 32;                        // [VR][32] per wave
-    constexpr int NG = FFL / 32, LV = 64 / 8;
-    const int kv = v_tsum_k<8>(lane), vr = kv >> 1, vs = kv & 1;
-    const bool wl_base = (lane & (LV - 1)) == 0 && vs == 0;
+    constexpr int NG = FFL / 32;
     const int tot = dd.nd * NG;
+    int gw = blockIdx.x * 8 + wave;
     #pragma unroll 1
-    for (int gw = blockIdx.x * 8 + wave; gw < tot; gw += nw) {
-        // Shift task order when tot > nw so multi-pass (pc > 4) experts at u = 0.. land
-        // on single-task waves [tot - nw, nw) instead of two-task waves [0, tot - nw).
-        const int idx = tot > nw ? (gw + nw) % tot : gw;
-        const int u = idx / NG, g = idx % NG;
+    while (gw < tot) {
+        const int u = gw / NG, g = gw % NG;
         const int e = __builtin_amdgcn_readfirstlane(dd.dex[u]);
         const unsigned mk = __builtin_amdgcn_readfirstlane(dd.dmk[u]);
         const size_t r0 = (size_t) e * GUL + (size_t) g * 64;
@@ -659,19 +684,35 @@ VR_NI void v_up_dd_r4(const char * wv, const __half * ws, const int * sids, cons
             if (rem_mk) { p1 = __builtin_amdgcn_readfirstlane(__ffs(rem_mk) - 1); rem_mk &= rem_mk - 1; n1 = 2; }
             if (rem_mk) { p2 = __builtin_amdgcn_readfirstlane(__ffs(rem_mk) - 1); rem_mk &= rem_mk - 1; n1 = 3; }
             if (rem_mk) { p3 = __builtin_amdgcn_readfirstlane(__ffs(rem_mk) - 1); rem_mk &= rem_mk - 1; n1 = 4; }
-            const bool wl1 = wl_base && vr < n1;
-            const int wr1 = vr == 0 ? p0 : vr == 1 ? p1 : vr == 2 ? p2 : p3;
-            v_wbuf A, B;
-            float acc[4][2];
-            v_wload(A, wv, ws, r0, r0 + 32, lane);
-            #pragma unroll 1
-            for (int a = 0; a < 32; a += 2) {
-                v_wload(B, wv, ws, r0 + a + 1, r0 + a + 33, lane);
-                float val = v_wdot_r4(A, la, ls, p0, p1, p2, p3, lane, acc), upv = __shfl_down(val, LV, 64);
-                if (wl1) lq[wr1 * 32 + a] = situ_v(val, upv, beta, lb);
-                v_wload(A, wv, ws, r0 + min(a + 2, 31), r0 + min(a + 2, 31) + 32, lane);
-                val = v_wdot_r4(B, la, ls, p0, p1, p2, p3, lane, acc); upv = __shfl_down(val, LV, 64);
-                if (wl1) lq[wr1 * 32 + a + 1] = situ_v(val, upv, beta, lb);
+            if (n1 == 1) {
+                v_wbuf A, B;
+                v_wload(A, wv, ws, r0, r0 + 32, lane);
+                #pragma unroll 1
+                for (int a = 0; a < 32; a += 2) {
+                    v_wload(B, wv, ws, r0 + a + 1, r0 + a + 33, lane);
+                    float val = v_wdot_r1(A, la, ls, p0, lane), upv = __shfl_down(val, 32, 64);
+                    if (lane == 0) lq[p0 * 32 + a] = situ_v(val, upv, beta, lb);
+                    v_wload(A, wv, ws, r0 + min(a + 2, 31), r0 + min(a + 2, 31) + 32, lane);
+                    val = v_wdot_r1(B, la, ls, p0, lane); upv = __shfl_down(val, 32, 64);
+                    if (lane == 0) lq[p0 * 32 + a + 1] = situ_v(val, upv, beta, lb);
+                }
+            } else {
+                constexpr int LV4 = 64 / 8;
+                const int kv4 = v_tsum_k<8>(lane), vr4 = kv4 >> 1, vs4 = kv4 & 1;
+                const bool wl4 = (lane & (LV4 - 1)) == 0 && vs4 == 0 && vr4 < n1;
+                const int wr4 = vr4 == 0 ? p0 : vr4 == 1 ? p1 : vr4 == 2 ? p2 : p3;
+                v_wbuf A, B;
+                float acc4[4][2];
+                v_wload(A, wv, ws, r0, r0 + 32, lane);
+                #pragma unroll 1
+                for (int a = 0; a < 32; a += 2) {
+                    v_wload(B, wv, ws, r0 + a + 1, r0 + a + 33, lane);
+                    float val = v_wdot_r4(A, la, ls, p0, p1, p2, p3, lane, acc4), upv = __shfl_down(val, LV4, 64);
+                    if (wl4) lq[wr4 * 32 + a] = situ_v(val, upv, beta, lb);
+                    v_wload(A, wv, ws, r0 + min(a + 2, 31), r0 + min(a + 2, 31) + 32, lane);
+                    val = v_wdot_r4(B, la, ls, p0, p1, p2, p3, lane, acc4); upv = __shfl_down(val, LV4, 64);
+                    if (wl4) lq[wr4 * 32 + a + 1] = situ_v(val, upv, beta, lb);
+                }
             }
         } while (rem_mk);
         __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront");
@@ -690,6 +731,10 @@ VR_NI void v_up_dd_r4(const char * wv, const __half * ws, const int * sids, cons
             }
         }
         __builtin_amdgcn_wave_barrier();
+        if (tot <= nw) break;
+        int nxt = 0;
+        if (lane == 0) nxt = nw + (int) atomicAdd(ctr, 1u);
+        gw = __builtin_amdgcn_readfirstlane(nxt);
     }
 }
 // the down rows over the distinct experts, c_moe_down_q's quads and per-(row, slot) values.
@@ -721,15 +766,19 @@ VR_NI void v_down_dd(const char * wv, const __half * ws, const int * sids, const
         ls[i] = as0[(size_t) r * rsf + o];
     }
     __syncthreads();
+    __shared__ int d_ctr;
     for (int c0 = q0; c0 < q1; c0 += MD_Q) {
         const int nq = min(MD_Q, q1 - c0);
+        const int ntasks = nq * np;
+        if (tid == 0) d_ctr = 8;
+        __syncthreads();
+        int task = wave;
         #pragma unroll 1
-        for (int task = wave; task < nq * np; task += 8) {
-            // 4 experts per wave, 16 lanes each, lane l summing unit l. Units 16 and 17,
-            // the 4 rows' tail in lanes l < 8 as row l / 2 and unit 16 + l % 2, go first to
-            // lanes 0 and 1: c_moe_down_q's first shfl_down level, a_i + a_(i+16) plus 0
-            // above unit 17. Then the 16-lane levels as the xor butterfly.
-            const int qd = task / np, ui = 4 * (task % np) + gq;
+        while (task < ntasks) {
+            // 4 experts per wave, 16 lanes each, lane l summing unit l. Heavy experts
+            // (task / nq == 0) are dispatched first across all 8 waves, with LDS dynamic
+            // work-stealing so even np (e.g. 8 or 10) never piles heavy experts on wave 0.
+            const int ui = 4 * (task / nq) + gq, qd = task % nq;
             const bool live = ui < dd.nd;                                   // 16-lane uniform
             const int e = live ? dd.dex[ui] : dd.dex[0];
             const unsigned mk = live ? dd.dmk[ui] : 0u;
@@ -771,16 +820,16 @@ VR_NI void v_down_dd(const char * wv, const __half * ws, const int * sids, const
                 float acc[4];
                 #pragma unroll
                 for (int s = 0; s < 4; s++) {
-                    int d = 0;
-                    DOT4(d, w0[s].x, a0.x); DOT4(d, w0[s].y, a0.y); DOT4(d, w0[s].z, a0.z); DOT4(d, w0[s].w, a0.w);
+                    int d;
+                    DOT4Z(d, w0[s].x, a0.x); DOT4(d, w0[s].y, a0.y); DOT4(d, w0[s].z, a0.z); DOT4(d, w0[s].w, a0.w);
                     DOT4(d, w1[s].x, a1.x); DOT4(d, w1[s].y, a1.y); DOT4(d, w1[s].z, a1.z); DOT4(d, w1[s].w, a1.w);
                     acc[s] = TAIL || l < NU ? (float) d * wsc[s] * sa : 0.f;
                 }
                 if constexpr (TAIL) {
                 const uint4 b0 = *(const uint4 *) (aq + ut * 32), b1 = *(const uint4 *) (aq + ut * 32 + 16);
                 const float sb = as[ut];
-                int dt = 0;
-                DOT4(dt, t0.x, b0.x); DOT4(dt, t0.y, b0.y); DOT4(dt, t0.z, b0.z); DOT4(dt, t0.w, b0.w);
+                int dt;
+                DOT4Z(dt, t0.x, b0.x); DOT4(dt, t0.y, b0.y); DOT4(dt, t0.z, b0.z); DOT4(dt, t0.w, b0.w);
                 DOT4(dt, t1.x, b1.x); DOT4(dt, t1.y, b1.y); DOT4(dt, t1.z, b1.z); DOT4(dt, t1.w, b1.w);
                 const float q = (float) dt * tsc * sb;
                 #pragma unroll
@@ -792,15 +841,22 @@ VR_NI void v_down_dd(const char * wv, const __half * ws, const int * sids, const
                 const float val = v_tsum<4, 16>(acc, l);                    // value s in lanes 4 s ..
                 if ((l & 3) == 0 && on) lacc[r * LR + (qd * NE_USED + k) * 4 + (l >> 2)] = val;
             }
+            int nxt = 0;
+            if (lane == 0) nxt = atomicAdd(&d_ctr, 1);
+            task = __builtin_amdgcn_readfirstlane(nxt);
         }
         __syncthreads();
-        for (int i = tid; i < nr * nq * 4; i += 512) {
-            const int r = i / (nq * 4), qd = (i >> 2) % nq, s = i & 3, row = (c0 + qd) * 4 + s;
-            float tot = 0.f;
+        for (int i = tid; i < nr * nq; i += 512) {
+            const int r = i / nq, qd = i % nq, row = (c0 + qd) * 4;
+            float4 tot = make_float4(0.f, 0.f, 0.f, 0.f);
             #pragma unroll
-            for (int k = 0; k < NE_USED; k++) tot += swts[r * NE_USED + k] * lacc[r * LR + (qd * NE_USED + k) * 4 + s];
-            y0[(size_t) r * rsf + row] = tot;
-            yp0.put((size_t) r * D + row, tot);
+            for (int k = 0; k < NE_USED; k++) {
+                const float wk = swts[r * NE_USED + k];
+                const float4 v = *(const float4 *) (lacc + r * LR + (qd * NE_USED + k) * 4);
+                tot.x += wk * v.x; tot.y += wk * v.y; tot.z += wk * v.z; tot.w += wk * v.w;
+            }
+            *(float4 *) (y0 + (size_t) r * rsf + row) = tot;
+            yp0.put4((size_t) r * D + row, tot);
         }
         __syncthreads();
     }
@@ -887,42 +943,6 @@ template <int T> VR_NI void v_go_gemv(CK gjob * j, int rs, int rsf, const qz_xpu
         yp0.put4((size_t) t * D + r, v);
     }
     __syncthreads();
-}
-// c_gemv2 over T rows at once: activation row t at av + t rs, output at y + t rsf,
-// yp0 the peers' inbox rows at stride D. Weights are read once, and each row's value is
-// c_gemv2's, since qz_gemv_core's per-row order does not depend on T.
-template <int S, int T = VR> VR_NI void v_gemv(CK gjobs * J, int hb, int rs, int rsf, const qz_xpush<QZ_NC> & yp0) {
-    static_assert(S == 2 || S == 4, "8 S rows per unit, 32 per job block");
-    const int wave = threadIdx.x >> 6, lane = threadIdx.x & 63;
-    const int b = hb / (4 / S), half = hb % (4 / S);
-    int k = 0;
-    while (k + 1 < J->n && b >= J->j[k].g1) k++;
-    CK gjob * j = &J->j[k];
-    const int g = b - (k ? J->j[k - 1].g1 : 0);
-    const int r0 = g * 32 + half * 8 * S + wave * S;
-    const int N = j->N, K = j->K;
-    float * y = qz_gp(j->y);
-    float acc[T][S];
-    v_core_acc<T, S>(qz_gp(j->av), qz_gp(j->as), rs, rsf, K / 32, j->wv, j->ws, K, K / 32, N, r0, lane, acc);
-    constexpr int NV = T * S;
-    float (&fv)[NV] = *(float (*)[NV]) &acc[0][0];
-    const float val = v_tsum<NV>(fv, lane);
-    const int kv = v_tsum_k<NV>(lane), vt = kv / S, vs = kv % S;
-    const bool wl = (lane & (64 / NV - 1)) == 0;              // one writer lane per value
-    if (wl && r0 + vs < N) y[(size_t) vt * rsf + r0 + vs] = val;
-    if (yp0) {      // the peer inbox: the unit's 8 S x VR values through LDS, 16-byte stores (N % 32 == 0)
-        constexpr int RU = 8 * S;
-        float * tile = cyc_lds;                                         // [T][RU]
-        const int base = g * 32 + half * RU;
-        __syncthreads();
-        if (wl) tile[vt * RU + wave * S + vs] = val;
-        __syncthreads();
-        const int tid = threadIdx.x;
-        if (tid < T * RU / 4) {
-            const int t = tid / (RU / 4), c = tid % (RU / 4);
-            yp0.put4((size_t) t * D + base + 4 * c, *(const float4 *) (tile + t * RU + 4 * c));
-        }
-    }
 }
 // c_ctrl_down_all over the nr active rows. Each (job, row pair) loads its weights once and runs
 // the decode's per-row sums for every row in turn, row t at cur / msg / g + t rsf.
@@ -1079,15 +1099,29 @@ template <int NJ, int T = VR> VR_NI void v_ctrl_up_norm(CK cjob * cj, CK njob * 
 // the splits merged in ascending order on top of the sink, then the gate and the quant.
 constexpr size_t VWS = (size_t) HKVL * FL_NS * GQ * ATT_PW;   // ws: [VR][HKVL][FL_NS][GQ][ATT_PW]
 static_assert(FL_LDS8 <= VER_LDS, "the attention fits the verify's dynamic LDS");
-// unit v: stream v / (HKVL * FL_NS) (its rows rb .. rb + n - 1, all of one slot, so its
-// row entries are napp apart), then KV head minor, so the units with keys spread over the grid
-VR_NI void v_attn_a(CK appk * tab, int napp, int ai, const vtok & tv, int v, float * ws, int tid) {
+// unit v: stream s's attention units. For nrow == 1, 2 KV heads pair into one 512-thread
+// block (fl_attn_pair2) and batch sg splits per block so Q is staged once and K(sp+1)
+// prefetches during PV(sp); for nrow >= 2, fl_attn_rows.
+VR_NI void v_attn_a(CK appk * tab, int napp, int ai, const vtok & tv, int v, int sg, float * ws, int tid) {
     asm volatile ("" : "+v"(tid));
-    const int s = v / (HKVL * FL_NS), w = v % (HKVL * FL_NS);
-    const int kvh = w % HKVL, sp = w / HKVL;
+    constexpr int KH2 = HKVL / 2;
+    const int nsg = (FL_NS + sg - 1) / sg;
+    int s = 0, w = v;
+    if (tv.ns > 1) {
+        while (s + 1 < tv.ns) {
+            const int nu = tv.sb[s + 1] - tv.sb[s] == 1 ? KH2 * nsg : HKVL * FL_NS;
+            if (w < nu) break;
+            w -= nu; s++;
+        }
+    }
     const int rb = tv.sb[s], n = tv.sb[s + 1] - rb;
     const attn_args * at0 = &VROW(tab, tv.sl[rb], rb, ai)->at;
-    fl_attn_rows(at0, (size_t) napp * sizeof(appk), qz_gp(ws) + (size_t) rb * VWS, VWS, tv.p[rb], kvh, sp, tid, n, cyc_lds);
+    if (n == 1) {
+        const int sp0 = (w / KH2) * sg, sp1 = min(sp0 + sg, FL_NS);
+        fl_attn_pair2(*at0, qz_gp(ws) + (size_t) rb * VWS, tv.p[rb], w % KH2, sp0, sp1, tid, cyc_lds);
+    } else {
+        fl_attn_rows(at0, (size_t) napp * sizeof(appk), qz_gp(ws) + (size_t) rb * VWS, VWS, tv.p[rb], w % HKVL, w / HKVL, tid, n, cyc_lds);
+    }
 }
 VR_NI void v_attn_b(CK appk * tab, int napp, int ai, int u, const float * ws, int tid, int nr) {
     asm volatile ("" : "+v"(tid));
@@ -1106,7 +1140,7 @@ static __global__ void k_vcommit(float * hist, const float * uh, int m, int rb) 
     if (i >= NAPP * CHL) return;
     const int slot = i / CHL, ch = i % CHL;
     float * h = hist + (size_t) slot * 3 * CHL + ch;
-    const float * u = uh + ((size_t) slot * VR + rb) * CHL + ch;
+    const float * u = uh + ((size_t) slot * VR_W + rb) * CHL + ch;
     float nv[3];
     #pragma unroll
     for (int k = 0; k < 3; k++) {
@@ -1124,7 +1158,7 @@ static __global__ void k_vcommit_ms(float * hist0, const float * uh, vcommit_ms 
     if (i >= NAPP * CHL || a.m[s] <= 0) return;
     const int slot = i / CHL, ch = i % CHL, m = a.m[s];
     float * h = hist0 + ((size_t) a.sl[s] * NAPP + slot) * 3 * CHL + ch;
-    const float * u = uh + ((size_t) slot * VR + a.rb[s]) * CHL + ch;
+    const float * u = uh + ((size_t) slot * VR_W + a.rb[s]) * CHL + ch;
     float nv[3];
     #pragma unroll
     for (int k = 0; k < 3; k++) {
@@ -1193,7 +1227,7 @@ __global__ __launch_bounds__(512) void ink2_verify(unsigned int * vbst, const va
                 cyc_xwait2(Av, xs, 2 * D + (size_t) (xs & 1) * VR * D, Av.PART1, rsf, nr, blockIdx.x, nr * CG);
                 const int slot = VSLOT(ep->hsf, Vq->hist);
                 v_cxconv(Av.PART1, INK_XSRC(Av, 2 * D + (size_t) (xs & 1) * VR * D), ep->fconv, ep->hsf, xr, nullptr, cw, tid,
-                         tr, lr, rb, rsf, Vq->uh + ((size_t) (slot * VR + tr)) * CHL + H_F, er->tap);
+                         tr, lr, rb, rsf, Vq->uh + ((size_t) (slot * VR_W + tr)) * CHL + H_F, er->tap);
             }
             if (pre) c_cpre(pre, pr, xr, er->pre_out, cw, tid);
             if (er->has_res && !msg) {
@@ -1234,7 +1268,14 @@ __global__ __launch_bounds__(512) void ink2_verify(unsigned int * vbst, const va
             }
         }
         cyc_barrier(vbst, ++kb);
-        for (int v = blockIdx.x; v < tv.ns * HKVL * FL_NS; v += nb) v_attn_a((CK appk *) Av.tab, napp, ai, tv, v, Vq->ws, tid);
+        {
+            const int sg = tv.ns >= 8 ? 5 : tv.ns == 7 ? 4 : tv.ns == 6 ? 3 : 1;
+            const int nsg = (FL_NS + sg - 1) / sg;
+            int natt = 0;
+            for (int s = 0; s < tv.ns; s++)
+                natt += tv.sb[s + 1] - tv.sb[s] == 1 ? (HKVL / 2) * nsg : HKVL * FL_NS;
+            for (int v = blockIdx.x; v < natt; v += nb) v_attn_a((CK appk *) Av.tab, napp, ai, tv, v, sg, Vq->ws, tid);
+        }
         cyc_barrier(vbst, ++kb);
         for (int u = blockIdx.x; u < nr * HKVL; u += nb) v_attn_b((CK appk *) Av.tab, napp, ai, u, Vq->ws, tid, nr);
         cyc_barrier(vbst, ++kb);
@@ -1249,7 +1290,7 @@ __global__ __launch_bounds__(512) void ink2_verify(unsigned int * vbst, const va
             cyc_xwait2(Av, xs, 2 * D + (size_t) (xs & 1) * VR * D, Av.PART0, rsf, nr, blockIdx.x, nr * CG);
             const int slot = VSLOT(er->hsa, Vq->hist);
             v_cxconv(Av.PART0, INK_XSRC(Av, 2 * D + (size_t) (xs & 1) * VR * D), er->pconv, er->hsa, xr, er->blk, cw, tid,
-                     tr, lr, rb, rsf, Vq->uh + ((size_t) (slot * VR + tr)) * CHL + H_A);
+                     tr, lr, rb, rsf, Vq->uh + ((size_t) (slot * VR_W + tr)) * CHL + H_A);
             if (msg) c_cmix<1, false>(&er->mff, er->qff, (float *) ((char *) Av.F + (size_t) tr * rs), nullptr, 0.f, g, ce, tid);
             else c_cmix<1, true>(&er->mff, er->qff, (float *) ((char *) Av.F + (size_t) tr * rs), er->nb.j, Av.eps, g, ce, tid);
         }
@@ -1273,7 +1314,7 @@ __global__ __launch_bounds__(512) void ink2_verify(unsigned int * vbst, const va
         }
         v_distinct(sids, dd, tid, nr);
         if (nr <= 2) v_up_dd<2>(e0->guv, e0->gus, sids, dd, Av.aq3, Av.as3, Av.beta, Av.lb, Av.hq, Av.hs, tid, rs, rsf, nr);
-        else v_up_dd_r4(e0->guv, e0->gus, sids, dd, Av.aq3, Av.as3, Av.beta, Av.lb, Av.hq, Av.hs, tid, rs, rsf, nr);
+        else v_up_dd_r4(e0->guv, e0->gus, sids, dd, Av.aq3, Av.as3, Av.beta, Av.lb, Av.hq, Av.hs, vbst + VBS_DYN + ai, tid, rs, rsf, nr);
         cyc_barrier(vbst, ++kb);
         ++xs;
         v_down_dd(e0->dnv, e0->dns, sids, swts, dd, Av.hq, Av.hs, Av.PART1, INK_XDST(Av, 2 * D + (size_t) (xs & 1) * VR * D),
@@ -1290,7 +1331,7 @@ __global__ __launch_bounds__(512) void ink2_verify(unsigned int * vbst, const va
         const int slot = VSLOT(ep->hsf, Vp->hist);
         v_xconv_b0(Vp->A.PART1, INK_XSRC(Vp->A, 2 * D + (size_t) (xs & 1) * VR * D), ep->fconv, ep->hsf,
                    (float *) ((char *) Vp->A.X + (size_t) r * rs), nullptr, tid_k, r, r - tv.rb[r], tv.rb[r], rsf,
-                   Vp->uh + ((size_t) (slot * VR + r)) * CHL + H_F);
+                   Vp->uh + ((size_t) (slot * VR_W + r)) * CHL + H_F);
         if (blockIdx.x == 0 && tid_k == 0) *Vp->A.xseq = xs;
     }
     if (head) {

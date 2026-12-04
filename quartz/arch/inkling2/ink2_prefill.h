@@ -953,13 +953,19 @@ static __device__ __forceinline__ void moe_gemm_body(
             }
             const int kw = kk ^ (ty & 3);
             pf_u32x4 wlo = sm.g.wlo[rb][kw], whi = sm.g.whi[rb][kw];
-            const uint2 dw = *(const uint2 *) &sm.g.wd[kk][rb];
+            uint2 dw = {0, 0};
+            if constexpr (RR >= 4) dw = *(const uint2 *) &sm.g.wd[kk][rb];
 #pragma unroll
             for (int r = 0; r < RR; r++) {
                 const pf_u32x4 lo = wlo, hi = whi;
                 if (r + 1 < RR) { wlo = sm.g.wlo[rb + r + 1][kw]; whi = sm.g.whi[rb + r + 1][kw]; }
-                const unsigned dw32 = r < 2 ? dw.x : dw.y;
-                const float d = __half2float(__ushort_as_half((unsigned short) ((r & 1) ? dw32 >> 16 : dw32 & 0xffffu)));
+                float d;
+                if constexpr (RR >= 4) {
+                    const unsigned dw32 = r < 2 ? dw.x : dw.y;
+                    d = __half2float(__ushort_as_half((unsigned short) ((r & 1) ? dw32 >> 16 : dw32 & 0xffffu)));
+                } else {
+                    d = __half2float(__ushort_as_half(sm.g.wd[kk][rb + r]));
+                }
 #pragma unroll
                 for (int n = 0; n < NH; n++) {
                     int isum = 0;
@@ -1044,20 +1050,28 @@ static __device__ __forceinline__ void moe_gemm_body(
         }
         const size_t off = (size_t) (tl.y + slot) * ldc + row0 + rb;
         float * dst = C + off;
-#pragma unroll
-        for (int r = 0; r < RR; r += 4)
-            *(float4 *) (dst + r) = make_float4(acc[r][n], acc[r + 1][n], acc[r + 2][n], acc[r + 3][n]);
-        if (C2) {
-            float * d2 = C2 + off;
+        if constexpr (RR >= 4) {
 #pragma unroll
             for (int r = 0; r < RR; r += 4)
-                *(float4 *) (d2 + r) = make_float4(acc[r][n], acc[r + 1][n], acc[r + 2][n], acc[r + 3][n]);
+                *(float4 *) (dst + r) = make_float4(acc[r][n], acc[r + 1][n], acc[r + 2][n], acc[r + 3][n]);
+            if (C2) {
+                float * d2 = C2 + off;
+#pragma unroll
+                for (int r = 0; r < RR; r += 4)
+                    *(float4 *) (d2 + r) = make_float4(acc[r][n], acc[r + 1][n], acc[r + 2][n], acc[r + 3][n]);
+            }
+        } else if constexpr (RR == 2) {
+            *(float2 *) dst = make_float2(acc[0][n], acc[1][n]);
+            if (C2) *(float2 *) (C2 + off) = make_float2(acc[0][n], acc[1][n]);
+        } else {
+            dst[0] = acc[0][n];
+            if (C2) C2[off] = acc[0][n];
         }
     }
 }
 
 template <int BN, int GATHER, int NTT = (BN < 64 ? BN : 64), int FS = 0, bool K_DIV4 = false, int GG = 4>
-static __global__ __launch_bounds__(256, BN == 16 ? 3 : 2) void k_pf_moe_gemm(
+static __global__ __launch_bounds__(256, BN <= 8 ? 4 : (BN == 16 ? 3 : 2)) void k_pf_moe_gemm(
         const int4 * tm, const int * ntl,
         const char * W, const __half * sw, const int * perm,
         const int8_t * Ag, const float * sag, int Mp, int K,
@@ -1118,6 +1132,43 @@ static __global__ __launch_bounds__(256, 2) void k_pf_dgemm32(dgjobs J, int m, i
     const int a0 = by * 32;
     moe_gemm_body<32, 0, 16, 0, true, HALF_OUT>(make_int4(0, a0, min(32, m - a0), 0), bx - J.off[ji],
                                                 g.W, g.sw, nullptr, g.A, g.as, Mp, g.K, g.C, g.ldc, g.N, pf_situo{}, g.C2);
+}
+
+// Same dense jobs in 16- and 8-token tiles for small-M wide verify / batched draft.
+template <bool HALF_OUT = false>
+static __global__ __launch_bounds__(256, 3) void k_pf_dgemm16(dgjobs J, int m, int Mp = PF_M) {
+    constexpr int DG_GG = 8;
+    int bx, by;
+    {
+        const int gx = gridDim.x, lin = blockIdx.y * gx + blockIdx.x, per = DG_GG * gx, fy = (lin / per) * DG_GG;
+        const int gs = min((int) gridDim.y - fy, DG_GG), rem = lin - fy * gx;
+        bx = rem / gs; by = fy + rem % gs;
+    }
+    int ji = 0;
+#pragma unroll
+    for (int k = 1; k < 8; k++) if (k < J.n && bx >= J.off[k]) ji = k;
+    const dgjob & g = J.j[ji];
+    const int a0 = by * 16;
+    moe_gemm_body<16, 0, 16, 0, true, HALF_OUT>(make_int4(0, a0, min(16, m - a0), 0), bx - J.off[ji],
+                                                g.W, g.sw, nullptr, g.A, g.as, Mp, g.K, g.C, g.ldc, g.N, pf_situo{}, g.C2);
+}
+
+template <bool HALF_OUT = false>
+static __global__ __launch_bounds__(256, 4) void k_pf_dgemm8(dgjobs J, int m, int Mp = PF_M) {
+    constexpr int DG_GG = 8;
+    int bx, by;
+    {
+        const int gx = gridDim.x, lin = blockIdx.y * gx + blockIdx.x, per = DG_GG * gx, fy = (lin / per) * DG_GG;
+        const int gs = min((int) gridDim.y - fy, DG_GG), rem = lin - fy * gx;
+        bx = rem / gs; by = fy + rem % gs;
+    }
+    int ji = 0;
+#pragma unroll
+    for (int k = 1; k < 8; k++) if (k < J.n && bx >= J.off[k]) ji = k;
+    const dgjob & g = J.j[ji];
+    const int a0 = by * 8;
+    moe_gemm_body<8, 0, 8, 0, true, HALF_OUT>(make_int4(0, a0, min(8, m - a0), 0), bx - J.off[ji],
+                                              g.W, g.sw, nullptr, g.A, g.as, Mp, g.K, g.C, g.ldc, g.N, pf_situo{}, g.C2);
 }
 
 // Per row, the weighted sum of its pairs' partials in the router's selection order. That
@@ -1308,8 +1359,10 @@ struct ink2_pf {
             n++;
         }
         J.n = n;
-        if (m <= 32) k_pf_dgemm32<<<dim3(J.off[n], (m + 31) / 32), 256, 0, E->C[c].st>>>(J, m);
-        else k_pf_dgemm<<<dim3(J.off[n], (m + 63) / 64), 256, 0, E->C[c].st>>>(J, m);
+        if (m <= 8)       k_pf_dgemm8<<<dim3(J.off[n], 1), 256, 0, E->C[c].st>>>(J, m);
+        else if (m <= 16) k_pf_dgemm16<<<dim3(J.off[n], 1), 256, 0, E->C[c].st>>>(J, m);
+        else if (m <= 32) k_pf_dgemm32<<<dim3(J.off[n], 1), 256, 0, E->C[c].st>>>(J, m);
+        else              k_pf_dgemm<<<dim3(J.off[n], (m + 63) / 64), 256, 0, E->C[c].st>>>(J, m);
     }
     void normq1(int c, const float * x, const float * w, pf_plane & pl, int m, float * outf = nullptr) {
         pfnq A{};

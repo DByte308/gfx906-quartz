@@ -12,6 +12,7 @@
 #include "core/batch.h"
 
 #include <atomic>
+#include <unordered_map>
 #include <algorithm>
 #include <deque>
 
@@ -23,13 +24,16 @@ namespace ink2 {
 #include "ink2_cycle.h"
 #include "ink2_engine.h"
 #include "ink2_prefill.h"
+#include "ink2_wide.h"
 #include "ink2_dspark.h"
+#include "ink2_dsbatch.h"
 #include "ink2_preflight.h"
 
 struct ink2_ctx : qz_ctx {
     std::string name;
     ink2_engine E;
     ink2_pf EPF;
+    ink2_wide EW;
     std::atomic<bool> abort_flag{false};
     // Prefix cache: the snapshot is the conv history. The full-attention rows are on the
     // page pool (the live table), the SWA rows in the positional rings: ringpos[r] is the
@@ -53,8 +57,14 @@ struct ink2_ctx : qz_ctx {
     // recorded; each round of a later request first runs a 2-stream verify (its rows, then
     // slot 1's anchor at its next position), checks slot 1's pick against that continuation,
     // then the solo verify, whose rows' top-K must equal the 2-stream round's bit for bit.
+    // QZ_INK_MSCHK=2: the same through the wide verify (slot 1 adds 8 rows, so every round
+    // is over 8 rows), with a tolerance instead: per row the largest logit difference over
+    // the ids both top-Ks hold, and each top-1 flip against the solo row's margin. A flip
+    // whose margin exceeds twice the row's difference is not rounding (a "clear" flip).
     struct mschk_t {
-        bool on = false, active = false;
+        bool on = false, active = false, wide = false;
+        double dmax = 0.0, dsum = 0.0, fmax = 0.0;   // largest / summed row difference, largest flip margin
+        long nrow = 0, flips = 0, clear = 0, hist[6] = {};   // rows; row maxima < 1e-5, 1e-4, 1e-3, 1e-2, 1e-1, more
         int req = -1, bpos = 0, banc = 0, g0 = 0, bi = 0, rounds = 0, a_bad = 0, b_bad = 0;
         std::vector<int> bref, pg;
     } mk;
@@ -72,6 +82,7 @@ struct ink2_ctx : qz_ctx {
     // DSpark drafter (QZ_DRAFTER=<drafter gguf>) for speculative rounds. The anchor and
     // the 7 drafts are the 8 rows of the verify kernel (ink2_verify.h).
     ink2_dspark DS;
+    ink2_dsbatch DSB;
     bool ds_on = false;
     static constexpr int tail = 64;
     // Images (--mmproj, inkling2v): encoded rows cached by content on the host, plus
@@ -84,7 +95,7 @@ struct ink2_ctx : qz_ctx {
     float * img_dev[QZ_NC] = {};
     size_t img_cap = 0;
 
-    ~ink2_ctx() override { if (vis) inkling2v::qz_vision_free(vis); }   // device memory is freed at exit
+    ~ink2_ctx() override { EW.free_all(); DSB.free_all(); if (vis) inkling2v::qz_vision_free(vis); }   // remaining device memory is freed at exit
     int vision_attach(const char * mmproj) override {
         if (vis) return -1;
         if (QZ_NC != 2) { fprintf(stderr, "inkling2: images are two cards only (the encoder is split in two), not QZ_TP=%d\n", QZ_NC); return -1; }
@@ -224,6 +235,54 @@ struct ink2_ctx : qz_ctx {
     void take_slot(int sl, const int32_t * prompt, int P);
     bool grow_slot(int sl, int upto);
     void clear_slot(int sl);
+    // Speculative sampling (core/spec_accept.h) of the drafts d[0 .. nd), row r testing
+    // d[r], with sp.tk holding the rows 0 .. nd: each row's p is the sampler's own chain, q
+    // comes from the drafter (its live state, or sn: a batch stream's saved one) at
+    // invTq and the target's softcap. The round's rows' candidate ids (plus each row's
+    // draft, when p does not list it) go to the cards in one launch, then row r accepts
+    // d[r] or the residual ends the round. out[0 .. na) are the accepted drafts and out[na]
+    // the residual (or row nd's pick when all pass), so the round emits na + 1 tokens; na
+    // is returned. dprob: q of each draft (the solo calibration).
+    int spec_pick(qz_sampler & sp, const int * d, int nd, float invTq, float cap,
+                  const ink2_dspark::qsnap * sn, int32_t * out, float * dprob = nullptr) {
+        std::vector<float> w;
+        int rid[DS_BS][DS_QID], rn[DS_BS], dslot[DS_BS];
+        float rw[DS_BS][DS_QID], lgt[DS_BS * DS_QID], lse[DS_BS];
+        double qall[DS_BS][DS_QID];
+        for (int r = 0; r < DS_BS; r++)
+            for (int i = 0; i < DS_QID; i++) { rid[r][i] = -1; rw[r][i] = 0.f; }
+        for (int r = 0; r < nd; r++) {
+            const int nc = sp.row_chain(r, w);
+            int m = 0;
+            dslot[r] = -1;
+            for (int i = 0; i < nc; i++) {
+                rid[r][m] = sp.cand[i].second;
+                rw[r][m] = nc == 1 ? 1.f : w[i];
+                if (rid[r][m] == d[r]) dslot[r] = m;
+                m++;
+            }
+            if (dslot[r] < 0) { rid[r][m] = d[r]; dslot[r] = m; m++; }   // p(d) = 0
+            rn[r] = m;
+        }
+        DS.qlog(&rid[0][0], lgt, lse, nd, sn);
+        for (int r = 0; r < nd; r++)                     // q of every candidate of every row
+            for (int i = 0; i < rn[r]; i++) {
+                double x = lgt[r * DS_QID + i];
+                if (cap > 0.f) x = (double) cap * tanh(x / cap);
+                qall[r][i] = exp(x * invTq - lse[r]);
+            }
+        if (dprob) for (int r = 0; r < nd; r++) dprob[r] = (float) qall[r][dslot[r]];
+        std::uniform_real_distribution<double> u01(0.0, 1.0);
+        int na = 0;
+        for (int r = 0; r < nd; r++) {
+            const qz_spec_out o = qz_spec_row(rid[r], rw[r], rn[r], d[r], qall[r][dslot[r]], qall[r],
+                                              u01(sp.rng), u01(sp.rng));
+            if (!o.accepted) { out[na] = o.id; return na; }   // residual: the round ends
+            out[na] = d[r];
+            if (++na == nd) { out[nd] = sp.sample_row(nd); return nd; }
+        }
+        return na;
+    }
     int y_prev = -1;      // this request's previous yield snapshot's pos
     void clear_abort() override { abort_flag = false; }
     void sync2() {
@@ -535,7 +594,6 @@ struct ink2_ctx : qz_ctx {
         int pos = n_prompt;
         const bool dsr = ds_on;
         int dr[DS_BS - 1];
-        float lgt[DS_BS * DS_QID], lse[DS_BS];    // the candidates' drafter logits, the rows' logsumexp
         const long r0 = DS.rounds, a0 = DS.accepted;
         // the emitted tokens (the decode-end snapshot's keys, 0a), the stop id that cut
         // the emit, and the round whose rows are computed but not in the conv history
@@ -732,7 +790,7 @@ struct ink2_ctx : qz_ctx {
                 fprintf(stderr, "mschk: slot 1 takes request %d at pos %d (anchor %d)\n", req_id, pos, anc);
             }
             const bool mk_run = mk.active && mk.req != req_id && mk.bi < (int) mk.bref.size();
-            const int nr = std::min(std::min(pick_rows(), rows_cap), mk_run ? VR - 2 : VR), nd = nr - 1;
+            const int nr = std::min(std::min(pick_rows(), rows_cap), mk_run && !mk.wide ? VR - 2 : VR), nd = nr - 1;
             if (seq.npg && pos + VR + 64 > wend && wend < wmax) {   // the next stretch of pages
                 const int to = std::min(wend + 2048, wmax);
                 if (!seq.ensure(wend + 1, to)) { st.stop = -1; break; }
@@ -775,9 +833,10 @@ struct ink2_ctx : qz_ctx {
                     const int ph = seq.page_fresh();
                     if (ph >= 0) { E.spt_h[1][lp] = ph; mk.pg.push_back(ph); E.set_slot_table(1); }
                 }
-                const int bt[2] = {mk.banc, 0};
-                const ink2_engine::vstream S[2] = {{0, pos, nr, toks}, {1, mk.bpos, 2, bt}};
-                E.verify_ms(S, 2);
+                const int bt[8] = {mk.banc, 0, 0, 0, 0, 0, 0, 0};
+                const ink2_engine::vstream S[2] = {{0, pos, nr, toks}, {1, mk.bpos, mk.wide ? 8 : 2, bt}};
+                if (mk.wide) EW.verify_ms_wide(S, 2);
+                else E.verify_ms(S, 2);
                 const size_t rb = (size_t) QZ_TOPK_NB * QZ_TOPK;
                 for (int c = 0; c < QZ_NC; c++) mk_tk[c].assign(E.vtkp[c], E.vtkp[c] + (size_t) nr * rb);
                 const int gb = E.greedy_row(nr);
@@ -788,7 +847,35 @@ struct ink2_ctx : qz_ctx {
                 mk.banc = mk.bref[mk.bi]; mk.bi++; mk.bpos++;
             }
             E.verify(toks, pos, nr);
-            if (mk_run) {
+            if (mk_run && mk.wide) {
+                const size_t rb = (size_t) QZ_TOPK_NB * QZ_TOPK;
+                for (int r = 0; r < nr; r++) {
+                    std::unordered_map<int, float> w, o;   // id -> logit: wide, solo
+                    int wa = -1, oa = -1; float wv = -INFINITY, ov = -INFINITY;
+                    for (int c = 0; c < QZ_NC; c++)
+                        for (size_t i = 0; i < rb; i++) {
+                            const float2 a = mk_tk[c][(size_t) r * rb + i], b = E.vtkp[c][(size_t) r * rb + i];
+                            int ia, ib; memcpy(&ia, &a.y, 4); memcpy(&ib, &b.y, 4);
+                            if (ia >= 0) { w[ia] = a.x; if (a.x > wv || (a.x == wv && ia < wa)) { wv = a.x; wa = ia; } }
+                            if (ib >= 0) { o[ib] = b.x; if (b.x > ov || (b.x == ov && ib < oa)) { ov = b.x; oa = ib; } }
+                        }
+                    double d = 0.0;
+                    for (auto & kv : o) { auto it = w.find(kv.first); if (it != w.end()) d = std::max(d, (double) std::fabs(it->second - kv.second)); }
+                    mk.dmax = std::max(mk.dmax, d); mk.dsum += d; mk.nrow++;
+                    mk.hist[d < 1e-5 ? 0 : d < 1e-4 ? 1 : d < 1e-3 ? 2 : d < 1e-2 ? 3 : d < 1e-1 ? 4 : 5]++;
+                    if (wa != oa) {
+                        auto it = o.find(wa);
+                        const double m = it == o.end() ? INFINITY : (double) ov - it->second;
+                        mk.flips++; mk.fmax = std::max(mk.fmax, m);
+                        const bool clear = m > 2.0 * d + 1e-6;
+                        mk.clear += clear;
+                        if (clear || mk.flips <= 4)
+                            fprintf(stderr, "mschk: pos %d row %d: wide picks %d, solo %d, solo margin %.3g, row difference %.3g%s\n",
+                                    pos + r, r, wa, oa, m, d, clear ? "  CLEAR FLIP" : "");
+                    }
+                }
+                mk.rounds++;
+            } else if (mk_run) {
                 const size_t rb = (size_t) QZ_TOPK_NB * QZ_TOPK;
                 bool same = true;
                 // a top-K block's entries come in atomic order: compare each block sorted by id
@@ -816,47 +903,7 @@ struct ink2_ctx : qz_ctx {
             } else {                                  // sampled: speculative sampling
                 const size_t rb = (size_t) QZ_TOPK_NB * QZ_TOPK;
                 for (int c = 0; c < QZ_NC; c++) sam.tk[c].assign(E.vtkp[c], E.vtkp[c] + (size_t) nr * rb);
-                // Each row's p is the sampler's own chain, q comes from the drafter: the
-                // round's rows' candidate ids (plus each row's draft, when p does not list
-                // it) go to the cards in one launch, then row r accepts dr[r] or the
-                // residual ends the round. A residual in g[n] anchors the next round like
-                // any other row pick, so the round still emits n + 1 tokens.
-                std::vector<float> w;
-                int rid[DS_BS][DS_QID], rn[DS_BS], dslot[DS_BS];
-                float rw[DS_BS][DS_QID];
-                double qall[DS_BS][DS_QID];
-                for (int r = 0; r < DS_BS; r++)
-                    for (int j = 0; j < DS_QID; j++) { rid[r][j] = -1; rw[r][j] = 0.f; }
-                for (int r = 0; r < nd; r++) {
-                    const int nc = sam.row_chain(r, w);
-                    int m = 0;
-                    dslot[r] = -1;
-                    for (int i = 0; i < nc; i++) {
-                        const int id = sam.cand[i].second;
-                        rid[r][m] = id;
-                        rw[r][m] = nc == 1 ? 1.f : w[i];
-                        if (id == dr[r]) dslot[r] = m;
-                        m++;
-                    }
-                    if (dslot[r] < 0) { rid[r][m] = dr[r]; dslot[r] = m; m++; }   // p(d) = 0
-                    rn[r] = m;
-                }
-                DS.qlog(&rid[0][0], &lgt[0], lse, nd);
-                for (int r = 0; r < nd; r++)                     // q of every candidate of every row
-                    for (int i = 0; i < rn[r]; i++) {
-                        double x = lgt[r * DS_QID + i];
-                        if (dsa.cap > 0.f) x = (double) dsa.cap * tanh(x / dsa.cap);
-                        qall[r][i] = exp(x * dsa.invTq - lse[r]);
-                    }
-                for (int r = 0; r < nd; r++) DS.dprob[r] = (float) qall[r][dslot[r]];
-                std::uniform_real_distribution<double> u01(0.0, 1.0);
-                for (int r = 0; r < nd; r++) {
-                    const qz_spec_out o = qz_spec_row(rid[r], rw[r], rn[r], dr[r], qall[r][dslot[r]], qall[r],
-                                                      u01(sam.rng), u01(sam.rng));
-                    if (!o.accepted) { g[n] = o.id; break; }          // residual: the round ends
-                    g[n] = dr[r];
-                    if (++n == nd) { g[nd] = sam.sample_row(nd); break; }
-                }
+                n = spec_pick(sam, dr, nd, dsa.invTq, dsa.cap, nullptr, g, DS.dprob);
             }
             note_round(nr, n, n + (n < nd ? 1 : 0), std::chrono::duration<double, std::milli>(clk::now() - tr0).count());
             qz_survivals(DS.dprob, nd, QZ_INK_CAL_A, QZ_INK_CAL_B, prev_S);
@@ -897,8 +944,17 @@ struct ink2_ctx : qz_ctx {
             mk.active = true;
         } else if (mk.on && mk.active && mk.rounds) {
             qz_stamp(stderr);
-            fprintf(stderr, "mschk: request %d: %d rounds, %d with batched rows != solo; slot 1 %d / %d picks off its solo run\n",
-                    req_id, mk.rounds, mk.a_bad, mk.b_bad, mk.bi);
+            if (mk.wide) {
+                fprintf(stderr, "mschk: request %d: %d wide rounds, %ld rows: logit difference max %.3g mean %.3g "
+                        "(rows <1e-5 %ld, <1e-4 %ld, <1e-3 %ld, <1e-2 %ld, <0.1 %ld, more %ld); top-1 flips %ld "
+                        "(largest margin %.3g, clear %ld); slot 1 %d / %d picks off its solo run\n",
+                        req_id, mk.rounds, mk.nrow, mk.dmax, mk.nrow ? mk.dsum / mk.nrow : 0.0, mk.hist[0], mk.hist[1],
+                        mk.hist[2], mk.hist[3], mk.hist[4], mk.hist[5], mk.flips, mk.fmax, mk.clear, mk.b_bad, mk.bi);
+                mk.dmax = mk.dsum = mk.fmax = 0.0; mk.nrow = mk.flips = mk.clear = 0;
+                for (long & h : mk.hist) h = 0;
+            } else
+                fprintf(stderr, "mschk: request %d: %d rounds, %d with batched rows != solo; slot 1 %d / %d picks off its solo run\n",
+                        req_id, mk.rounds, mk.a_bad, mk.b_bad, mk.bi);
             mk.rounds = mk.a_bad = 0;
         }
         // 0e + 0a: the commit_tail. A round's rows reach the conv history lazily, so
@@ -993,10 +1049,12 @@ static qz_ctx * create(const char * path, const qz_create_opts & o) {
         ICHECK(qz_dmalloc((void **) &c->EPF.dtaps, (size_t) PF_M * 4 * D * 4, "dspark"));
         c->EPF.on_chunk = [c](int p0, int m) { c->DS.fill(c->EPF.dtaps, 4 * D, p0, m); };
         c->ds_on = true;
+        c->DSB.init(&c->DS, &c->EPF);
         fprintf(stderr, "inkling2: DSpark drafter %s\n", dp);
     }
+    c->EW.init(&c->E, &c->EPF);
     c->store_init();
-    if (qz_env_int("QZ_INK_MSCHK", 0)) c->mk.on = c->E.alloc_slots(1);
+    if (qz_env_int("QZ_INK_MSCHK", 0)) { c->mk.on = c->E.alloc_slots(1); c->mk.wide = qz_env_int("QZ_INK_MSCHK", 0) == 2; }
     else if (c->seq.npg) {   // batch slots (QZ_INK_SLOTS, 0 = no batching)
         const int ns = std::min(qz_env_int("QZ_INK_SLOTS", 8), INK_SLOTS);
         if (ns >= 2) {

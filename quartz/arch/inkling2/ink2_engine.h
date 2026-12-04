@@ -232,9 +232,9 @@ struct ink2_engine {
         ICHECK(qz_dmalloc((void **) &K.bst, CYC_NBS * sizeof(unsigned int), "state"));
         ICHECK(qz_dmalloc((void **) &K.vbst, VBS_N * sizeof(unsigned int), "state"));
         ICHECK(hipMemset(K.vbst, 0, VBS_N * sizeof(unsigned int)));
-        ICHECK(qz_dmalloc((void **) &K.uh, (size_t) NAPP * VR * CHL * sizeof(float), "state"));
-        ICHECK(qz_dmalloc((void **) &K.LOGV, (size_t) VR * K.nvalid * sizeof(float), "state"));
-        ICHECK(hipMalloc((void **) &K.vtk, (size_t) VR * QZ_TOPK_NB * QZ_TOPK * sizeof(float2)));
+        ICHECK(qz_dmalloc((void **) &K.uh, (size_t) NAPP * VR_W * CHL * sizeof(float), "state"));
+        ICHECK(qz_dmalloc((void **) &K.LOGV, (size_t) VR_W * K.nvalid * sizeof(float), "state"));
+        ICHECK(hipMalloc((void **) &K.vtk, (size_t) VR_W * QZ_TOPK_NB * QZ_TOPK * sizeof(float2)));
         K.ncu = qz_card_ncu(c);                        // one block per CU the card has (CU-masked when virtual)
         if (K.ncu > CYC_NBMAX) K.ncu = CYC_NBMAX;      // the barrier's flag lanes
         if (K.ncu < 2 * CG) { fprintf(stderr, "inkling2: card %d: %d CUs, the persistent decode needs %d\n", c, K.ncu, 2 * CG); return false; }
@@ -259,8 +259,8 @@ struct ink2_engine {
         A.card = c; A.xin_slot = K.x.xin_slot;
         tkh[c].resize((size_t) QZ_TOPK_NB * QZ_TOPK);
         ICHECK(hipHostMalloc((void **) &tkp[c], ((size_t) QZ_TOPK_NB * QZ_TOPK + 4) * sizeof(float2), 0));
-        vtkh[c].resize((size_t) VR * QZ_TOPK_NB * QZ_TOPK);
-        ICHECK(hipHostMalloc((void **) &vtkp[c], ((size_t) VR * QZ_TOPK_NB * QZ_TOPK + 4) * sizeof(float2), 0));
+        vtkh[c].resize((size_t) VR_W * QZ_TOPK_NB * QZ_TOPK);
+        ICHECK(hipHostMalloc((void **) &vtkp[c], ((size_t) VR_W * QZ_TOPK_NB * QZ_TOPK + 4) * sizeof(float2), 0));
         return true;
     }
     // the host's copy of the page table (both cards hold the same): row of position p
@@ -631,7 +631,7 @@ struct ink2_engine {
             V.uh = C[c].uh; V.LOGV = C[c].LOGV;
             V.vtap = c == 0 ? vtap : nullptr;
             V.hist = C[c].hist;
-            if (!C[c].vws) ICHECK(qz_dmalloc((void **) &C[c].vws, VR * VWS * sizeof(float), "state"));
+            if (!C[c].vws) ICHECK(qz_dmalloc((void **) &C[c].vws, VR_W * VWS * sizeof(float), "state"));
             V.ws = C[c].vws;
             if (!C[c].vargs_d) ICHECK(hipMalloc(&C[c].vargs_d, sizeof(vargs)));
             ICHECK(hipMemcpy(C[c].vargs_d, &V, sizeof(vargs), hipMemcpyHostToDevice));
@@ -673,14 +673,14 @@ struct ink2_engine {
             hipLaunchKernelGGL(ink2_verify, dim3(K.ncu), dim3(512), VER_LDS, K.st, K.vbst, (const vargs *) K.vargs_d, tv, 1, nr);
             ICHECK(hipGetLastError());
             qz_topk_rows<<<dim3(QZ_TOPK_NB, nr), 256, 0, K.st>>>(K.LOGV, K.nvalid, K.id0, K.vtk);
-            const size_t n2 = (size_t) VR * QZ_TOPK_NB * QZ_TOPK;
+            const size_t n2 = (size_t) VR_W * QZ_TOPK_NB * QZ_TOPK;
             const size_t ncopy = (size_t) nr * QZ_TOPK_NB * QZ_TOPK;
             ICHECK(hipMemcpyAsync(vtkp[c], K.vtk, ncopy * sizeof(float2), hipMemcpyDeviceToHost, K.st));
             ICHECK(hipMemcpyAsync(vtkp[c] + n2, K.x.xerr, 8 * sizeof(int), hipMemcpyDeviceToHost, K.st));
         }
         for (int c = 0; c < QZ_NC; c++) { ICHECK(hipSetDevice(qz_dev_of(c))); ICHECK(hipStreamSynchronize(C[c].st)); }
         for (int c = 0; c < QZ_NC; c++)
-            qz_xerr_check_h(c, (const int *) (vtkp[c] + (size_t) VR * QZ_TOPK_NB * QZ_TOPK), n_ver);
+            qz_xerr_check_h(c, (const int *) (vtkp[c] + (size_t) VR_W * QZ_TOPK_NB * QZ_TOPK), n_ver);
         n_ver++;
     }
     // the row's greedy pick, with the same tie rule as greedy(): on a tie the lower id wins

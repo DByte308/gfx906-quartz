@@ -4,8 +4,8 @@
 // the whole slice (its row moves down as streams leave); slot 0 stays the live sequence. ENTER: the request's continuation through generate with ms_cap (the store
 // / cache restore, the prompt up to its last row), then take_slot: the live conv history
 // and SWA window copied into the slot, the live table's pages referenced. RUN: rounds of
-// the multi-stream verify, one row per stream (its anchor at its next position), the row's
-// pick (argmax, or the stream's own sampler over the row's top-K), the row committed into
+// the multi-stream verify, a stream's anchor and its drafts (its own context and g), the
+// picks (argmax, or speculative sampling with the stream's own chain and RNG), the rows committed into
 // the slot's conv history and the drafter's context (a mapped DS.fill), so a stream that
 // returns to solo drafts with its whole history. A row is a plain step's: the verify row
 // and the step are bit-identical, so a greedy stream's tokens are its solo run's.
@@ -15,6 +15,7 @@
 
 struct ink_bstream : qz_bstream {
     bool gok = false;                 // its drafter g holds its last committed row (after its first round)
+    int since = 0;                    // rounds since it last drafted (the planner's probe)
     int qa[32] = {}, qt[32] = {}, qn = 0, qh = 0, sa = 0, st = 0;   // its last rounds' accepted / tested drafts
     double acc() const {              // its per-draft acceptance, a prior of 0.6 over 4 tests
         const double a = (sa + 2.4) / (st + 4.0);
@@ -27,7 +28,9 @@ struct ink_bstream : qz_bstream {
     }
     bool smp = false;
     qz_sampling ms;                   // its chain, with this slice's seed
-    qz_sampler sp;                    // its RNG; tk holds the round's row
+    qz_sampler sp;                    // its RNG; tk holds the round's rows
+    unsigned int drnd = 0;            // sampled: its drafts' round counter (the Gumbel key with ms.seed)
+    bool dspec() const { return smp && ms.temp > 0.f; }   // speculative sampling of its drafts
 };
 
 // the prefill's end state into batch slot sl: the live conv history (rows through P - 2),
@@ -120,21 +123,25 @@ void ink2_ctx::decode_batch(qz_req * const * rs, int n) {
         t = u;
     };
     // Rows per stream: each stream's expected tokens E(n) = (1 - a^n) / (1 - a) from its own
-    // acceptance a; for every total R (S .. the row cap, 8 on a whole GPU) the extra rows go one at a time to the stream
+    // acceptance a; for every total R (S .. RC: QZ_INK_WMAX, or rows_cap() with WMAX 8) the extra rows go one at a time to the stream
     // whose next row adds the most (a^n), and the R with the most tokens per estimated round
     // time wins: the verify's time at R rows (an EMA per R, else the nearest measured R
     // scaled by the solo tier table) plus one draft per drafting stream (an EMA).
-    // Sampled streams and a stream's first round take one row. QZ_INK_BROWS=n fixes n.
+    // A stream's first round takes one row; a sampled stream's drafts run alone (the solo
+    // drafter, its q kept), one td_ms each. QZ_INK_BROWS=n fixes n.
     static constexpr double RT_SEED[VR + 1] = { 0.0, 0.45, 0.51, 0.61, 0.66, 0.84, 0.90, 0.95, 1.00 };
-    static double tv_ms[VR + 1] = {}, td_ms = 0.0;      // across batch slices
-    static int tv_n[VR + 1] = {}, td_n = 0;
+    static double tv_ms[VR_W + 1] = {}, td_ms = 0.0, td_bms = 4.2;    // across batch slices
+    static int tv_n[VR_W + 1] = {}, td_n = 0, td_bn = 0;
     const int rows_fixed = qz_env_int("QZ_INK_BROWS", 0);
-    const int RC = rows_cap();                          // rows per round at most
+    const int wmax = std::min(VR_W, qz_env_int("QZ_INK_WMAX", 8));
+    const int RC = wmax > VR ? wmax : rows_cap();       // rows per round at most
+    auto rt_seed = [&](int R) { return R <= VR ? RT_SEED[R] : 1.24 + 0.022 * (R - VR); };
     auto tv_est = [&](int R) {
         if (tv_n[R]) return tv_ms[R];
+        const int lo = R <= VR ? 1 : VR + 1, hi = R <= VR ? VR : VR_W;
         int best = -1;
-        for (int k = 1; k <= VR; k++) if (tv_n[k] && (best < 0 || std::abs(k - R) < std::abs(best - R))) best = k;
-        return best < 0 ? 20.0 * RT_SEED[R] : tv_ms[best] * RT_SEED[R] / RT_SEED[best];
+        for (int k = lo; k <= hi; k++) if (tv_n[k] && (best < 0 || std::abs(k - R) < std::abs(best - R))) best = k;
+        return best < 0 ? 29.0 * rt_seed(R) : tv_ms[best] * rt_seed(R) / rt_seed(best);
     };
     auto plan = [&](std::vector<ink_bstream *> & L, int * nrow) {
         const int S = (int) L.size();
@@ -142,7 +149,7 @@ void ink2_ctx::decode_batch(qz_req * const * rs, int n) {
         int cap[VR];
         for (int j = 0; j < S; j++) {
             const ink_bstream & b = *L[j];
-            can[j] = ds_on && !b.smp && b.gok;
+            can[j] = ds_on && b.gok && (!b.smp || b.dspec());
             cap[j] = std::min(DS_BS, E.ctx - b.pos);
             nrow[j] = 1;
         }
@@ -158,7 +165,7 @@ void ink2_ctx::decode_batch(qz_req * const * rs, int n) {
         for (int j = 0; j < S; j++) n[j] = best[j] = 1;
         double bv = -1.0;
         double e = 0.0;
-        int k = 0;
+        int k = 0, ks = 0, max_n = 1, max_g = 1;   // drafting streams, the sampled ones, row maxima
         for (int j = 0; j < S; j++) e += 1.0;
         for (int R = S; R <= RC; R++) {
             if (R > S) {   // one more row to the stream it helps most
@@ -170,14 +177,28 @@ void ink2_ctx::decode_batch(qz_req * const * rs, int n) {
                     if (gn > bg) { bg = gn; bj = j; }
                 }
                 if (bj < 0) break;
-                if (n[bj] == 1) k++;
+                if (n[bj] == 1) { k++; if (L[bj]->smp) ks++; }
                 n[bj]++;
+                if (n[bj] > max_n) max_n = n[bj];
+                if (!L[bj]->smp && n[bj] > max_g) max_g = n[bj];
                 e += bg;
             }
-            const double v = e / (tv_est(R) + k * td_ms);
-            if (v > bv) { bv = v; for (int j = 0; j < S; j++) best[j] = n[j]; }
+            const bool wide_bucket = R <= VR || R == RC || (R <= 24 ? (R % 4 == 0) : (R % 8 == 0));
+            if (wide_bucket) {
+                const int kg = k - ks;   // greedy drafting streams: one solo draft, or one batched pass
+                const double d_est = ks * td_ms + (kg == 0 ? 0.0 : kg == 1 ? td_ms : td_bms * (0.64 + 0.12 * (max_g - 1)));
+                const double v = e / (tv_est(R) + d_est);
+                if (v > bv) { bv = v; for (int j = 0; j < S; j++) best[j] = n[j]; }
+            }
         }
         for (int j = 0; j < S; j++) nrow[j] = best[j];
+        // Probes: a stream's acceptance is only measured on rounds it drafts, so a stream the
+        // planner keeps at one row would stay at its prior (or a stale low window) for good.
+        // One draft for a stream with fewer than 4 tested drafts, or none in 16 rounds.
+        int tot = 0;
+        for (int j = 0; j < S; j++) tot += nrow[j];
+        for (int j = 0; j < S && tot < RC; j++)
+            if (can[j] && nrow[j] == 1 && cap[j] >= 2 && (L[j]->st < 4 || L[j]->since >= 16)) { nrow[j] = 2; tot++; }
     };
     ops.round = [&](std::vector<ink_bstream *> & L) {
         const int S = (int) L.size();
@@ -185,21 +206,45 @@ void ink2_ctx::decode_batch(qz_req * const * rs, int n) {
         if (bprof) sync2(), tq = bclk::now(), np++;
         int nrow[VR], dr[VR][DS_BS] = {}, rbs[VR], sl[VR], em[VR];
         plan(L, nrow);
-        // drafts, one stream at a time on its own context and g
+        for (int j = 0; j < S; j++) L[j]->since = nrow[j] >= 2 ? 0 : L[j]->since + 1;
+        // drafts: greedy streams, 1 drafting stream uses the captured solo graph and >= 2 run
+        // batched in one pass; sampled streams then draw theirs from q one at a time (the
+        // solo drafter with the stream's seed), each one's q state saved for its picks
+        ds_bstream dbs[VR];
         int nd_streams = 0;
         const auto td0 = bclk::now();
         for (int j = 0; j < S; j++) {
             ink_bstream & b = *L[j];
             dr[j][0] = b.anchor;
-            if (nrow[j] < 2) continue;
+            if (nrow[j] < 2 || b.smp) continue;
+            ds_bstream & ds = dbs[nd_streams++];
+            ds.sl = b.set + 1; ds.tok = b.anchor; ds.pos = b.pos; ds.nd = nrow[j] - 1; ds.out = dr[j] + 1;
+            for (int c = 0; c < QZ_NC; c++) ds.pt[c] = E.C[c].spt_d[b.set + 1];
+        }
+        if (nd_streams == 1) {
+            DS.use_slot(dbs[0].sl, dbs[0].pt);
+            DS.draft(dbs[0].tok, dbs[0].pos, dbs[0].out, nullptr, dbs[0].nd);
+            const double t = std::chrono::duration<double, std::milli>(bclk::now() - td0).count();
+            td_ms = td_n++ ? 0.8 * td_ms + 0.2 * t : t;
+        } else if (nd_streams >= 2) {
+            int max_nd = 1;
+            for (int i = 0; i < nd_streams; i++) if (dbs[i].nd > max_nd) max_nd = dbs[i].nd;
+            DSB.draft_batch(dbs, nd_streams);
+            const double t = std::chrono::duration<double, std::milli>(bclk::now() - td0).count();
+            const double norm = t / (0.64 + 0.12 * max_nd);
+            td_bms = td_bn++ ? 0.8 * td_bms + 0.2 * norm : norm;
+        }
+        for (int j = 0; j < S; j++) {
+            ink_bstream & b = *L[j];
+            if (nrow[j] < 2 || !b.smp) continue;
+            const auto ts0 = bclk::now();
             int * pts[QZ_NC];
             for (int c = 0; c < QZ_NC; c++) pts[c] = E.C[c].spt_d[b.set + 1];
             DS.use_slot(b.set + 1, pts);
-            DS.draft(b.anchor, b.pos, dr[j] + 1, nullptr, nrow[j] - 1);
-            nd_streams++;
-        }
-        if (nd_streams) {
-            const double t = std::chrono::duration<double, std::milli>(bclk::now() - td0).count() / nd_streams;
+            const dsamp sa = { 1.f / b.ms.temp, b.ms.seed, b.drnd++, nullptr, E.hp.softcap };
+            DS.draft(b.anchor, b.pos, dr[j] + 1, &sa, nrow[j] - 1);
+            DS.q_save(b.set + 1, nrow[j] - 1);
+            const double t = std::chrono::duration<double, std::milli>(bclk::now() - ts0).count();
             td_ms = td_n++ ? 0.8 * td_ms + 0.2 * t : t;
         }
         lap(tq, 4);
@@ -211,15 +256,17 @@ void ink2_ctx::decode_batch(qz_req * const * rs, int n) {
             R += nrow[j];
         }
         const auto tv0 = bclk::now();
-        E.verify_ms(vs, S);
-        {
+        if (R <= VR) E.verify_ms(vs, S);
+        else EW.verify_ms_wide(vs, S);
+        if (R <= VR || !EW.last_captured) {
             const double t = std::chrono::duration<double, std::milli>(bclk::now() - tv0).count();
             tv_ms[R] = tv_n[R] == 0 ? t : 0.75 * tv_ms[R] + 0.25 * std::min(t, 1.5 * tv_ms[R]);
             tv_n[R]++;
         }
         lap(tq, 0);
         // the picks: each stream accepts its leading drafts that match its rows' picks, plus
-        // the pick after them (a sampled stream: its one row through its own sampler)
+        // the pick after them; a sampled stream runs the solo path's speculative sampling
+        // (core/spec_accept.h) on its rows with its own chain, RNG and saved q
         for (int j = 0; j < S; j++) {
             ink_bstream & b = *L[j];
             const int nd = nrow[j] - 1;
@@ -234,8 +281,12 @@ void ink2_ctx::decode_batch(qz_req * const * rs, int n) {
                 if (nd > 0) b.note(na, std::min(nd, na + 1));
             } else {
                 for (int i = 0; i < QZ_NC; i++)
-                    b.sp.tk[i].assign(E.vtkp[i] + (size_t) rbs[j] * rb, E.vtkp[i] + (size_t) (rbs[j] + 1) * rb);
-                v[0] = b.sp.sample_row(0);
+                    b.sp.tk[i].assign(E.vtkp[i] + (size_t) rbs[j] * rb, E.vtkp[i] + (size_t) (rbs[j] + nrow[j]) * rb);
+                if (nd == 0) v[0] = b.sp.sample_row(0);
+                else {
+                    na = spec_pick(b.sp, dr[j] + 1, nd, 1.f / b.ms.temp, E.hp.softcap, &DS.qsn[b.set + 1], v);
+                    b.note(na, std::min(nd, na + 1));
+                }
             }
             const size_t g0 = b.gen.size();
             qz_bemit(b, v, na + 1);

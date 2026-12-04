@@ -380,3 +380,108 @@ __device__ __forceinline__ void fl_attn_rows(const attn_args * at0, size_t ast, 
     // so the partials of a row live at row * pst
     if (live) fl_store_part<GQ>(qz_gp(part) + (size_t) row * pst + (size_t) (kvh * FL_NS + sp) * GQ * ATT_PW, st, lane, 0);
 }
+
+// ---- multi-stream verify phase A for nrow == 1: pair 2 KV heads (2*kh, 2*kh+1) of the
+// same stream into one 512-thread block (4 waves per KV head, 3 active waves running the 3
+// Q heads in parallel via fl_tile<1>). Processes splits sp0 .. sp1 - 1 in one block so Q
+// is staged once and K of split sp+1 is prefetched during PV of split sp.
+static __device__ __noinline__ void fl_attn_pair2(const attn_args & a0, float * part, int pos,
+                                                  int kh, int sp0, int sp1, int tid, float * lds) {
+    const int wave = tid >> 6, lane = tid & 63;
+    const int hb = wave >> 2, lw = wave & 3, htid = tid & 255;
+    const int kvh = 2 * kh + hb;
+    const bool live = lw < GQ;
+    const int hp = live ? lw : 0;
+    __half * buf = (__half *) lds + (size_t) hb * FL_KH;          // 16 KB per half-block (K then V)
+    __half * prow = (__half *) lds + (size_t) 2 * FL_KH + (size_t) wave * FL_TP;
+    __half * qb = (__half *) lds + (size_t) 2 * FL_KH + (size_t) FL_NW * FL_TP + (size_t) wave * HD;
+    const float * tb = qz_gp(a0.tb) + (size_t) (kvh * GQ + hp) * TBW;
+    const __half * qrow = qz_gp(a0.qh) + (size_t) (kvh * GQ + hp) * HD;
+    const int rp = pos, lo = a0.full ? 0 : max(0, rp - (WIN - 1));
+    const int t0 = lo / FL_TP, t1 = rp / FL_TP;
+    const __half * kc = qz_gp(a0.kc) + (size_t) kvh * HD, * vc = qz_gp(a0.vc) + (size_t) kvh * HD;
+    if (live && lane < HD / 8) *(fl_v4 *) (qb + lane * 8) = *(const fl_v4 *) (qrow + lane * 8);
+    auto ld_k256 = [&](int tile, fl_v4 (&rk)[4]) {
+        const size_t pg = a0.full ? (size_t) fl_page(a0.pt, tile) * 64 : 0;
+        #pragma unroll
+        for (int n = 0; n < 4; n++) {
+            const int i = htid + n * 256, p = i / FL_CH, c = i - p * FL_CH;
+            const int j = min(max(tile * FL_TP + p, lo), rp);
+            const size_t row = a0.full ? pg + (size_t) (j & 63) : (size_t) (j & a0.rmask);
+            rk[n] = *(const fl_v4 *) (kc + row * KVL + c * 8);
+        }
+    };
+    auto st_k256 = [&](const fl_v4 (&rk)[4]) {
+        #pragma unroll
+        for (int n = 0; n < 4; n++) {
+            const int i = htid + n * 256, p = i / FL_CH, c = i - p * FL_CH;
+            *(fl_v4 *) (buf + (size_t) p * HD + ((c ^ (p & 7)) * 8)) = rk[n];
+        }
+    };
+    auto ld_v256 = [&](int tile, fl_v4 (&va)[2], fl_v4 (&vb)[2]) {
+        const size_t pg = a0.full ? (size_t) fl_page(a0.pt, tile) * 64 : 0;
+        #pragma unroll
+        for (int n = 0; n < 2; n++) {
+            const int i = htid + n * 256, pk = i / FL_CH, c = i - pk * FL_CH;
+            const int j0 = min(max(tile * FL_TP + 2 * pk, lo), rp), j1 = min(max(tile * FL_TP + 2 * pk + 1, lo), rp);
+            const size_t r0 = a0.full ? pg + (size_t) (j0 & 63) : (size_t) (j0 & a0.rmask);
+            const size_t r1 = a0.full ? pg + (size_t) (j1 & 63) : (size_t) (j1 & a0.rmask);
+            va[n] = *(const fl_v4 *) (vc + r0 * KVL + c * 8);
+            vb[n] = *(const fl_v4 *) (vc + r1 * KVL + c * 8);
+        }
+    };
+    auto st_v256 = [&](int tile, const fl_v4 (&va)[2], const fl_v4 (&vb)[2]) {
+        #pragma unroll
+        for (int n = 0; n < 2; n++) {
+            const int i = htid + n * 256, pk = i / FL_CH, c = i - pk * FL_CH;
+            const int j0 = tile * FL_TP + 2 * pk, j1 = j0 + 1;
+            const unsigned m0 = j0 >= lo && j0 <= rp ? ~0u : 0u, m1 = j1 >= lo && j1 <= rp ? ~0u : 0u;
+            fl_pair8(va[n] & m0, vb[n] & m1, buf + ((size_t) pk * HD + c * 8) * 2);
+        }
+    };
+    auto first_tile = [&](int sp) { return t0 + (sp - t0 % FL_NS + FL_NS) % FL_NS; };
+    fl_v4 rk[4];
+    int t_cur = first_tile(sp0);
+    bool has_k = t_cur <= t1;
+    if (has_k) ld_k256(t_cur, rk);
+    #pragma unroll 1
+    for (int sp = sp0; sp < sp1; sp++) {
+        fl_st st;
+        fl_init(st);
+        int t = first_tile(sp);
+        if (t <= t1) {
+            if (!has_k) ld_k256(t, rk);
+            has_k = false;
+            for (; t <= t1; t += FL_NS) {
+                __syncthreads();
+                st_k256(rk);
+                __syncthreads();
+                fl_v4 va[2], vb[2];
+                ld_v256(t, va, vb);
+                if (live) {
+                    float s[1];
+                    fl_qk<1>(buf + (size_t) lane * HD, lane & 7, qb, s);
+                    const int j = t * FL_TP + lane;
+                    const bool ok = j <= rp && j >= lo;
+                    const int d = min(rp - j, REL_EXT);
+                    const bool far = rp - (t * FL_TP + FL_TP - 1) > REL_EXT;
+                    const float b = far ? tb[REL_EXT] : tb[max(d, 0)];
+                    s[0] = ok ? s[0] + b * FL_L2E : FL_FBIG;
+                    fl_softmax<1>(st, s, prow, lane);
+                }
+                __syncthreads();
+                st_v256(t, va, vb);
+                __syncthreads();
+                const int tn = t + FL_NS;
+                if (tn <= t1) {
+                    ld_k256(tn, rk);
+                } else if (sp + 1 < sp1) {
+                    const int t_nxt = first_tile(sp + 1);
+                    if (t_nxt <= t1) { ld_k256(t_nxt, rk); has_k = true; }
+                }
+                if (live) fl_pv<1>(st, buf, prow, lane);
+            }
+        }
+        if (live) fl_store_part<1>(qz_gp(part) + (size_t) (kvh * FL_NS + sp) * GQ * ATT_PW, st, lane, hp);
+    }
+}

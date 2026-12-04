@@ -138,18 +138,30 @@ supported sampler chain and has no images. The link may be P2P or host memory.
    then moves into a batch slot: its conv history and SWA window are copied into the
    slot's own (each slot has 2048-row SWA rings, 160 MB per card), and its page table
    takes a reference on the live table's pages.
-2. **Rounds.** One multi-stream verify (`ink2_verify.h`) runs every stream's rows, 8 rows
-   at most in all (7 on a `QZ_VIRT=2` card, whose 30 blocks hold 7 rows' chain groups): one pass over the weights, with attention per stream through its own
-   page table and rings. Each stream's rows are its anchor plus its own DSpark drafts.
+2. **Rounds.** One multi-stream verify runs every stream's rows in one pass over the
+   weights, with attention per stream through its own page table and rings. Each stream's
+   rows are its anchor plus its own DSpark drafts, up to 8 per stream.
+   - **Up to 8 rows** in all (7 on a `QZ_VIRT=2` card, whose 30 blocks hold 7 rows' chain
+     groups) run in the verify megakernel (`ink2_verify.h`).
+   - **9 to 64 rows**, with `QZ_INK_WMAX` above 8 (off by default), run in the wide verify
+     (`ink2_wide.h`): prefill's small-M GEMMs and grouped MoE, with per-stream conv, head
+     post and attention. Its launches are captured as HIP graphs, one per row count, stream
+     count and tap. More rows per round share each expert's weights among more tokens, so
+     8 streams can still draft. Its sums run in another order than the verify's, so its
+     greedy output is not bit-equal to solo ([Output](#output)).
    - **Rows per stream** follow each stream's acceptance over its last 32 rounds: the extra
      rows go to the streams whose next draft is most likely to be accepted, and the total
      is the one with the most expected tokens per round time (measured per row count, plus
-     a draft per drafting stream). A stream's first round, and sampled streams, take one row.
-   - **Drafts** run per stream, on the stream's own drafter context and Markov state.
-     Every verified row is written into its stream's drafter context, so a stream that
+     a draft per drafting stream). A stream's first round takes one row.
+   - **Drafts** use each stream's own drafter context and Markov state. The greedy
+     streams' drafts run together in one batched DSpark pass (`ink2_dsbatch.h`), which
+     reads the drafter's weights once for all of them. Every verified row is written into its stream's drafter context, so a stream that
      returns to solo drafts with its whole history.
-   - **Greedy streams** accept their leading drafts that match their rows' picks;
-     **sampled streams** pick their one row through their own sampler.
+   - **Greedy streams** accept their leading drafts that match their rows' picks.
+     **Sampled streams** draw their drafts from the drafter's distribution q, as solo
+     does, and run the solo path's speculative sampling on their rows with their own
+     chain and random numbers. Each one's q is saved right after its draft, because the
+     next stream's draft overwrites the drafter's buffers.
    - **Growth.** A stream's pages grow from the pool as it advances.
 3. **Leave.** Every accepted row is committed in its round, so a stream that ends is
    parked as it is: the slot's conv history and SWA window become the entry's blob, and
@@ -174,6 +186,13 @@ On Inkling a row's arithmetic depends neither on the round's row count nor on th
 streams, and the decode step is bit-identical to a verify row. A batched greedy stream
 gives exactly its solo tokens, with or without the drafter switch.
 
+The wide verify (`QZ_INK_WMAX` above 8) is the exception: its GEMMs and grouped MoE sum
+in another order and quantize activations as `v * (1/d)`. Its logits differ from the
+verify's by about 0.5-1 at the largest per row, up to 7 (`QZ_INK_MSCHK=2`, on code and
+essays), and 1-7% of rows pick another top token, each time where the solo row's top two
+logits were within 0.21. Greedy text then continues as a different, plausible answer.
+Where these differences come from is not yet known.
+
 ### Speed
 
 <picture>
@@ -189,17 +208,20 @@ Qwen, measured on two MI50s, Qwen3.8-27B Q8_0, at about 17-20k context:
 | S=2 | 45.5 | 3.2 | 130-160 t/s |
 | S=3 | 58 | 3.3 | 165-171 t/s |
 
-Inkling-2-Mini Q8_0 with DSpark, long answers (1200-1500 tokens), total tokens per second:
+Inkling-2-Mini Q8_0 with DSpark, long answers (1400 tokens), total tokens per second, with
+the default 8-row rounds and with wide rounds (`QZ_INK_WMAX=48`):
 
-| Streams | Code | Essays |
-|---|---|---|
-| 1 (solo) | 171 | 113 |
-| 2 | 220 | 146 |
-| 4 | 233 | 177-191 |
-| 8 | 246 | 239 |
+| Streams | Code | Essays | Code, wide | Essays, wide |
+|---|---|---|---|---|
+| 1 (solo) | 180 | 114 | 181 | 114 |
+| 2 | 232 | 154 | 235 | 154 |
+| 4 | 237 | 190 | 312 | 197 |
+| 8 | 250 | 245 | 409 | 247 |
 
-The round is almost all verify: about 24-28 ms for 3-4 streams with drafts, 33 ms for 8
-single rows, plus 2-4 ms of drafting. With 8 streams no rows are left for drafts.
+With 8-row rounds the round is almost all verify: about 24-28 ms for 3-4 streams with
+drafts, 33 ms for 8 single rows, plus 2-4 ms of drafting, and with 8 streams no rows are
+left for drafts. Wide rounds give each of 8 streams about 6 rows, which pays on code,
+where drafts are accepted; essays accept few drafts, so they gain little.
 
 ## Logs
 
@@ -214,6 +236,6 @@ finished request ([configuration](configuration.md#log)).
   behind other requests' prefill chunks.
 - Qwen's verify gives each stream 4 rows. A stream in a long run of accepted drafts would go
   faster alone on DSpine.
-- Inkling's sampled streams do not draft in a batch, and its drafts run one stream at a time.
+- Inkling's sampled streams draft one at a time.
 - Requests that finish within their first 2 s slice never batch: a new request always
   decodes alone first.
