@@ -217,9 +217,9 @@ all of them on the first file.
   MTP; unsloth GGUFs exist — a real qwen4exp file the probe can be pointed at, at
   177B too big to be more than a probe target on this hardware. The local
   `UD-Q3_K_XL` copy has been probed (§4a); it has no MTP block.
-- **Qwen4-27B / Qwen4-35B-A3B weights**: still none on HF as of 2026-12-03 (the
-  35B-A3B chat template in #33626 says the release is close). Until they land there is
-  no file whose *dense* path (n_expert 0) can be validated against.
+- **Qwen4-35B-A3B: released 2026-12-04** (`Qwen/Qwen4-35B-A3B`, GGUFs at
+  `unsloth/Qwen4-35B-A3B-GGUF`, Q8_0 included) — config in §4b. **Qwen4-27B**: still
+  unreleased, so there is no file for the *dense* path (n_expert 0) yet.
 - **Qwen4-Max**: closed API since 2026-11-16 (2.4T total, 71B active); never open.
 
 ## 4a. First real file — the on-disk Qwen3.8-Flash-Next probe (2026-12-03)
@@ -267,6 +267,39 @@ What it settles or changes for phases 2-6 — sizes are this model's (hidden 256
   Q8_0 [2560 → 10240], `ple_value` Q8_0 [2560 → 2560], `ple_conv1d` [4 × 10240],
   `ple_norm_{key,query,conv}` [10240]. Whether the 35B-A3B carries PLE (and a table this
   size) is still open.
+
+## 4b. Qwen4-35B-A3B — released (2026-12-04), the real config
+
+Sources: `Qwen/Qwen4-35B-A3B` config.json and `unsloth/Qwen4-35B-A3B-GGUF` (README, the
+`engram/` README, the file list). Supersedes the Flash-Next sizes of §4a for this model;
+the GGUF itself is still to be probed.
+
+- **Trunk**: hidden 2048, 40 layers (30 linear + 10 full, `full_attention_interval` 4),
+  vocab 248320, untied output, context 1,048,576 native.
+- **Attention**: 16 Q / 2 KV heads, head_dim 256, sigmoid output gate, partial rotary 0.25
+  (64 dims), interleaved M-RoPE sections [11, 11, 10], theta 1e7.
+- **GDN**: 16 K / 32 V heads, dim 128 (inner 4096), conv 4.
+- **GR**: hc_count 4, **hc_lowrank 256** (not 320 as in Flash-Next — read it from the GGUF).
+- **QSA**: 4 indexer heads × 128, 1 KV head, budget 2048, ratio 4.
+- **MoE**: **256 experts, top-8**, expert FFN 512, shared expert 512.
+- **PLE ("engram")**: one layer (HF `ple_layer_ids` [2] → GGUF 0-based 1), ngram 3,
+  8 heads per n-gram, `ngram_vocab_size_base` 10 M → table **128 × 160,003,584 = 20.5 B
+  values**: BF16 41.0 GB, **Q8_0 21.8 GB**, Q5_1 15.4 GB, IQ4_NL 11.5 GB (rows are 128
+  wide, so no K-quants). unsloth ships it as the **second split file of every quant**
+  (`-00002-of-00002.gguf` holds only the table) and swappable files in `engram/`;
+  llama.cpp loads an alternative with `--ple <file>` and keeps it in RAM with
+  `-ot per_layer_token_embd=CPU`.
+- **MTP**: 1 full-attention layer, trained multi-step, built into every quant; also
+  shipped alone as `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf` (2.0 GB).
+- **Sizes** (unsloth Q8_0): model file 38.2 GB + table file 21.8 GB. Vision: mmproj
+  F16/BF16 0.9 GB, the 27-depth/1152 ViT of §2.
+
+What it means for quartz on two MI50s: the Q8_0 model is ≈ 19 GB/card at TP2, leaving
+≈ 12 GB/card for KV (10 attention layers + MTP, ~20 KB/token at f16 across both cards —
+262k context is ≈ 5 GB) and the QSA pools. The **Q8_0 table stays host-resident** (21.8 GB
+of the 62 GB RAM, gathered per token, §7 phase 5); the IQ4_NL table (5.8 GB/card) would fit
+in VRAM if a host gather ever proves too slow, at 0.076 relative RMSE vs 0.005. quartz
+must accept the table in its own split file and a table in a type other than Q8_0.
 
 ## 5. What quartz already has that maps onto `qwen4`
 
@@ -411,8 +444,8 @@ start, with `n_expert == 0` as the plain-SwiGLU fallback that shares the same ep
 **Phase 5 — PLE, if the 35B-A3B config carries it (the one genuinely new subsystem).**
 The converter writes PLE only when `ple_layer_ids` is present (dense writes none);
 until the 35B-A3B config.json lands this phase is provisional:
-- `per_layer_token_embd`: the hashed n-gram table — on Flash-Next ~320 M × 160, ≈ 54 GB
-  at Q8_0 (§4a), so **host-resident and mmap'd, never VRAM** (llama.cpp: lazy read +
+- `per_layer_token_embd`: the hashed n-gram table — on the 35B-A3B 160 M × 128, 21.8 GB
+  at Q8_0, in its own split file (§4b); on Flash-Next ~320 M × 160, ≈ 54 GB (§4a). So **host-resident and mmap'd, never VRAM** (llama.cpp: lazy read +
   prefetch); the 16 rows per token are gathered on the CPU and uploaded (2560 values),
   then go through the `ple_{key,value}` projections; the `ple_{norm_key,norm_query,
   norm_conv}` norms and `ple_conv1d` dilated conv.
