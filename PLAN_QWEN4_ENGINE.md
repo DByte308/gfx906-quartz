@@ -39,7 +39,8 @@ family, the whole serving stack); **inkling2** donates the MoE.
 | Attention fl9 / fl9c split-K, gate epilogue, KV pages + ptab (`qwen35_flash9*.h`) | qwen35 | **copy**; HKV 1/card means one KV head per card, GQA 8:1 |
 | MTP verify, Leviathan sampling, cross-card top-16, drafter switch, batched verify (`mvs_*.h`) | qwen35 | **copy the machinery**; the nextn block content is new (§3.5) |
 | MoE in the persistent kernel: router (`c_router`), top-N in LDS, expert gate\|up GEMV, quad downs (`ink2_cycle.h`) | inkling2 | **port**: NE 128→256, top 8, FFE 1152→512, gate/up as two tensors; add the shared expert + its sigmoid gate; inkling2 uses an expert bias (`exp_probs_b`) and route scale — Qwen4 is softmax over 256, top-8, weights renormalised (llama.cpp `build_moe_ffn(..., norm_w = true, SOFTMAX)`), no bias |
-| Grouped expert prefill GEMMs (`ink2_prefill.h`) | inkling2 | **port** |
+| Grouped expert prefill GEMMs (`ink2_prefill.h`) | inkling2 | **port**, or replace with the mx-llama.cpp MoE path below if it measures faster |
+| Q8_0 repacked-weight MoE GEMMs (`~/projects/mx-llama.cpp/ggml/src/ggml-cuda/q8_repack/`: `mul-mat-id.cu`, `repack-kernels.cuh`) | mx-llama.cpp | **inspiration for M3**: the dense `pf_gemm` already follows its repacked tiles; its `HAS_IDS` variants are the MoE half — token routing + per-expert tile prefix-sum, O(1) tile → (expert, row base) via `tile_meta`, 64-wide and 32-wide (`_w32`) tiles picked by assignments per expert, scatter through `ids_dst`, fused gate\|up GLU, per-expert stride over concatenated planes |
 | TP split of experts: every expert's FF split 1/nc per card (`ink2_tp.h`) | inkling2 | **reuse the pattern**: 256 rows/card per expert, router replicated, one all-reduce after the down as today |
 | Loader: Q8_0 repack into planes, slices, pinned-host placement (`qz_host_once`), plan-only mode | core | **as-is**, plus split files and BF16/F16 (§3.6) |
 | Chunked prefill GEMMs (`pf_gemm*.h`), device prims (`dev.h`, `gemv.h`, `topk.h`, `xchg.h`) | core | **as-is**; `topk.h` is the QSA picker |
@@ -132,8 +133,14 @@ temporarily as T-row decode. Bring-up layer by layer against the M1 dumps: layer
 *Check*: per-layer streams within tolerance, then greedy tokens identical to llama.cpp
 on the short prompts.
 
-**M3 — chunked prefill.** 2048-token chunks: GR on [M, 8192] rows, grouped expert GEMMs
-(ink2_prefill), PLE over a chunk with the carried 2 tokens and conv history, the GDN scan.
+**M3 — chunked prefill.** 2048-token chunks: GR on [M, 8192] rows, grouped expert GEMMs,
+PLE over a chunk with the carried 2 tokens and conv history, the GDN scan.
+Expert GEMMs: start from inkling2's `ink2_prefill.h` and take the routing/tiling of
+mx-llama.cpp's Q8_0 repacked MoE path (`q8_repack/mul-mat-id.cu`, the `HAS_IDS`
+templates in `repack-kernels.cuh`), as `pf_gemm` did for dense. The shape argues for it:
+a 2048-token chunk routes 2048 × 8 = 16384 assignments over 256 experts, ~64 per expert
+— narrow, uneven tiles, which is what its prefix-sum tile list and 32-wide variant are
+for. The shared expert (all tokens) stays a plain `pf_gemm` with the SWI gate\|up epilogue.
 *Check*: prefill + decode gives the same tokens as decode-only; chunk-boundary prompts
 (2047/2048/2049) included; prefill MB/s logged.
 
