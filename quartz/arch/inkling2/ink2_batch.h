@@ -123,7 +123,7 @@ void ink2_ctx::decode_batch(qz_req * const * rs, int n) {
         t = u;
     };
     // Rows per stream: each stream's expected tokens E(n) = (1 - a^n) / (1 - a) from its own
-    // acceptance a; for every total R (S .. RC: QZ_INK_WMAX, or rows_cap() with WMAX 8) the extra rows go one at a time to the stream
+    // acceptance a; for every total R (S .. RC: QZ_INK_WMAX, 48 by default, or rows_cap() at 8) the extra rows go one at a time to the stream
     // whose next row adds the most (a^n), and the R with the most tokens per estimated round
     // time wins: the verify's time at R rows (an EMA per R, else the nearest measured R
     // scaled by the solo tier table) plus one draft per drafting stream (an EMA).
@@ -133,7 +133,7 @@ void ink2_ctx::decode_batch(qz_req * const * rs, int n) {
     static double tv_ms[VR_W + 1] = {}, td_ms = 0.0, td_bms = 4.2;    // across batch slices
     static int tv_n[VR_W + 1] = {}, td_n = 0, td_bn = 0;
     const int rows_fixed = qz_env_int("QZ_INK_BROWS", 0);
-    const int wmax = std::min(VR_W, qz_env_int("QZ_INK_WMAX", 8));
+    const int wmax = std::min(VR_W, qz_env_int("QZ_INK_WMAX", 48));
     const int RC = wmax > VR ? wmax : rows_cap();       // rows per round at most
     auto rt_seed = [&](int R) { return R <= VR ? RT_SEED[R] : 1.24 + 0.022 * (R - VR); };
     auto tv_est = [&](int R) {

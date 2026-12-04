@@ -143,7 +143,7 @@ supported sampler chain and has no images. The link may be P2P or host memory.
    rows are its anchor plus its own DSpark drafts, up to 8 per stream.
    - **Up to 8 rows** in all (7 on a `QZ_VIRT=2` card, whose 30 blocks hold 7 rows' chain
      groups) run in the verify megakernel (`ink2_verify.h`).
-   - **9 to 64 rows**, with `QZ_INK_WMAX` above 8 (off by default), run in the wide verify
+   - **9 to 48 rows** (`QZ_INK_WMAX`, at most 64; `8` turns this off) run in the wide verify
      (`ink2_wide.h`): prefill's small-M GEMMs and grouped MoE, with per-stream conv, head
      post and attention. Its launches are captured as HIP graphs, one per row count, stream
      count and tap. More rows per round share each expert's weights among more tokens, so
@@ -182,11 +182,12 @@ path decoded that token. A batched stream matches the DSpine path.
 To compare batched with solo, start the server with `QZ_NO_SWITCH=1`, and use
 `QZ_SCHED_QUANTUM_ROUNDS` so the slice boundaries don't depend on timing.
 
-On Inkling a row's arithmetic depends neither on the round's row count nor on the other
-streams, and the decode step is bit-identical to a verify row. A batched greedy stream
-gives exactly its solo tokens, with or without the drafter switch.
+On Inkling, in rounds of up to 8 rows, a row's arithmetic depends neither on the round's
+row count nor on the other streams, and the decode step is bit-identical to a verify row.
+With `QZ_INK_WMAX=8` a batched greedy stream gives exactly its solo tokens, with or
+without the drafter switch.
 
-The wide verify (`QZ_INK_WMAX` above 8) is the exception: its GEMMs and grouped MoE sum
+By default rounds go up to 48 rows, and the wide verify that runs them is the exception: its GEMMs and grouped MoE sum
 in another order and quantize activations as `v * (1/d)`. Its logits differ from the
 verify's by about 0.5-1 at the largest per row, up to 7 (`QZ_INK_MSCHK=2`, on code and
 essays), and 1-7% of rows pick another top token, each time where the solo row's top two
@@ -213,9 +214,9 @@ Qwen, measured on two MI50s, Qwen3.8-27B Q8_0, at about 17-20k context:
 | S=3 | 58 | 3.3 | 165-171 t/s |
 
 Inkling-2-Mini Q8_0 with DSpark, long answers (1400 tokens), total tokens per second, with
-the default 8-row rounds and with wide rounds (`QZ_INK_WMAX=48`):
+the default wide rounds and with 8-row rounds (`QZ_INK_WMAX=8`):
 
-| Streams | Code | Essays | Code, wide | Essays, wide |
+| Streams | Code, 8-row | Essays, 8-row | Code, wide | Essays, wide |
 |---|---|---|---|---|
 | 1 (solo) | 180 | 114 | 181 | 114 |
 | 2 | 232 | 154 | 235 | 154 |

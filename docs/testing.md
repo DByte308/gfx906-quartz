@@ -52,7 +52,7 @@ and the two builds must give the same tokens.
 
 On Inkling the switch does not matter: its decode step and its verify rows are
 bit-identical, so a batched greedy stream gives its solo tokens either way. The
-multi-stream verify has a unit test, `QZ_INK_MSCHK=1` ([configuration](configuration.md#testing-and-logs)).
+multi-stream verify has a unit test, `QZ_INK_MSCHK=1` ([configuration](configuration.md#testing-and-logs)), and `QZ_INK_MSCHK=2` checks the wide verify against it with a tolerance. Compare batched greedy output with solo under `QZ_INK_WMAX=8`: wide rounds are not bit-equal to solo.
 
 ## Changes to shared code
 
