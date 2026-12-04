@@ -172,6 +172,87 @@ __global__ void qsa_score_tiles(const __half * pooled, const float * q, float * 
                end, first + (threadIdx.x >> 6), QSA_PF_THREADS / 64);
 }
 
+// The prefill scores for a tile of rows at once. qsa_score_tiles spends one wave-wide sum per
+// (row, pool, head); here each 8-lane group owns one pool at a time and lane c keeps the rows'
+// query channels c + 8 m and 64 + c + 8 m in registers. The in-lane tree
+// ((m0+m4)+(m2+m6))+((m1+m5)+(m3+m7)) followed by xor 4 / 2 / 1 exchanges adds the 64 per-lane
+// terms in qr_wsum's order (xor 32 down to 1), each term is fma(q_lo, k_lo, k_hi * q_hi) as
+// qsa_scores compiles, and heads add in order from 0: the scores are bit-identical.
+constexpr int QSG_ROWS = 2, QSG_WAVES = 4, QSG_SUB = 64, QSG_PAD = 24;
+__global__ void __launch_bounds__(256) qsa_score_gemm(const __half * __restrict__ pooled, const float * __restrict__ q,
+                                                      float * __restrict__ scores, int first_pos, int stride, int nrows) {
+    __shared__ __attribute__((aligned(16))) __half ks[QSG_SUB][8][QSG_PAD];   // [pool][c][lo m 0..7 | hi m 0..7]
+    const int t = threadIdx.x, w = t >> 6, lane = t & 63, c = lane & 7, slot = lane >> 3;
+    const int rb = blockIdx.y * QSG_ROWS * QSG_WAVES, row0 = rb + w * QSG_ROWS;
+    const int last_row = min(rb + QSG_ROWS * QSG_WAVES, nrows) - 1;
+    const int first = blockIdx.x * QSA_SCORE_TILE;
+    const int end = min(first + QSA_SCORE_TILE, (first_pos + last_row + 1) / CRATIO);
+    if (first >= end) return;
+    float qlo[QSG_ROWS][NIDX][8], qhi[QSG_ROWS][NIDX][8];
+    int rend[QSG_ROWS];
+    #pragma unroll
+    for (int r = 0; r < QSG_ROWS; ++r) {
+        const int row = row0 + r;
+        const bool ok = row < nrows;
+        rend[r] = ok ? (first_pos + row + 1) / CRATIO : 0;
+        const float * qr = q + (size_t) (ok ? row : 0) * NIDX * IDXD;
+        #pragma unroll
+        for (int h = 0; h < NIDX; ++h)
+            #pragma unroll
+            for (int m = 0; m < 8; ++m) {
+                qlo[r][h][m] = ok ? qr[h * IDXD + c + 8 * m] : 0.f;
+                qhi[r][h][m] = ok ? qr[h * IDXD + 64 + c + 8 * m] : 0.f;
+            }
+    }
+    for (int base = first; base < end; base += QSG_SUB) {
+        __syncthreads();
+        for (int i = t; i < QSG_SUB * (IDXD / 8); i += 256) {
+            const int pl = i / (IDXD / 8), e0 = (i % (IDXD / 8)) * 8, pp = base + pl;
+            uint4 v = make_uint4(0, 0, 0, 0);
+            if (pp < end) v = *(const uint4 *) (pooled + (size_t) pp * IDXD + e0);
+            const __half * hv = (const __half *) &v;
+            const int m = (e0 & 63) >> 3, off = e0 >= 64 ? 8 : 0;
+            #pragma unroll
+            for (int cc = 0; cc < 8; ++cc) ks[pl][cc][off + m] = hv[cc];
+        }
+        __syncthreads();
+        const int nsub = min(QSG_SUB, end - base);
+        for (int pl = slot; pl < nsub; pl += 8) {
+            const uint4 a = *(const uint4 *) &ks[pl][c][0], b = *(const uint4 *) &ks[pl][c][8];
+            const __half * ha = (const __half *) &a, * hb = (const __half *) &b;
+            float klo[8], khi[8];
+            #pragma unroll
+            for (int m = 0; m < 8; ++m) { klo[m] = __half2float(ha[m]); khi[m] = __half2float(hb[m]); }
+            const int pp = base + pl;
+            #pragma unroll
+            for (int r = 0; r < QSG_ROWS; ++r) {
+                float sum = 0.f;
+                #pragma unroll
+                for (int h = 0; h < NIDX; ++h) {
+                    float tt[8];
+                    #pragma unroll
+                    for (int m = 0; m < 8; ++m) tt[m] = __builtin_fmaf(qlo[r][h][m], klo[m], __fmul_rn(khi[m], qhi[r][h][m]));
+                    float x = ((tt[0] + tt[4]) + (tt[2] + tt[6])) + ((tt[1] + tt[5]) + (tt[3] + tt[7]));
+                    x += __shfl_xor(x, 4, 64);
+                    x += __shfl_xor(x, 2, 64);
+                    x += __shfl_xor(x, 1, 64);
+                    sum += fmaxf(0.f, x);
+                }
+                if (c == 0 && pp < rend[r]) scores[(size_t) (row0 + r) * stride + pp] = sum;
+            }
+        }
+    }
+}
+
+// QZ_QWEN4_SCORECHK: count the scores that differ bitwise between two runs.
+__global__ void qsa_score_cmp(const float * a, const float * b, int first_pos, int stride, unsigned int * bad) {
+    const int row = blockIdx.x, complete = (first_pos + row + 1) / CRATIO;
+    unsigned int n = 0;
+    for (int p = threadIdx.x; p < complete; p += blockDim.x)
+        n += __float_as_uint(a[(size_t) row * stride + p]) != __float_as_uint(b[(size_t) row * stride + p]);
+    if (n) atomicAdd(bad, n);
+}
+
 __global__ void qsa_mask_large(const float * scores, uint8_t * keep, int first_pos, int stride) {
     __shared__ qsa_radix_storage<QSA_PF_THREADS> work;
     const int row = blockIdx.x;

@@ -1425,7 +1425,8 @@ struct p4_card {
     hipStream_t st = nullptr, aux = nullptr;
     hipEvent_t evx[2] = {}, ev_sh0 = nullptr, ev_sh1 = nullptr;
     rocblas_handle index_blas = nullptr;
-    float * index_raw = nullptr, * index_q = nullptr, * index_scores = nullptr;
+    float * index_raw = nullptr, * index_q = nullptr, * index_scores = nullptr, * index_chk = nullptr;
+    unsigned int * index_bad = nullptr;   // QZ_QWEN4_SCORECHK
     uint8_t * index_keep = nullptr;
     int * tile_list = nullptr, * tile_count = nullptr;   // p4_tile_list's output
     float * R, * INV, * LI, * INJ, * GATE, * MIX, * SG;
@@ -1497,6 +1498,10 @@ struct q4p_engine : q4c_engine {
                 b.tile_count = alloc<int>(M / P4_QB + 1, false);
                 if (capacity / CRATIO > QSA_SHORT_POOLS)
                     b.index_scores = alloc<float>(M * (capacity / CRATIO), false);
+                if (capacity / CRATIO > QSA_SHORT_POOLS && qz_env_on("QZ_QWEN4_SCORECHK")) {
+                    b.index_chk = alloc<float>(M * (capacity / CRATIO), false);
+                    b.index_bad = alloc<unsigned int>(1, false);
+                }
                 index_blas_check(rocblas_create_handle(&b.index_blas));
                 index_blas_check(rocblas_set_stream(b.index_blas, b.st));
             }
@@ -1545,7 +1550,21 @@ struct q4p_engine : q4c_engine {
                 qsa_mask_rows<<<sparse_rows, QSA_PF_THREADS, 0, b.st>>>(layer.pooled, b.index_q, b.index_keep, first_sparse, stride);
             } else {
                 const int tiles = (complete + QSA_SCORE_TILE - 1) / QSA_SCORE_TILE;
-                qsa_score_tiles<<<dim3(tiles, sparse_rows), QSA_PF_THREADS, 0, b.st>>>(layer.pooled, b.index_q, b.index_scores, first_sparse, stride);
+                static const bool score_gemm = qz_env_int("QZ_QWEN4_SCOREGEMM", 1) != 0;
+                if (score_gemm)
+                    qsa_score_gemm<<<dim3(tiles, (sparse_rows + QSG_ROWS * QSG_WAVES - 1) / (QSG_ROWS * QSG_WAVES)), 256, 0, b.st>>>(
+                        layer.pooled, b.index_q, b.index_scores, first_sparse, stride, sparse_rows);
+                else
+                    qsa_score_tiles<<<dim3(tiles, sparse_rows), QSA_PF_THREADS, 0, b.st>>>(layer.pooled, b.index_q, b.index_scores, first_sparse, stride);
+                if (b.index_chk) {
+                    qsa_score_tiles<<<dim3(tiles, sparse_rows), QSA_PF_THREADS, 0, b.st>>>(layer.pooled, b.index_q, b.index_chk, first_sparse, stride);
+                    (void) hipMemsetAsync(b.index_bad, 0, sizeof(unsigned int), b.st);
+                    qsa_score_cmp<<<sparse_rows, 256, 0, b.st>>>(b.index_scores, b.index_chk, first_sparse, stride, b.index_bad);
+                    unsigned int bad = 0;
+                    (void) hipMemcpyAsync(&bad, b.index_bad, sizeof bad, hipMemcpyDeviceToHost, b.st);
+                    (void) hipStreamSynchronize(b.st);
+                    fprintf(stderr, "qwen4 scorechk: p0 %d rows %d pools %d: %u scores differ\n", p0, sparse_rows, complete, bad);
+                }
                 qsa_mask_large<<<sparse_rows, QSA_PF_THREADS, 0, b.st>>>(b.index_scores, b.index_keep, first_sparse, stride);
             }
         }
