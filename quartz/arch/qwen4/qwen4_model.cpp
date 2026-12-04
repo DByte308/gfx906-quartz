@@ -312,7 +312,7 @@ public:
                 }
                 if (smp) T = 2;   // sampled speculative verify runs T=2
                 const int n_draft = T - 1;
-                int proposals = 0, accepted = 0, rounds = 0;
+                int proposals = 0, accepted = 0;
                 int prev_n_acc = 0;
                 q4c_mtp_cu prev_cu[2] = {};
                 const float * draft_hid[2] = {engine.Y[0].h.R, engine.Y[1].h.R};
@@ -329,7 +329,6 @@ public:
                         engine.mtp_and_verify(T, prev_n_acc, prev_cu, anchor, pos, draft_hid, vtoks + 1, vbest);
                     }
                     ++st.decode_cycles;
-                    ++rounds;
                     proposals += n_draft;
                     engine.toks.push_back(anchor);
                     if (smp) {

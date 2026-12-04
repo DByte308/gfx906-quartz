@@ -16,7 +16,7 @@ constexpr int CY_T = 512, CY_W = CY_T / 64;
 constexpr int Q4_FL_NS = 60, Q4_FL_TP = 64;   // split-K flash-decoding: 60 splits (1/CU), 64 pos/tile
 constexpr int CY_ACT = NE_USED * FFE / 2 + FFS / 2;   // the experts' then the shared expert's activations
 constexpr float Q4_FBIG = -1e30f;
-constexpr int Q4_TMAX = 4;
+constexpr int Q4_TMAX = 3;   // verify rows: the host launches T = 2 and 3
 
 struct q4c_layer {
     const float * hc_norm[2];
@@ -98,16 +98,6 @@ __device__ __forceinline__ float cy_bsum(float x, float * red) {
     float s = 0.f;
     #pragma unroll
     for (int i = 0; i < CY_W; i++) s += red[i];
-    return s;
-}
-__device__ __forceinline__ float cy_bmax(float x, float * red) {
-    __syncthreads();
-    x = qr_wmax(x);
-    if ((threadIdx.x & 63) == 0) red[threadIdx.x >> 6] = x;
-    __syncthreads();
-    float s = -INFINITY;
-    #pragma unroll
-    for (int i = 0; i < CY_W; i++) s = fmaxf(s, red[i]);
     return s;
 }
 
@@ -444,16 +434,6 @@ __device__ __forceinline__ void cy_dot_2k_pair_t_raw(
     cy_wsum_even32_batch<2 * T>(acc);
     #pragma unroll
     for (int t = 0; t < T; t++) { out1[t] = acc[t]; out2[t] = acc[T + t]; }
-}
-
-template <int T>
-__device__ __forceinline__ void cy_dot_2k_pair_t(
-        const qw & W1, const qw & W2, int64_t prow,
-        const int8_t * aq, const float * as, int lane,
-        float (&out1)[T], float (&out2)[T]) {
-    cy_dot_2k_pair_t_raw<T>(qz_sptr((const char *) W1.v), qz_sptr(W1.s),
-                            qz_sptr((const char *) W2.v), qz_sptr(W2.s),
-                            prow, aq, as, lane, out1, out2);
 }
 
 // Masked variant: loads W1 and W2 (K=2048) ONCE, dots only against rows with sl[t] >= 0!
@@ -977,7 +957,7 @@ __device__ __forceinline__ void cy_fl_flash_t(
     __syncthreads();
 }
 
-// Multi-row GDN step with lazy replay (T = 2, 3, 4): loads gdn_state ONCE, replays n_rep
+// Multi-row GDN step with lazy replay (T = 2, 3): loads gdn_state ONCE, replays n_rep
 // accepted rows (0..T-1), runs row 0 (anchor), stores gdn_state ONCE, then runs rows 1..T-1
 // in registers without touching gdn_state! Zero rollback copy!
 template <int T>
@@ -2016,7 +1996,7 @@ template <int T, bool SPARSE = false>
 __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const q4c_args * Ap,
                                                   const q4c_batch * batch_p, int pos0, int n_rep,
                                                   int * out_best) {
-    static_assert(T >= 2 && T <= Q4_TMAX, "q4_verify supports T in [2..4]");
+    static_assert(T >= 2 && T <= Q4_TMAX, "q4_verify supports T in [2..3]");
     __shared__ __attribute__((aligned(16))) union {
         struct {
             int8_t aq[T * (CY_ACT > D ? CY_ACT : D)];
@@ -3165,7 +3145,7 @@ __global__ void __launch_bounds__(CY_T) q4_mtp_cycle(
     }
     bar();
 
-    // 2. Quantize enorm(emb) and hnorm(hidden[0..3]) into sm.eh for nrows (1..4)
+    // 2. Quantize enorm(emb) and hnorm(hidden[0..3]) into sm.eh for nrows (1..3)
     auto quant_norm_vec = [&](const float * src, const float * nw, int8_t * dst_q, float * dst_s) {
         const float4 v = ((const float4 *) src)[tid];
         float ss = qr_wsum(v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w);
@@ -3502,15 +3482,9 @@ __global__ void __launch_bounds__(CY_T) q4_mtp_cycle(
                 qz_gemv_coal16_t<2, D, 3>((const unsigned char *) s_aq, s_as, (const char *) W.v, W.s, HD, rr, lane, v);
                 if (lane == 0) for (int k = 0; k < 2; ++k) { if (is_k) Mp[k].kr[rr] = v[k]; else Mp[k].vr[rr] = v[k]; }
             } else if constexpr (MT >= 3) {
-                if (nrows == 3) {
-                    float v[3];
-                    qz_gemv_coal16_t<3, D, 3>((const unsigned char *) s_aq, s_as, (const char *) W.v, W.s, HD, rr, lane, v);
-                    if (lane == 0) for (int k = 0; k < 3; ++k) { if (is_k) Mp[k].kr[rr] = v[k]; else Mp[k].vr[rr] = v[k]; }
-                } else if constexpr (MT >= 4) {
-                    float v[4];
-                    qz_gemv_coal16_t<4, D, 3>((const unsigned char *) s_aq, s_as, (const char *) W.v, W.s, HD, rr, lane, v);
-                    if (lane == 0) for (int k = 0; k < 4; ++k) { if (is_k) Mp[k].kr[rr] = v[k]; else Mp[k].vr[rr] = v[k]; }
-                }
+                float v[3];
+                qz_gemv_coal16_t<3, D, 3>((const unsigned char *) s_aq, s_as, (const char *) W.v, W.s, HD, rr, lane, v);
+                if (lane == 0) for (int k = 0; k < 3; ++k) { if (is_k) Mp[k].kr[rr] = v[k]; else Mp[k].vr[rr] = v[k]; }
             }
         }
         if (index) {

@@ -10,7 +10,6 @@ constexpr int HCD = HC * D;              // the residual: 4 streams, 8192
 constexpr int NL = 40, NLA = NL + 1;     // trunk layers, + the MTP block (blk.40)
 constexpr int MTP = NL;                  // the nextn block's layer index
 constexpr int ATT_EVERY = 4;             // (il + 1) % 4 == 0: full attention, else GDN
-constexpr int NATT = NL / ATT_EVERY + 1; // attention layers with the MTP block's: 11
 constexpr int NRECR = NL - NL / ATT_EVERY;   // GDN layers: 30
 constexpr int HQ = 16, HKV = 2, HD = 256, ROPE = 64;
 constexpr int AQ = HQ * 2 * HD;          // attn_q rows: [q | gate] per head, 8192
