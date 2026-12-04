@@ -10,8 +10,10 @@
 // scripts/qwen4_ref/m2_run.cpp. Included inside namespace q40, after the kernels.
 #pragma once
 
+struct qr_error {};
+
 #define QR_CHECK(x) do { hipError_t e_ = (x); if (e_ != hipSuccess) { \
-    fprintf(stderr, "qwen4 m2: %s failed: %s (%s:%d)\n", #x, hipGetErrorString(e_), __FILE__, __LINE__); abort(); } } while (0)
+    fprintf(stderr, "qwen4 m2: %s failed: %s (%s:%d)\n", #x, hipGetErrorString(e_), __FILE__, __LINE__); throw qr_error{}; } } while (0)
 
 constexpr int QR_MAXCTX = 4096;
 
@@ -97,7 +99,7 @@ struct qr_layer {
 };
 
 struct qr_card {
-    int c = 0, dev = 0;
+    int c = 0, dev = -1;
     qz_loader L;
     qr_layer ly[NL];
     qw out_w, head_down, head_up;
@@ -120,7 +122,7 @@ struct qr_card {
 
 static qw qr_q8(const qz_loader & L, const std::string & name) {
     const qz_dev_tensor * t = L.get(name.c_str());
-    if (!t || t->type != GGML_TYPE_Q8_0) { fprintf(stderr, "qwen4 m2: %s missing or not Q8_0\n", name.c_str()); abort(); }
+    if (!t || t->type != GGML_TYPE_Q8_0) { fprintf(stderr, "qwen4 m2: %s missing or not Q8_0\n", name.c_str()); throw qr_error{}; }
     qw w;
     w.v = (const int8_t *) t->vals; w.s = (const __half *) t->scal;
     w.ldv = t->vstride ? t->vstride : t->ne0;
@@ -134,8 +136,14 @@ static const void * qr_raw(const qz_loader & L, const std::string & name, ggml_t
 }
 static const float * qr_f32(const qz_loader & L, const std::string & name) { return (const float *) qr_raw(L, name, GGML_TYPE_F32); }
 
-static float * qr_alloc(size_t n) { float * p; QR_CHECK(hipMalloc(&p, n * 4)); QR_CHECK(hipMemset(p, 0, n * 4)); return p; }
-static __half * qr_alloc_h(size_t n) { __half * p; QR_CHECK(hipMalloc(&p, n * 2)); QR_CHECK(hipMemset(p, 0, n * 2)); return p; }
+static void free_weights(qz_loader & L) {
+    for (qz_dev_tensor & t : L.ts) {
+        if (t.shared) continue;
+        if (t.host) { if (t.vals) (void) hipHostFree(t.vals); if (t.scal) (void) hipHostFree(t.scal); }
+        else        { if (t.vals) (void) qz_dfree(t.vals);    if (t.scal) (void) qz_dfree(t.scal); }
+        t.vals = t.scal = nullptr;
+    }
+}
 
 struct qr_engine {
     hparams hp;
@@ -143,6 +151,47 @@ struct qr_engine {
     qr_dump dump;
     std::vector<int32_t> toks;   // the sequence so far, for the PLE n-gram rows
     int nvl = 0;                 // vocabulary rows per card
+    int capacity = QR_MAXCTX;    // serving caps this at the dense-attention limit
+
+    struct allocation {
+        int device;
+        void * ptr = nullptr;
+        bool mailbox = false;
+    };
+    std::vector<allocation> allocations;
+
+    ~qr_engine() {
+        for (auto & card : C) {
+            if (card.dev >= 0 && hipSetDevice(card.dev) == hipSuccess)
+                (void) hipDeviceSynchronize();
+        }
+        for (const auto & a : allocations) {
+            if (!a.ptr || hipSetDevice(a.device) != hipSuccess) continue;
+            if (a.mailbox) (void) qz_xfree(a.ptr);
+            else (void) hipFree(a.ptr);
+        }
+        for (int c = 1; c >= 0; --c) {
+            if (C[c].dev >= 0 && hipSetDevice(C[c].dev) == hipSuccess)
+                free_weights(C[c].L);
+        }
+    }
+
+    template <class T> T * alloc(size_t count, bool zero = true) {
+        int dev;
+        QR_CHECK(hipGetDevice(&dev));
+        allocations.push_back({dev});
+        void * & p = allocations.back().ptr;
+        QR_CHECK(hipMalloc(&p, count * sizeof(T)));
+        if (zero) QR_CHECK(hipMemset(p, 0, count * sizeof(T)));
+        return static_cast<T *>(p);
+    }
+
+    template <class T> T * mailbox(size_t bytes, int c, const char * name) {
+        allocations.push_back({C[c].dev, nullptr, true});
+        void * & p = allocations.back().ptr;
+        QR_CHECK(qz_xalloc(&p, bytes, c, name));
+        return static_cast<T *>(p);
+    }
 
     static int nb(int n) { return (n + QR_TPB - 1) / QR_TPB; }
     void on(int c) { QR_CHECK(hipSetDevice(C[c].dev)); }
@@ -157,7 +206,7 @@ struct qr_engine {
                 if (c > 0 && !qz_host_share(K.L, C[0].L, h)) { fprintf(stderr, "qwen4 m2: card %d: no host copy of %s\n", c, h); return false; }
             fprintf(stderr, "qwen4 m2: card %d loaded in %.1f s\n", c, K.L.load_seconds);
         }
-        (void) qz_peer_enable();
+        if (!qz_peer_enable()) return false;
         for (int c = 0; c < 2; c++) {
             qr_card & K = C[c];
             on(c);
@@ -180,8 +229,8 @@ struct qr_engine {
                     l.dt = qr_f32(L, bn(il, "ssm_dt.bias"));
                     l.a = qr_f32(L, bn(il, "ssm_a"));
                     l.ssm_norm = qr_f32(L, bn(il, "ssm_norm.weight"));
-                    K.gdn_hist[il] = qr_alloc((size_t) 3 * QR_CCHL);
-                    K.gdn_state[il] = qr_alloc((size_t) QR_HVL * SS * SS);
+                    K.gdn_hist[il] = alloc<float>((size_t) 3 * QR_CCHL);
+                    K.gdn_state[il] = alloc<float>((size_t) QR_HVL * SS * SS);
                 } else {
                     l.wq = qr_q8(L, bn(il, "attn_q.weight"));
                     l.wk = qr_q8(L, bn(il, "attn_k.weight"));
@@ -189,8 +238,8 @@ struct qr_engine {
                     l.wo = qr_q8(L, bn(il, "attn_output.weight"));
                     l.qn = qr_f32(L, bn(il, "attn_q_norm.weight"));
                     l.kn = qr_f32(L, bn(il, "attn_k_norm.weight"));
-                    K.kc[il] = qr_alloc_h((size_t) QR_MAXCTX * HD);
-                    K.vc[il] = qr_alloc_h((size_t) QR_MAXCTX * HD);
+                    K.kc[il] = alloc<__half>((size_t) capacity * HD);
+                    K.vc[il] = alloc<__half>((size_t) capacity * HD);
                 }
                 l.router = qr_f32(L, bn(il, "ffn_gate_inp.weight"));
                 l.sgw = qr_f32(L, bn(il, "ffn_gate_inp_shexp.weight"));
@@ -227,20 +276,20 @@ struct qr_engine {
                 return false;
             }
             // activations
-            K.x = qr_alloc(D); K.R = qr_alloc(HCD); K.xn = qr_alloc(HCD); K.li = qr_alloc(HCR + HC); K.lo = qr_alloc(HCR);
-            K.inj = qr_alloc(HC); K.gate = qr_alloc(HCD); K.mixed = qr_alloc(D); K.part = qr_alloc(D); K.peer = qr_alloc(D); K.blk = qr_alloc(D);
-            QR_CHECK(hipMalloc(&K.aq, HCD)); K.as = qr_alloc(HCD / 32);
-            K.y = qr_alloc(l0.qkvz.N); K.bav = qr_alloc(2 * QR_HVL); K.conv = qr_alloc(QR_CCHL); K.core = qr_alloc(QR_HVL * SS); K.fo = qr_alloc(QR_HVL * SS);
-            K.qg = qr_alloc(QR_HQL * 2 * HD); K.kr = qr_alloc(HD); K.vr = qr_alloc(HD); K.ao = qr_alloc(QR_HQL * HD);
-            K.logits_r = qr_alloc(NE); K.g = qr_alloc(NE_USED * FFE / 2); K.u = qr_alloc(NE_USED * FFE / 2); K.act = qr_alloc(NE_USED * FFE / 2);
-            K.yd = qr_alloc((size_t) NE_USED * D); K.g2 = qr_alloc(FFS / 2); K.u2 = qr_alloc(FFS / 2); K.act2 = qr_alloc(FFS / 2);
-            K.ys = qr_alloc(D); K.sg = qr_alloc(1); K.wts = qr_alloc(NE_USED);
-            QR_CHECK(hipMalloc(&K.ids, NE_USED * sizeof(int)));
-            K.emb = qr_alloc(PLE_HEADS * PLE_DIM); K.key = qr_alloc(HCD); K.val = qr_alloc(D); K.pgate = qr_alloc(HC);
-            K.gated = qr_alloc(HCD); K.pnorm = qr_alloc(HCD); K.pconv_out = qr_alloc(HCD);
-            QR_CHECK(hipMalloc(&K.rows, PLE_HEADS * sizeof(int)));
-            K.ple_hist = qr_alloc((size_t) 3 * NGRAM * HCD);
-            K.logits = qr_alloc(nvl);
+            K.x = alloc<float>(D); K.R = alloc<float>(HCD); K.xn = alloc<float>(HCD); K.li = alloc<float>(HCR + HC); K.lo = alloc<float>(HCR);
+            K.inj = alloc<float>(HC); K.gate = alloc<float>(HCD); K.mixed = alloc<float>(D); K.part = alloc<float>(D); K.peer = alloc<float>(D); K.blk = alloc<float>(D);
+            K.aq = alloc<int8_t>(HCD, false); K.as = alloc<float>(HCD / 32);
+            K.y = alloc<float>(l0.qkvz.N); K.bav = alloc<float>(2 * QR_HVL); K.conv = alloc<float>(QR_CCHL); K.core = alloc<float>(QR_HVL * SS); K.fo = alloc<float>(QR_HVL * SS);
+            K.qg = alloc<float>(QR_HQL * 2 * HD); K.kr = alloc<float>(HD); K.vr = alloc<float>(HD); K.ao = alloc<float>(QR_HQL * HD);
+            K.logits_r = alloc<float>(NE); K.g = alloc<float>(NE_USED * FFE / 2); K.u = alloc<float>(NE_USED * FFE / 2); K.act = alloc<float>(NE_USED * FFE / 2);
+            K.yd = alloc<float>((size_t) NE_USED * D); K.g2 = alloc<float>(FFS / 2); K.u2 = alloc<float>(FFS / 2); K.act2 = alloc<float>(FFS / 2);
+            K.ys = alloc<float>(D); K.sg = alloc<float>(1); K.wts = alloc<float>(NE_USED);
+            K.ids = alloc<int>(NE_USED, false);
+            K.emb = alloc<float>(PLE_HEADS * PLE_DIM); K.key = alloc<float>(HCD); K.val = alloc<float>(D); K.pgate = alloc<float>(HC);
+            K.gated = alloc<float>(HCD); K.pnorm = alloc<float>(HCD); K.pconv_out = alloc<float>(HCD);
+            K.rows = alloc<int>(PLE_HEADS, false);
+            K.ple_hist = alloc<float>((size_t) 3 * NGRAM * HCD);
+            K.logits = alloc<float>(nvl);
         }
         return true;
     }
@@ -403,7 +452,7 @@ struct qr_engine {
 // M2's driver: the prompt one token at a time (dumping every token's tensors into
 // dump_dir when given), then n_gen greedy tokens. Returns the number generated, -1 on
 // failure. Stops at an EOS / EOG id of the GGUF.
-template <class E> static int qr_drive(const char * model, const int32_t * prompt, int n, int n_gen, int32_t * gen, const char * dump_dir, const char * tag) {
+template <class E> static int qr_drive(const char * model, const int32_t * prompt, int n, int n_gen, int32_t * gen, const char * dump_dir, const char * tag) try {
     if (qz_dev_select()) return -1;
     qz_gguf g;
     if (!g.open(model)) { fprintf(stderr, "qwen4 %s: cannot open %s\n", tag, model); return -1; }
@@ -434,6 +483,8 @@ template <class E> static int qr_drive(const char * model, const int32_t * promp
     fprintf(stderr, "qwen4 %s: %d prompt tokens in %.2f s (%.1f tok/s), %d generated in %.2f s (%.1f tok/s)\n", tag, n, tp, n / tp,
             k, tg, k > 1 ? (k - 1) / tg : 0.0);
     return k;
+} catch (const qr_error &) {
+    return -1;
 }
 
 extern "C" int qz_qwen4_m2_run(const char * model, const int32_t * prompt, int n, int n_gen, int32_t * gen, const char * dump_dir) {

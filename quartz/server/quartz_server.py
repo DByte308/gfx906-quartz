@@ -184,6 +184,10 @@ class Engine:
         L.qz_model_info_get(self.ctx, ctypes.byref(self.info))
         self.arch = self.info.arch.decode()
         self.dialect = dialects.for_arch(self.arch)
+        tags = self.dialect.template_tags
+        self.chat_special_re = re.compile(
+            r"(<\|[^<>|\s]+\|>|" + "|".join(map(re.escape, tags)) + ")"
+        ) if tags else _SPECIAL_RE
         self.img_pad = self.info.img_pad
         # Requests run one at a time on the engine's queue, so text-only generates need
         # no lock here. Images keep one: a request with images holds it from its encode
@@ -278,19 +282,26 @@ class Engine:
     def tokenize_chat(self, text):
         """Tokenize a rendered prompt: control tokens only where the template wrote them."""
         out = []
-        for i, seg in enumerate(_SPECIAL_RE.split(text)):
+        for i, seg in enumerate(self.chat_special_re.split(text)):
             if not seg:
                 continue
             if i % 2:
                 out += self.tokenize(seg, special=True)
             else:
-                out += self.tokenize(seg.replace(_ESC, "<|"), special=False)
+                out += self.tokenize(unescape_specials(seg, self.dialect.template_tags), special=False)
         return out
 
     def piece(self, t, special=False):
         # its own buffer: the emit callback runs on the engine thread, next to other
         # threads' calls (detok, the trace)
         pb = ctypes.create_string_buffer(512)
+        if isinstance(special, frozenset):
+            n = self.L.qz_tok_piece(self.tok, t, pb, 512, 0)
+            if n > 0 or not special:
+                return pb.raw[:n] if n > 0 else b""
+            n = self.L.qz_tok_piece(self.tok, t, pb, 512, 1)
+            piece = pb.raw[:n] if n > 0 else b""
+            return piece if piece in special else b""
         n = self.L.qz_tok_piece(self.tok, t, pb, 512, 1 if special else 0)
         return pb.raw[:n] if n > 0 else b""
 
@@ -613,15 +624,29 @@ _ESC = "\ue000"
 _SPECIAL_RE = re.compile(r"(<\|[^<>|\s]+\|>)")
 
 
-def escape_specials(x):
-    """Escape "<|" in message and tool strings so quoted control tokens stay text."""
+_TAG_ESC = "\ue001"
+_TAG_ESC_RE = re.compile(_TAG_ESC + "(" + _TAG_ESC + ")?")
+
+
+def escape_specials(x, tags=()):
+    """Keep control spellings in message and tool strings as ordinary text."""
     if isinstance(x, str):
-        return x.replace("<|", _ESC)
+        x = x.replace("<|", _ESC)
+        if tags:
+            x = x.replace(_TAG_ESC, _TAG_ESC * 2)
+            for tag in tags:
+                x = x.replace(tag, _TAG_ESC + tag[1:])
+        return x
     if isinstance(x, list):
-        return [escape_specials(v) for v in x]
+        return [escape_specials(v, tags) for v in x]
     if isinstance(x, dict):
-        return {k: escape_specials(v) for k, v in x.items()}
+        return {(escape_specials(k, tags) if tags else k): escape_specials(v, tags) for k, v in x.items()}
     return x
+
+
+def unescape_specials(text, tags=()):
+    text = text.replace(_ESC, "<|")
+    return _TAG_ESC_RE.sub(lambda m: _TAG_ESC if m[1] else "<", text) if tags else text
 
 
 def normalize_messages(messages):
@@ -884,22 +909,25 @@ class Handler(BaseHTTPRequestHandler):
             s.order[i] = o
         return s, None, notes
 
-    # reasoning_effort: the names both templates take. qwen35 maps them onto xhigh / medium /
-    # low, Inkling onto its own scale; Inkling also takes a number.
+    # API names and their mappings to the GGUF chat templates. Inkling also takes a number.
     _EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
     _EFFORT = {"none": "none", "minimal": "low", "low": "low", "medium": "medium", "high": "xhigh", "xhigh": "xhigh",
                "max": "xhigh"}
+
+    _QWEN4_EFFORT = {"off": "off", "none": "off", "minimal": "low", "low": "low",
+                     "medium": "high", "high": "high", "xhigh": "xhigh", "max": "xhigh"}
 
     def _effort(self, v):
         """A reasoning_effort the loaded model takes, as the template wants it: one of the
         names above, or for Inkling a number in 0..0.99. Anything else is a 400 that lists
         what this model accepts."""
-        if isinstance(v, str) and v.strip().lower() in self._EFFORTS:
+        names = self._QWEN4_EFFORT if self.eng.arch == "qwen4exp" else self._EFFORTS
+        if isinstance(v, str) and v.strip().lower() in names:
             return v.strip().lower()
-        if self.eng.arch != "qwen35" and not isinstance(v, bool) and isinstance(v, (int, float)) and 0 <= v <= 0.99:
+        if self.eng.arch == "inkling2_loop" and not isinstance(v, bool) and isinstance(v, (int, float)) and 0 <= v <= 0.99:
             return float(v)
-        names = ", ".join(self._EFFORTS)
-        if self.eng.arch == "qwen35":
+        names = ", ".join(names)
+        if self.eng.arch != "inkling2_loop":
             raise BadRequest("reasoning_effort must be one of %s" % names)
         raise BadRequest("reasoning_effort must be one of %s, or a number in 0..0.99" % names)
 
@@ -972,10 +1000,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise BadRequest("prompt[%d] is not a token id in [0, %d): %r" % (i, self.eng.info.n_vocab, x))
 
     def _template_kwargs(self, req):
-        """(template kwargs, thinking off). Thinking is off with enable_thinking false or
-        reasoning_effort none: qwen35 gets enable_thinking false, other templates effort none.
-        The request's value is one of _EFFORTS: qwen35 takes the mapped name, the other
-        templates their own levels."""
+        """Translate the request's reasoning effort and thinking switch for the model's template."""
         kw = dict(req.get("chat_template_kwargs") or {})
         if "reasoning_effort" not in kw:
             eff = self.args.reasoning_effort
@@ -986,6 +1011,15 @@ class Handler(BaseHTTPRequestHandler):
             if eff is not None:
                 kw["reasoning_effort"] = eff
         off = kw.get("enable_thinking") is False or effort_off(kw.get("reasoning_effort"))
+        if self.eng.arch == "qwen4exp":
+            eff = kw.get("reasoning_effort")
+            if eff is not None:
+                kw["reasoning_effort"] = self._QWEN4_EFFORT[self._effort(eff)]
+            if off or kw.get("reasoning_effort") == "off":
+                kw["reasoning_effort"] = "off"
+                kw["enable_thinking"] = False
+                return kw, True
+            return kw, False
         if off and self.eng.arch == "qwen35":
             kw.pop("reasoning_effort", None)
             kw["enable_thinking"] = False
@@ -1010,13 +1044,14 @@ class Handler(BaseHTTPRequestHandler):
                     return self._err(400, "a request can carry at most %d images, the size of the engine's image cache"
                                      % IMAGE_CACHE)
                 kw, no_think = self._template_kwargs(req)
-                text = self.eng.render(escape_specials(normalize_messages(req.get("messages", []))),
-                                       escape_specials(req.get("tools")), kw)
+                tags = self.eng.dialect.template_tags
+                text = self.eng.render(escape_specials(normalize_messages(req.get("messages", [])), tags),
+                                       escape_specials(req.get("tools"), tags), kw)
                 if no_think:
                     text = self.eng.dialect.answer_open(text)
                 think_open = self.eng.dialect.think_open(text)
                 prompt = self.eng.tokenize_chat(text)
-                text = text.replace(_ESC, "<|")
+                text = unescape_specials(text, tags)
             else:
                 p = req.get("prompt", "")
                 if isinstance(p, list) and p and isinstance(p[0], str):
@@ -1077,7 +1112,7 @@ class Handler(BaseHTTPRequestHandler):
                                 req.get("tools") if chat else None, tr, imgs, notes)
         watch = ClientWatch(self.connection, None)   # bound to its own request id by generate
         text, ids, st, finish = self.eng.generate(prompt, max_new, lambda s: True, stop, want_ids or tr is not None, ign,
-                                                  sampling, imgs, chat and self.eng.dialect.special_pieces, watch=watch,
+                                                  sampling, imgs, chat and self.eng.dialect.output_specials(think_open, req.get("tools")), watch=watch,
                                                   session=self.headers.get("x-session-id"))
         gone = watch.gone or st.stop == 2
         usage = self._usage(prompt, st)
@@ -1207,7 +1242,7 @@ class Handler(BaseHTTPRequestHandler):
 
         watch = ClientWatch(self.connection, None)   # bound to its own request id by generate
         text, ids, st, finish = self.eng.generate(prompt, max_new, on_text, stop, want_ids or tr is not None, ign, sampling, imgs,
-                                                  chat and self.eng.dialect.special_pieces, watch=watch,
+                                                  chat and self.eng.dialect.output_specials(think_open, tools), watch=watch,
                                                   session=self.headers.get("x-session-id"))
         gone = gone or watch.gone or st.stop == 2
         complete = finish == "stop"              # the model ended on its own, not cut at max_new

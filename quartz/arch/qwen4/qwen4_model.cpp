@@ -1,8 +1,4 @@
-// qwen4: Qwen4-35B-A3B (general.architecture qwen4exp, llama.cpp #33626), built per
-// PLAN_QWEN4_ENGINE.md. M0 so far: the file is checked against the shape quartz hard-codes
-// (qwen4_hparams.h), split across the cards (qwen4_tp.h), sized (qwen4_preflight.h) and,
-// on request, loaded; then refused, as the engine is M2. A file that does not match gets
-// the probe below: every qwen4exp.* key and the tensor families with a sample shape.
+// Qwen4-35B-A3B (qwen4exp): the TP2 text engine and its GGUF shape probe.
 #include "qwen4_prelude.h"
 
 #include <memory>
@@ -179,15 +175,6 @@ static void probe(const qz_gguf & g) {
 }
 
 // M0's test load (QZ_QWEN4_LOAD=1): every card's weights, then freed again
-static void free_weights(qz_loader & L) {
-    for (qz_dev_tensor & t : L.ts) {
-        if (t.shared) continue;
-        if (t.host) { if (t.vals) (void) hipHostFree(t.vals); if (t.scal) (void) hipHostFree(t.scal); }
-        else        { if (t.vals) (void) qz_dfree(t.vals);    if (t.scal) (void) qz_dfree(t.scal); }
-        t.vals = t.scal = nullptr;
-    }
-}
-
 static bool test_load(const char * model, const qz_gguf & g, const q40_plan & p) {
     qz_mem_baseline(QZ_NC);
     qz_loader L[QZ_NC];
@@ -206,12 +193,129 @@ static bool test_load(const char * model, const qz_gguf & g, const q40_plan & p)
     return ok;
 }
 
-// qz_archs[] entry. M0 (PLAN_QWEN4_ENGINE.md §5): checks the file against the Qwen4-35B-A3B
-// shape quartz is built for (a mismatch prints the probe), then the memory ledger, the host
-// and VRAM checks, optionally a test load of every card's weights; then refuses, as the
-// engine is M2. QZ_QWEN4_PLAN=1 stops after the ledger: nothing here touches a GPU (qz_create has
-// already selected the devices).
-static qz_ctx * create(const char * model, const qz_create_opts & o) {
+class q4_ctx final : public qz_ctx {
+public:
+    q4p_engine engine;
+    std::string name;
+    int max_ctx() const override { return engine.capacity; }
+    void info(qz_model_info * out) const override {
+        snprintf(out->arch, sizeof out->arch, "qwen4exp");
+        snprintf(out->name, sizeof out->name, "%s", name.c_str());
+        out->n_vocab = VOCAB;
+        out->max_ctx = max_ctx();
+    }
+    void abort() override { aborted = true; }
+    void clear_abort() override { aborted = false; }
+
+    bool load(const char * model, const qz_gguf & gguf) {
+        if (!engine.load(model, gguf) || !engine.pf_alloc()) return false;
+        for (int c = 0; c < 2; ++c) {
+            engine.on(c);
+            topk[c] = engine.alloc<float2>(QZ_TOPK_NB * QZ_TOPK, false);
+        }
+        return true;
+    }
+
+    int generate(const int32_t * prompt, int n_prompt, const int * images, int n_images,
+                 int max_new, const int32_t * stop, int n_stop, qz_emit_cb cb, void * user,
+                 qz_stats * out, const qz_sampling_c * smp) override {
+        qz_stats st{};
+        st.n_prompt = n_prompt;
+        auto finish = [&](int why) {
+            st.stop = why;
+            if (out) *out = st;
+            return why < 0 ? -1 : 0;
+        };
+        auto invalid = [&](const char * message) {
+            fprintf(stderr, "qwen4: %s\n", message);
+            return finish(-1);
+        };
+
+        if (!prompt || n_prompt < 1) return invalid("no prompt");
+        if (n_images < 0 || (n_images && !images)) return invalid("invalid image arguments");
+        if (max_new < 0) return invalid("max_new is negative");
+        qz_sampling sampling;
+        if (smp && !qz_sampling_from_c(smp, sampling)) return invalid("the sampler chain is not supported");
+        if (n_prompt > max_ctx() || max_new > max_ctx() - n_prompt) return invalid("prompt and output exceed the context");
+        if (n_images) return invalid("image input is not supported");
+        if (n_stop < 0 || (n_stop && !stop)) return invalid("invalid stop arguments");
+        if (std::any_of(prompt, prompt + n_prompt, [](int id) { return id < 0 || id >= VOCAB; }))
+            return invalid("prompt contains an invalid token id");
+        if (failed) return invalid("the engine needs to be recreated after a GPU error");
+
+        using clock = std::chrono::steady_clock;
+        try {
+            if (aborted) return finish(2);
+            qz_sampler sampler;
+            sampler.set(smp ? &sampling : nullptr);
+            const auto start = clock::now();
+            reset();
+            int next = engine.run_prompt(prompt, n_prompt);
+            st.prefill_cycles = (n_prompt - 1 + P4_M - 1) / P4_M + 1;
+            const auto decode = clock::now();
+            st.prefill_ms = std::chrono::duration<double, std::milli>(decode - start).count();
+            if (next < 0) return finish(-1);
+            int why = 0;
+            for (int i = 0; i < max_new; ++i) {
+                if (aborted) { why = 2; break; }
+                if (i > 0) next = engine.step(next, n_prompt + i - 1);
+                if (smp) next = sample(sampler);
+                ++st.decode_cycles;
+                ++st.decode_tok;
+                if (n_stop && std::find(stop, stop + n_stop, next) != stop + n_stop) { why = 1; break; }
+                const int32_t token = next;
+                ++st.n_gen;
+                if (cb && !cb(user, &token, 1)) { why = 3; break; }
+            }
+            st.decode_ms = std::chrono::duration<double, std::milli>(clock::now() - decode).count();
+            return finish(why);
+        } catch (const qr_error &) {
+            failed = true;
+            return finish(-1);
+        }
+    }
+
+private:
+    std::atomic<bool> aborted{false};
+    bool failed = false;
+    float2 * topk[2] = {};
+
+    // A request owns the whole arena. Dense KV is overwritten as the prompt advances.
+    void reset() {
+        engine.toks.clear();
+        for (int c = 0; c < 2; ++c) {
+            engine.on(c);
+            const qr_card & card = engine.C[c];
+            for (int il = 0; il < NL; ++il) {
+                if (!card.ly[il].recr) continue;
+                QR_CHECK(hipMemset(card.gdn_hist[il], 0, (size_t) (NCONV - 1) * QR_CCHL * sizeof(float)));
+                QR_CHECK(hipMemset(card.gdn_state[il], 0, (size_t) QR_HVL * SS * SS * sizeof(float)));
+            }
+            QR_CHECK(hipMemset(card.ple_hist, 0, (size_t) (NCONV - 1) * NGRAM * HCD * sizeof(float)));
+        }
+        for (int c = 0; c < 2; ++c) {
+            engine.on(c);
+            QR_CHECK(hipDeviceSynchronize());
+        }
+    }
+
+    int sample(qz_sampler & sampler) {
+        for (int c = 0; c < 2; ++c) {
+            engine.on(c);
+            qz_topk_rows<<<QZ_TOPK_NB, 256>>>(engine.C[c].logits, engine.nvl, c * engine.nvl, topk[c]);
+            QR_CHECK(hipGetLastError());
+        }
+        for (int c = 0; c < 2; ++c) {
+            engine.on(c);
+            auto & candidates = sampler.tk[c];
+            candidates.resize(QZ_TOPK_NB * QZ_TOPK);
+            QR_CHECK(hipMemcpy(candidates.data(), topk[c], candidates.size() * sizeof(float2), hipMemcpyDeviceToHost));
+        }
+        return sampler.sample_row(0);
+    }
+};
+
+static qz_ctx * create(const char * model, const qz_create_opts & o) try {
     qz_gguf g;
     if (!g.open(model)) { fprintf(stderr, "qwen4: cannot open %s\n", model); return nullptr; }
     hparams hp;
@@ -227,7 +331,10 @@ static qz_ctx * create(const char * model, const qz_create_opts & o) {
         fprintf(stderr, "qwen4: TP2 only: its %d kv heads do not split over %d cards\n", HKV, QZ_NC);
         return nullptr;
     }
-    const int ctx = std::min(o.max_ctx > 0 ? o.max_ctx : 32768, 262144);
+    // Full attention agrees with QSA only while every eligible token fits.
+    const int ctx = std::min(o.max_ctx > 0 ? o.max_ctx : IDX_TOPK, IDX_TOPK);
+    if (o.max_ctx > ctx)
+        fprintf(stderr, "qwen4: capping context at %d tokens until QSA is implemented\n", ctx);
     q40_plan p;
     if (!q40_ledger(g, ctx, p)) return nullptr;
     if (qz_env_on("QZ_QWEN4_PLAN")) {
@@ -235,8 +342,19 @@ static qz_ctx * create(const char * model, const qz_create_opts & o) {
         return nullptr;
     }
     if (q40_host_check(p) || q40_vram_check(p, ctx)) return nullptr;
-    if (qz_env_on("QZ_QWEN4_LOAD") && !test_load(model, g, p)) return nullptr;
-    fprintf(stderr, "qwen4: the engine is not built yet (PLAN_QWEN4_ENGINE.md: M2 is the decode); refusing to serve %s\n", model);
+    if (qz_env_on("QZ_QWEN4_LOAD")) {
+        (void) test_load(model, g, p);
+        return nullptr;
+    }
+    if (qz_link_check()) return nullptr;
+
+    auto c = std::make_unique<q4_ctx>();
+    c->name = g.str("general.name");
+    c->engine.hp = hp;
+    c->engine.capacity = ctx;
+    if (!c->load(model, g)) return nullptr;
+    return c.release();
+} catch (const qr_error &) {
     return nullptr;
 }
 

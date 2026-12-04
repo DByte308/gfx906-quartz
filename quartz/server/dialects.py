@@ -25,6 +25,11 @@ class Dialect:
     """The interface. A stream gets the callbacks reasoning(s), content(s) and
     calls(list), each returning bool, where False means the client is gone."""
     special_pieces = False      # decode control tokens into the text (the parser reads them)
+    template_tags = ()
+
+    def output_specials(self, think_open, tools):
+        """Control pieces to keep for parsing, or a bool for all or none."""
+        return self.special_pieces
 
     def think_open(self, rendered):
         """Whether the rendered prompt leaves the model inside its reasoning."""
@@ -204,6 +209,19 @@ class _QwenStream:
         return calls
 
 
+class Qwen4(Qwen):
+    template_tags = ("<think>", "</think>", "<tool_call>", "</tool_call>")
+    _reason_tags = frozenset((b"<think>", b"</think>"))
+    _tool_tags = frozenset((b"<tool_call>", b"</tool_call>"))
+
+    def think_open(self, rendered):
+        return rendered.rstrip().endswith("<think>")
+
+    def output_specials(self, think_open, tools):
+        tags = self._reason_tags if think_open else frozenset()
+        return tags | self._tool_tags if tools else tags
+
+
 class Inkling(Dialect):
     """Model messages are control-token blocks:
     <|message_model|>[name]<|content_KIND|>body<|end_message|>, with KIND one of
@@ -320,7 +338,7 @@ class _InklingStream:
         return self.calls
 
 
-DIALECTS = {"qwen35": Qwen, "qwen4exp": Qwen, "inkling2_loop": Inkling}
+DIALECTS = {"qwen35": Qwen, "qwen4exp": Qwen4, "inkling2_loop": Inkling}
 
 
 def for_arch(arch):

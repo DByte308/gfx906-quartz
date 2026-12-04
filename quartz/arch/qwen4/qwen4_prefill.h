@@ -1366,9 +1366,26 @@ struct q4p_engine : q4c_engine {
     int xbuf = 0;
     bool pf_ready = false;
 
-    static float * fa(size_t n) { float * p; QR_CHECK(hipMalloc(&p, n * 4)); QR_CHECK(hipMemset(p, 0, n * 4)); return p; }
-    static int * ia(size_t n) { int * p; QR_CHECK(hipMalloc(&p, n * 4)); return p; }
-    static p4_plane pa(int K, int Mp) { p4_plane p; QR_CHECK(hipMalloc(&p.q, (size_t) K * Mp)); p.s = fa((size_t) K / 32 * Mp); return p; }
+    ~q4p_engine() {
+        for (int c = 0; c < 2; ++c) {
+            const p4_card & b = P[c];
+            if (C[c].dev < 0 || hipSetDevice(C[c].dev) != hipSuccess) continue;
+            if (b.st) (void) hipStreamSynchronize(b.st);
+            if (b.aux) (void) hipStreamSynchronize(b.aux);
+        }
+        for (int c = 0; c < 2; ++c) {
+            const p4_card & b = P[c];
+            if (C[c].dev < 0 || hipSetDevice(C[c].dev) != hipSuccess) continue;
+            for (auto e : {b.evx[0], b.evx[1], b.ev_sh0, b.ev_sh1})
+                if (e) (void) hipEventDestroy(e);
+            if (b.aux) (void) hipStreamDestroy(b.aux);
+            if (b.st) (void) hipStreamDestroy(b.st);
+        }
+    }
+
+    p4_plane pa(int K, int Mp) {
+        return {alloc<int8_t>((size_t) K * Mp, false), alloc<float>((size_t) K / 32 * Mp)};
+    }
 
     bool pf_alloc() {
         for (int c = 0; c < 2; c++) {
@@ -1380,25 +1397,25 @@ struct q4p_engine : q4c_engine {
             QR_CHECK(hipEventCreateWithFlags(&b.ev_sh0, hipEventDisableTiming));
             QR_CHECK(hipEventCreateWithFlags(&b.ev_sh1, hipEventDisableTiming));
             const size_t M = P4_M;
-            b.R = fa(M * HCD); b.INV = fa(M * HC); b.LI = fa(M * (HCR + HC)); b.INJ = fa(M * HC); b.GATE = fa(M * HCD);
-            b.MIX = fa(M * D); b.SG = fa(M);
+            b.R = alloc<float>(M * HCD); b.INV = alloc<float>(M * HC); b.LI = alloc<float>(M * (HCR + HC)); b.INJ = alloc<float>(M * HC); b.GATE = alloc<float>(M * HCD);
+            b.MIX = alloc<float>(M * D); b.SG = alloc<float>(M);
             b.P8K = pa(HCD, P4_M); b.P256 = pa(HCR, P4_M); b.P2K = pa(D, P4_M); b.PA = pa(QR_HQL * HD > QR_HVL * SS ? QR_HQL * HD : QR_HVL * SS, P4_M);
             b.PS = pa(P4_FSL, P4_M); b.PE = pa(PLE_HEADS * PLE_DIM, P4_M);
-            b.Y = fa(M * P4_NQ); b.BA = fa(M * 2 * QR_HVL); b.CONV = fa(M * QR_CCHL); b.QN = fa(M * QR_HKL * SS); b.KN = fa(M * QR_HKL * SS);
-            b.BETA = fa(M * QR_HVL); b.DEC = fa(M * QR_HVL); b.O = fa(M * QR_HVL * SS);
-            b.QG = fa(M * QR_HQL * 2 * HD); b.KR = fa(M * HD); b.VR = fa(M * HD); b.AO = fa(M * QR_HQL * HD);
-            b.Q16 = qr_alloc_h(M * QR_HQL * HD);
+            b.Y = alloc<float>(M * P4_NQ); b.BA = alloc<float>(M * 2 * QR_HVL); b.CONV = alloc<float>(M * QR_CCHL); b.QN = alloc<float>(M * QR_HKL * SS); b.KN = alloc<float>(M * QR_HKL * SS);
+            b.BETA = alloc<float>(M * QR_HVL); b.DEC = alloc<float>(M * QR_HVL); b.O = alloc<float>(M * QR_HVL * SS);
+            b.QG = alloc<float>(M * QR_HQL * 2 * HD); b.KR = alloc<float>(M * HD); b.VR = alloc<float>(M * HD); b.AO = alloc<float>(M * QR_HQL * HD);
+            b.Q16 = alloc<__half>(M * QR_HQL * HD);
             for (int j = 0; j < 2; j++) {
-                QR_CHECK(hipMalloc(&b.PART[j], M * D * 2)); QR_CHECK(hipMemset(b.PART[j], 0, M * D * 2));
-                QR_CHECK(hipMalloc(&b.PEER[j], M * D * 2)); QR_CHECK(hipMemset(b.PEER[j], 0, M * D * 2));
+                b.PART[j] = alloc<unsigned short>(M * D);
+                b.PEER[j] = alloc<unsigned short>(M * D);
             }
-            b.BLK = fa(M * D);
-            b.RL = fa(M * NE); b.WTS = fa(M * NE_USED); b.YD = fa((size_t) P4_NP * D); b.YS = fa(M * D);
-            b.IDS = ia(P4_NP); b.PERM = ia(P4_NP); b.INV2 = ia(P4_NP); b.START = ia(NE + 1); b.NTL = ia(4);
-            QR_CHECK(hipMalloc(&b.TM, (size_t) TM4_N * sizeof(int4)));
+            b.BLK = alloc<float>(M * D);
+            b.RL = alloc<float>(M * NE); b.WTS = alloc<float>(M * NE_USED); b.YD = alloc<float>((size_t) P4_NP * D); b.YS = alloc<float>(M * D);
+            b.IDS = alloc<int>(P4_NP, false); b.PERM = alloc<int>(P4_NP, false); b.INV2 = alloc<int>(P4_NP, false); b.START = alloc<int>(NE + 1, false); b.NTL = alloc<int>(4, false);
+            b.TM = alloc<int4>(TM4_N, false);
             b.APQ = pa(P4_FL, P4_NP);
-            b.KEY = fa(M * HCD); b.VAL = fa(M * D); b.PG = fa(M * HC); b.PXN = fa(M * HCD);
-            b.TOK = ia(P4_M); b.RW = ia((size_t) P4_M * PLE_HEADS);
+            b.KEY = alloc<float>(M * HCD); b.VAL = alloc<float>(M * D); b.PG = alloc<float>(M * HC); b.PXN = alloc<float>(M * HCD);
+            b.TOK = alloc<int>(P4_M, false); b.RW = alloc<int>((size_t) P4_M * PLE_HEADS, false);
         }
         size_t fr = 0, tot = 0;
         on(0); QR_CHECK(hipMemGetInfo(&fr, &tot));
