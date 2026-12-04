@@ -61,11 +61,13 @@ Edit that file and rebuild to add or remove triggers.
 
 ### Sessions and concurrent requests
 
-Both models keep several conversations on the cards at once and serve concurrent
+Qwen3.8 and Inkling keep several conversations on the cards at once and serve concurrent
 requests by time slicing and batched decode ([concurrent serving](concurrent-serving.md)).
+Qwen4 runs one request at a time and keeps prefix checkpoints for the resident sequence.
 
 | Variable | Default | Effect |
 |---|---|---|
+| `QZ_QWEN4_PREFIX` | on | Store up to six Qwen4 recurrent-state checkpoints in pinned host memory and reuse the matching KV and QSA rows already on the cards. `0` disables the cache for A/B tests |
 | `QZ_KV_STORE` | on | The sequence store. A sequence another prompt is about to overwrite parks its KV pages and recurrent state, and comes back when a later prompt extends it. `0` keeps one resident sequence (the prefix cache alone) and turns off batched decode |
 | `QZ_KV_POOL` | `1` | Parked sequences keep their KV pages in VRAM (a refcounted page pool) until the space is needed. `0` moves every parked sequence to host memory and turns off batched decode |
 | `QZ_KV_HOST_GB` | `16` | Host memory for sequences paged out of VRAM; when it is full, stored entries are dropped to make room. `0` turns the sequence store off |

@@ -208,8 +208,36 @@ public:
     void abort() override { aborted = true; }
     void clear_abort() override { aborted = false; }
 
+    ~q4_ctx() override {
+        for (int c = 0; c < 2; ++c) {
+            if (prefix.slots.empty()) break;
+            (void) hipSetDevice(qz_dev_of(c));
+            (void) hipStreamSynchronize(engine.P[c].st);
+            for (auto & slot : prefix.slots)
+                for (void * data : slot.host[c])
+                    if (data) (void) hipHostFree(data);
+        }
+    }
+
     bool load(const char * model, const qz_gguf & gguf) {
         if (!engine.load(model, gguf) || !engine.pf_alloc()) return false;
+        if (const int64_t key = gguf.key("tokenizer.ggml.tokens"); key >= 0) {
+            const size_t count = gguf_get_arr_n(gguf.ctx, key);
+            for (size_t id = 0; id < count; ++id) {
+                const char * piece = gguf_get_arr_str(gguf.ctx, key, id);
+                if (piece && strcmp(piece, "<|im_start|>") == 0) { message_start = (int) id; break; }
+            }
+        }
+        if (q40_prefix_enabled()) {
+            qz_blob state;
+            state.bytes = QR_RECURRENT * sizeof(float);
+            hipStream_t streams[2];
+            for (int c = 0; c < 2; ++c) {
+                state.live[c] = engine.C[c].recurrent;
+                streams[c] = engine.P[c].st;
+            }
+            prefix.init({state}, Q40_PREFIX_SLOTS, streams, 2);
+        }
         for (int c = 0; c < 2; ++c) {
             engine.on(c);
             topk[c] = engine.alloc<float2>(QZ_TOPK_NB * QZ_TOPK, false);
@@ -250,12 +278,10 @@ public:
             qz_sampler sampler;
             sampler.set(smp ? &sampling : nullptr);
             const auto start = clock::now();
-            reset();
-            int next = engine.run_prompt(prompt, n_prompt);
-            st.prefill_cycles = (n_prompt - 1 + P4_M - 1) / P4_M + 1;
+            int next = prefill(prompt, n_prompt, st);
             const auto decode = clock::now();
             st.prefill_ms = std::chrono::duration<double, std::milli>(decode - start).count();
-            if (next < 0) return finish(-1);
+            if (next < 0) return finish(aborted ? 2 : -1);
             int why = 0;
             for (int i = 0; i < max_new; ++i) {
                 if (aborted) { why = 2; break; }
@@ -281,23 +307,77 @@ private:
     bool failed = false;
     float2 * topk[2] = {};
 
-    // A request owns the whole arena. Dense KV is overwritten as the prompt advances.
+    qz_pcache prefix;
+    int message_start = -1;
+
     void reset() {
         engine.toks.clear();
+        // Full attention and QSA use positional caches. A new prefill overwrites
+        // their rows before any query can see them.
         for (int c = 0; c < 2; ++c) {
             engine.on(c);
-            const qr_card & card = engine.C[c];
-            for (int il = 0; il < NL; ++il) {
-                if (!card.ly[il].recr) continue;
-                QR_CHECK(hipMemset(card.gdn_hist[il], 0, (size_t) (NCONV - 1) * QR_CCHL * sizeof(float)));
-                QR_CHECK(hipMemset(card.gdn_state[il], 0, (size_t) QR_HVL * SS * SS * sizeof(float)));
-            }
-            QR_CHECK(hipMemset(card.ple_hist, 0, (size_t) (NCONV - 1) * NGRAM * HCD * sizeof(float)));
+            QR_CHECK(hipMemsetAsync(engine.C[c].recurrent, 0, QR_RECURRENT * sizeof(float), engine.P[c].st));
         }
+    }
+
+    void sync_prefill() {
         for (int c = 0; c < 2; ++c) {
             engine.on(c);
-            QR_CHECK(hipDeviceSynchronize());
+            QR_CHECK(hipStreamSynchronize(engine.P[c].st));
         }
+    }
+
+    int prefill(const int32_t * prompt, int n, qz_stats & st) {
+        if (!q40_batched_prefill()) {
+            reset();
+            sync_prefill();
+            st.prefill_cycles = n;
+            return engine.run_prompt(prompt, n);
+        }
+
+        // Every request uses the same chunk boundaries for a matching prefix:
+        // message starts and absolute P4_M multiples. An end-of-prompt snapshot
+        // can also serve a repeat ending at the same position.
+        const int end = n - 1;
+        const int common = (int) (std::mismatch(engine.toks.begin(), engine.toks.end(),
+                                                prompt, prompt + n).second - prompt);
+        qz_pcache::slot * use = nullptr;
+        for (auto & slot : prefix.slots) {
+            const int pos = slot.pos;
+            if (pos <= 0 || pos > common || pos > end) continue;
+            if (pos != end && pos % P4_M != 0 && prompt[pos] != message_start) continue;
+            if (!use || pos > use->pos) use = &slot;
+        }
+
+        const int start = use ? use->pos : 0;
+        // The new suffix can replace every positional row after start, including
+        // raw QSA keys in a partially filled group. Its later checkpoints expire.
+        prefix.forget_past(start);
+        if (use) {
+            prefix.restore(*use);
+            engine.toks.resize(start);
+        } else {
+            reset();
+        }
+        st.n_cached = start;
+        if (!prefix.slots.empty()) {
+            prefix.owner = owner_req.empty() ? 0 : qz_pcache::owner_hash(owner_req.data(), owner_req.size());
+            const int * head = std::find(prompt + 1, prompt + n, message_start);
+            prefix.head = head < prompt + n ? (int) (head - prompt) : -1;
+        }
+
+        for (int a = start; a < end && !aborted;) {
+            const int limit = std::min(end, (a / P4_M + 1) * P4_M);
+            const int b = (int) (std::find(prompt + a + 1, prompt + limit, message_start) - prompt);
+            engine.chunk(prompt + a, a, b - a);
+            ++st.prefill_cycles;
+            if (!prefix.slots.empty()) prefix.take(b);
+            a = b;
+        }
+        sync_prefill();   // the final token runs on the decode streams
+        if (aborted) return -1;
+        ++st.prefill_cycles;
+        return engine.step(prompt[end], end);
     }
 
     int sample(qz_sampler & sampler) {

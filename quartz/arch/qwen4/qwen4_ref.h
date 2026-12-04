@@ -99,6 +99,11 @@ struct qr_layer {
     const __half * pconv = nullptr;
 };
 
+constexpr size_t QR_GDN_HIST = (NCONV - 1) * QR_CCHL;
+constexpr size_t QR_GDN_STATE = (size_t) QR_HVL * SS * SS;
+constexpr size_t QR_PLE_HIST = (NCONV - 1) * NGRAM * HCD;
+constexpr size_t QR_RECURRENT = NRECR * (QR_GDN_HIST + QR_GDN_STATE) + QR_PLE_HIST;
+
 struct qr_card {
     int c = 0, dev = -1;
     qz_loader L;
@@ -118,7 +123,7 @@ struct qr_card {
     // state
     float * gdn_hist[NL] = {}, * gdn_state[NL] = {};
     __half * kc[NL] = {}, * vc[NL] = {};
-    float * ple_hist = nullptr;
+    float * recurrent = nullptr, * ple_hist = nullptr;
 };
 
 static qw qr_q8(const qz_loader & L, const std::string & name) {
@@ -213,6 +218,10 @@ struct qr_engine {
             qr_card & K = C[c];
             on(c);
             const qz_loader & L = K.L;
+            // Keep the recurrent data contiguous so a prefix checkpoint takes one
+            // copy per card. The layer kernels still use their individual views.
+            K.recurrent = alloc<float>(QR_RECURRENT);
+            float * recurrent = K.recurrent;
             auto bn = [](int il, const char * s) { return "blk." + std::to_string(il) + "." + s; };
             for (int il = 0; il < NL; il++) {
                 qr_layer & l = K.ly[il];
@@ -231,8 +240,10 @@ struct qr_engine {
                     l.dt = qr_f32(L, bn(il, "ssm_dt.bias"));
                     l.a = qr_f32(L, bn(il, "ssm_a"));
                     l.ssm_norm = qr_f32(L, bn(il, "ssm_norm.weight"));
-                    K.gdn_hist[il] = alloc<float>((size_t) 3 * QR_CCHL);
-                    K.gdn_state[il] = alloc<float>((size_t) QR_HVL * SS * SS);
+                    K.gdn_hist[il] = recurrent;
+                    recurrent += QR_GDN_HIST;
+                    K.gdn_state[il] = recurrent;
+                    recurrent += QR_GDN_STATE;
                 } else {
                     l.wq = qr_q8(L, bn(il, "attn_q.weight"));
                     l.wk = qr_q8(L, bn(il, "attn_k.weight"));
@@ -306,7 +317,7 @@ struct qr_engine {
             K.emb = alloc<float>(PLE_HEADS * PLE_DIM); K.key = alloc<float>(HCD); K.val = alloc<float>(D); K.pgate = alloc<float>(HC);
             K.gated = alloc<float>(HCD); K.pnorm = alloc<float>(HCD); K.pconv_out = alloc<float>(HCD);
             K.rows = alloc<int>(PLE_HEADS, false);
-            K.ple_hist = alloc<float>((size_t) 3 * NGRAM * HCD);
+            K.ple_hist = recurrent;
             K.logits = alloc<float>(nvl);
         }
         return true;

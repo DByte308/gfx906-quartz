@@ -30,9 +30,20 @@ inline double q40_state_bytes() {
     return s + conv + ple;
 }
 
+constexpr int Q40_PREFIX_SLOTS = 6;
+inline bool q40_batched_prefill() {
+    const char * mode = qz_env_str("QWEN4_PREFILL");
+    return !mode || strcmp(mode, "0") != 0;
+}
+inline bool q40_prefix_enabled() {
+    const char * mode = qz_env_str("QZ_QWEN4_PREFIX");
+    return q40_batched_prefill() && (!mode || strcmp(mode, "0") != 0);
+}
+
 struct q40_plan {
     double w[QZ_NC] = {};     // VRAM weights per card
-    double host = 0;          // pinned host: token_embd + the PLE table, once
+    double host = 0;          // pinned host: token embedding, PLE table and prefix checkpoints
+    double snapshots = 0;
     double ctx_b = 0, fixed = 0;
     double need(int c) const { return w[c] + ctx_b + fixed; }
 };
@@ -54,12 +65,17 @@ inline bool q40_ledger(const qz_gguf & g, int ctx, q40_plan & p) {
         p.w[c] = (double) L.need_bytes;
         if (c == 0) p.host = (double) L.host_bytes;
     }
+    if (q40_prefix_enabled()) {
+        p.snapshots = Q40_PREFIX_SLOTS * QZ_NC * q40_state_bytes();
+        p.host += p.snapshots;
+    }
     p.ctx_b = q40_ctx_bytes(ctx);
     p.fixed = q40_state_bytes() + Q40_PF_FIXED + Q40_PF_HEADROOM;
     fprintf(stderr, "qwen4: memory per card: weights %.2f + context/indexer %.2f (ctx %d) + state and buffers %.2f = %.2f GB",
             p.w[0] / 1e9, p.ctx_b / 1e9, ctx, p.fixed / 1e9, p.need(0) / 1e9);
     for (int c = 1; c < QZ_NC; c++) fprintf(stderr, ", card %d %.2f GB", c, p.need(c) / 1e9);
-    fprintf(stderr, "\nqwen4: pinned host memory: %.2f GB (token embedding + PLE table)\n", p.host / 1e9);
+    fprintf(stderr, "\nqwen4: pinned host memory: %.2f GB (including %.2f GB of prefix checkpoints)\n",
+            p.host / 1e9, p.snapshots / 1e9);
     return true;
 }
 
@@ -82,7 +98,7 @@ inline int q40_host_check(const q40_plan & p) {
     if (avail <= 0) return 0;
     fprintf(stderr, "qwen4: host memory available %.1f GB, pinning %.1f GB\n", avail / 1e9, p.host / 1e9);
     if (p.host <= 0.9 * avail) return 0;
-    fprintf(stderr, "qwen4: the PLE table and the embedding need %.1f GB of pinned host memory, %.1f GB is available:"
+    fprintf(stderr, "qwen4: the model and prefix checkpoints need %.1f GB of pinned host memory, %.1f GB is available:"
                     " close other programs or add RAM\n", p.host / 1e9, avail / 1e9);
     if (qz_env_on("QZ_NO_PREFLIGHT")) { fprintf(stderr, "qwen4: QZ_NO_PREFLIGHT set: loading anyway\n"); return 0; }
     return 1;
