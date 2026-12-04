@@ -157,7 +157,8 @@ struct gguf_tensor_info {
     uint32_t n_dims = 0;
     int64_t ne[GGML_MAX_DIMS] = {0, 0, 0, 0};   // dims at index >= n_dims are 1
     enum ggml_type type = GGML_TYPE_F32;
-    uint64_t offset = 0;   // byte offset from data_offset_
+    uint64_t offset = 0;   // byte offset from its file's data offset
+    uint32_t file = 0;     // index into gguf_context::files: the shard holding the bytes
 };
 
 struct gguf_context {
@@ -166,6 +167,10 @@ struct gguf_context {
     uint32_t version_ = 0;
     size_t alignment_ = GGUF_DEFAULT_ALIGNMENT;
     size_t data_offset_ = 0;
+    // the files the tensors live in: [0] is the one opened, later entries are the further
+    // shards of a split GGUF joined by gguf_join_split, each with its own data offset
+    std::vector<std::string> files;
+    std::vector<size_t> file_data_off;
 };
 
 // -- reader: little-endian host assumed --
@@ -306,9 +311,35 @@ static inline struct gguf_context * gguf_init_from_file(const char * fname, stru
     if (n_tensors > 0)
         pos = (pos + ctx->alignment_ - 1) / ctx->alignment_ * ctx->alignment_;
     ctx->data_offset_ = pos;
+    ctx->files.push_back(fname);
+    ctx->file_data_off.push_back(pos);
 
     fclose(f);
     return ctx;
+}
+
+// Joins the tensor map of shard `fname` (llama.cpp gguf-split's file `no` of a set, 0-based)
+// onto ctx: its tensors are appended with their file index, its metadata is dropped (the
+// first shard carries the model's). Refuses a shard whose split.no is not `no`.
+static inline bool gguf_join_split(struct gguf_context * ctx, const char * fname, uint32_t no) {
+    gguf_init_params p = {};
+    gguf_context * s = gguf_init_from_file(fname, p);
+    if (!s) return false;
+    int64_t got = -1;
+    for (const gguf_kv & kv : s->kvs)
+        if (kv.key == "split.no" && kv.type == GGUF_TYPE_UINT16 && kv.data.size() == 2) {
+            uint16_t x; memcpy(&x, kv.data.data(), 2); got = x;
+        }
+    if (got != (int64_t) no) {
+        fprintf(stderr, "gguf_join_split: %s has split.no %lld, expected %u\n", fname, (long long) got, no);
+        delete s; return false;
+    }
+    const uint32_t fi = (uint32_t) ctx->files.size();
+    for (gguf_tensor_info & ti : s->tinfo) { ti.file = fi; ctx->tinfo.push_back(ti); }
+    ctx->files.push_back(fname);
+    ctx->file_data_off.push_back(s->data_offset_);
+    delete s;
+    return true;
 }
 
 static inline void gguf_free(struct gguf_context * ctx) { delete ctx; }
@@ -418,6 +449,16 @@ static inline const char * gguf_get_tensor_name(const struct gguf_context * ctx,
 
 static inline size_t gguf_get_tensor_offset(const struct gguf_context * ctx, int64_t tensor_id) {
     return tensor_id >= 0 && (size_t) tensor_id < ctx->tinfo.size() ? (size_t) ctx->tinfo[(size_t) tensor_id].offset : 0;
+}
+
+// the shard holding tensor_id's bytes (0 for a single-file GGUF) and the absolute file offset
+static inline uint32_t gguf_get_tensor_file(const struct gguf_context * ctx, int64_t tensor_id) {
+    return tensor_id >= 0 && (size_t) tensor_id < ctx->tinfo.size() ? ctx->tinfo[(size_t) tensor_id].file : 0;
+}
+static inline size_t gguf_get_tensor_abs_offset(const struct gguf_context * ctx, int64_t tensor_id) {
+    const uint32_t fi = gguf_get_tensor_file(ctx, tensor_id);
+    const size_t base = fi < ctx->file_data_off.size() ? ctx->file_data_off[fi] : ctx->data_offset_;
+    return base + gguf_get_tensor_offset(ctx, tensor_id);
 }
 
 static inline enum ggml_type gguf_get_tensor_type(const struct gguf_context * ctx, int64_t tensor_id) {

@@ -15,11 +15,10 @@
 
 bool qz_loader::plan(const qz_gguf & g, int card) {
     if (!g.ctx) return false;
-    const uint64_t data_off = gguf_get_data_offset(g.ctx);
-
     const int64_t nt = gguf_get_n_tensors(g.ctx);
     ts.resize(nt);
     raw_off.resize(nt);
+    file_of.resize(nt);
     need_bytes = 0;
     host_bytes = 0;
     for (int64_t t = 0; t < nt; t++) {
@@ -30,7 +29,8 @@ bool qz_loader::plan(const qz_gguf & g, int card) {
         ts[t].ne0 = ne[0];
         ts[t].ne1 = 1;                      // rows: dims past ne0, conv weights are 4-D
         for (int d = 1; d < GGML_MAX_DIMS; d++) ts[t].ne1 *= ne[d] > 0 ? ne[d] : 1;
-        raw_off[t] = data_off + gguf_get_tensor_offset(g.ctx, t);
+        raw_off[t] = gguf_get_tensor_abs_offset(g.ctx, t);   // within its file (a split GGUF has several)
+        file_of[t] = gguf_get_tensor_file(g.ctx, t);
         ts[t].src_ne0 = ts[t].ne0;
         ts[t].src_ne1 = ts[t].ne1;
         if (card >= 0 && slice && slice(ts[t].name.c_str(), card, ts[t].ne1, ts[t].slice)) {
@@ -59,32 +59,49 @@ bool qz_loader::load(const char * path, const qz_gguf & g, int dev, int card) {
     if (!plan(g, card)) return false;
     const int64_t nt = (int64_t) ts.size();
 
-    FILE * f = fopen(path, "rb");
-    if (!f) { fprintf(stderr, "qz_loader: cannot open %s\n", path); return false; }
-    {   // every tensor must end inside the file, so a truncated download fails here
-        fseek(f, 0, SEEK_END);
-        const uint64_t flen = (uint64_t) ftell(f);
-        for (int64_t t = 0; t < nt; t++) {
-            const double bs = (double) ggml_type_size(ts[t].type) / ggml_blck_size(ts[t].type);
-            const uint64_t end = raw_off[t] + (uint64_t) ((double) ts[t].src_ne0 * ts[t].src_ne1 * bs);
-            if (end > flen) {
-                fprintf(stderr, "qz_loader: %s ends at byte %" PRIu64 ", past the end of %s (%" PRIu64 " bytes): truncated file?\n",
-                        ts[t].name.c_str(), end, path, flen);
-                fclose(f); return false;
-            }
+    // the files the tensors live in: `path` alone, or every shard of a split GGUF
+    std::vector<std::string> paths = g.ctx->files;
+    if (paths.empty()) paths.push_back(path);
+    const size_t nf = paths.size();
+    std::vector<FILE *> fs(nf, nullptr);
+    std::vector<const uint8_t *> maps(nf, nullptr);
+    std::vector<size_t> map_lens(nf, 0);
+    auto close_files = [&]() {
+        for (size_t i = 0; i < nf; i++) {
+            if (maps[i]) munmap((void *) maps[i], map_lens[i]);
+            if (fs[i]) fclose(fs[i]);
+            maps[i] = nullptr; fs[i] = nullptr;
+        }
+    };
+    std::vector<uint64_t> flen(nf, 0);
+    for (size_t i = 0; i < nf; i++) {
+        fs[i] = fopen(paths[i].c_str(), "rb");
+        if (!fs[i]) { fprintf(stderr, "qz_loader: cannot open %s\n", paths[i].c_str()); close_files(); return false; }
+        fseek(fs[i], 0, SEEK_END);
+        flen[i] = (uint64_t) ftell(fs[i]);
+    }
+    // every tensor must end inside its file, so a truncated download fails here
+    for (int64_t t = 0; t < nt; t++) {
+        const double bs = (double) ggml_type_size(ts[t].type) / ggml_blck_size(ts[t].type);
+        const uint64_t end = raw_off[t] + (uint64_t) ((double) ts[t].src_ne0 * ts[t].src_ne1 * bs);
+        const uint32_t fi = file_of[t];
+        if (fi >= nf || end > flen[fi]) {
+            fprintf(stderr, "qz_loader: %s ends at byte %" PRIu64 ", past the end of %s (%" PRIu64 " bytes): truncated file?\n",
+                    ts[t].name.c_str(), end, fi < nf ? paths[fi].c_str() : "?", fi < nf ? flen[fi] : 0);
+            close_files(); return false;
         }
     }
     // sliced tensors gather their rows and blocks from a read-only map
-    const uint8_t * map = nullptr;
-    size_t map_len = 0;
     if (card >= 0) {
-        fseek(f, 0, SEEK_END);
-        map_len = (size_t) ftell(f);
-        map = (const uint8_t *) mmap(nullptr, map_len, PROT_READ, MAP_PRIVATE, fileno(f), 0);
-        if (map == MAP_FAILED) { fprintf(stderr, "qz_loader: mmap failed\n"); fclose(f); return false; }
-        madvise((void *) map, map_len, MADV_SEQUENTIAL);
+        for (size_t i = 0; i < nf; i++) {
+            map_lens[i] = (size_t) flen[i];
+            const void * m = mmap(nullptr, map_lens[i], PROT_READ, MAP_PRIVATE, fileno(fs[i]), 0);
+            if (m == MAP_FAILED) { fprintf(stderr, "qz_loader: mmap failed\n"); close_files(); return false; }
+            maps[i] = (const uint8_t *) m;
+            madvise((void *) maps[i], map_lens[i], MADV_SEQUENTIAL);
+        }
     }
-    if ((size_t) need_bytes > free_before) { fprintf(stderr, "qz_loader: weights do not fit\n"); if (map) munmap((void *) map, map_len); fclose(f); return false; }
+    if ((size_t) need_bytes > free_before) { fprintf(stderr, "qz_loader: weights do not fit\n"); close_files(); return false; }
 
     // allocate big-first so the pool fragments cleanly
     std::vector<int64_t> order(nt);
@@ -136,8 +153,10 @@ bool qz_loader::load(const char * path, const qz_gguf & g, int dev, int card) {
     size_t since_drop = 0;
     auto drop_cache = [&]() {
         if (!drop_pc) return;
-        if (map) madvise((void *) map, map_len, MADV_DONTNEED);   // clean read-only pages: refault from the file
-        posix_fadvise(fileno(f), 0, 0, POSIX_FADV_DONTNEED);
+        for (size_t i = 0; i < nf; i++) {
+            if (maps[i]) madvise((void *) maps[i], map_lens[i], MADV_DONTNEED);   // clean read-only pages: refault from the file
+            posix_fadvise(fileno(fs[i]), 0, 0, POSIX_FADV_DONTNEED);
+        }
         since_drop = 0;
     };
     auto take = [&]() -> uint8_t * {
@@ -157,6 +176,8 @@ bool qz_loader::load(const char * path, const qz_gguf & g, int dev, int card) {
     for (int64_t t = 0; t < nt && ok; t++) {
         qz_dev_tensor & d = ts[t];
         if (d.shared) continue;
+        FILE * f = fs[file_of[t]];
+        const uint8_t * map = maps[file_of[t]];
         const int64_t K = d.ne0, N = d.ne1, VS = d.vstride;
         const bool sliced = !d.slice.rows.empty() || !d.slice.cols.empty();
         if (sliced && d.type == GGML_TYPE_F32) {
@@ -245,12 +266,11 @@ bool qz_loader::load(const char * path, const qz_gguf & g, int dev, int card) {
     (void) hipHostFree(pin[0]);
     (void) hipHostFree(pin[1]);
     drop_cache();
-    if (map) munmap((void *) map, map_len);
-    if (!ok || es != hipSuccess) { fprintf(stderr, "qz_loader: streaming failed\n"); fclose(f); return false; }
+    close_files();
+    if (!ok || es != hipSuccess) { fprintf(stderr, "qz_loader: streaming failed\n"); return false; }
     CHECK(hipDeviceSynchronize());
     load_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     CHECK(hipMemGetInfo(&free_after, &total_b));
-    fclose(f);
     return true;
 }
 

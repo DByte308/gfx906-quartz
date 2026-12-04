@@ -5,6 +5,7 @@
 #include <cinttypes>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <initializer_list>
 #include <string>
 #include <vector>
@@ -24,14 +25,48 @@ struct qz_gguf {
 
     ~qz_gguf() { if (ctx) gguf_free(ctx); }
 
-    // opens the metadata and the tensor map only. No tensor data is read.
+    // opens the metadata and the tensor map only. No tensor data is read. A split GGUF
+    // (split.count > 1, llama.cpp gguf-split naming `<base>-00001-of-0000N.gguf`) is opened
+    // from its first file: the other shards' tensor maps are joined on, so tensor lookups
+    // and the loader see one model; gguf_get_tensor_file says which file holds a tensor.
     bool open(const char * path) {
         gguf_init_params p = {};
         p.no_alloc = true;
         p.ctx = nullptr;
         ctx = gguf_init_from_file(path, p);
-        return ctx != nullptr;
+        if (!ctx) return false;
+        const uint32_t n = u32("split.count", 1);
+        if (n <= 1) return true;
+        if (u32("split.no", 0) != 0) {
+            fprintf(stderr, "quartz: %s is shard %u of a split GGUF: open the first one (-00001-of-%05u.gguf)\n",
+                    path, u32("split.no", 0) + 1, n);
+            return fail();
+        }
+        const std::string s = path;
+        char tag[40];
+        snprintf(tag, sizeof(tag), "-00001-of-%05u.gguf", n);
+        const size_t at = s.rfind(tag);
+        if (at == std::string::npos || at + strlen(tag) != s.size()) {
+            fprintf(stderr, "quartz: %s has split.count %u but is not named <base>%s\n", path, n, tag);
+            return fail();
+        }
+        for (uint32_t i = 1; i < n; i++) {
+            snprintf(tag, sizeof(tag), "-%05u-of-%05u.gguf", i + 1, n);
+            const std::string shard = s.substr(0, at) + tag;
+            if (!gguf_join_split(ctx, shard.c_str(), i)) {
+                fprintf(stderr, "quartz: cannot join shard %s\n", shard.c_str());
+                return fail();
+            }
+        }
+        const int64_t want = key("split.tensors.count") < 0 ? -1 : (int64_t) u32("split.tensors.count");
+        if (want >= 0 && want != gguf_get_n_tensors(ctx)) {
+            fprintf(stderr, "quartz: %s: the %u shards hold %lld tensors, split.tensors.count says %lld\n",
+                    path, n, (long long) gguf_get_n_tensors(ctx), (long long) want);
+            return fail();
+        }
+        return true;
     }
+    bool fail() { gguf_free(ctx); ctx = nullptr; return false; }
 
     int64_t key(const char * k) const { return gguf_find_key(ctx, k); }
 

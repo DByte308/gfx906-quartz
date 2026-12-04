@@ -46,7 +46,8 @@ struct qz_dev_tensor {
 class qz_loader {
 public:
     std::vector<qz_dev_tensor> ts;       // GGUF order
-    std::vector<uint64_t> raw_off;       // absolute file offset of raw bytes
+    std::vector<uint64_t> raw_off;       // absolute offset of raw bytes within the tensor's file
+    std::vector<uint32_t> file_of;       // that file: an index into the GGUF's files (shards of a split)
     int64_t need_bytes = 0;              // VRAM; host tensors are counted in host_bytes
     int64_t host_bytes = 0;
     size_t free_before = 0;

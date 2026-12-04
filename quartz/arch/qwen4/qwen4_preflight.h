@@ -1,0 +1,120 @@
+// qwen4 start-up memory check (as qwen35_preflight.h / ink2_preflight.h): the per-card
+// VRAM ledger from the GGUF and the context, the pinned host memory for the token
+// embedding and the PLE table, and the refusal with the largest context that fits.
+// q40_ledger needs no GPU (QZ_QWEN4_PLAN=1 stops there); q40_vram_check asks the cards.
+// Included inside namespace q40, after qwen4_tp.h.
+#pragma once
+
+// What grows with the context, per card: the 11 attention layers' f16 K / V for the card's
+// kv head (TP2: one), and their QSA side pools (raw | pooled key rows of IDXD f16 per
+// CRATIO-token group, on every card: the indexer is replicated).
+inline double q40_ctx_bytes(int ctx) {
+    const double kv = (double) NATT * (HKV / QZ_NC) * HD * 2 * 2;   // K and V, f16
+    const double qsa = (double) NATT * 2 * IDXD * 2 / CRATIO;
+    return (kv + qsa) * ctx;
+}
+
+// The fixed part per card: the GDN state of one sequence (f32 S x S per v head, conv
+// windows), then activations, prefill buffers and the HIP runtime's share. The last two are
+// estimates until the engine exists (M2/M3 measure them, as qwen35 and inkling2 did).
+constexpr double Q40_PF_FIXED = 1.5e9, Q40_PF_HEADROOM = 0.25e9;
+inline double q40_state_bytes() {
+    const double s = (double) NRECR * (HV / QZ_NC) * SS * SS * 4;
+    const double conv = (double) NRECR * (NCONV - 1) * (CCH / QZ_NC) * 4;
+    const double ple = (double) (NCONV - 1) * NGRAM * HCD * 4;   // the dilated conv history
+    return s + conv + ple;
+}
+
+struct q40_plan {
+    double w[QZ_NC] = {};     // VRAM weights per card
+    double host = 0;          // pinned host: token_embd + the PLE table, once
+    double ctx_b = 0, fixed = 0;
+    double need(int c) const { return w[c] + ctx_b + fixed; }
+};
+
+// the loader's placement hooks for card c: the TP slice, the two host tensors on card 0
+// (pinned, mapped for every GPU), skipped on the others (they share card 0's copy)
+inline void q40_hooks(qz_loader & L, int c) {
+    L.slice = q40_tp_slice;
+    if (c == 0) L.host = q40_host_tensor;
+    else L.skip = q40_host_tensor;
+}
+
+// the ledger, from the GGUF alone (no GPU call); false when a plan fails
+inline bool q40_ledger(const qz_gguf & g, int ctx, q40_plan & p) {
+    for (int c = 0; c < QZ_NC; c++) {
+        qz_loader L;
+        q40_hooks(L, c);
+        if (!L.plan(g, c)) return false;
+        p.w[c] = (double) L.need_bytes;
+        if (c == 0) p.host = (double) L.host_bytes;
+    }
+    p.ctx_b = q40_ctx_bytes(ctx);
+    p.fixed = q40_state_bytes() + Q40_PF_FIXED + Q40_PF_HEADROOM;
+    fprintf(stderr, "qwen4: memory per card: weights %.2f + context %.2f (ctx %d) + state and buffers %.2f = %.2f GB",
+            p.w[0] / 1e9, p.ctx_b / 1e9, ctx, p.fixed / 1e9, p.need(0) / 1e9);
+    for (int c = 1; c < QZ_NC; c++) fprintf(stderr, ", card %d %.2f GB", c, p.need(c) / 1e9);
+    fprintf(stderr, "\nqwen4: pinned host memory: %.2f GB (token embedding + PLE table)\n", p.host / 1e9);
+    return true;
+}
+
+// MemAvailable from /proc/meminfo in bytes, 0 when unreadable
+inline double q40_host_avail() {
+    FILE * f = fopen("/proc/meminfo", "r");
+    if (!f) return 0;
+    char line[256];
+    double kb = 0;
+    while (fgets(line, sizeof(line), f))
+        if (sscanf(line, "MemAvailable: %lf kB", &kb) == 1) break;
+    fclose(f);
+    return kb * 1024;
+}
+
+// 0 when the pinned host memory fits, 1 when refused. Pinned pages cannot be swapped or
+// reclaimed, so 10% of what is available stays free.
+inline int q40_host_check(const q40_plan & p) {
+    const double avail = q40_host_avail();
+    if (avail <= 0) return 0;
+    fprintf(stderr, "qwen4: host memory available %.1f GB, pinning %.1f GB\n", avail / 1e9, p.host / 1e9);
+    if (p.host <= 0.9 * avail) return 0;
+    fprintf(stderr, "qwen4: the PLE table and the embedding need %.1f GB of pinned host memory, %.1f GB is available:"
+                    " close other programs or add RAM\n", p.host / 1e9, avail / 1e9);
+    if (qz_env_on("QZ_NO_PREFLIGHT")) { fprintf(stderr, "qwen4: QZ_NO_PREFLIGHT set: loading anyway\n"); return 0; }
+    return 1;
+}
+
+// 0 when it fits on every card (or cannot be sized here), 1 when refused
+inline int q40_vram_check(const q40_plan & p, int ctx) {
+    double free_b[QZ_NC] = {}, total_b[QZ_NC] = {};
+    for (int c = 0; c < QZ_NC; c++) {
+        size_t fr = 0, tot = 0;
+        if (hipSetDevice(qz_dev_of(c)) != hipSuccess || hipMemGetInfo(&fr, &tot) != hipSuccess) return 0;
+        free_b[c] = (double) fr; total_b[c] = (double) tot;
+    }
+    (void) hipSetDevice(qz_dev_of(0));
+    fprintf(stderr, "qwen4: free VRAM:");
+    for (int c = 0; c < QZ_NC; c++) fprintf(stderr, " card %d %.1f / %.1f GB", c, free_b[c] / 1e9, total_b[c] / 1e9);
+    fprintf(stderr, "\n");
+    int bad = -1;
+    for (int c = 0; c < QZ_NC; c++)
+        if (p.need(c) > free_b[c] && (bad < 0 || p.need(c) - free_b[c] > p.need(bad) - free_b[bad])) bad = c;
+    if (bad < 0) return 0;
+    // the largest context that fits on every card
+    int fit = 0;
+    for (int lo = 1024, hi = ctx; lo <= hi; ) {
+        const int mid = lo + (hi - lo) / 2;
+        bool ok = true;
+        for (int c = 0; c < QZ_NC; c++) ok = ok && p.need(c) - p.ctx_b + q40_ctx_bytes(mid) <= free_b[c];
+        if (ok) { fit = mid; lo = mid + 1; } else hi = mid - 1;
+    }
+    fit = fit / 1024 * 1024;
+    fprintf(stderr, "qwen4: card %d (HIP %d) has %.1f of %.1f GB free and this start needs about %.1f GB\n",
+            bad, qz_dev_of(bad), free_b[bad] / 1e9, total_b[bad] / 1e9, p.need(bad) / 1e9);
+    if (total_b[bad] - free_b[bad] > 1.0e9)
+        fprintf(stderr, "        %.1f GB of it is already in use: another process (an old server?) may hold it\n",
+                (total_b[bad] - free_b[bad]) / 1e9);
+    if (fit >= 1024) fprintf(stderr, "        --max-ctx %d fits\n", fit);
+    else fprintf(stderr, "        even --max-ctx 1024 does not fit: free the card\n");
+    if (qz_env_on("QZ_NO_PREFLIGHT")) { fprintf(stderr, "qwen4: QZ_NO_PREFLIGHT set: loading anyway\n"); return 0; }
+    return 1;
+}

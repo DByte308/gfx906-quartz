@@ -117,6 +117,17 @@ GPU runs (the reference and quartz) are done on the MI50s by the user; everythin
 loader, BF16/F16 conversion, TP spec, preflight + ledger. `create()` loads to VRAM and
 refuses at "engine not built". *Check*: plan-only mode on the CPU prints the §4 ledger;
 on GPU, the load completes and free VRAM matches the ledger.
+*Built 2026-12-04* (`qwen4_hparams.h`, `qwen4_tp.h`, `qwen4_preflight.h`; split GGUFs
+in `gguf_lite.h` / `qz_gguf::open` / `qz_loader`, one file handle and map per shard).
+BF16 / F16 need no conversion at load: both tensors are replicated and copied raw, the
+kernels read them as they are. Host-checked on the Q8_0 header: 912 tensors in 2 files
+match, the ledger is 19.10 GB weights/card, 24.2 GB/card at 262k, 22.3 GB pinned host;
+the 471 sliced tensors partition exactly over the two cards; Flash-Next and a lone
+shard 2 are refused with the reason. `QZ_QWEN4_PLAN=1` stops after the ledger (the arch
+makes no GPU call; the C API's device selection still runs first); `QZ_QWEN4_LOAD=1` adds the test load (weights + pinned table, reported against
+the ledger, then freed). **Open: the GPU run** —
+`QZ_QWEN4_LOAD=1 python3 quartz/server/quartz_server.py --model <…-00001-of-00002.gguf> --max-ctx 32768`
+must print each card's VRAM use next to the ledger's 19.1 GB, then refuse.
 
 **M1 — references.** Fixed prompt set (short chat, code, an EOS mid-context, a 3k and a
 16k document). On GPU: llama.cpp greedy tokens and `llama-eval-callback` dumps of

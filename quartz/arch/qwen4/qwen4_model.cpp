@@ -1,13 +1,15 @@
-// qwen4: phase 1 skeleton (PLAN_QWEN4.md). The architecture is registered in qz_archs[]
-// under its GGUF name — llama.cpp merged "model: qwen4" (#33626) as the existing
-// general.architecture "qwen4exp", which carries the whole Qwen4 family: dense
-// (n_expert 0, plain ffn_gate/up/down), MoE with PLE, MTP, GR, QSA. create() probes the
-// file — the metadata keys and tensor families it prints are what the hparams table
-// (phase 2) is written against — then refuses: the engine (GatedResidual, QSA) is
-// phases 2-3 and no Qwen4 GGUF exists to test against yet.
+// qwen4: Qwen4-35B-A3B (general.architecture qwen4exp, llama.cpp #33626), built per
+// PLAN_QWEN4_ENGINE.md. M0 so far: the file is checked against the shape quartz hard-codes
+// (qwen4_hparams.h), split across the cards (qwen4_tp.h), sized (qwen4_preflight.h) and,
+// on request, loaded; then refused, as the engine is M2. A file that does not match gets
+// the probe below: every qwen4exp.* key and the tensor families with a sample shape.
 #include "qwen4_prelude.h"
 
 namespace q40 {
+
+#include "qwen4_hparams.h"
+#include "qwen4_tp.h"
+#include "qwen4_preflight.h"
 
 // The tensor families of the qwen4exp GGUF, as pinned by llama.cpp's MODEL_TENSORS
 // (merged #33626, gguf-py constants.py). Matched loosely over layer-name suffixes so a
@@ -111,49 +113,13 @@ static int layer_index(const char * s) {
 // The MTP block is whatever carries the nextn marker: qwen35's convention is
 // blk.<n>.nextn.<suffix> (qwen35_hparams.cpp classifies by the suffix), so that comes
 // first; a top-level nextn.<n>. form is kept as a fallback in case llama.cpp moves it.
-// A split GGUF (`-00001-of-0000N.gguf`, split.count > 1) keeps the metadata in its first
-// shard and the tensors spread over all of them — the first shard alone may carry none.
-// The shard paths follow llama.cpp's gguf-split naming; the shards are opened for their
-// tensor maps only.
-static std::vector<std::string> shard_paths(const char * path, int n) {
-    std::vector<std::string> out;
-    const std::string p = path;
-    char tag[32];
-    snprintf(tag, sizeof(tag), "-00001-of-%05d.gguf", n);
-    const size_t at = p.rfind(tag);
-    if (at == std::string::npos || at + strlen(tag) != p.size()) return out;
-    for (int i = 1; i <= n; i++) {
-        snprintf(tag, sizeof(tag), "-%05d-of-%05d.gguf", i, n);
-        out.push_back(p.substr(0, at) + tag);
-    }
-    return out;
-}
-
-static void probe(const qz_gguf & g, const char * path) {
+// A split GGUF arrives joined: qz_gguf::open reads every shard's tensor map.
+static void probe(const qz_gguf & g) {
     fprintf(stderr, "qwen4exp: probing %s\n", g.str("general.name").c_str());
-    // the shards after the first, opened for their tensor maps; tinfo is taken from all
-    std::vector<qz_gguf> more;
-    int n_split = 1;   // gguf-split writes split.count as u16
-    for (const gguf_kv & kv : g.ctx->kvs)
-        if (kv.key == "split.count" && kv.type != GGUF_TYPE_ARRAY && kv.type != GGUF_TYPE_STRING)
-            n_split = atoi(kv_value(kv).c_str());
-    if (n_split < 1) n_split = 1;
-    if (n_split > 1) {
-        const std::vector<std::string> paths = shard_paths(path, n_split);
-        if (paths.empty())
-            fprintf(stderr, "qwen4exp: split.count %d but %s is not a -00001-of-%05d.gguf name;"
-                            " probing the first shard's tensors only\n", n_split, path, n_split);
-        more.resize(paths.empty() ? 0 : paths.size() - 1);
-        for (size_t i = 1; i < paths.size(); i++)
-            if (!more[i - 1].open(paths[i].c_str()))
-                fprintf(stderr, "qwen4exp: cannot open shard %s\n", paths[i].c_str());
-    }
     std::vector<const gguf_tensor_info *> tinfo;
     for (const gguf_tensor_info & t : g.ctx->tinfo) tinfo.push_back(&t);
-    for (const qz_gguf & s : more)
-        if (s.ctx) for (const gguf_tensor_info & t : s.ctx->tinfo) tinfo.push_back(&t);
-    fprintf(stderr, "qwen4exp: %lld metadata keys, %lld tensors over %d shard(s), tokenizer pre %s\n",
-            (long long) g.ctx->kvs.size(), (long long) tinfo.size(), n_split,
+    fprintf(stderr, "qwen4exp: %lld metadata keys, %lld tensors over %d file(s), tokenizer pre %s\n",
+            (long long) g.ctx->kvs.size(), (long long) tinfo.size(), (int) g.ctx->files.size(),
             g.str("tokenizer.ggml.pre").c_str());
 
     fprintf(stderr, "qwen4exp: metadata keys:\n");
@@ -205,15 +171,65 @@ static void probe(const qz_gguf & g, const char * path) {
     }
 }
 
-// qz_archs[] entry: recognise qwen4exp, probe, refuse. The engine is phases 2-3. qz_create
-// dispatches here only on an exact general.architecture match, so the arch is qwen4exp.
+// M0's test load (QZ_QWEN4_LOAD=1): every card's weights, then freed again
+static void free_weights(qz_loader & L) {
+    for (qz_dev_tensor & t : L.ts) {
+        if (t.shared) continue;
+        if (t.host) { if (t.vals) (void) hipHostFree(t.vals); if (t.scal) (void) hipHostFree(t.scal); }
+        else        { if (t.vals) (void) qz_dfree(t.vals);    if (t.scal) (void) qz_dfree(t.scal); }
+        t.vals = t.scal = nullptr;
+    }
+}
+
+static bool test_load(const char * model, const qz_gguf & g, const q40_plan & p) {
+    qz_mem_baseline(QZ_NC);
+    qz_loader L[QZ_NC];
+    bool ok = true;
+    for (int c = 0; c < QZ_NC && ok; c++) {
+        qz_mem_scope mem("weights");
+        q40_hooks(L[c], c);
+        if (!L[c].load(model, g, qz_dev_of(c), c)) { fprintf(stderr, "qwen4: card %d load failed\n", c); ok = false; break; }
+        for (const char * h : {"token_embd.weight", "per_layer_token_embd.weight"})
+            if (c > 0 && !qz_host_share(L[c], L[0], h)) { fprintf(stderr, "qwen4: card %d: no host copy of %s\n", c, h); ok = false; }
+        fprintf(stderr, "qwen4: card %d loaded in %.1f s: %.2f GB of VRAM used, the ledger says %.2f GB\n", c,
+                L[c].load_seconds, ((double) L[c].free_before - (double) L[c].free_after) / 1e9, p.w[c] / 1e9);
+    }
+    if (ok) qz_mem_report(stderr, QZ_NC);
+    for (int c = 0; c < QZ_NC; c++) free_weights(L[c]);
+    return ok;
+}
+
+// qz_archs[] entry. M0 (PLAN_QWEN4_ENGINE.md §5): checks the file against the Qwen4-35B-A3B
+// shape quartz is built for (a mismatch prints the probe), then the memory ledger, the host
+// and VRAM checks, optionally a test load of every card's weights; then refuses, as the
+// engine is M2. QZ_QWEN4_PLAN=1 stops after the ledger: nothing here touches a GPU (qz_create has
+// already selected the devices).
 static qz_ctx * create(const char * model, const qz_create_opts & o) {
-    (void) o;
     qz_gguf g;
-    if (!g.open(model)) { fprintf(stderr, "qwen4exp: cannot open %s\n", model); return nullptr; }
-    probe(g, model);
-    fprintf(stderr, "qwen4exp: the engine is not built yet (PLAN_QWEN4.md: phase 2 GatedResidual,"
-                    " phase 3 QSA); refusing to load %s\n", model);
+    if (!g.open(model)) { fprintf(stderr, "qwen4: cannot open %s\n", model); return nullptr; }
+    hparams hp;
+    if (!parse(g, hp) || !check_tensors(g)) {
+        fprintf(stderr, "qwen4: %s is not the Qwen4-35B-A3B Q8_0 GGUF quartz supports; what it carries:\n", model);
+        probe(g);
+        return nullptr;
+    }
+    fprintf(stderr, "qwen4: %s: %s, %lld tensors in %d file(s), tokenizer pre %s, context %d trained\n", model,
+            g.str("general.name").c_str(), (long long) gguf_get_n_tensors(g.ctx), (int) g.ctx->files.size(),
+            g.str("tokenizer.ggml.pre").c_str(), hp.ctx_train);
+    if (QZ_NC != 2) {
+        fprintf(stderr, "qwen4: TP2 only: its %d kv heads do not split over %d cards\n", HKV, QZ_NC);
+        return nullptr;
+    }
+    const int ctx = std::min(o.max_ctx > 0 ? o.max_ctx : 32768, 262144);
+    q40_plan p;
+    if (!q40_ledger(g, ctx, p)) return nullptr;
+    if (qz_env_on("QZ_QWEN4_PLAN")) {
+        fprintf(stderr, "qwen4: QZ_QWEN4_PLAN set: stopping before any GPU call\n");
+        return nullptr;
+    }
+    if (q40_host_check(p) || q40_vram_check(p, ctx)) return nullptr;
+    if (qz_env_on("QZ_QWEN4_LOAD") && !test_load(model, g, p)) return nullptr;
+    fprintf(stderr, "qwen4: the engine is not built yet (PLAN_QWEN4_ENGINE.md: M2 is the decode); refusing to serve %s\n", model);
     return nullptr;
 }
 
