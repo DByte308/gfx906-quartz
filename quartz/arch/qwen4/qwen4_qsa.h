@@ -163,15 +163,22 @@ __device__ __forceinline__ void qsa_select_large(const float * scores, uint8_t *
 }
 
 // Decode: the kept pools in ascending order, list[0] = count, list[1..] = the pools. One block,
-// after qsa_select / qsa_select_large have written keep (each thread a contiguous run).
-template <int THREADS>
-__device__ __forceinline__ void qsa_compact(const uint8_t * keep, int complete, int * list) {
+// after qsa_select / qsa_select_large have written keep (each thread a contiguous run). With
+// NK masks (the MTP verify rows) a pool is listed when any row keeps it.
+template <int THREADS, int NK>
+__device__ __forceinline__ void qsa_compact_n(const uint8_t * const (&keeps)[NK], int complete, int * list) {
     __shared__ int wtot[THREADS / 64];
     const int tid = threadIdx.x, lane = tid & 63, wave = tid >> 6;
     const int per = (complete + THREADS - 1) / THREADS;
     const int b0 = min(tid * per, complete), b1 = min(b0 + per, complete);
+    auto kept = [&](int p) {
+        uint8_t k = 0;
+        #pragma unroll
+        for (int i = 0; i < NK; ++i) k |= keeps[i][p];
+        return k != 0;
+    };
     int n = 0;
-    for (int p = b0; p < b1; ++p) n += keep[p];
+    for (int p = b0; p < b1; ++p) n += kept(p);
     int x = n;
     #pragma unroll
     for (int o = 1; o < 64; o <<= 1) {
@@ -183,9 +190,15 @@ __device__ __forceinline__ void qsa_compact(const uint8_t * keep, int complete, 
     int off = x - n;
     for (int i = 0; i < wave; ++i) off += wtot[i];
     for (int p = b0; p < b1; ++p)
-        if (keep[p]) list[1 + off++] = p;
+        if (kept(p)) list[1 + off++] = p;
     if (tid == THREADS - 1) list[0] = off;
     __syncthreads();
+}
+
+template <int THREADS>
+__device__ __forceinline__ void qsa_compact(const uint8_t * keep, int complete, int * list) {
+    const uint8_t * const keeps[1] = {keep};
+    qsa_compact_n<THREADS, 1>(keeps, complete, list);
 }
 
 __global__ void qsa_score_tiles(const __half * pooled, const float * q, float * scores,

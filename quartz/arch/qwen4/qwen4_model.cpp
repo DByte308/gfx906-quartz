@@ -305,28 +305,77 @@ public:
                 draft_sampler.rng.seed(sampling.seed ^ 0x5bd1e995u);
                 next = smp ? sample(sampler) : next;
                 ++st.decode_cycles;
-                int proposals = 0, accepted = 0;
+                int T = 2;
+                if (const char * ev = getenv("QZ_QWEN4_MTP")) {
+                    const int v = atoi(ev);
+                    if (v >= 2 && v <= 3) T = v;
+                }
+                if (smp) T = 2;   // sampled speculative verify runs T=2
+                const int n_draft = T - 1;
+                int proposals = 0, accepted = 0, rounds = 0;
+                int prev_n_acc = 0;
+                q4c_mtp_cu prev_cu[2] = {};
+                const float * draft_hid[2] = {engine.Y[0].h.R, engine.Y[1].h.R};
                 while (st.n_gen < max_new && !(why = emit(next)) && st.n_gen < max_new) {
                     const int32_t anchor = next;
                     const int pos = (int) engine.toks.size();
-                    engine.launch<1, true>({{anchor, 0}, {}}, pos);
-                    const int32_t draft = smp ? sample(draft_sampler) : engine.best_token();
-                    engine.verify(anchor, draft, pos);
-                    ++st.decode_cycles;
-                    ++proposals;
-                    const qz_spec_out result = smp ? accept(sampler, draft_sampler, draft)
-                                                   : greedy_verify(draft);
-                    commit_round(anchor, draft, pos, result.accepted);
-                    if (result.accepted) {
-                        ++accepted;
-                        why = emit(draft);
-                        if (why || st.n_gen == max_new) break;
-                        next = smp ? sample(sampler, 1) : engine.best_token(1);
+                    int vtoks[Q4_TMAX] = {anchor};
+                    int vbest[Q4_TMAX] = {};
+                    if (smp) {
+                        engine.launch_mtp(prev_n_acc, prev_cu, anchor, pos, draft_hid, 1, nullptr);
+                        vtoks[1] = sample(draft_sampler);
+                        engine.verify(T, vtoks, pos, prev_n_acc, nullptr);
                     } else {
-                        next = result.id;
+                        engine.mtp_and_verify(T, prev_n_acc, prev_cu, anchor, pos, draft_hid, vtoks + 1, vbest);
+                    }
+                    ++st.decode_cycles;
+                    ++rounds;
+                    proposals += n_draft;
+                    engine.toks.push_back(anchor);
+                    if (smp) {
+                        const qz_spec_out result = accept(sampler, draft_sampler, vtoks[1]);
+                        prev_n_acc = result.accepted ? 1 : 0;
+                        if (result.accepted) {
+                            engine.toks.push_back(vtoks[1]);
+                            for (int c = 0; c < 2; ++c) {
+                                prev_cu[c].tok[0] = vtoks[1];
+                                prev_cu[c].pos[0] = pos + 1;
+                                prev_cu[c].hid[0] = engine.Y[c].rows[0].R;
+                                draft_hid[c] = engine.Y[c].rows[1].R;
+                            }
+                            ++accepted;
+                            why = emit(vtoks[1]);
+                            if (why || st.n_gen == max_new) break;
+                            next = sample(sampler, 1);
+                        } else {
+                            for (int c = 0; c < 2; ++c) draft_hid[c] = engine.Y[c].rows[0].R;
+                            next = result.id;
+                        }
+                    } else {
+                        int m = 0;
+                        int target = vbest[0];
+                        while (m < n_draft && target == vtoks[m + 1]) {
+                            ++m;
+                            target = vbest[m];
+                        }
+                        prev_n_acc = m;
+                        accepted += m;
+                        for (int k = 0; k < m; ++k) {
+                            engine.toks.push_back(vtoks[k + 1]);
+                            for (int c = 0; c < 2; ++c) {
+                                prev_cu[c].tok[k] = vtoks[k + 1];
+                                prev_cu[c].pos[k] = pos + 1 + k;
+                                prev_cu[c].hid[k] = engine.Y[c].rows[k].R;
+                            }
+                            why = emit(vtoks[k + 1]);
+                            if (why || st.n_gen == max_new) break;
+                        }
+                        if (why || st.n_gen == max_new) break;
+                        for (int c = 0; c < 2; ++c) draft_hid[c] = engine.Y[c].rows[m].R;
+                        next = target;
                     }
                 }
-                if (qz_env_on("QZ_RLOG")) fprintf(stderr, "qwen4: MTP accepted %d/%d proposals\n", accepted, proposals);
+                if (qz_env_on("QZ_RLOG")) fprintf(stderr, "qwen4: MTP(T=%d) accepted %d/%d proposals\n", T, accepted, proposals);
             } else {
                 for (int i = 0; i < max_new; ++i) {
                     if (aborted) { why = 2; break; }
@@ -468,32 +517,10 @@ private:
         return qz_spec_row(ids, p.data(), np, draft, probability(draft), qv, u, residual);
     }
 
-    void commit_round(int32_t anchor, int32_t draft, int pos, bool accepted) {
-        // The rejected target K/V and QSA suffix is overwritten before its next
-        // read. Recurrent state must be restored immediately to the anchor.
-        if (accepted) {
-            const float * hidden[] = {engine.Y[0].h.R, engine.Y[1].h.R};
-            engine.mtp_fill(&draft, pos + 1, 1, hidden);
-        }
-        for (int c = 0; c < 2; ++c) {
-            engine.on(c);
-            const auto & state = engine.Y[c];
-            const hipStream_t stream = engine.P[c].st;
-            if (!accepted)
-                QR_CHECK(hipMemcpyAsync(engine.C[c].recurrent, state.h.rollback, QR_RECURRENT * sizeof(float),
-                                        hipMemcpyDeviceToDevice, stream));
-            QR_CHECK(hipMemcpyAsync(engine.C[c].mtp_hidden, accepted ? state.second.R : state.h.R,
-                                    HCD * sizeof(float), hipMemcpyDeviceToDevice, stream));
-        }
-        sync_prefill();
-        engine.toks.push_back(anchor);
-        if (accepted) engine.toks.push_back(draft);
-    }
-
     void read_topk(qz_sampler & sampler, int row) {
         for (int c = 0; c < 2; ++c) {
             engine.on(c);
-            const float * logits = row == 0 ? engine.C[c].logits : engine.Y[c].second.logits;
+            const float * logits = row == 0 ? engine.C[c].logits : engine.Y[c].rows[row].logits;
             qz_topk_rows<<<QZ_TOPK_NB, 256>>>(logits, engine.nvl, c * engine.nvl, topk[c]);
             QR_CHECK(hipGetLastError());
         }
