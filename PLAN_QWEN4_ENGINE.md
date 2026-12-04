@@ -292,8 +292,11 @@ is stepped by the cycle (its logits). `QWEN4_ENGINE=prefill m2_run …` (`qz_qwe
 - TP2 sums: `qz_xcopy` of the partials, added in card order, double-buffered.
 - Results: chat_short per layer vs M2a at rounding level (layer 0 0.4–1.6 %, last-token
   logits 0.088), greedy 8 / 8. 2050 tokens (chunks 2048 + 1, then the step): equal to
-  llama.cpp for 6 tokens (M2a: 7). Last-token drift vs M2a does not grow with length
-  (cycle 0.126 / 0.093, prefill 0.105 / 0.049 at 128 / 512 tokens).
+  llama.cpp for 6 tokens (M2a: 7). Last-token logit drift vs M2a (max rel): cycle
+  0.126 / 0.093 / 0.398, prefill 0.105 / 0.049 / 0.345 at 128 / 512 / 1024 tokens; at
+  1024 the prefill keeps M2a's top token, the cycle does not. Open: whether the 1024 jump
+  is a near-tie prompt or real accumulation — check with teacher forcing over several
+  long prompts and llama.cpp's own batched-vs-`-c1` spread at 1024 (first item of M3b).
 - Speed: 140 tok/s at 2049 rows — not tuned (M3b).
 
 **M4 — QSA beyond 2048.** Side pools in prefill and decode, indexer, top-512 selection
@@ -324,6 +327,8 @@ both run and agree with M2a and llama.cpp to rounding level up to 2048 tokens. N
 order; 1 and 2 are independent of each other.
 
 1. **M3b — prefill speed** (target: thousands of tok/s at 2048-row chunks).
+   - First: settle the 1024-token drift noted under M3 (llama.cpp's own spread at the
+     same length is the yardstick).
    - Profile a 2049-row prefill with `rocprofv3 --kernel-trace --stats`; record the
      per-kernel split here.
    - Attention: port qwen35's `pf_flash2` (HD 256, register-tiled, f16 K / V) for 8 local
