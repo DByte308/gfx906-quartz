@@ -1,0 +1,6 @@
+<|im_start|>system
+Reasoning effort is set to low.<|im_end|>
+<|im_start|>user
+How many prime numbers are there below 30? Think briefly.<|im_end|>
+<|im_start|>assistant
+<think>

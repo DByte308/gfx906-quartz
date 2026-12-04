@@ -135,6 +135,29 @@ must print each card's VRAM use next to the ledger's 19.1 GB, then refuse.
 logits — stored as files. On CPU: numpy references for the pieces quartz implements
 alone (GR at 2048/256 via `qwen4_gr_check.py`, the PLE hash vs llama.cpp's row ids,
 the MoE router). *Check*: the numpy PLE row ids equal llama.cpp's on the prompt set.
+*Tooling built 2026-12-04* (`scripts/qwen4_ref/`):
+- `ref_dump.cpp` links libllama and dumps through `cb_eval`. It writes
+  `<name>__c<chunk>__o<occ>.npy`, where o0 is a layer's attention GR and o1 its FFN GR.
+  It also writes tokens, last logits and the greedy tokens. `--ids` takes raw token ids.
+  `build.sh` builds it into `build-cpu/` or `build/`.
+- `make_prompts.py` renders the six prompts through the GGUF's own chat template.
+  `run.sh` runs them on the CPU build by default.
+- `quartz/arch/qwen4/qwen4_ple.h` is the PLE row hash, for both host and device. It matches
+  `check.py ple-selftest` on all 25,600 rows across 4 context cases.
+- `check.py ple|router|gr|diff` compares the dumps with numpy recomputed from the GGUF's
+  own weights.
+- `qwen4_gr_check.py` was redone at 2048/256 with the per-stream folded norm weight:
+  mix 7.5e-7, combine 8.1e-7.
+
+Converter's tiny test GGUF: not usable with llama.cpp #33626, whose PLE shapes differ
+from it (`ple_key` is 8×128 in the fixture, llama.cpp expects 32×128).
+
+**Open**:
+- Once the download completes, run
+  `MODEL=~/Downloads/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf scripts/qwen4_ref/run.sh`.
+  On the CPU this takes hours for doc_16k.
+- Then run `check.py ple`, `check.py router` and `check.py gr` on `~/projects/qwen4-ref/chat_short`
+  and `~/projects/qwen4-ref/eos_mid`.
 
 **M2 — decode trunk, ≤ 2048 tokens, no MTP.** The cycle copied from qwen35, re-dimensioned;
 GR mix/combine in phases A/G/J; GDN sigmoid gate; MoE in phase J; PLE ahead of layer 1's

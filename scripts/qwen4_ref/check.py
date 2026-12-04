@@ -1,0 +1,243 @@
+#!/usr/bin/env python3
+# M1 checks (PLAN_QWEN4_ENGINE.md §5): independent NumPy transcriptions of the pieces quartz
+# implements, checked against llama.cpp's dumps (ref_dump / run.sh) and the GGUF itself.
+#
+#   check.py ple-selftest <model.gguf> <ple_test binary>   Python hash vs quartz's qwen4_ple.h
+#   check.py ple    <dumpdir> <model.gguf>   hash + table rows vs llama.cpp's ple_embd
+#   check.py router <dumpdir>                softmax top-8 renorm vs ffn_moe_topk / _weights_norm
+#   check.py gr     <dumpdir> <model.gguf>   GR norm / mix / inject / combine vs the hc_* dumps
+#   check.py diff   <dir_a> <dir_b>          every common .npy: max abs / relative error
+#
+# <model.gguf> is the first file of the split; the others are found by name.
+import glob, os, re, struct, subprocess, sys
+import numpy as np
+
+# ---------------------------------------------------------------- GGUF ----
+GGML_BLOCK = {0: (1, 4), 1: (1, 2), 30: (1, 2), 8: (32, 34), 26: (1, 4)}   # F32 F16 BF16 Q8_0 I32
+SZ = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
+SCALAR = {0: '<u1', 1: '<i1', 2: '<u2', 3: '<i2', 4: '<u4', 5: '<i4', 6: '<f4', 7: '<u1', 10: '<u8', 11: '<i8', 12: '<f8'}
+
+class GGUF:
+    """metadata of the first file, tensors of every shard (memory-mapped)"""
+    def __init__(self, path):
+        self.kv, self.t = {}, {}
+        m = re.match(r'(.*)-00001-of-(\d{5})\.gguf$', path)
+        files = [path] if not m else [f'{m[1]}-{i:05d}-of-{m[2]}.gguf' for i in range(1, int(m[2]) + 1)]
+        for fi, p in enumerate(files):
+            self._read(p, fi == 0)
+
+    def _read(self, path, meta):
+        def rd(f, fmt): return struct.unpack('<' + fmt, f.read(struct.calcsize('<' + fmt)))[0]
+        def rs(f): return f.read(rd(f, 'Q')).decode('utf-8', 'replace')
+        def val(f, t):
+            if t == 8: return rs(f)
+            if t == 9:
+                at, n = rd(f, 'I'), rd(f, 'Q')
+                if at in (8, 9): return [val(f, at) for _ in range(n)]
+                return np.frombuffer(f.read(SZ[at] * n), dtype=SCALAR[at]).copy()
+            return np.frombuffer(f.read(SZ[t]), dtype=SCALAR[t])[0]
+        with open(path, 'rb') as f:
+            assert f.read(4) == b'GGUF', path
+            rd(f, 'I'); nt, nkv = rd(f, 'Q'), rd(f, 'Q')
+            kv = {}
+            for _ in range(nkv):
+                k = rs(f); kv[k] = val(f, rd(f, 'I'))
+            infos = []
+            for _ in range(nt):
+                name = rs(f); nd = rd(f, 'I'); ne = [rd(f, 'Q') for _ in range(nd)]
+                infos.append((name, ne, rd(f, 'I'), rd(f, 'Q')))
+            align = int(kv.get('general.alignment', 32))
+            data = (f.tell() + align - 1) // align * align
+        if meta: self.kv = kv
+        mm = np.memmap(path, dtype=np.uint8, mode='r')
+        for name, ne, ty, off in infos:
+            self.t[name] = (mm, data + off, ne, ty)
+
+    def rows(self, name, idx=None):
+        """rows of a 2-D view [ne1 x ne0] as float32 (all of them, or the list idx)"""
+        mm, off, ne, ty = self.t[name]
+        k = ne[0]
+        nrows = int(np.prod(ne[1:])) if len(ne) > 1 else 1
+        bs, bb = GGML_BLOCK[ty]
+        rb = k // bs * bb
+        idx = np.arange(nrows) if idx is None else np.asarray(idx)
+        raw = np.stack([np.asarray(mm[off + r * rb: off + (r + 1) * rb]) for r in idx]) if len(idx) < 4096 or len(idx) != nrows \
+            else np.asarray(mm[off: off + nrows * rb]).reshape(nrows, rb)
+        if ty == 8:   # Q8_0: f16 scale + 32 int8
+            b = raw.reshape(len(idx), k // 32, 34)
+            d = b[:, :, :2].copy().view(np.float16).astype(np.float32)
+            q = b[:, :, 2:].copy().view(np.int8).astype(np.float32)
+            return (q * d).reshape(len(idx), k)
+        if ty == 0: return raw.copy().view(np.float32).reshape(len(idx), k)
+        if ty == 1: return raw.copy().view(np.float16).astype(np.float32).reshape(len(idx), k)
+        if ty == 30: return (raw.copy().view(np.uint16).astype(np.uint32) << 16).view(np.float32).reshape(len(idx), k)
+        raise ValueError(f'{name}: type {ty}')
+
+    def vec(self, name):
+        return self.rows(name)[0] if len(self.t[name][2]) == 1 else self.rows(name)
+
+    def ints(self, key):
+        return [int(x) for x in self.kv[key]]
+
+# ---------------------------------------------------------------- dumps ----
+def dumps(d, name):
+    """{(layer, occurrence): array concatenated over the prompt chunks along the token axis}"""
+    out = {}
+    pat = re.compile(re.escape(name) + r'(?:-(\d+))?__c(\d+)__o(\d+)\.npy$')
+    for p in sorted(glob.glob(os.path.join(d, name + '*__c*__o*.npy'))):
+        m = pat.search(os.path.basename(p))
+        if not m: continue
+        il = int(m[1]) if m[1] else -1
+        out.setdefault((il, int(m[3])), []).append((int(m[2]), np.load(p)))
+    return {k: np.concatenate([a for _, a in sorted(v, key=lambda x: x[0])], axis=0) for k, v in out.items()}
+
+def err(a, b):
+    a = np.asarray(a, np.float64).ravel(); b = np.asarray(b, np.float64).ravel()
+    d = np.abs(a - b)
+    return d.max(), d.max() / max(np.abs(b).max(), 1e-30)
+
+# ---------------------------------------------------------------- PLE ----
+def ple_hparams(g):
+    k = 'qwen4exp.ple.'
+    return dict(mul=[np.uint64(x) for x in g.kv[k + 'layer_multipliers']],
+                off=g.ints(k + 'head_offsets'), voc=g.ints(k + 'head_vocab_sizes'),
+                eos=int(g.kv[k + 'eos_token_id']), n=int(g.kv[k + 'ngram_size']), hpn=int(g.kv[k + 'heads_per_ngram']))
+
+def ple_rows(toks, hp, before=(-1, -1)):
+    """llama.cpp's set_input, transcribed: [T, heads] rows for a sequence"""
+    seq = list(before[::-1]) + list(toks)       # [prev2, prev1, toks...]
+    out = []
+    with np.errstate(over='ignore'):
+        for i in range(len(toks)):
+            j = i + 2
+            ctx = [toks[i]]
+            cut = False
+            for s in range(1, hp['n']):
+                t = -1 if cut else seq[j - s]
+                cut = cut or t < 0 or t == hp['eos']
+                ctx.append(hp['eos'] if cut else t)
+            r = []
+            for n in range(2, hp['n'] + 1):
+                mixed = np.uint64(ctx[0]) * hp['mul'][0]
+                for q in range(1, n):
+                    mixed ^= np.uint64(ctx[q]) * hp['mul'][q]
+                base = (n - 2) * hp['hpn']
+                for gi in range(hp['hpn']):
+                    h = base + gi
+                    r.append(int(mixed % np.uint64(hp['voc'][h])) + hp['off'][h])
+            out.append(r)
+    return np.array(out, dtype=np.int64)
+
+def cmd_ple_selftest(model, binary):
+    hp = ple_hparams(GGUF(model))
+    rng = np.random.default_rng(1)
+    toks = rng.integers(0, 248320, 400)
+    toks[[17, 18, 100, 250]] = hp['eos']                 # EOS mid-sequence cuts the window
+    for before in [(-1, -1), (hp['eos'], 5), (123, -1), (77, 88)]:
+        want = ple_rows(toks, hp, before)
+        inp = ' '.join(map(str, [before[0], before[1], len(toks)] + list(toks)))
+        got = subprocess.run([binary, model], input=inp, capture_output=True, text=True, check=True).stdout.split()
+        got = np.array(list(map(int, got)), dtype=np.int64).reshape(want.shape)
+        bad = int((got != want).sum())
+        print(f'ple-selftest before={before}: {want.size} rows, {bad} differ')
+        if bad: sys.exit(1)
+
+def cmd_ple(d, model):
+    g = GGUF(model); hp = ple_hparams(g)
+    toks = np.load(os.path.join(d, 'tokens.npy'))
+    emb = dumps(d, 'ple_embd')[(-1, 0)]                 # [T, 16 * 128]
+    rows = ple_rows(toks, hp)
+    tab = g.rows('per_layer_token_embd.weight', rows.ravel()).reshape(len(toks), -1)
+    a, r = err(tab, emb)
+    print(f'ple: {len(toks)} tokens, gathered rows vs llama.cpp ple_embd: max abs {a:.3g}, rel {r:.3g}')
+    return r < 1e-6
+
+# ---------------------------------------------------------------- router ----
+def cmd_router(d):
+    logits, topk, wn = dumps(d, 'ffn_moe_logits'), dumps(d, 'ffn_moe_topk'), dumps(d, 'ffn_moe_weights_norm')
+    worst, mism = 0.0, 0
+    for key in sorted(logits):
+        l = logits[key].astype(np.float64)                 # [T, 256]
+        p = np.exp(l - l.max(-1, keepdims=True)); p /= p.sum(-1, keepdims=True)
+        k = topk[key].reshape(len(l), -1).shape[1] if key in topk else 8   # expert_used_count
+        sel = np.argsort(-p, axis=-1, kind='stable')[:, :k]
+        w = np.take_along_axis(p, sel, -1); w /= w.sum(-1, keepdims=True)
+        if key in topk:
+            ref = topk[key].reshape(len(l), -1)
+            mism += int(sum(set(a) != set(b) for a, b in zip(sel, ref)))
+            refw = wn[key].reshape(len(l), -1) if key in wn else None
+            if refw is not None:
+                # llama.cpp's weights follow its topk order: compare per selected expert
+                for a, b, wa, wb in zip(sel, ref, w, refw):
+                    m = dict(zip(b, wb))
+                    worst = max(worst, max(abs(m.get(e, 0) - x) for e, x in zip(a, wa)))
+    print(f'router: {len(logits)} layers, top-k sets differing on {mism} tokens, max weight diff {worst:.3g}')
+    return mism == 0 and worst < 1e-4
+
+# ---------------------------------------------------------------- GR ----
+def cmd_gr(d, model):
+    g = GGUF(model)
+    D, HC = int(g.kv['qwen4exp.embedding_length']), int(g.kv['qwen4exp.hyper_connection.count'])
+    R = int(g.kv['qwen4exp.hyper_connection.low_rank'])
+    eps = float(g.kv['qwen4exp.attention.layer_norm_rms_epsilon'])
+    ple_layer = int(g.kv['qwen4exp.ple.layers'][0]) if 'qwen4exp.ple.layers' in g.kv else -1
+    norm, gate, inj, mixed, comb = (dumps(d, n) for n in ('hc_norm', 'hc_gate', 'hc_inject', 'hc_mixed', 'hc_combine'))
+    ok = True
+    for (il, o) in sorted(mixed):
+        if il < 0: continue
+        br = 'attn' if o == 0 else 'ffn'
+        xn = norm[(il, o)].reshape(-1, HC * D).astype(np.float64)
+        if f'blk.{il}.hc_{br}_down_inject.weight' in g.t:   # merged: the low-rank rows, then the inject rows
+            wdi = g.rows(f'blk.{il}.hc_{br}_down_inject.weight').astype(np.float64)   # [R + HC, HC*D]
+        else:
+            wdi = np.concatenate([g.rows(f'blk.{il}.hc_{br}_down.weight'), g.rows(f'blk.{il}.hc_{br}_inject.weight')]).astype(np.float64)
+        wup = g.rows(f'blk.{il}.hc_{br}_up.weight').astype(np.float64)            # [HC*D, R]
+        li = xn @ wdi.T / HC
+        lo, inject = li[:, :R], li[:, R:]
+        lo = lo / (1 + np.exp(-lo))
+        gt = lo @ wup.T                                                           # [T, HC*D]
+        y = (xn * (1 / (1 + np.exp(-gt)))).reshape(-1, HC, D).mean(1)
+        e_inj, e_gate, e_mix = err(inject, inj[(il, o)]), err(gt, gate[(il, o)]), err(y, mixed[(il, o)])
+        # the norm, from the stream input: the previous combine (layer il-1's FFN, or this
+        # layer's attention for o = 1); the PLE layer's attention input also carries PLE and
+        # layer 0's is the initial streams, so those two are skipped
+        src = (il, 0) if o == 1 else (il - 1, 1)
+        skip = o == 0 and (il == 0 or il == ple_layer)
+        e_norm = None
+        if src in comb and not skip:
+            x = comb[src].reshape(-1, HC, D).astype(np.float64)
+            w = g.vec(f'blk.{il}.hc_{br}_norm.weight').reshape(HC, D)
+            xr = x / np.sqrt((x * x).mean(-1, keepdims=True) + eps) * w
+            e_norm = err(xr.reshape(-1, HC * D), xn)
+        # combine, self-consistent: (out - x) / (2 sigmoid(inject)) is the same block output on every stream
+        e_comb = None
+        if (il, o) in comb and src in comb and not skip:
+            x = comb[src].reshape(-1, HC, D).astype(np.float64)
+            out = comb[(il, o)].reshape(-1, HC, D).astype(np.float64)
+            b = (out - x) / (2 / (1 + np.exp(-inject.reshape(-1, HC, 1))))
+            e_comb = err(b, np.broadcast_to(b.mean(1, keepdims=True), b.shape))
+        rels = [e[1] for e in (e_inj, e_gate, e_mix) + tuple(x for x in (e_norm, e_comb) if x)]
+        bad = max(rels) > 2e-3
+        ok &= not bad
+        if bad or il in (0, 1, 2, 3, 39, 40):
+            f = lambda e: '-' if e is None else f'{e[1]:.2g}'
+            print(f'gr L{il:2d} {br:4s}: rel err inject {f(e_inj)} gate {f(e_gate)} mixed {f(e_mix)} norm {f(e_norm)} combine {f(e_comb)}' + ('  <-- BAD' if bad else ''))
+    print('gr:', 'ok' if ok else 'MISMATCH')
+    return ok
+
+# ---------------------------------------------------------------- diff ----
+def cmd_diff(a, b):
+    fa = {os.path.basename(p) for p in glob.glob(os.path.join(a, '*.npy'))}
+    fb = {os.path.basename(p) for p in glob.glob(os.path.join(b, '*.npy'))}
+    for n in sorted(fa & fb):
+        x, y = np.load(os.path.join(a, n)), np.load(os.path.join(b, n))
+        if x.shape != y.shape: print(f'{n}: shape {x.shape} vs {y.shape}'); continue
+        if x.dtype.kind == 'i': print(f'{n}: {int((x != y).sum())} of {x.size} differ'); continue
+        ab, rel = err(x, y)
+        print(f'{n}: max abs {ab:.3g} rel {rel:.3g}')
+    for n in sorted(fa ^ fb): print(f'{n}: only in {"a" if n in fa else "b"}')
+
+if __name__ == '__main__':
+    cmd, args = sys.argv[1], sys.argv[2:]
+    r = {'ple-selftest': cmd_ple_selftest, 'ple': cmd_ple, 'router': cmd_router, 'gr': cmd_gr, 'diff': cmd_diff}[cmd](*args)
+    sys.exit(0 if r is None or r else 1)

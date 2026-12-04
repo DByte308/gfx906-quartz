@@ -118,7 +118,8 @@ truncated tail does. Everything here is from code, not docs.
 (hc_lowrank = 320):
 
 ```
-norm:   hn = GemmaRMSNorm_per_branch(R)        # x_norm * (1 + w), zero-init w, eps 1e-6
+norm:   hn = RMSNorm_per_stream(R) * w         # w [hc, hs] per stream; HF's Gemma (1 + w) is
+                                              # folded by the converter: the GGUF stores 1 + w
 mix:    t  = silu(W_down · hn / hc)           # [hc*hs] -> [r]
         g  = sigmoid(W_up · t)                # [r] -> [hc*hs], unflattened [hc, hs]
         y  = mean_over_streams(g * hn)        # the block's input, [hs]

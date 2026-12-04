@@ -4,23 +4,25 @@
 #   mix:     t = silu(W_down·norm(R)/hc); g = sigmoid(W_up·t);
 #            y = mean_over_hc(g * norm(R))
 #   combine: q = 2*sigmoid(W_inject·norm(R)/hc); R' = R + q ⊗ y
-# norm is Gemma-style per-branch RMSNorm: x_norm * (1 + w), eps 1e-6, per stream.
+# norm is RMSNorm over each stream (eps 1e-6) times a per-stream weight [hc][hs]: the GGUF
+# stores the Gemma gamma already folded to (1 + w), so the engine multiplies by it as is
+# (llama.cpp build_hc_mix). The real-weight check against llama.cpp is qwen4_ref/check.py gr.
 # The C++ side runs the same math in f32 with engine-style loops; both must agree.
 import math, random, struct, subprocess, sys, os
 
-HC, HS, R = 4, 5120, 320          # hc_count, hidden, hc_lowrank
+HC, HS, R = 4, 2048, 256          # hc_count, hidden, hc_lowrank (Qwen4-35B-A3B)
 EPS = 1e-6
 random.seed(42)
 
 def silu(x):  return x / (1.0 + math.exp(-x)) if x > -50 else 0.0
 def sigmoid(x): return 1.0 / (1.0 + math.exp(-x)) if x > -50 else 0.0
 
-def norm(R, w):                    # R [hc][hs] -> [hc][hs], Gemma (1+w), w shared per branch
+def norm(R, w):                    # R [hc][hs] -> [hc][hs], w [hc*hs] per stream, folded
     out = []
     for h in range(HC):
         ss = sum(x * x for x in R[h]) / HS
         inv = 1.0 / math.sqrt(ss + EPS)
-        out.append([R[h][i] * inv * (1.0 + w[i]) for i in range(HS)])
+        out.append([R[h][i] * inv * w[h * HS + i] for i in range(HS)])
     return out
 
 def mix(R, w_norm, wd, wu):
@@ -62,7 +64,7 @@ def combine(y, R, w_norm, wi):
 # random weights and state, modest scale to keep the O(HC*HS*R) python loops sane
 R_ = 32                            # reduced low rank for the f64 reference
 scale = 0.02
-w_norm = [random.uniform(-0.5, 0.5) for _ in range(HS)]
+w_norm = [random.uniform(0.5, 1.5) for _ in range(HC * HS)]
 wd  = [random.uniform(-scale, scale) for _ in range(R_ * HC * HS)]
 wu  = [random.uniform(-scale, scale) for _ in range(HC * HS * R_)]
 wi  = [random.uniform(-scale, scale) for _ in range(HC * HC * HS)]
@@ -86,20 +88,20 @@ cpp = r'''
 static float silu(float x){ return x / (1.f + std::exp(-x)); }
 static float sigmoid(float x){ return 1.f / (1.f + std::exp(-x)); }
 int main(){
-    const int HC = 4, HS = 5120, R = 32; const float EPS = 1e-6f;
+    const int HC = 4, HS = 2048, R = 32; const float EPS = 1e-6f;
     FILE * in = fopen("/tmp/qwen4_gr_in.f32", "rb");
     if (!in) { printf("no input\n"); return 1; }
-    std::vector<float> w_norm(HS), wd((size_t)R*HC*HS), wu((size_t)HC*HS*R), wi((size_t)HC*HC*HS), Rst((size_t)HC*HS);
+    std::vector<float> w_norm((size_t)HC*HS), wd((size_t)R*HC*HS), wu((size_t)HC*HS*R), wi((size_t)HC*HC*HS), Rst((size_t)HC*HS);
     auto rd = [&](std::vector<float> & v){ return fread(v.data(), 4, v.size(), in) == v.size(); };
     if (!rd(w_norm) || !rd(wd) || !rd(wu) || !rd(wi) || !rd(Rst)) { printf("short input\n"); return 1; }
     fclose(in);
     std::vector<float> hn((size_t)HC*HS), t(R), g((size_t)HC*HS), y(HS);
-    // per-branch Gemma norm
+    // RMS norm per stream, per-stream folded weight
     for (int h = 0; h < HC; h++) {
         float ss = 0.f;
         for (int i = 0; i < HS; i++) { const float v = Rst[h*HS+i]; ss += v*v; }
         const float inv = 1.f / std::sqrt(ss / HS + EPS);
-        for (int i = 0; i < HS; i++) hn[h*HS+i] = Rst[h*HS+i] * inv * (1.f + w_norm[i]);
+        for (int i = 0; i < HS; i++) hn[h*HS+i] = Rst[h*HS+i] * inv * w_norm[h*HS+i];
     }
     // mix: down (row-major [R][HC*HS]), silu(/hc), up ([HC*HS][R]), sigmoid, mean over hc
     for (int r = 0; r < R; r++) {
