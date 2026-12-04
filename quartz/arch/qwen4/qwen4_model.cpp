@@ -16,6 +16,7 @@ namespace q40 {
 #include "qwen4_ref_kernels.h"
 #include "qwen4_ref.h"
 #include "qwen4_cycle.h"
+#include "qwen4_prefill.h"
 
 // The tensor families of the qwen4exp GGUF, as pinned by llama.cpp's MODEL_TENSORS
 // (merged #33626, gguf-py constants.py). Matched loosely over layer-name suffixes so a

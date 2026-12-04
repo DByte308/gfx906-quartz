@@ -256,7 +256,7 @@ Results on the MI50s:
   - Barrier count.
   - The weights alone (about 1.6 GB per card per token) would allow several times this.
 
-*M2c, following llama.cpp's single-token path bit for bit (in progress)*. The batched and
+*M2c, following llama.cpp's single-token path bit for bit (closed 2026-12-04 after the GEMVs)*. The batched and
 token-by-token runs of llama.cpp disagree with each other: on `code` `-c 1` leaves the batched
 generation after 8 tokens, and its logits differ from the batched run's by 0.087, as much as
 quartz's. So the reachable target for decode is the token-by-token path, mirrored operation
@@ -269,23 +269,32 @@ by operation, checked against `ref_dump -c 1` dumps:
   Cost: 68 → 63 tok/s.
 - Greedy after this step: chat_think 64/64 (was 10), eos_mid 64/64 vs `-c 1`; code still
   splits at 37 (batched) / 8 (`-c 1`).
-- Open: RMS norm (vec path, block 512, `rsqrtf`), GDN conv / l2 norm / delta-net / gated
+- Closed here by decision: the remaining differences are rounding, not error — llama.cpp's
+  two paths disagree by as much — and full bit-exactness would cost a TP change and speed.
+  Acceptance stays statistical (rounding-level per-layer `cmp`, greedy on the short
+  prompts, near-tie margins checked by teacher forcing). What full exactness would take:
+  RMS norm (vec path, block 512, `rsqrtf`), GDN conv / l2 norm / delta-net / gated
   norm, attention (f16 KV, flash-attention vec kernel), softmax / top-k / renorm, the f32
   GEMVs (router, shared gate), the fused hc_pre / hc_post kernels, PLE. Two need a TP
   change: ssm_out and attn_output are split over K, and llama.cpp's per-thread chains cross
   the cut, so bit-exactness needs them row-split with the input gathered (one more
   exchange per block); the MoE needs per-expert partials exchanged before the weighting.
 
-**M3 — chunked prefill.** 2048-token chunks: GR on [M, 8192] rows, grouped expert GEMMs,
-PLE over a chunk with the carried 2 tokens and conv history, the GDN scan.
-Expert GEMMs: start from inkling2's `ink2_prefill.h` and take the routing/tiling of
-mx-llama.cpp's Q8_0 repacked MoE path (`q8_repack/mul-mat-id.cu`, the `HAS_IDS`
-templates in `repack-kernels.cuh`), as `pf_gemm` did for dense. The shape argues for it:
-a 2048-token chunk routes 2048 × 8 = 16384 assignments over 256 experts, ~64 per expert
-— narrow, uneven tiles, which is what its prefix-sum tile list and 32-wide variant are
-for. The shared expert (all tokens) stays a plain `pf_gemm` with the SWI gate\|up epilogue.
-*Check*: prefill + decode gives the same tokens as decode-only; chunk-boundary prompts
-(2047/2048/2049) included; prefill MB/s logged.
+**M3 — chunked prefill (built 2026-12-04, `qwen4_prefill.h`).** Chunks of up to 2048
+rows through the 40 layers one operation at a time on both cards; the last prompt token
+is stepped by the cycle (its logits). `QWEN4_ENGINE=prefill m2_run …` (`qz_qwen4_m3_run`).
+- Dense projections: `pf_gemm`; the shared expert's gate | up in one SWI `pf_gemm`.
+- Experts: inkling2's grouped GEMM (counting sort, tile lists A / B / C), copied with
+  separate gate / up tensors and a SwiGLU epilogue writing the down GEMM's planes.
+- GR, GDN conv / l2 norm / gated norm, attention prep, PLE gates: one block per row, the
+  cycle's arithmetic. GDN scan: a block per v head, state row in registers, rows in
+  decode order. Attention: causal, one block per (row, head), f32 KV (bring-up).
+- TP2 sums: `qz_xcopy` of the partials, added in card order, double-buffered.
+- Results: chat_short per layer vs M2a at rounding level (layer 0 0.4–1.6 %, last-token
+  logits 0.088), greedy 8 / 8. 2050 tokens (chunks 2048 + 1, then the step): equal to
+  llama.cpp for 6 tokens (M2a: 7). Last-token drift vs M2a does not grow with length
+  (cycle 0.126 / 0.093, prefill 0.105 / 0.049 at 128 / 512 tokens).
+- Speed: 140 tok/s at 2049 rows — not tuned (M3b).
 
 **M4 — QSA beyond 2048.** Side pools in prefill and decode, indexer, top-512 selection
 (`topk.h`), −inf mask over the fl9 scan. *Check*: greedy equality vs llama.cpp at 3k and
@@ -307,6 +316,42 @@ adding-a-model rows, bench numbers vs llama.cpp.
 **M8 — later.** Vision mmproj; engram tables in other types; long-context page table
 (1M); the QSA gather variant; dense Qwen4-27B when it ships (`n_expert` 0: same engine,
 dense FFN); TP4 (HKV 2 does not split over 4 cards — replicate KV or skip).
+
+## 5b. Remaining steps (as of 2026-12-04)
+
+Where things stand: decode (M2b, 63 tok/s at short context) and prefill (M3, 140 tok/s)
+both run and agree with M2a and llama.cpp to rounding level up to 2048 tokens. Next, in
+order; 1 and 2 are independent of each other.
+
+1. **M3b — prefill speed** (target: thousands of tok/s at 2048-row chunks).
+   - Profile a 2049-row prefill with `rocprofv3 --kernel-trace --stats`; record the
+     per-kernel split here.
+   - Attention: port qwen35's `pf_flash2` (HD 256, register-tiled, f16 K / V) for 8 local
+     q heads and 1 KV head. Move the KV cache to f16 (as llama.cpp keeps it) in the cycle,
+     M2a and the prefill together; it also halves KV memory.
+   - GDN scan: split each head's 128 value rows over more blocks (qwen35's `pf_dn_scan`
+     layout: 8 blocks of 16 columns per head, band sums), so the scan uses ~all CUs.
+   - Launch count: fuse per-row kernels (mixnorm / lo / mixed, combine + next mixnorm),
+     batch the small GEMMs (ba, k, v) into one launch (ink2's `k_pf_dgemm` jobs).
+   - MoE: measure the grouped GEMM against mx-llama.cpp's Q8_0 repacked MoE path; adopt
+     its tiling if it wins.
+   - *Check*: per-layer `cmp` vs M2a unchanged; chunk boundaries 2047 / 2048 / 2049 /
+     2050; tok/s logged.
+2. **M2d — decode speed** (target: >100 tok/s at short context, flat to 16k).
+   - Attention in the cycle: split the positions over all blocks (flash-decoding:
+     per-block partial max / sum / output, one combine phase); today 8 blocks serial
+     → 7 tok/s at 2k context.
+   - GDN step: more blocks per head, state rows coalesced.
+   - Barriers: count per layer, merge phases that only need a block-local sync.
+   - *Check*: greedy on the short prompts, `cmp` vs M2a, tok/s at 128 / 2k / 16k context.
+3. **M4 — QSA beyond 2048** (below). Needed before any prompt over 2048 tokens can match
+   llama.cpp; doc_3k / doc_16k are the checks.
+4. **M5 — MTP** (below).
+5. **M6 — serving**: `create()` stops refusing; the engine behind `qz_ctx`, prefix cache /
+   seq_store blobs, scheduler (below).
+6. **M7 — tokenizer, dialect, docs** (below).
+7. **Cleanup along the way**: commit the M2a / cycle / prefill entry points behind one
+   driver; retire `m2_run`'s env switches once serving runs; keep M2a as the reference.
 
 ## 6. Risks
 

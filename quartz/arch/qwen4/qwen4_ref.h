@@ -337,6 +337,15 @@ struct qr_engine {
     // one token at position pos; returns the greedy next token. The logits of the last
     // call stay in last_logits.
     std::vector<float> last_logits;
+    // the prompt token by token; an engine with a prefill hides this
+    template <class Self = qr_engine> int run_prompt_as(const int32_t * prompt, int n) {
+        int next = -1;
+        for (int i = 0; i < n; i++) next = static_cast<Self *>(this)->step(prompt[i], i);
+        return next;
+    }
+    int run_prompt(const int32_t * prompt, int n) { return run_prompt_as<qr_engine>(prompt, n); }
+    // the last step's logits into last_logits (step() already keeps them here)
+    void fetch_logits() {}
     int step(int tok, int pos) {
         toks.push_back(tok);
         int rows_h[PLE_HEADS];
@@ -400,14 +409,15 @@ template <class E> static int qr_drive(const char * model, const int32_t * promp
     if (!parse(g, E_->hp) || !check_tensors(g)) return -1;
     if (n + n_gen > QR_MAXCTX) { fprintf(stderr, "qwen4 %s: %d tokens over the bring-up context %d\n", tag, n + n_gen, QR_MAXCTX); return -1; }
     if (!E_->load(model, g)) return -1;
-    E_->dump.on = dump_dir != nullptr;
+    E_->dump.on = dump_dir != nullptr && !getenv("QWEN4_NODUMP");
     const auto t0 = std::chrono::steady_clock::now();
-    int next = -1;
-    for (int i = 0; i < n; i++) next = E_->step(prompt[i], i);
+    int next = E_->run_prompt(prompt, n);
+    if (next < 0) return -1;
+    if (dump_dir) E_->fetch_logits();
     const auto t1 = std::chrono::steady_clock::now();
     const double tp = std::chrono::duration<double>(t1 - t0).count();
     if (dump_dir) {
-        E_->dump.write(dump_dir);
+        if (E_->dump.on) E_->dump.write(dump_dir);
         qr_dump::npy(std::string(dump_dir) + "/logits_last.npy", "<f4", {(int64_t) E_->last_logits.size()}, E_->last_logits.data(), E_->last_logits.size() * 4);
         E_->dump.on = false;
     }

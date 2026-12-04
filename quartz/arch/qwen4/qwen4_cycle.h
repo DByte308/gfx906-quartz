@@ -559,6 +559,11 @@ struct q4c_engine : qr_engine {
         return true;
     }
 
+    int run_prompt(const int32_t * prompt, int n) { return run_prompt_as<q4c_engine>(prompt, n); }
+    void fetch_logits() {
+        last_logits.resize((size_t) 2 * nvl);
+        for (int c = 0; c < 2; c++) { on(c); QR_CHECK(hipMemcpy(last_logits.data() + (size_t) c * nvl, C[c].logits, (size_t) nvl * 4, hipMemcpyDeviceToHost)); }
+    }
     int step(int tok, int pos) {
         toks.push_back(tok);
         q4c_rows rows;

@@ -2,7 +2,7 @@
 // (tokens.npy) through quartz's qwen4 bring-up engine, writes the same named tensors
 // into an output directory and compares the greedy tokens with llama.cpp's gen.npy.
 //
-//   [QWEN4_ENGINE=cycle] m2_run <model-00001-of-00002.gguf> <ref dir> <out dir> [n_gen]
+//   [QWEN4_ENGINE=cycle|prefill] m2_run <model-00001-of-00002.gguf> <ref dir> <out dir> [n_gen]
 //   python3 scripts/qwen4_ref/check.py cmp <ref dir> <out dir>
 //
 // Build: g++ -O2 -std=c++17 m2_run.cpp -L build/bin -lquartz -Wl,-rpath,<abs build/bin>
@@ -15,6 +15,7 @@
 #include <vector>
 
 extern "C" int qz_qwen4_m2_run(const char * model, const int32_t * prompt, int n, int n_gen, int32_t * gen, const char * dump_dir);
+extern "C" int qz_qwen4_m3_run(const char * model, const int32_t * prompt, int n, int n_gen, int32_t * gen, const char * dump_dir);
 extern "C" int qz_qwen4_m2b_run(const char * model, const int32_t * prompt, int n, int n_gen, int32_t * gen, const char * dump_dir);
 
 // a 1-D little-endian <i4 .npy
@@ -42,8 +43,10 @@ int main(int argc, char ** argv) {
     const int n_gen = argc > 4 ? atoi(argv[4]) : (int) want.size();
     std::vector<int32_t> gen(n_gen > 0 ? n_gen : 1);
     const char * eng = getenv("QWEN4_ENGINE");     // "cycle": the M2b persistent cycle
-    const bool cyc = eng && !strcmp(eng, "cycle");
-    const int k = (cyc ? qz_qwen4_m2b_run : qz_qwen4_m2_run)(argv[1], toks.data(), (int) toks.size(), n_gen, gen.data(), out.c_str());
+    const bool cyc = eng && !strcmp(eng, "cycle"), pf = eng && !strcmp(eng, "prefill");
+    const char * nd = getenv("QWEN4_NODUMP");   // keep only logits_last.npy (no per-tensor dumps)
+    (void) nd;
+    const int k = (pf ? qz_qwen4_m3_run : cyc ? qz_qwen4_m2b_run : qz_qwen4_m2_run)(argv[1], toks.data(), (int) toks.size(), n_gen, gen.data(), out.c_str());
     if (k < 0) return 1;
     int same = 0;
     while (same < k && same < (int) want.size() && gen[same] == want[same]) same++;
