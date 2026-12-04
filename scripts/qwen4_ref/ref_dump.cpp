@@ -28,7 +28,8 @@
 #include <vector>
 
 // the tensors worth comparing, by their cb() names in src/models/qwen4exp.cpp and
-// llama-graph.cpp's MoE (ffn_moe_*); -il is appended by the graph
+// llama-graph.cpp's MoE (ffn_moe_*); -il is appended by the graph. A layer's FFN combine
+// is renamed l_last after its hc_combine cb, so only the attention one is hc_combine.
 static const char * DEFAULT_NAMES =
     "^(ple_embd|ple_gate|ple_gated_value|ple_conv_out"
     "|hc_norm|hc_mixed|hc_gate|hc_inject|hc_combine"
@@ -36,7 +37,7 @@ static const char * DEFAULT_NAMES =
     "|kqv_out|attn_output|indexer_score|indexer_top_k"
     "|ffn_moe_logits|ffn_moe_probs|ffn_moe_topk|ffn_moe_weights_norm|ffn_moe_out"
     "|ffn_shexp|shared_expert_gate_sigmoid|ffn_out"
-    "|result_norm|result_output)(-[0-9]+)?$";
+    "|l_last|result_norm|result_output)(-[0-9]+)?$";
 
 struct dump_state {
     std::regex re;

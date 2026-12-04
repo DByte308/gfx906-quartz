@@ -1,15 +1,18 @@
 #!/usr/bin/env bash
 # Runs the M1 prompt set through llama.cpp's ref_dump (PLAN_QWEN4_ENGINE.md §5):
-#   MODEL=<…-00001-of-00002.gguf> scripts/qwen4_ref/run.sh                # CPU build, no GPU
-#   MODEL=… BUILD=build NGL=999 OUT=~/projects/qwen4-ref-gpu scripts/qwen4_ref/run.sh   # MI50s
+#   MODEL=<…-00001-of-00002.gguf> scripts/qwen4_ref/run.sh       # HIP build on the two MI50s
+#   MODEL=… BUILD=build-cpu NGL=0 OUT=… scripts/qwen4_ref/run.sh  # CPU build (slow: hours for doc_16k)
+# HIP_VISIBLE_DEVICES defaults to 0,1, the gfx906 pair: llama.cpp would otherwise also split
+# layers onto the gfx1030, which the gfx906 build has no kernels for ("invalid kernel file").
 # Short prompts dump every compared tensor; the long documents only the final norm,
 # the logits and the greedy tokens (rerun one with --names to bisect a divergence).
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 LLAMA=${LLAMA:-$HOME/projects/llama.cpp-qwen4}
-BUILD=${BUILD:-build-cpu}
-NGL=${NGL:-0}
-OUT=${OUT:-$HOME/projects/qwen4-ref}
+BUILD=${BUILD:-build}
+NGL=${NGL:-999}
+OUT=${OUT:-$HOME/projects/qwen4-ref-gpu}
+export HIP_VISIBLE_DEVICES=${HIP_VISIBLE_DEVICES:-0,1}
 : "${MODEL:?set MODEL to the first file of the GGUF}"
 bin="$LLAMA/$BUILD/bin/ref_dump"
 [ -x "$bin" ] || LLAMA="$LLAMA" BUILD="$BUILD" "$here/build.sh"

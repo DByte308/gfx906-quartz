@@ -49,6 +49,7 @@ struct tok_pre {
 };
 const tok_pre TOK_PRES[] = {
     { "qwen35",   { QWEN35_RE }, false, false },
+    { "qwen4",    { QWEN35_RE }, false, false },   // llama.cpp: LLAMA_VOCAB_PRE_TYPE_QWEN35
     { "inkling2", {}, true, true },
 };
 
@@ -210,6 +211,7 @@ static bool vocab_load(tok_vocab & v, const gguf_context * g) {
             const std::string arch = a >= 0 && gguf_get_kv_type(g, a) == GGUF_TYPE_STRING
                                    ? gguf_get_val_str(g, a) : std::string();
             if (arch == "qwen35") pre = "qwen35";
+            else if (arch == "qwen4exp") pre = "qwen4";
             else if (arch == "inkling2" || arch == "inkling2_loop") pre = "inkling2";
             if (pre.empty()) {
                 fprintf(stderr, "qz_tok: missing tokenizer.ggml.pre and no default for arch '%s'\n",

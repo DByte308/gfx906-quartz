@@ -4,8 +4,9 @@
 #
 #   check.py ple-selftest <model.gguf> <ple_test binary>   Python hash vs quartz's qwen4_ple.h
 #   check.py ple    <dumpdir> <model.gguf>   hash + table rows vs llama.cpp's ple_embd
-#   check.py router <dumpdir>                softmax top-8 renorm vs ffn_moe_topk / _weights_norm
+#   check.py router <dumpdir>                softmax top-k renorm vs ffn_moe_topk / _weights_norm
 #   check.py gr     <dumpdir> <model.gguf>   GR norm / mix / inject / combine vs the hc_* dumps
+#                                            (Q8=0: no activation rounding; ALL=1: every layer)
 #   check.py diff   <dir_a> <dir_b>          every common .npy: max abs / relative error
 #
 # <model.gguf> is the first file of the split; the others are found by name.
@@ -157,7 +158,8 @@ def cmd_router(d):
     logits, topk, wn = dumps(d, 'ffn_moe_logits'), dumps(d, 'ffn_moe_topk'), dumps(d, 'ffn_moe_weights_norm')
     worst, mism = 0.0, 0
     for key in sorted(logits):
-        l = logits[key].astype(np.float64)                 # [T, 256]
+        l = logits[key].astype(np.float64)
+        l = l.reshape(-1, l.shape[-1])                     # [T, 256]; the last layer keeps only the output token
         p = np.exp(l - l.max(-1, keepdims=True)); p /= p.sum(-1, keepdims=True)
         k = topk[key].reshape(len(l), -1).shape[1] if key in topk else 8   # expert_used_count
         sel = np.argsort(-p, axis=-1, kind='stable')[:, :k]
@@ -175,6 +177,14 @@ def cmd_router(d):
     return mism == 0 and worst < 1e-4
 
 # ---------------------------------------------------------------- GR ----
+def q8_act(x):
+    """x rounded through Q8 blocks of 32 (scale max|x| / 127), as llama.cpp's quantize_q8_1"""
+    b = x.reshape(*x.shape[:-1], -1, 32)
+    d = np.abs(b).max(-1, keepdims=True) / 127
+    d = d.astype(np.float16).astype(np.float64)
+    q = np.round(np.divide(b, d, out=np.zeros_like(b), where=d > 0))
+    return (q * d).reshape(x.shape)
+
 def cmd_gr(d, model):
     g = GGUF(model)
     D, HC = int(g.kv['qwen4exp.embedding_length']), int(g.kv['qwen4exp.hyper_connection.count'])
@@ -182,6 +192,15 @@ def cmd_gr(d, model):
     eps = float(g.kv['qwen4exp.attention.layer_norm_rms_epsilon'])
     ple_layer = int(g.kv['qwen4exp.ple.layers'][0]) if 'qwen4exp.ple.layers' in g.kv else -1
     norm, gate, inj, mixed, comb = (dumps(d, n) for n in ('hc_norm', 'hc_gate', 'hc_inject', 'hc_mixed', 'hc_combine'))
+    # each GR's block output, by o: the GDN layers' is linear_attn_out (their attn_output is
+    # another tensor), the full-attention layers' attn_output
+    blk = ({**dumps(d, 'attn_output'), **dumps(d, 'linear_attn_out')}, dumps(d, 'ffn_out'))
+    # llama.cpp names the attention combine hc_combine, then renames the FFN one l_last
+    for (il, o), v in dumps(d, 'l_last').items():
+        comb[(il, 1)] = v
+    # q8: quantise the matmul activations to Q8 blocks of 32, as llama.cpp's Q8_0 kernels do,
+    # which leaves only accumulation-order differences
+    q8 = os.environ.get('Q8', '1') != '0'
     ok = True
     for (il, o) in sorted(mixed):
         if il < 0: continue
@@ -192,12 +211,14 @@ def cmd_gr(d, model):
         else:
             wdi = np.concatenate([g.rows(f'blk.{il}.hc_{br}_down.weight'), g.rows(f'blk.{il}.hc_{br}_inject.weight')]).astype(np.float64)
         wup = g.rows(f'blk.{il}.hc_{br}_up.weight').astype(np.float64)            # [HC*D, R]
-        li = xn @ wdi.T / HC
+        li = (q8_act(xn) if q8 else xn) @ wdi.T / HC
         lo, inject = li[:, :R], li[:, R:]
         lo = lo / (1 + np.exp(-lo))
-        gt = lo @ wup.T                                                           # [T, HC*D]
-        y = (xn * (1 / (1 + np.exp(-gt)))).reshape(-1, HC, D).mean(1)
-        e_inj, e_gate, e_mix = err(inject, inj[(il, o)]), err(gt, gate[(il, o)]), err(y, mixed[(il, o)])
+        gt = (q8_act(lo) if q8 else lo) @ wup.T                                   # [T, HC*D]
+        e_inj, e_gate = err(inject, inj[(il, o)]), err(gt, gate[(il, o)])
+        # the mix from llama.cpp's own gate: the sigmoid gating and stream mean alone
+        gr_ = gate[(il, o)].reshape(-1, HC * D).astype(np.float64)
+        e_mix = err((xn * (1 / (1 + np.exp(-gr_)))).reshape(-1, HC, D).mean(1), mixed[(il, o)])
         # the norm, from the stream input: the previous combine (layer il-1's FFN, or this
         # layer's attention for o = 1); the PLE layer's attention input also carries PLE and
         # layer 0's is the initial streams, so those two are skipped
@@ -209,17 +230,25 @@ def cmd_gr(d, model):
             w = g.vec(f'blk.{il}.hc_{br}_norm.weight').reshape(HC, D)
             xr = x / np.sqrt((x * x).mean(-1, keepdims=True) + eps) * w
             e_norm = err(xr.reshape(-1, HC * D), xn)
-        # combine, self-consistent: (out - x) / (2 sigmoid(inject)) is the same block output on every stream
+        # combine: out = x + 2 sigmoid(inject) * block_out, from llama.cpp's own inject and
+        # block output, so it checks the combine alone
         e_comb = None
-        if (il, o) in comb and src in comb and not skip:
-            x = comb[src].reshape(-1, HC, D).astype(np.float64)
+        if (il, o) in comb and src in comb and (il, 0) in blk[o] and not skip:
             out = comb[(il, o)].reshape(-1, HC, D).astype(np.float64)
-            b = (out - x) / (2 / (1 + np.exp(-inject.reshape(-1, HC, 1))))
-            e_comb = err(b, np.broadcast_to(b.mean(1, keepdims=True), b.shape))
-        rels = [e[1] for e in (e_inj, e_gate, e_mix) + tuple(x for x in (e_norm, e_comb) if x)]
-        bad = max(rels) > 2e-3
+            n = len(out)    # the last layer keeps only the output tokens after its attention
+            x = comb[src].reshape(-1, HC, D).astype(np.float64)[-n:]
+            ij = inj[(il, o)].reshape(-1, HC, 1).astype(np.float64)[-n:]
+            b = blk[o][(il, 0)].reshape(-1, 1, D).astype(np.float64)[-n:]
+            e_comb = err(x + 2 / (1 + np.exp(-ij)) * b, out)
+        # tolerances: the norm, the mix and the combine are elementwise, so fp32 rounding only;
+        # inject and gate come out of Q8_0 matmuls whose activations llama.cpp also rounds to Q8
+        # (q8_act reproduces that, not its accumulation order): measured 5e-4 / 4e-3 median,
+        # 2e-2 max on the short prompts
+        exact = [e[1] for e in (e_norm, e_mix, e_comb) if e]
+        mm = [e[1] for e in (e_inj, e_gate)]
+        bad = max(exact, default=0) > 1e-5 or max(mm) > (5e-2 if q8 else 1e-1)
         ok &= not bad
-        if bad or il in (0, 1, 2, 3, 39, 40):
+        if bad or il in (0, 1, 2, 3, 39, 40) or os.environ.get('ALL'):
             f = lambda e: '-' if e is None else f'{e[1]:.2g}'
             print(f'gr L{il:2d} {br:4s}: rel err inject {f(e_inj)} gate {f(e_gate)} mixed {f(e_mix)} norm {f(e_norm)} combine {f(e_comb)}' + ('  <-- BAD' if bad else ''))
     print('gr:', 'ok' if ok else 'MISMATCH')

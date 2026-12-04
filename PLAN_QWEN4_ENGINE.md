@@ -125,9 +125,13 @@ match, the ledger is 19.10 GB weights/card, 24.2 GB/card at 262k, 22.3 GB pinned
 the 471 sliced tensors partition exactly over the two cards; Flash-Next and a lone
 shard 2 are refused with the reason. `QZ_QWEN4_PLAN=1` stops after the ledger (the arch
 makes no GPU call; the C API's device selection still runs first); `QZ_QWEN4_LOAD=1` adds the test load (weights + pinned table, reported against
-the ledger, then freed). **Open: the GPU run** —
+the ledger, then freed).
+*GPU run 2026-12-04*:
 `QZ_QWEN4_LOAD=1 python3 quartz/server/quartz_server.py --model <…-00001-of-00002.gguf> --max-ctx 32768`
-must print each card's VRAM use next to the ledger's 19.1 GB, then refuse.
+loads card 0 in 40 s and card 1 in 25 s. Each card uses 19.35 GB of VRAM against the ledger's
+19.10 GB; the 0.25 GB difference is the HIP context and the allocator. The server then refuses.
+The tokenizer needed `qwen4` in `tokapi.cpp`: llama.cpp maps it to the qwen35 pre-type, and
+`qz_tok` now matches `llama-tokenize` on all six prompts (20,393 tokens).
 
 **M1 — references.** Fixed prompt set (short chat, code, an EOS mid-context, a 3k and a
 16k document). On GPU: llama.cpp greedy tokens and `llama-eval-callback` dumps of
@@ -141,7 +145,8 @@ the MoE router). *Check*: the numpy PLE row ids equal llama.cpp's on the prompt 
   It also writes tokens, last logits and the greedy tokens. `--ids` takes raw token ids.
   `build.sh` builds it into `build-cpu/` or `build/`.
 - `make_prompts.py` renders the six prompts through the GGUF's own chat template.
-  `run.sh` runs them on the CPU build by default.
+  `run.sh` runs them on the HIP build on the MI50s, with `HIP_VISIBLE_DEVICES=0,1`. Without
+  that, llama.cpp would also place layers on the gfx1030.
 - `quartz/arch/qwen4/qwen4_ple.h` is the PLE row hash, for both host and device. It matches
   `check.py ple-selftest` on all 25,600 rows across 4 context cases.
 - `check.py ple|router|gr|diff` compares the dumps with numpy recomputed from the GGUF's
@@ -152,12 +157,23 @@ the MoE router). *Check*: the numpy PLE row ids equal llama.cpp's on the prompt 
 Converter's tiny test GGUF: not usable with llama.cpp #33626, whose PLE shapes differ
 from it (`ple_key` is 8×128 in the fixture, llama.cpp expects 32×128).
 
-**Open**:
-- Once the download completes, run
-  `MODEL=~/Downloads/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf scripts/qwen4_ref/run.sh`.
-  On the CPU this takes hours for doc_16k.
-- Then run `check.py ple`, `check.py router` and `check.py gr` on `~/projects/qwen4-ref/chat_short`
-  and `~/projects/qwen4-ref/eos_mid`.
+*Checked 2026-12-04*. The dumps were made on the MI50s and live in `~/projects/qwen4-ref-gpu/`.
+The greedy output is coherent; for example, chat_short answers "The capital of Italy is Rome."
+
+`check.py`, on chat_short and eos_mid (eos_mid has an `<|endoftext|>` mid-prompt):
+
+| Check | Result |
+|---|---|
+| `ple` | The rows match llama.cpp's `ple_embd` exactly (max abs 0). |
+| `router` | Softmax, top-8 and renorm: 0 tokens with a different expert set; max weight difference 1.7e-7. |
+| `gr` | The norm, mix and combine are elementwise and come out at fp32 rounding (≤ 1.5e-7) on all 78–80 instances. Inject (≤ 1.5e-3) and gate (≤ 2e-2) come from Q8_0 matmuls whose activations llama.cpp also rounds to Q8. `q8_act` reproduces that rounding; without it the errors are 3–5× larger. |
+
+Points the GR check had to learn about llama.cpp's graph:
+- The FFN combine is renamed `l_last`.
+- The GDN layers' block output is `linear_attn_out`.
+- The last layer keeps only the output token after its attention.
+
+The engine's bring-up compares against these dumps with `check.py diff` and per-tensor loads.
 
 **M2 — decode trunk, ≤ 2048 tokens, no MTP.** The cycle copied from qwen35, re-dimensioned;
 GR mix/combine in phases A/G/J; GDN sigmoid gate; MoE in phase J; PLE ahead of layer 1's
