@@ -162,6 +162,32 @@ __device__ __forceinline__ void qsa_select_large(const float * scores, uint8_t *
         keep[p] = qsa_key(scores, p) >= work.cutoff;
 }
 
+// Decode: the kept pools in ascending order, list[0] = count, list[1..] = the pools. One block,
+// after qsa_select / qsa_select_large have written keep (each thread a contiguous run).
+template <int THREADS>
+__device__ __forceinline__ void qsa_compact(const uint8_t * keep, int complete, int * list) {
+    __shared__ int wtot[THREADS / 64];
+    const int tid = threadIdx.x, lane = tid & 63, wave = tid >> 6;
+    const int per = (complete + THREADS - 1) / THREADS;
+    const int b0 = min(tid * per, complete), b1 = min(b0 + per, complete);
+    int n = 0;
+    for (int p = b0; p < b1; ++p) n += keep[p];
+    int x = n;
+    #pragma unroll
+    for (int o = 1; o < 64; o <<= 1) {
+        const int y = __shfl_up(x, o, 64);
+        if (lane >= o) x += y;
+    }
+    if (lane == 63) wtot[wave] = x;
+    __syncthreads();
+    int off = x - n;
+    for (int i = 0; i < wave; ++i) off += wtot[i];
+    for (int p = b0; p < b1; ++p)
+        if (keep[p]) list[1 + off++] = p;
+    if (tid == THREADS - 1) list[0] = off;
+    __syncthreads();
+}
+
 __global__ void qsa_score_tiles(const __half * pooled, const float * q, float * scores,
                                 int first_pos, int stride) {
     const int row = blockIdx.y;

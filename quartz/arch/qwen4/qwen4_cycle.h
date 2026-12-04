@@ -61,6 +61,8 @@ struct q4c_args {
     float * fl_pm, * fl_pl, * fl_pacc;
     float * index_q, * index_scores;
     uint8_t * index_keep;
+    int * index_list;     // decode gather: [0] kept pools, [1..] the pools (qsa_compact)
+    int index_gather;     // QZ_QWEN4_GATHER (default on)
     float * logits_r, * g, * u, * yd, * sg, * emb, * key, * val, * logits;
     float * best_v; int * best_i;     // [grid] per block, then [0] the card's
     qw mtp_eh;
@@ -349,13 +351,18 @@ __device__ __forceinline__ void cy_fl_pair(cy_v4 a, cy_v4 b, __half * dst) {
 __device__ __forceinline__ void cy_fl_flash(
         const __half * __restrict__ kv_k, const __half * __restrict__ kv_v, const __half * __restrict__ q16,
         float * __restrict__ pm, float * __restrict__ pl, float * __restrict__ pacc,
-        int pos, __half * buf, __half * pw, int tid, int ns, const uint8_t * keep) {
+        int pos, __half * buf, __half * pw, int tid, int ns, const uint8_t * keep, const int * glist = nullptr) {
     const int sp = blockIdx.x;
     if (sp >= ns) return;
     __builtin_amdgcn_s_dcache_inv();
     const int w = tid >> 6, lane = tid & 63;
     const int plim = pos + 1;
-    const int ntile = (plim + Q4_FL_TP - 1) / Q4_FL_TP;
+    // With glist (QSA past the dense limit) the tiles run over the selected positions only:
+    // the kept pools' 4 positions each, in order, then the incomplete trailing pool.
+    const int nkp = glist ? glist[0] : 0, c4 = glist ? plim / CRATIO * CRATIO : 0;
+    const int npv = glist ? nkp * CRATIO + (plim - c4) : plim;
+#define CY_GPOS(i_) (glist ? ((i_) < nkp * CRATIO ? glist[1 + ((i_) >> 2)] * CRATIO + ((i_) & 3) : c4 + (i_) - nkp * CRATIO) : (i_))
+    const int ntile = (npv + Q4_FL_TP - 1) / Q4_FL_TP;
     const int per = (ntile + ns - 1) / ns;
     const int tl0 = sp * per, tl1 = min(ntile, tl0 + per);
     const int d0 = lane * 4;
@@ -368,7 +375,7 @@ __device__ __forceinline__ void cy_fl_flash(
         const int vk = tid >> 4, vc = tid & 15;
         cy_v4 rk0, rk1, rk2, rk3, rv0, rv1, rv2, rv3;
 #define CY_LOAD_K(tl_) do { \
-            const __half * src_ = kv_k + (size_t) min((tl_) * Q4_FL_TP + kp, plim - 1) * HD + kc * 8; \
+            const __half * src_ = kv_k + (size_t) CY_GPOS(min((tl_) * Q4_FL_TP + kp, npv - 1)) * HD + kc * 8; \
             rk0 = *(const cy_v4 *) (src_); rk1 = *(const cy_v4 *) (src_ + 64); \
             rk2 = *(const cy_v4 *) (src_ + 128); rk3 = *(const cy_v4 *) (src_ + 192); } while (0)
 #define CY_STORE_K() do { \
@@ -377,13 +384,13 @@ __device__ __forceinline__ void cy_fl_flash(
             *(cy_v4 *) (dst_ + (((kc + 16) ^ x_) * 8)) = rk2; *(cy_v4 *) (dst_ + (((kc + 24) ^ x_) * 8)) = rk3; } while (0)
 #define CY_LOAD_V(tl_) do { \
             const int p_ = (tl_) * Q4_FL_TP + 2 * vk; \
-            const __half * s0_ = kv_v + (size_t) min(p_, plim - 1) * HD + vc * 8; \
-            const __half * s1_ = kv_v + (size_t) min(p_ + 1, plim - 1) * HD + vc * 8; \
+            const __half * s0_ = kv_v + (size_t) CY_GPOS(min(p_, npv - 1)) * HD + vc * 8; \
+            const __half * s1_ = kv_v + (size_t) CY_GPOS(min(p_ + 1, npv - 1)) * HD + vc * 8; \
             rv0 = *(const cy_v4 *) (s0_); rv1 = *(const cy_v4 *) (s1_); \
             rv2 = *(const cy_v4 *) (s0_ + 128); rv3 = *(const cy_v4 *) (s1_ + 128); } while (0)
 #define CY_STORE_V(tl_) do { \
             const int p_ = (tl_) * Q4_FL_TP + 2 * vk; \
-            const unsigned int m0_ = p_ < plim ? ~0u : 0u, m1_ = p_ + 1 < plim ? ~0u : 0u; \
+            const unsigned int m0_ = p_ < npv ? ~0u : 0u, m1_ = p_ + 1 < npv ? ~0u : 0u; \
             __half * dst_ = buf + ((size_t) vk * HD + vc * 8) * 2; \
             cy_fl_pair(rv0 & m0_, rv1 & m1_, dst_); cy_fl_pair(rv2 & m0_, rv3 & m1_, dst_ + 16 * 8 * 2); } while (0)
         CY_LOAD_K(tl0);
@@ -422,7 +429,7 @@ __device__ __forceinline__ void cy_fl_flash(
                 s1 = __builtin_amdgcn_fdot2(cy_h2(q.sf), cy_h2(k3.w), s1, false);
             }
             const int pool = p / CRATIO;
-            const bool visible = p < plim && (!keep || pool >= plim / CRATIO || keep[pool]);
+            const bool visible = glist ? p < npv : p < plim && (!keep || pool >= plim / CRATIO || keep[pool]);
             const float s = visible ? (s0 + s1) * SC : Q4_FBIG;
             const float mt = cy_fl_wmax(s);
             const float mn = fmaxf(m_run, mt);
@@ -460,6 +467,7 @@ __device__ __forceinline__ void cy_fl_flash(
 #undef CY_LOAD_V
 #undef CY_STORE_V
     }
+#undef CY_GPOS
     const size_t slot = (size_t) w * ns + sp;
     if (tl0 < tl1) {
         const float l = qr_wsum(l_ln);
@@ -1114,16 +1122,22 @@ __global__ void __launch_bounds__(CY_T) q4_cycle(qz_barrier_state * bst, const q
                         qsa_select<CY_T>(A.index_scores, A.index_keep, complete, sm.index_sort);
                     else
                         qsa_select_large<CY_T>(A.index_scores, A.index_keep, complete, sm.index_radix);
+                    if (A.index_gather) {
+                        __syncthreads();
+                        qsa_compact<CY_T>(A.index_keep, complete, A.index_list);
+                    }
                 }
                 bar();
             }
             // Split-K flash-decoding across all 60 blocks (1 KV head x 60 splits, 1 Q head/wave)
             const int ns = nb < Q4_FL_NS ? nb : Q4_FL_NS;
+            const bool gather = sparse && A.index_gather;
             cy_fl_flash(L.kc, L.vc, A.q16, A.fl_pm, A.fl_pl, A.fl_pacc, pos, sm.fl.buf, sm.fl.pw, tid, ns,
-                        sparse ? A.index_keep : nullptr);
+                        sparse ? A.index_keep : nullptr, gather ? A.index_list : nullptr);
             bar();
             // Reduce splits for each of the 8 Q heads (8 blocks, 256 threads)
-            const int ntile = (pos + 1 + Q4_FL_TP - 1) / Q4_FL_TP;
+            const int npv = gather ? A.index_list[0] * CRATIO + (pos + 1) % CRATIO : pos + 1;
+            const int ntile = (npv + Q4_FL_TP - 1) / Q4_FL_TP;
             const int ns_act = ntile < ns ? ntile : ns;
             if (blockIdx.x < QR_HQL) {
                 const int h = blockIdx.x;
@@ -1499,6 +1513,8 @@ struct q4c_engine : qr_engine {
                 A.index_q = alloc<float>(NIDX * IDXD, false);
                 A.index_scores = alloc<float>(capacity / CRATIO, false);
                 A.index_keep = alloc<uint8_t>(capacity / CRATIO, false);
+                A.index_list = alloc<int>(capacity / CRATIO + 1, false);
+                A.index_gather = qz_env_int("QZ_QWEN4_GATHER", 1) != 0;
             }
             A.logits_r = K.logits_r;
             A.g = alloc<float>(CY_ACT); A.u = alloc<float>(CY_ACT);
