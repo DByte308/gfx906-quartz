@@ -5,13 +5,18 @@
 // Included inside namespace q40, after qwen4_tp.h.
 #pragma once
 
-// What grows with the context, per card: the 11 attention layers' f16 K / V for the card's
-// kv head (TP2: one), and their QSA side pools (raw | pooled key rows of IDXD f16 per
-// CRATIO-token group, on every card: the indexer is replicated).
+// Trunk KV, and for sparse attention the replicated raw and pooled keys, converted
+// indexer weights, and the query, score and keep buffers for prefill and decode.
 inline double q40_ctx_bytes(int ctx) {
-    const double kv = (double) NATT * (HKV / QZ_NC) * HD * 2 * 2;   // K and V, f16
-    const double qsa = (double) NATT * 2 * IDXD * 2 / CRATIO;
-    return (kv + qsa) * ctx;
+    constexpr int layers = NL / ATT_EVERY;
+    const double kv = (double) layers * (HKV / QZ_NC) * HD * 2 * sizeof(__half) * ctx;
+    if (ctx <= QSA_FIRST) return kv;
+    const int pools = ctx / CRATIO;
+    const double keys = (double) layers * (ctx + pools) * IDXD * sizeof(__half);
+    const double weights = (double) layers * (NIDX + 1) * IDXD * D * sizeof(float);
+    const double pf = (double) P4_M * ((NIDX + 1) * IDXD * sizeof(float) + pools * sizeof(uint8_t));
+    const double decode = NIDX * IDXD * sizeof(float) + pools * (sizeof(float) + sizeof(uint8_t));
+    return kv + keys + weights + pf + decode;
 }
 
 // The fixed part per card: the GDN state of one sequence (f32 S x S per v head, conv
@@ -51,7 +56,7 @@ inline bool q40_ledger(const qz_gguf & g, int ctx, q40_plan & p) {
     }
     p.ctx_b = q40_ctx_bytes(ctx);
     p.fixed = q40_state_bytes() + Q40_PF_FIXED + Q40_PF_HEADROOM;
-    fprintf(stderr, "qwen4: memory per card: weights %.2f + context %.2f (ctx %d) + state and buffers %.2f = %.2f GB",
+    fprintf(stderr, "qwen4: memory per card: weights %.2f + context/indexer %.2f (ctx %d) + state and buffers %.2f = %.2f GB",
             p.w[0] / 1e9, p.ctx_b / 1e9, ctx, p.fixed / 1e9, p.need(0) / 1e9);
     for (int c = 1; c < QZ_NC; c++) fprintf(stderr, ", card %d %.2f GB", c, p.need(c) / 1e9);
     fprintf(stderr, "\nqwen4: pinned host memory: %.2f GB (token embedding + PLE table)\n", p.host / 1e9);

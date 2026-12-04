@@ -21,6 +21,9 @@ constexpr int CCH = 2 * HK * SS + GV;    // conv channels q | k | v, 8192
 constexpr int QKVZ = CCH + GV;           // attn_qkv_gate rows, 12288
 constexpr int NE = 256, NE_USED = 8, FFE = 512, FFS = 512;   // experts, shared expert
 constexpr int NIDX = 4, IDXD = 128, IDX_TOPK = 2048, CRATIO = 4;   // QSA indexer
+constexpr int QSA_MAXCTX = 8192;          // supported single-stream serving context
+constexpr int QSA_FIRST = IDX_TOPK + CRATIO - 1;    // position of the first pruned group
+constexpr int P4_M = 2048;                // maximum rows per prefill chunk
 constexpr int PLE_LAYER = 1, PLE_DIM = 128, NGRAM = 3, PLE_HPN = 8;
 constexpr int PLE_HEADS = (NGRAM - 1) * PLE_HPN;     // 16 table heads: n = 2, 3 x 8
 constexpr int64_t PLE_ROWS = 160003584;              // the table, padded by the converter

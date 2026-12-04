@@ -7,6 +7,8 @@
 
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
+#include <rocblas/rocblas.h>
+#include <rocprim/block/block_radix_sort.hpp>
 
 #include <algorithm>
 #include <chrono>

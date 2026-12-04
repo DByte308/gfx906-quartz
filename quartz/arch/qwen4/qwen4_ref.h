@@ -89,6 +89,7 @@ struct qr_layer {
     // attention
     qw wq, wk, wv, wo;
     const float * qn = nullptr, * kn = nullptr;
+    qsa_layer index;
     // MoE
     const float * router = nullptr, * sgw = nullptr;
     qw ge, ue, de, gs, us, ds;
@@ -151,7 +152,8 @@ struct qr_engine {
     qr_dump dump;
     std::vector<int32_t> toks;   // the sequence so far, for the PLE n-gram rows
     int nvl = 0;                 // vocabulary rows per card
-    int capacity = QR_MAXCTX;    // serving caps this at the dense-attention limit
+    int capacity = QR_MAXCTX;
+    bool sparse_attention = false;
 
     struct allocation {
         int device;
@@ -240,6 +242,22 @@ struct qr_engine {
                     l.kn = qr_f32(L, bn(il, "attn_k_norm.weight"));
                     K.kc[il] = alloc<__half>((size_t) capacity * HD);
                     K.vc[il] = alloc<__half>((size_t) capacity * HD);
+                    if (sparse_attention) {
+                        auto weight = [&](const char * name, int rows) {
+                            const int n = rows * D;
+                            const auto * src = static_cast<const uint16_t *>(qr_raw(L, bn(il, name), GGML_TYPE_BF16));
+                            float * dst = alloc<float>(n, false);
+                            qsa_bf16_to_float<<<nb(n), QR_TPB>>>(src, dst, n);
+                            QR_CHECK(hipGetLastError());
+                            return dst;
+                        };
+                        l.index.wq = weight("indexer.q_proj.weight", NIDX * IDXD);
+                        l.index.wk = weight("indexer.k_proj.weight", IDXD);
+                        l.index.qnorm = qr_f32(L, bn(il, "indexer.q_norm.weight"));
+                        l.index.knorm = qr_f32(L, bn(il, "indexer.k_norm.weight"));
+                        l.index.raw = alloc<__half>((size_t) capacity * IDXD, false);
+                        l.index.pooled = alloc<__half>((size_t) (capacity / CRATIO) * IDXD, false);
+                    }
                 }
                 l.router = qr_f32(L, bn(il, "ffn_gate_inp.weight"));
                 l.sgw = qr_f32(L, bn(il, "ffn_gate_inp_shexp.weight"));
@@ -458,7 +476,12 @@ template <class E> static int qr_drive(const char * model, const int32_t * promp
     if (!g.open(model)) { fprintf(stderr, "qwen4 %s: cannot open %s\n", tag, model); return -1; }
     auto E_ = std::make_unique<E>();
     if (!parse(g, E_->hp) || !check_tensors(g)) return -1;
-    if (n + n_gen > QR_MAXCTX) { fprintf(stderr, "qwen4 %s: %d tokens over the bring-up context %d\n", tag, n + n_gen, QR_MAXCTX); return -1; }
+    constexpr int limit = std::is_same_v<E, qr_engine> ? QR_MAXCTX : QSA_MAXCTX;
+    if (n < 1 || n > limit || n_gen < 0 || n_gen > limit - n) {
+        fprintf(stderr, "qwen4 %s: prompt and generation exceed the runner context %d\n", tag, limit);
+        return -1;
+    }
+    E_->capacity = n + n_gen;
     if (!E_->load(model, g)) return -1;
     E_->dump.on = dump_dir != nullptr && !getenv("QWEN4_NODUMP");
     const auto t0 = std::chrono::steady_clock::now();

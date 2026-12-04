@@ -9,8 +9,8 @@ commands are in the [README](../README.md), flags and environment variables in
 | | Item | Needed for |
 |---|---|---|
 | GPU | 2× AMD MI50/MI60 (gfx906) 32 GB, PCIe peer access recommended; or 4× with peer access on every pair (experimental, `--tp 4`) | all |
-| Toolchain | ROCm (`hipcc`, HIP runtime, rocBLAS), a C++17 compiler. Tested on TheRock HIP 7.14 | build, run |
-| Model (`--model`) | Qwen3.8-27B or a fine-tune as Q8_0 GGUF with the nextn (MTP) block, ~28 GB; or Inkling-2-Mini as Q8_0 GGUF, ~28 GB | all |
+| Toolchain | ROCm (`hipcc`, HIP runtime, rocBLAS, rocPRIM headers), a C++17 compiler. Tested on TheRock HIP 7.14 | build, run |
+| Model (`--model`) | Qwen3.8-27B or a fine-tune as Q8_0 GGUF with the nextn (MTP) block, ~28 GB; Inkling-2-Mini as Q8_0 GGUF, ~28 GB; or the TP2 Qwen4-35B-A3B Q8_0 model and engram shards | all |
 | Drafter (`--drafter`) | Qwen: DSpine draft GGUF, ~2.1 GB. Inkling: DSpark draft GGUF, ~0.4 GB | speculative decode |
 | Projector (`--mmproj`) | Qwen: `qwen3vl_merger` GGUF, ~0.9 GB. Inkling: `inkling2v` GGUF, ~0.6 GB | images |
 | Runtime | Python 3 with `jinja2` | server |
@@ -82,8 +82,8 @@ with `--mmproj` on Qwen.
 ## Build
 
 - `make` builds `build/bin/libquartz.so` with `hipcc`; `make tp4` builds the
-  4-card library into `build/tp4`. A library runs one card count only. rocBLAS is used by the
-  vision encoders only. There is no cmake, no submodule and no llama.cpp tree.
+  4-card library into `build/tp4`. A library runs one card count only. rocBLAS serves the
+  vision encoders and Qwen4's prefill indexer. There is no cmake, no submodule and no llama.cpp tree.
 - `hipcc` comes from `PATH`, else `$(ROCM_PATH)/bin/hipcc` (`ROCM_PATH`
   defaults to `/opt/rocm`). With only a versioned install and no `hipcc` on
   `PATH`, point the build at it: `make ROCM_PATH=/opt/rocm-<version>`. At run time
@@ -91,11 +91,10 @@ with `--mmproj` on Qwen.
 
 ## Models
 
-Only the models in the README are supported. Target and draft must be Q8_0
-(the projector is F16): the kernels read no other weight format. Inkling refuses
-another quantisation at load, since every tensor's shape and type is checked
-(`ink2_hparams.h`); Qwen checks no tensor, so there the loader only refuses a
-tensor it has to slice (`cannot slice <name> (type)`).
+See the [model matrix](adding-a-model.md#supported-architectures) for supported GGUF files.
+Use Q8_0 target and draft files and F16 projectors. Qwen4 checks its split GGUF tensor
+shapes and types, including the BF16 indexer and Q8_0 engram table. Inkling also checks
+each tensor's shape and type. Qwen3.8's loader rejects tensors it cannot slice.
 
 - Qwen: the target must have the MTP block. Decode drafts with MTP or DSpine;
   the plain token-by-token path (`QZ_PLAIN=1`) is a reference for A/B tests.

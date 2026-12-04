@@ -26,6 +26,7 @@ struct q4c_layer {
     qw wq, wk, wv, wo;
     const float * qn, * kn;
     __half * kc, * vc;
+    qsa_layer index;
     const float * router, * sgw;
     qw ge, ue, de, gs, us, ds;
     int recr;
@@ -58,6 +59,8 @@ struct q4c_args {
     int8_t * aq8k; float * as8k;
     __half * q16;
     float * fl_pm, * fl_pl, * fl_pacc;
+    float * index_q, * index_scores;
+    uint8_t * index_keep;
     float * logits_r, * g, * u, * yd, * sg, * emb, * key, * val, * logits;
     float * best_v; int * best_i;     // [grid] per block, then [0] the card's
     // exchange
@@ -338,7 +341,7 @@ __device__ __forceinline__ void cy_fl_pair(cy_v4 a, cy_v4 b, __half * dst) {
 __device__ __forceinline__ void cy_fl_flash(
         const __half * __restrict__ kv_k, const __half * __restrict__ kv_v, const __half * __restrict__ q16,
         float * __restrict__ pm, float * __restrict__ pl, float * __restrict__ pacc,
-        int pos, __half * buf, __half * pw, int tid, int ns) {
+        int pos, __half * buf, __half * pw, int tid, int ns, const uint8_t * keep) {
     const int sp = blockIdx.x;
     if (sp >= ns) return;
     __builtin_amdgcn_s_dcache_inv();
@@ -410,7 +413,9 @@ __device__ __forceinline__ void cy_fl_flash(
                 s0 = __builtin_amdgcn_fdot2(cy_h2(q.se), cy_h2(k3.z), s0, false);
                 s1 = __builtin_amdgcn_fdot2(cy_h2(q.sf), cy_h2(k3.w), s1, false);
             }
-            const float s = p < plim ? (s0 + s1) * SC : Q4_FBIG;
+            const int pool = p / CRATIO;
+            const bool visible = p < plim && (!keep || pool >= plim / CRATIO || keep[pool]);
+            const float s = visible ? (s0 + s1) * SC : Q4_FBIG;
             const float mt = cy_fl_wmax(s);
             const float mn = fmaxf(m_run, mt);
             if (mn > Q4_FBIG) {
@@ -557,6 +562,7 @@ __global__ void __launch_bounds__(CY_T) q4_cycle(qz_barrier_state * bst, const q
             __half buf[Q4_FL_TP * HD];
             __half pw[QR_HQL * Q4_FL_TP];
         } fl;
+        qsa_sort<CY_T>::storage_type index_sort;
     } sm;
     int8_t * const s_aq = sm.w.aq;
     float * const s_as = sm.w.as;
@@ -929,7 +935,8 @@ __global__ void __launch_bounds__(CY_T) q4_cycle(qz_barrier_state * bst, const q
         mix12(is_head ? A.head_norm : L.hc_norm[slot],
               is_head ? A.head_down : L.hc_di[slot],
               is_head ? A.head_up   : L.hc_up[slot], !is_head, pre_q);
-        mix3((!is_head && slot == 1) || dbg != 0);
+        const bool index = !is_head && slot == 0 && L.index.raw;
+        mix3((!is_head && slot == 1) || index || dbg != 0);
         if (is_head) break;
         dbg_mix(il, slot);
         xs++;                              // this block's exchange: push() writes its parity
@@ -990,6 +997,7 @@ __global__ void __launch_bounds__(CY_T) q4_cycle(qz_barrier_state * bst, const q
             }
             cy_gemv_2k_paired(L.ssm_out, D, s_aq, s_as, [&](int r, float v) { push(r, v); });
         } else {
+            const bool sparse = index && pos >= QSA_FIRST;
             // Paired 2-row wq (4096) + wk (256) + wv (256)
             {
                 constexpr int NQ_A = QR_HQL * 2 * HD;
@@ -999,6 +1007,21 @@ __global__ void __launch_bounds__(CY_T) q4_cycle(qz_barrier_state * bst, const q
                     const bool is_k = r < HD;
                     const float acc = cy_dot_k<D>(is_k ? L.wk : L.wv, is_k ? r : (r - HD), s_aq, s_as, lane);
                     if (lane == 0) { if (is_k) A.kr[r] = acc; else A.vr[r - HD] = acc; }
+                }
+                if (index) {
+                    const int rows = sparse ? (NIDX + 1) * IDXD : IDXD;
+                    for (int r = gw; r < rows; r += nw) {
+                        const bool key = r < IDXD;
+                        const float * weight = key ? L.index.wk + (size_t) r * D :
+                                                    L.index.wq + (size_t) (r - IDXD) * D;
+                        float acc = 0.f;
+                        for (int i = lane; i < D; i += 64) acc = fmaf(weight[i], s_mix[i], acc);
+                        acc = qr_wsum(acc);
+                        if (lane == 0) {
+                            if (key) L.index.raw[(size_t) pos * IDXD + r] = __float2half(acc);
+                            else A.index_q[r - IDXD] = acc;
+                        }
+                    }
                 }
             }
             bar();
@@ -1022,10 +1045,26 @@ __global__ void __launch_bounds__(CY_T) q4_cycle(qz_barrier_state * bst, const q
                 }
                 __syncthreads();
             }
+            const int complete = (pos + 1) / CRATIO;
+            if (index && blockIdx.x == QR_HQL + 1) {
+                if (wave < NIDX && sparse)
+                    qsa_query(A.index_q + wave * IDXD, L.index.qnorm, pos, A.rope_base, eps);
+                if (wave == NIDX && (pos + 1) % CRATIO == 0)
+                    qsa_pool(L.index, complete - 1, A.rope_base, eps);
+            }
             bar();
+            if (sparse) {
+                qsa_scores(L.index.pooled, A.index_q, A.index_scores, complete,
+                           wave * nb + blockIdx.x, nb * CY_W);
+                bar();
+                if (blockIdx.x == 0)
+                    qsa_select<CY_T>(A.index_scores, A.index_keep, complete, sm.index_sort);
+                bar();
+            }
             // Split-K flash-decoding across all 60 blocks (1 KV head x 60 splits, 1 Q head/wave)
             const int ns = nb < Q4_FL_NS ? nb : Q4_FL_NS;
-            cy_fl_flash(L.kc, L.vc, A.q16, A.fl_pm, A.fl_pl, A.fl_pacc, pos, sm.fl.buf, sm.fl.pw, tid, ns);
+            cy_fl_flash(L.kc, L.vc, A.q16, A.fl_pm, A.fl_pl, A.fl_pacc, pos, sm.fl.buf, sm.fl.pw, tid, ns,
+                        sparse ? A.index_keep : nullptr);
             bar();
             // Reduce splits for each of the 8 Q heads (8 blocks, 256 threads)
             const int ntile = (pos + 1 + Q4_FL_TP - 1) / Q4_FL_TP;
@@ -1302,6 +1341,7 @@ struct q4c_engine : qr_engine {
     q4c_card Y[2];
 
     bool load(const char * model, const qz_gguf & g) {
+        sparse_attention = capacity > QSA_FIRST;
         if (!qr_engine::load(model, g)) return false;
         for (int c = 0; c < 2; c++) {
             on(c);
@@ -1319,7 +1359,7 @@ struct q4c_engine : qr_engine {
                 y.conv = l.conv; y.dt = l.dt; y.a = l.a; y.ssm_norm = l.ssm_norm;
                 y.gdn_hist = K.gdn_hist[il]; y.gdn_state = K.gdn_state[il];
                 y.wq = l.wq; y.wk = l.wk; y.wv = l.wv; y.wo = l.wo; y.qn = l.qn; y.kn = l.kn;
-                y.kc = K.kc[il]; y.vc = K.vc[il];
+                y.kc = K.kc[il]; y.vc = K.vc[il]; y.index = l.index;
                 y.router = l.router; y.sgw = l.sgw;
                 y.ge = l.ge; y.ue = l.ue; y.de = l.de; y.gs = l.gs; y.us = l.us; y.ds = l.ds;
                 y.recr = l.recr;
@@ -1341,6 +1381,11 @@ struct q4c_engine : qr_engine {
             A.fl_pm = alloc<float>((size_t) QR_HQL * Q4_FL_NS);
             A.fl_pl = alloc<float>((size_t) QR_HQL * Q4_FL_NS);
             A.fl_pacc = alloc<float>((size_t) QR_HQL * Q4_FL_NS * HD);
+            if (sparse_attention) {
+                A.index_q = alloc<float>(NIDX * IDXD, false);
+                A.index_scores = alloc<float>(capacity / CRATIO, false);
+                A.index_keep = alloc<uint8_t>(capacity / CRATIO, false);
+            }
             A.logits_r = K.logits_r;
             A.g = alloc<float>(CY_ACT); A.u = alloc<float>(CY_ACT);
             A.yd = alloc<float>((size_t) (NE_USED + 1) * D);

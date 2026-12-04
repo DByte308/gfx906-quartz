@@ -10,6 +10,7 @@ namespace q40 {
 #include "qwen4_preflight.h"
 #include "qwen4_ple.h"
 #include "qwen4_ref_kernels.h"
+#include "qwen4_qsa.h"
 #include "qwen4_ref.h"
 #include "qwen4_cycle.h"
 #include "qwen4_prefill.h"
@@ -331,10 +332,9 @@ static qz_ctx * create(const char * model, const qz_create_opts & o) try {
         fprintf(stderr, "qwen4: TP2 only: its %d kv heads do not split over %d cards\n", HKV, QZ_NC);
         return nullptr;
     }
-    // Full attention agrees with QSA only while every eligible token fits.
-    const int ctx = std::min(o.max_ctx > 0 ? o.max_ctx : IDX_TOPK, IDX_TOPK);
+    const int ctx = std::min(o.max_ctx > 0 ? o.max_ctx : QSA_MAXCTX, QSA_MAXCTX);
     if (o.max_ctx > ctx)
-        fprintf(stderr, "qwen4: capping context at %d tokens until QSA is implemented\n", ctx);
+        fprintf(stderr, "qwen4: capping context at the supported %d tokens\n", ctx);
     q40_plan p;
     if (!q40_ledger(g, ctx, p)) return nullptr;
     if (qz_env_on("QZ_QWEN4_PLAN")) {
