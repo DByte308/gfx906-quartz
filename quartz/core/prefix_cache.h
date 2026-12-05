@@ -163,6 +163,10 @@ public:
         // Prompt rows a .. b-1, where b is the next row. With mid >= 0, also stage the
         // state after row a + mid - 1 into the stage buffers. Nonzero: failed.
         std::function<int(int a, int b, int mid)> chunk;
+        // Optional: the arch's own boundary for the chunk that would run [a, b): a
+        // smaller return cuts the chunk there (qwen4: its message starts and P4_M
+        // multiples, which the fixed chunk arithmetic cannot express). Null: b as is.
+        std::function<int(int a, int b)> shrink;
         std::function<void()> sync;       // both cards idle (progress timing)
         // Optional: whether a snapshot at pos still fits the positional state, since a
         // ring-buffered window may have been overwritten.
@@ -195,6 +199,7 @@ public:
         for (int a = start; a < P - 1;) {
             int b = std::min(a + chunk, P - 1);
             if (head > a && head < b) b = head;
+            if (h.shrink) b = h.shrink(a, b);
             slot * mid = cut > a && cut < b ? pick(cut, use) : nullptr;
             if (h.chunk(a, b, mid ? cut - a : -1)) {
                 if (h.aborted && h.aborted()) {   // 0b: an abort is not a failure; the

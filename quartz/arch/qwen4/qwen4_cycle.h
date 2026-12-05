@@ -4192,6 +4192,86 @@ __global__ void __launch_bounds__(CY_T) q4_mtp_cycle(
     }
 }
 
+// ---- the yield / clean-end commit: the last round's accepted rows (pos0 - n_rep .. pos0 - 1)
+// into the persistent state, exactly the arithmetic the next verify's lazy replay would run
+// for them, in the same order (bit-equal by construction: the PLE ring rows are copied from
+// ple_pending, the GDN conv window shifted over gdn_rep_y, the GDN state replayed over
+// gdn_rep_conv / gdn_rep_ba with cy_gdn_step_t's replay ops). A one-shot launch per card,
+// no grid barriers: the window shift and the state replay touch disjoint state.
+__global__ void __launch_bounds__(CY_T) q4_commit(const q4c_args * Ap, int pos0, int n_rep) {
+    __shared__ __attribute__((aligned(16))) cy_gdn_sm_t<2> gdn;
+    const int tid = threadIdx.x, nb = gridDim.x, wave = tid >> 6, lane = tid & 63;
+    // the PLE ring rows (the verify's commit block)
+    {
+        constexpr int DIL = NGRAM, HIST = 3 * DIL;
+        for (int r = 0; r < n_rep; ++r)
+            for (int c = cy_gt(); c < HCD; c += nb * CY_T)
+                Ap->ple_hist[(size_t) ((pos0 - n_rep + r) % HIST) * HCD + c] =
+                        Ap->ple_pending[(size_t) r * HCD + c];
+    }
+    for (int il = 0; il < NL; ++il) {
+        const q4c_layer & L = Ap->L[il];
+        if (!L.recr) continue;
+        // the conv window over the replay rows (the fused conv1d's replay shift)
+        for (int c = cy_gt(); c < QR_CCHL; c += nb * CY_T) {
+            float * h = L.gdn_hist;
+            float h0 = h[c], h1 = h[QR_CCHL + c], h2 = h[2 * QR_CCHL + c];
+            for (int r = 0; r < n_rep; ++r) {
+                h0 = h1; h1 = h2; h2 = L.gdn_rep_y[(size_t) r * QR_CCHL + c];
+            }
+            h[c] = h0; h[QR_CCHL + c] = h1; h[2 * QR_CCHL + c] = h2;
+        }
+        // the state replay (cy_gdn_step_t's precompute for the replay rows, then its loop)
+        if (blockIdx.x >= 2 * QR_HVL) continue;
+        const int j = blockIdx.x >> 1, half = blockIdx.x & 1, kh = j % QR_HKL;
+        const int col = half * 64 + lane;
+        const float eps = Ap->eps;
+        float s[16];
+        float * st = L.gdn_state + (size_t) j * SS * SS + (size_t) wave * 16 * SS + col;
+        #pragma unroll
+        for (int i = 0; i < 16; i++) s[i] = __builtin_nontemporal_load(st + i * SS);
+        if (wave < n_rep) {
+            const float * conv = L.gdn_rep_conv + (size_t) wave * QR_CCHL;
+            const float * ba = L.gdn_rep_ba + (size_t) wave * 2 * QR_HVL;
+            const float k0 = conv[QR_HKL * SS + kh * SS + lane], k1 = conv[QR_HKL * SS + kh * SS + 64 + lane];
+            const float ki = 1.f / sqrtf(qz_wsum_dpp(k0 * k0 + k1 * k1) + eps);
+            gdn.k[wave][lane] = k0 * ki; gdn.k[wave][64 + lane] = k1 * ki;
+            if (lane == 0) {
+                gdn.beta[wave] = qr_sigm(ba[j]);
+                const float a = ba[QR_HVL + j] + L.dt[j];
+                const float sp = a > 20.f ? a : log1pf(expf(a));
+                gdn.dec[wave] = expf(sp * L.a[j]);
+            }
+        }
+        __syncthreads();
+        for (int r = 0; r < n_rep; ++r) {
+            const float dec = gdn.dec[r];
+            const float * kr = gdn.k[r] + wave * 16;
+            float sk = 0.f;
+            #pragma unroll
+            for (int i = 0; i < 16; i++) {
+                s[i] *= dec;
+                sk = __builtin_fmaf(s[i], kr[i], sk);
+            }
+            gdn.part[wave][lane] = sk;
+            __syncthreads();
+            if (wave == 0) {
+                float sks = 0.f;
+                #pragma unroll
+                for (int w = 0; w < CY_W; w++) sks += gdn.part[w][lane];
+                const float v = L.gdn_rep_conv[(size_t) r * QR_CCHL + 2 * QR_HKL * SS + j * SS + col];
+                gdn.dl[lane] = (v - sks) * gdn.beta[r];
+            }
+            __syncthreads();
+            const float dl = gdn.dl[lane];
+            #pragma unroll
+            for (int i = 0; i < 16; i++) s[i] = __builtin_fmaf(kr[i], dl, s[i]);
+        }
+        #pragma unroll
+        for (int i = 0; i < 16; i++) __builtin_nontemporal_store(s[i], st + i * SS);
+    }
+}
+
 // ---- host: the bring-up engine's weights and state, one cycle launch per card per token
 struct q4c_card {
     q4c_args h{}, rows[Q4_TMAX];
@@ -4480,6 +4560,24 @@ struct q4c_engine : qr_engine {
         if (best_out) {
             on(0);
             QR_CHECK(hipMemcpy(best_out, Y[0].out_drafts, (size_t) T * sizeof(int), hipMemcpyDeviceToHost));
+        }
+    }
+
+    // the commit_tail's engine side: the last round's accepted rows (pos0 - n_rep ..
+    // pos0 - 1) into the persistent state, exactly as the next verify's lazy replay would
+    // commit them. The MTP layer's K/V catch-up for the same rows is launch_mtp's.
+    void commit_pending(int pos0, int n_rep) {
+        if (n_rep <= 0) return;
+        for (int c = 0; c < 2; c++) {
+            on(c);
+            auto & Q = Y[c];
+            hipLaunchKernelGGL((q4_commit), dim3(Q.ncu), dim3(CY_T), 0, 0, Q.d, pos0, n_rep);
+            QR_CHECK(hipGetLastError());
+        }
+        for (int c = 0; c < 2; c++) {
+            on(c);
+            QR_CHECK(hipDeviceSynchronize());
+            qz_xerr_check(c, Y[c].h.xerr, (long long) pos0);
         }
     }
 

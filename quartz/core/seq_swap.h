@@ -25,6 +25,9 @@ struct qz_seq_resident {
 struct qz_seq_swap_hooks {
     // the message-boundary token: the owner tag's cut and the siblings' head restore point
     int32_t boundary = 0;
+    // a host entry is loaded only this many rows past the resident match; below it the
+    // prefill recomputes (cheaper, but its rows differ in the last bits from the decode's)
+    int min_host_rows = 256;
     // a snapshot / claim position still holds its state in the engine (a sliding-window
     // ring may have lost it); null: every position (qwen35)
     std::function<bool(int)> valid;
@@ -135,7 +138,7 @@ inline bool qz_seq_swap_in(qz_seq_store & seq, qz_pcache & pc, const qz_seq_swap
         // recompute, and exact: a recompute goes through the batched prefill, whose rows
         // differ in the last bits from the decode's, so a yielded or batched sequence
         // (a yield or a batch) would not resume equal to its solo run at a near-tie.
-        if (pos - s_res < (e.vpg.empty() ? 256 : 1)) continue;
+        if (pos - s_res < (e.vpg.empty() ? hk.min_host_rows : 1)) continue;
         if (!best || pos > bpos) { best = &e; bs = s; bpos = pos; bw = w; }
     }
     if (!best) return false;

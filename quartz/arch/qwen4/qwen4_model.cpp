@@ -197,10 +197,24 @@ static bool test_load(const char * model, const qz_gguf & g, const q40_plan & p)
     return ok;
 }
 
+// the yield opt-in, read once: exact time slicing (the commit_tail's replay commit and
+// the decode-end snapshot) only with QZ_QWEN4_YIELD=1
+static bool q40_yield_enabled() {
+    static const bool on = qz_env_on("QZ_QWEN4_YIELD");
+    return on;
+}
+
 class q4_ctx final : public qz_ctx {
 public:
     q4p_engine engine;
     std::string name;
+    // the shared sequence store (kv sessions, phase 1: the identity page mapping, no pool -
+    // a page is a 64-row range of the engine's contiguous caches), the resident bookkeeping
+    // and the request's write window (map / grow are no-ops at npg 0, called as the archs do)
+    qz_seq_store seq;
+    qz_seq_resident res;
+    qz_seq_swap_hooks swap_hk;
+    qz_seq_window win;
     int max_ctx() const override { return engine.capacity; }
     void info(qz_model_info * out) const override {
         snprintf(out->arch, sizeof out->arch, "qwen4exp");
@@ -211,6 +225,10 @@ public:
     }
     void abort() override { aborted = true; }
     void clear_abort() override { aborted = false; }
+    // time slicing behind the opt-in: with QZ_QWEN4_YIELD the decode loops and the
+    // batched prefill's chunk boundaries end the generate with stop 5, a decode-end
+    // snapshot taken; without it requests run to completion (today's behaviour)
+    bool supports_yield() const override { return q40_yield_enabled(); }
 
     ~q4_ctx() override {
         for (int c = 0; c < 2; ++c) {
@@ -247,6 +265,7 @@ public:
             std::vector<qz_blob> blobs{state};
             if (engine.use_mtp) blobs.push_back(hidden);
             prefix.init(blobs, Q40_PREFIX_SLOTS, streams, 2);
+            store_init();   // the store's saves and restores go through the pcache slots
         }
         for (int c = 0; c < 2; ++c) {
             engine.on(c);
@@ -288,10 +307,21 @@ public:
             qz_sampler sampler;
             sampler.set(smp ? &sampling : nullptr);
             const auto start = clock::now();
-            int next = prefill(prompt, n_prompt, st);
+            // a fresh request has no slice snapshot to supersede; the keys are the tokens
+            // (no images); the write window covers the prompt, the decode and the round
+            // overhang past max_new (map / grow are no-ops at npg 0, called as the archs do)
+            if (req_slice == 0) res.y_prev = -1;
+            const std::vector<uint64_t> keys(prompt, prompt + n_prompt);
+            seq.live_rows = (int) prefix.keys.size();
+            win.init(n_prompt, max_new, Q4_TMAX - 1, max_ctx());
+            int next = prefill(prompt, n_prompt, keys, st);
             const auto decode = clock::now();
             st.prefill_ms = std::chrono::duration<double, std::milli>(decode - start).count();
-            if (next < 0) return finish(aborted ? 2 : -1);
+            if (next < 0) {
+                const bool yl = !aborted && q40_yield_enabled() && yield_flag.load();
+                res.yielded = yl;   // a yield mid-prefill: the chunks done are its progress
+                return finish(aborted ? 2 : yl ? 5 : -1);
+            }
             // MTP hands a round's tokens to the callback together (the server's progress
             // lines count callbacks as rounds); plain decode hands each one at once
             int32_t pend[Q4_TMAX + 1];
@@ -302,17 +332,30 @@ public:
                 npend = 0;
                 return n && cb && !cb(user, pend, n) ? 3 : 0;
             };
+            // the emitted tokens (the decode-end snapshot's keys) and the stop id that cut
+            // the emit (the next turn's template echoes it)
+            std::vector<int32_t> gen;
+            int32_t stop_tok = 0;
             const auto emit = [&](int32_t token) {
                 if (aborted) return 2;
                 ++st.decode_tok;
-                if (n_stop && std::find(stop, stop + n_stop, token) != stop + n_stop) return 1;
+                if (n_stop && std::find(stop, stop + n_stop, token) != stop + n_stop) { stop_tok = token; return 1; }
                 ++st.n_gen;
                 pend[npend++] = token;
+                gen.push_back(token);
                 return per_round ? 0 : flush();
             };
             int why = 0;
+            // the commit_tail's inputs: the MTP path's lazy state (which rows the last
+            // round left uncommitted) and the hidden the next mtp_fill reads
+            bool mtp_ran = false;
+            int last_pos = -1;
+            int prev_n_acc = 0;
+            q4c_mtp_cu prev_cu[2] = {};
+            const float * draft_hid[2] = {engine.Y[0].h.R, engine.Y[1].h.R};
             if (engine.use_mtp && max_new > 1) {
                 per_round = true;
+                mtp_ran = true;
                 st.dspine = 1;
                 qz_sampler draft_sampler;
                 draft_sampler.set(smp ? &sampling : nullptr);
@@ -327,13 +370,15 @@ public:
                 if (smp) T = 2;   // sampled speculative verify runs T=2
                 const int n_draft = T - 1;
                 int proposals = 0, accepted = 0;
-                int prev_n_acc = 0;
-                q4c_mtp_cu prev_cu[2] = {};
-                const float * draft_hid[2] = {engine.Y[0].h.R, engine.Y[1].h.R};
                 while (st.n_gen < max_new && !(why = emit(next)) && st.n_gen < max_new) {
                     if ((why = flush())) break;   // the last round's tokens + this anchor
+                    // the round boundary: the anchor is emitted, no round is pending, the
+                    // resumed request recomputes its row through the prefill tail
+                    if (q40_yield_enabled() && yield_flag.load()) { why = 5; break; }
                     const int32_t anchor = next;
                     const int pos = (int) engine.toks.size();
+                    if (!win.grow(seq, pos, T - 1)) { why = -1; break; }   // the round's rows through pos + T - 1
+                    last_pos = pos;
                     int vtoks[Q4_TMAX] = {anchor};
                     int vbest[Q4_TMAX] = {};
                     if (smp) {
@@ -397,12 +442,66 @@ public:
             } else {
                 for (int i = 0; i < max_new; ++i) {
                     if (aborted) { why = 2; break; }
-                    if (i > 0) next = engine.step(next, n_prompt + i - 1);
+                    if (i > 0) {
+                        if (!win.grow(seq, n_prompt + i - 1, 1)) { why = -1; break; }   // this step's row
+                        next = engine.step(next, n_prompt + i - 1);
+                    }
                     if (smp) next = sample(sampler);
                     ++st.decode_cycles;
                     why = emit(next);
                     if (why) break;
+                    // the round boundary: the emitted token's row is the continuation's last
+                    // prompt row, recomputed by the resume's step
+                    if (q40_yield_enabled() && yield_flag.load()) { why = 5; break; }
                 }
+            }
+            if (why == 5) res.yielded = true;   // the swap-out parks the sequence for the resume
+            // 0e + 0a, behind the yield opt-in: the last round's lazy state into the
+            // persistent state (the GDN / PLE replay rows, the MTP K/V catch-up), then the
+            // decode-end snapshot at the last row the request can speak for, keys extended
+            // by the emitted tokens (+ the stop id). The plain path with the MTP layer on
+            // (max_new <= 1) skips it: its decoded rows have no MTP entries, which the
+            // resume's prefill tail cannot rebuild, so the swap-out saves the prefill's
+            // snapshots instead.
+            if (q40_yield_enabled() && !prefix.slots.empty() && (why == 0 || why == 1 || why == 5) &&
+                (!gen.empty() || stop_tok) && (mtp_ran || !engine.use_mtp)) {
+                const auto commit_tail = [&]() -> bool {
+                    if (gen.empty() && !stop_tok) return false;   // nothing emitted: no claim row
+                    const int f = n_prompt + (int) gen.size() - (stop_tok ? 0 : 1);
+                    const int32_t tok_f = stop_tok ? stop_tok : gen.back();
+                    win.grow(seq, f, 1);   // the commit's MTP row at f (a no-op at npg 0)
+                    if (mtp_ran) {
+                        // the replay rows f - k .. f - 1: exactly the rows the next verify's
+                        // lazy replay would commit, in its order, and the MTP entries the
+                        // next round's catch-up would write (the row at f is the resume's
+                        // prefill tail's, its mtp_fill rewrites it)
+                        const int k = std::min(prev_n_acc, std::max(0, f - 1 - last_pos));
+                        if (k > 0) {
+                            engine.commit_pending(f, k);
+                            const float * hid[2] = {engine.Y[0].rows[k].R, engine.Y[1].rows[k].R};
+                            engine.launch_mtp(k, prev_cu, tok_f, f, hid, 1, nullptr);
+                        }
+                        if (last_pos >= 0)   // the hidden of row f - 1 for the next mtp_fill
+                            for (int c = 0; c < 2; ++c) {
+                                engine.on(c);
+                                QR_CHECK(hipMemcpyAsync(engine.C[c].mtp_hidden, engine.Y[c].rows[k].R,
+                                                         HCD * sizeof(float), hipMemcpyDeviceToDevice, engine.P[c].st));
+                            }
+                    } else if (stop_tok && !gen.empty()) {
+                        // the plain path never fed the last emitted token: one step makes the
+                        // live state the state after row f - 1 (nothing emitted: the
+                        // prefill's state already is it)
+                        engine.step(gen.back(), f - 1);
+                    }
+                    for (int32_t g : gen) prefix.keys.push_back((uint64_t) (uint32_t) g);
+                    if (stop_tok) prefix.keys.push_back((uint64_t) (uint32_t) stop_tok);
+                    prefix.take(f);
+                    return true;
+                };
+                // a yield's snapshot supersedes this request's previous one (qz_seq_yield);
+                // a clean end's live state sits at the claim row
+                if (why == 5) qz_seq_yield(prefix, res, commit_tail);
+                else res.live_ok = commit_tail();
             }
             st.decode_ms = std::chrono::duration<double, std::milli>(clock::now() - decode).count();
             return finish(why);
@@ -419,6 +518,96 @@ private:
 
     qz_pcache prefix;
     int message_start = -1;
+
+    // the store's positional arrays in the gathered page block, per card
+    struct seq_buf { char * dev; size_t off, slice; };
+    std::vector<seq_buf> seq_bufs[2];
+    size_t seq_page_bytes = 0, seq_blob_bytes = 0;
+
+    // the sequence store's hooks: every positional per-row buffer the engine keeps on both
+    // cards (the trunk full-attention K/V, the QSA raw and pooled keys of every indexed
+    // layer, the MTP layer's K/V and QSA keys), gathered into one contiguous block per
+    // 64-row page, and the fixed state (the recurrent blob, the MTP input hidden). The
+    // identity page mapping: no pool, ensure/commit/map/grow touch nothing at npg 0.
+    void store_init() {
+        for (int c = 0; c < 2; ++c) {
+            engine.on(c);
+            size_t off = 0;
+            auto add = [&](const void * dev, size_t slice) {
+                seq_bufs[c].push_back({ (char *) dev, off, slice });
+                off += slice;
+            };
+            for (int il = 0; il < (engine.use_mtp ? NLA : NL); ++il)
+                if (is_attn(il)) {
+                    add(engine.C[c].kc[il], (size_t) 64 * HD * sizeof(__half));
+                    add(engine.C[c].vc[il], (size_t) 64 * HD * sizeof(__half));
+                    if (engine.sparse_attention) {
+                        add(engine.C[c].ly[il].index.raw, (size_t) 64 * IDXD * sizeof(__half));
+                        // a pool row holds CRATIO rows; a page holds 64 / CRATIO whole groups,
+                        // so a page-granular save never splits one
+                        add(engine.C[c].ly[il].index.pooled, (size_t) (64 / CRATIO) * IDXD * sizeof(__half));
+                    }
+                }
+        }
+        seq_page_bytes = seq_bufs[0].empty() ? 0 : seq_bufs[0].back().off + seq_bufs[0].back().slice;
+        seq_blob_bytes = QR_RECURRENT * sizeof(float) + (engine.use_mtp ? HCD * sizeof(float) : 0);
+        qz_seq_store::hooks sh;
+        sh.kv_page_bytes = [this](int) { return seq_page_bytes; };
+        sh.kv_buffers = [](int) { return 1; };   // the block is the gathered page
+        sh.kv_copy = [this](int i, const int * phys, int np, void * host, int dir, hipStream_t stm) {
+            QR_CHECK(hipSetDevice(qz_dev_of(i)));
+            for (int j = 0; j < np;) {               // a run of consecutive pages per copy
+                const int ph = phys[j];
+                int n = 1;
+                while (j + n < np && phys[j + n] == ph + n) n++;
+                for (const auto & b : seq_bufs[i]) {   // the host pages are strided, the device run is not
+                    char * dev = b.dev + (size_t) ph * b.slice;
+                    char * ho = (char *) host + (size_t) j * seq_page_bytes + b.off;
+                    if (dir == qz_seq_store::D2H)
+                        QR_CHECK(hipMemcpy2DAsync(ho, seq_page_bytes, dev, b.slice, b.slice, n,
+                                                  hipMemcpyDeviceToHost, stm));
+                    else
+                        QR_CHECK(hipMemcpy2DAsync(dev, b.slice, ho, seq_page_bytes, b.slice, n,
+                                                  hipMemcpyHostToDevice, stm));
+                }
+                j += n;
+            }
+        };
+        sh.blob_bytes = [this](int) { return seq_blob_bytes; };
+        sh.blob_copy = [this](int i, void * host, int dir, hipStream_t stm) {   // recurrent, then mtp_hidden
+            QR_CHECK(hipSetDevice(qz_dev_of(i)));
+            const size_t rb = QR_RECURRENT * sizeof(float);
+            char * hd = (char *) host;
+            if (dir == qz_seq_store::D2H) {
+                QR_CHECK(hipMemcpyAsync(hd, engine.C[i].recurrent, rb, hipMemcpyDeviceToHost, stm));
+                if (engine.use_mtp)
+                    QR_CHECK(hipMemcpyAsync(hd + rb, engine.C[i].mtp_hidden, HCD * sizeof(float),
+                                            hipMemcpyDeviceToHost, stm));
+            } else {
+                QR_CHECK(hipMemcpyAsync(engine.C[i].recurrent, hd, rb, hipMemcpyHostToDevice, stm));
+                if (engine.use_mtp)
+                    QR_CHECK(hipMemcpyAsync(engine.C[i].mtp_hidden, hd + rb, HCD * sizeof(float),
+                                            hipMemcpyHostToDevice, stm));
+            }
+        };
+        // the MTP catch-up state is rebuilt from every prompt; a swap invalidates nothing of it
+        sh.invalidate_drafter = [](int) {};
+        // the swap policy's model pieces: the message boundary, and the entry blob
+        // (recurrent then mtp_hidden) into the pcache slot, host to host
+        swap_hk.boundary = message_start;
+        // a yielded sequence resumes exact only from its own rows (no page binds at phase 1)
+        if (q40_yield_enabled()) swap_hk.min_host_rows = 1;
+        swap_hk.restore_blob = [this](int i, const char * b, int, qz_pcache::slot & sn) {
+            memcpy(sn.host[i][0], b, QR_RECURRENT * sizeof(float));
+            if (engine.use_mtp)
+                memcpy(sn.host[i][1], b + QR_RECURRENT * sizeof(float), HCD * sizeof(float));
+        };
+        hipStream_t streams[2] = { engine.P[0].st, engine.P[1].st };
+        if (!seq.init(sh, 2, streams)) {
+            fprintf(stderr, "qwen4: sequence store off (no host staging or QZ_KV_STORE=0)\n");
+            return;
+        }
+    }
 
     void reset() {
         engine.toks.clear();
@@ -439,7 +628,7 @@ private:
         }
     }
 
-    int prefill(const int32_t * prompt, int n, qz_stats & st) {
+    int prefill(const int32_t * prompt, int n, const std::vector<uint64_t> & k, qz_stats & st) {
         if (!q40_batched_prefill()) {
             reset();
             sync_prefill();
@@ -447,44 +636,89 @@ private:
             return engine.run_prompt(prompt, n);
         }
 
-        // Every request uses the same chunk boundaries for a matching prefix:
-        // message starts and absolute P4_M multiples. An end-of-prompt snapshot
-        // can also serve a repeat ending at the same position.
-        const int end = n - 1;
-        const int common = (int) (std::mismatch(engine.toks.begin(), engine.toks.end(),
-                                                prompt, prompt + n).second - prompt);
-        qz_pcache::slot * use = nullptr;
-        for (auto & slot : prefix.slots) {
-            const int pos = slot.pos;
-            if (pos <= 0 || pos > common || pos > end) continue;
-            if (pos != end && pos % P4_M != 0 && prompt[pos] != message_start) continue;
-            if (!use || pos > use->pos) use = &slot;
-        }
-
-        const int start = use ? use->pos : 0;
-        // The new suffix can replace every positional row after start, including
-        // raw QSA keys in a partially filled group. Its later checkpoints expire.
-        prefix.forget_past(start);
-        if (use) {
-            prefix.restore(*use);
-            engine.toks.resize(start);
-        } else {
+        // the prefix cache off: today's loop (its pcache steps are no-ops over the empty
+        // slots, and the store stays off: its restores go through the slots)
+        if (prefix.slots.empty()) {
+            const int end = n - 1;
             reset();
-        }
-        st.n_cached = start;
-        if (!prefix.slots.empty()) {
-            prefix.owner = owner_req.empty() ? 0 : qz_pcache::owner_hash(owner_req.data(), owner_req.size());
-            const int * head = std::find(prompt + 1, prompt + n, message_start);
-            prefix.head = head < prompt + n ? (int) (head - prompt) : -1;
+            st.n_cached = 0;
+            for (int a = 0; a < end && !aborted;) {
+                const int limit = std::min(end, (a / P4_M + 1) * P4_M);
+                const int b = (int) (std::find(prompt + a + 1, prompt + limit, message_start) - prompt);
+                engine.chunk(prompt + a, a, b - a);
+                ++st.prefill_cycles;
+                a = b;
+            }
+            if (engine.use_mtp && !aborted) {
+                const float * hidden[] = {engine.C[0].mtp_hidden, engine.C[1].mtp_hidden};
+                engine.mtp_fill(prompt + end, end, 1, hidden);
+            }
+            sync_prefill();   // the final token runs on the decode streams
+            if (aborted) return -1;
+            ++st.prefill_cycles;
+            const int next = engine.step(prompt[end], end);
+            if (engine.use_mtp) {
+                for (int c = 0; c < 2; ++c) {
+                    engine.on(c);
+                    QR_CHECK(hipMemcpyAsync(engine.C[c].mtp_hidden, engine.C[c].R, HCD * sizeof(float),
+                                            hipMemcpyDeviceToDevice, engine.P[c].st));
+                }
+                sync_prefill();
+            }
+            return next;
         }
 
-        for (int a = start; a < end && !aborted;) {
-            const int limit = std::min(end, (a / P4_M + 1) * P4_M);
-            const int b = (int) (std::find(prompt + a + 1, prompt + limit, message_start) - prompt);
+        // Every request uses the same chunk boundaries for a matching prefix: message
+        // starts and absolute P4_M multiples, the last chunk ending at n - 1 (the shrink
+        // hook below; the core's own head cut and mid staging stay off: boundary -1,
+        // tail n - 1). The resident sequence goes to the store before this prompt
+        // overwrites its rows, then the deepest stored history back if it beats the
+        // resident snapshots (qz_seq_enter), so pc.prefill's match finds both.
+        const int end = n - 1;
+        const std::atomic<int> * yfl = q40_yield_enabled() ? &yield_flag : nullptr;
+        qz_seq_begin(seq, prefix, swap_hk, res, k, req_id);
+        qz_seq_enter(seq, prefix, swap_hk, k, n, owner_req);
+        if (!q40_yield_enabled())   // today's owner rule (0 without a session id): slot
+            prefix.owner = owner_req.empty() ? 0 : qz_pcache::owner_hash(owner_req.data(), owner_req.size());
+        const qz_pcache::slot * pre = prefix.match(k, n);   // the failure path's n_cached
+        const int pre_start = pre ? pre->pos : 0;
+        qz_pcache::hooks h;
+        h.reset = [&] { reset(); };   // engine.toks cleared inside
+        h.restored = [&] {};          // the blobs are stream-ordered before the chunks
+        bool mapped = false;
+        h.chunk = [&](int a, int b, int) {
+            if (aborted || (yfl && yfl->load())) return -1;   // 0b: an abort or a yield keeps the cache
+            if (!win.map(seq, mapped, a)) return -1;
+            if ((int) engine.toks.size() != a) engine.toks.assign(prompt, prompt + a);
             engine.chunk(prompt + a, a, b - a);
             ++st.prefill_cycles;
-            if (!prefix.slots.empty()) prefix.take(b);
-            a = b;
+            return 0;
+        };
+        h.sync = [&] { sync_prefill(); };
+        h.aborted = [&] { return aborted || (yfl && yfl->load()); };
+        h.shrink = [&](int a, int b) {   // today's boundary: the first message start in
+            const int limit = std::min(b, (a / P4_M + 1) * P4_M);   // (a, the next P4_M multiple)
+            const int ms = (int) (std::find(prompt + a + 1, prompt + limit, message_start) - prompt);
+            return ms < limit ? ms : limit;
+        };
+        const int start = prefix.prefill(prompt, n, k, -1, P4_M, n - 1, h);
+        if (start < 0) {
+            st.n_cached = pre_start;
+            return -1;
+        }
+        st.n_cached = start;
+        {   // today's head pin (the first message start); the core's boundary is off, so
+            // pc.prefill leaves head at -1
+            const int * hs = std::find(prompt + 1, prompt + n, message_start);
+            prefix.head = hs < prompt + n ? (int) (hs - prompt) : -1;
+        }
+        // The new suffix can replace every positional row after start, including raw QSA
+        // keys in a partially filled group; engine.toks follows the ledger (a swap-in
+        // restored rows the live toks do not hold).
+        if ((int) engine.toks.size() != end) engine.toks.assign(prompt, prompt + end);
+        if (!win.map(seq, mapped, end)) {   // the whole prompt cached: the decode writes from end on
+            prefix.drop();
+            return -1;
         }
         if (engine.use_mtp && !aborted) {
             const float * hidden[] = {engine.C[0].mtp_hidden, engine.C[1].mtp_hidden};
