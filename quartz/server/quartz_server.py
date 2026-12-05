@@ -203,6 +203,8 @@ class Engine:
                 return "plain"
             return "dspine" if drafted else "mtp"
         if self.arch == "qwen4exp":
+            if drafted == 2:
+                return "dflash2-serial"
             return "mtp" if drafted else "plain"
         return "dspark" if drafted else "plain"
 
@@ -1436,7 +1438,8 @@ def main():
                     help="default top-p; Inkling: 1.0, anything else: 0.95")
     ap.add_argument("--min-p", type=float, default=0.0, help="default min-p")
     ap.add_argument("--mmproj", default=None, help="vision projector GGUF (Qwen: qwen3vl_merger, Inkling: inkling2v): image input in chat")
-    ap.add_argument("--drafter", default=None, help="draft GGUF (Qwen: DSpine, Inkling: DSpark)")
+    ap.add_argument("--drafter", default=None, help="draft GGUF (Qwen3.8: DSpine, Inkling: DSpark, Qwen4: experimental DFlash2)")
+    ap.add_argument("--check-drafter", action="store_true", help="validate the Qwen4 DFlash2 GGUF and exit before GPU setup")
     ap.add_argument("--dspine", dest="drafter", help=argparse.SUPPRESS)   # the old name, kept for scripts
     ap.add_argument("--progress", type=float, default=0, metavar="SECONDS",
                     help="log decode progress every SECONDS (0: off)")
@@ -1448,6 +1451,16 @@ def main():
         ap.error("--max-ctx must be at least 1024")
     if args.lib is None:
         args.lib = os.path.join(REPO, "build/bin/libquartz.so" if args.tp == 2 else "build/tp4/libquartz.so")
+    if args.check_drafter:
+        if not args.drafter:
+            ap.error("--check-drafter requires --drafter")
+        try:
+            check = ctypes.CDLL(args.lib).qz_qwen4_drafter_preflight
+        except (OSError, AttributeError) as e:
+            ap.error(f"cannot load drafter preflight from {args.lib}: {e}")
+        check.argtypes = [ctypes.c_char_p, ctypes.c_char_p]
+        check.restype = ctypes.c_int
+        sys.exit(0 if check(os.fsencode(args.model), os.fsencode(args.drafter)) == 0 else 1)
     if args.tp != 2 and args.mmproj:
         ap.error("--mmproj is two cards only (the vision encoders split in two)")
     os.environ["QZ_TP"] = str(args.tp)           # read by the engine's device selection
@@ -1490,8 +1503,9 @@ def main():
         args.top_p = 1.0 if Handler.eng.arch == "inkling2_loop" else 0.95
     Handler.args = args
     Handler.model_id = model_id(Handler.eng)
+    drafted = Handler.eng.info.dspine or (Handler.eng.arch != "qwen4exp" and bool(args.drafter))
     log("ready in %.1f s | ctx %d | %s%s%s%s | %s:%d%s" % (
-        time.time() - t0, Handler.eng.max_ctx, Handler.eng.drafter_name(bool(args.drafter) or bool(Handler.eng.info.dspine)), " + vision" if args.mmproj else "",
+        time.time() - t0, Handler.eng.max_ctx, Handler.eng.drafter_name(drafted), " + vision" if args.mmproj else "",
         " | %d cards" % args.tp if args.tp != 2 else "",
         " | link " + start.link if start.link else "",
         args.host, args.port, " | trace " + TRACE if TRACE else ""))

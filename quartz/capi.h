@@ -19,7 +19,7 @@ typedef struct qz_stats {
                                     // gone), -1 error; 4 (a drafter switch) stays inside the
                                     // engine, where generate goes on
     int n_cached;                   // prompt tokens from the prefix cache
-    int dspine;                     // 1: decoded by DSpine, decode_cycles counts rounds
+    int dspine;                     // speculative mode: Qwen4 1=MTP, 2=DFlash2 serial
     int wide_cycles;                // DSpine rounds with the 12-row verify
 } qz_stats;
 
@@ -29,6 +29,8 @@ typedef bool (*qz_emit_cb)(void * user, const int32_t * toks, int n);
 // slack (the server passes 0 and 1). Other models ignore both.
 qz_ctx * qz_create(const char * model, int max_ctx, int slot_t, int adapt_slack);
 int      qz_max_ctx(const qz_ctx * c);
+// Qwen4 DFlash2 GGUF validation on the CPU. Returns 0 on success, -1 on error.
+int      qz_qwen4_drafter_preflight(const char * model, const char * drafter);
 
 // qz_generate, qz_generate_s and qz_generate_mm, the same in every arch:
 //  - *out is written when it is non-null, on every return: n_prompt always, stop always,

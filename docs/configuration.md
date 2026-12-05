@@ -18,7 +18,8 @@ Every flag and environment variable, with its default.
 | Flag | Default | Effect |
 |---|---|---|
 | `--model` | required | Target GGUF |
-| `--drafter` | unset | Draft GGUF: DSpine for Qwen, DSpark for Inkling (`--dspine` is the old name, still accepted) |
+| `--drafter` | unset | Draft GGUF: DSpine for Qwen3.8, DSpark for Inkling, DFlash2 for Qwen4 preflight and context probing (`--dspine` is an alias) |
+| `--check-drafter` | off | Validate the Qwen4 target and DFlash2 draft GGUF from `--model` and `--drafter`, then exit before GPU setup. Exit code 0 means the files passed preflight. |
 | `--mmproj` | unset | Vision projector (`qwen3vl_merger` for Qwen, `inkling2v` for Inkling); enables image input |
 | `--lib` | `build/bin/libquartz.so` | Engine library; with `--tp 4`, `build/tp4/libquartz.so` |
 | `--tp` | `2` (or `QZ_TP`) | Cards in tensor parallel: `2`, or `4` (experimental; needs `make tp4` and P2P on every pair, no `--mmproj`) |
@@ -44,6 +45,8 @@ variable is on for any value but `0`.
 | `QZ_NO_GRAPHS` | off | Keep the drafter (Qwen DSpine / Inkling DSpark) on direct launches even when the graph check passed and the link is p2p; the captured round's fallback path |
 | `QZ_EMB_VRAM` | off | Qwen: keep the token embedding and the DSpine codebook on every card. Off, they are one copy in pinned host memory that the cards read over PCIe (a few rows per step), which saves 1.6 GB per card |
 | `QZ_QWEN4_MTP` | on | Qwen4: decode with the model's own MTP head, drafting one token per round and verifying it with the next in one pass (`1` or `2`). `0` decodes one token per step. `3` drafts two and verifies three rows; its greedy output is not yet equal to plain decoding. Sampled requests always use 2 rows. `QZ_PLAIN=1` also turns it off |
+| `QZ_QWEN4_DFLASH2_CONTEXT` | off | Qwen4 experimental prefill probe. With a DFlash2 `--drafter` and batched prefill, populate the draft's TP2 FP16 K/V cache for the prompt. Decode uses the configured MTP or plain path. |
+| `QZ_QWEN4_DFLASH2_SERIAL` | off | Qwen4 experimental DFlash2 greedy decode. Requires a DFlash2 `--drafter` and batched prefill. Generates a seven-token proposal block and verifies it with plain target steps. Sampled requests use plain target sampling. Intended for correctness checks. |
 | `QZ_NO_SWITCH` | off | Keep the drafter for the whole answer. Without it, with `--drafter`, Qwen switches between DSpine and MTP by its trigger table, and Inkling between DSpark rounds and single steps on measured speed (below) |
 | `QZ_SW_MARGIN`, `QZ_SW_WIN` | Qwen: `0.95`, `128`; Inkling: `0.82`, `24` | The speed rule. Qwen: DSpine leaves when its tok/s over the last `win` tokens drops below `margin` times MTP's last measured rate (kept across requests). Inkling: DSpark leaves when its tok/s over `win` tokens drops below `margin` times the single step's (timed at the start and whenever the context has moved 2048 positions) |
 | `QZ_SW_DSPROBE` | `1024` | Qwen: MTP tokens before a blind DSpine probe outside the triggers; doubled up to 8192 each time DSpine is left by rate within 4 windows, reset after a longer DSpine stretch. `0`: no blind probes |
@@ -83,6 +86,7 @@ Qwen4 runs one request at a time and keeps prefix checkpoints for the resident s
 | `QZ_TRACE` | unset | Directory for one JSON file per request, read with `quartz/server/quartz_trace.py` |
 | `QZ_SW_LOG` | off | One `sw_seg:` line per drafter segment while the switch is on: drafter, first position, tokens, rounds, ms, tok/s, tokens per round, why it ended and the numbers behind it. Qwen adds an `sw_ev:` line for a trigger edge that moves nothing and an `sw_out:` line with the DSpine-to-MTP hand-off times. Both models |
 | `QZ_ROUND_LOG` | unset | Path of a JSONL file: a line per request, per decode round (drafter, rows, accepted, ms, tokens) and per answer end, for requests that run through the batched prefill (`quartz/core/round_log.h`) |
+| `QZ_QWEN4_DFLASH2_CONTEXT_DUMP` | unset | Existing directory for the context probe to write `positions.npy` and chronological per-card K/V arrays. Each completed prefill replaces these files. |
 | `QZ_QWEN4_GATHER` | on | Qwen4: past the first 2,051 positions, decode, MTP verify and MTP draft attend only to the positions QSA selected (512 groups of 4 plus the unfinished last group) instead of scanning every position under a mask. Same math, rounding-level differences. `0` scans with the mask |
 | `QZ_QWEN4_TILESKIP` | on | Qwen4 prefill: attention skips 16-key tiles that no row of a 64-row query tile can see under QSA. Bit-identical. `0` scans every tile |
 | `QZ_QWEN4_SCOREGEMM` | on | Qwen4 prefill scores the QSA indexer for four rows per block (`qsa_score_gemm`). `0` uses the bit-identical per-row kernel (`qsa_score_tiles`) |
@@ -112,8 +116,8 @@ One line per finished request:
 17:44:55 1402 tok 103.5 t/s 5.90/rnd dspine | prompt 28055, 26324 cached, 3.4 s
 ```
 
-Output tokens, decode speed, tokens per round, decode mode (`mtp`, `dspine`, or
-`plain` for Qwen, `plain` or `dspark` for Inkling), prompt tokens, tokens taken from the
+Output tokens, decode speed, tokens per round, decode mode (`mtp`, `dspine`, `dflash2-serial`,
+or `plain` for Qwen, `plain` or `dspark` for Inkling), prompt tokens, tokens taken from the
 prefix cache, prefill time, and the finish reason when it is not `stop`.
 
 A batch slice adds one line when `QZ_SCHED_LOG` is set:

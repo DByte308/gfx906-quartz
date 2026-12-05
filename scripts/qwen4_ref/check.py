@@ -11,9 +11,19 @@
 #   check.py cmp    <ref_dir> <quartz_dir>   M2: quartz's bring-up dumps vs llama.cpp's, in graph
 #                                            order, on the token rows both have (the last layer
 #                                            keeps only the output token in llama.cpp)
+#   check.py dflash2-taps <ref_dir> <quartz_dir> [tolerance]
+#                                            the five mixed attention inputs, at identical token IDs
+#   check.py dflash2-probe <binary> <target.gguf> <draft.gguf> <ref_dir> <quartz_dir> [...]
+#                                            CPU greedy proposal and acceptance, one block per pair
+#   check.py dflash2-context <draft.gguf> <tap_dir> <oracle_dir> [tolerance]
+#                                            context projection and per-layer injected K/V
+#   check.py dflash2-hip <binary> <draft.gguf> <tap_dir> <output_dir> [first_position]
+#                                            the standalone gfx906 context pipeline versus NumPy
+#   check.py dflash2-block <draft.gguf> <gpu_dir> <oracle_dir> <anchor> [tolerance]
+#                                            the standalone draft block and host selector
 #
 # <model.gguf> is the first file of the split; the others are found by name.
-import glob, os, re, struct, subprocess, sys
+import glob, os, re, struct, subprocess, sys, tempfile
 import numpy as np
 
 # ---------------------------------------------------------------- GGUF ----
@@ -305,7 +315,154 @@ def cmd_cmp(ref, mine, tol=float(os.environ.get('TOL', '2e-2'))):
     print('cmp: first over tolerance:', first if first else 'none')
     return first is None
 
+# -------------------------------------------------------- DFlash2 taps ----
+DFLASH2_TAP_LAYERS = (20, 24, 28, 32, 36)
+
+def dflash2_tokens(directory):
+    tokens = np.load(os.path.join(directory, 'tokens.npy'))
+    if tokens.ndim != 1 or tokens.size == 0 or tokens.dtype != np.int32:
+        raise ValueError(f'{directory}: expected a nonempty I32 token list')
+    return tokens
+
+def dflash2_tap_tokens(ref, mine):
+    a, b = (dflash2_tokens(d) for d in (ref, mine))
+    if not np.array_equal(a, b):
+        raise ValueError('reference and Quartz must contain identical nonempty I32 token lists')
+    return a
+
+def dflash2_tap_rows(directory, layer, n_tokens):
+    prefix = f'dflash2_tap-{layer}__c'
+    files = glob.glob(os.path.join(directory, prefix + '*__o0.npy'))
+    chunks = sorted((int(os.path.basename(path)[len(prefix):-len('__o0.npy')]), path) for path in files)
+    if not chunks or [i for i, _ in chunks] != list(range(len(chunks))):
+        raise ValueError(f'{directory}: missing or duplicate chunks for tap layer {layer}')
+    rows = []
+    for _, path in chunks:
+        x = np.load(path)
+        if (x.ndim not in (1, 2) or x.shape[-1] != 2048 or x.size == 0 or
+                x.dtype != np.float32 or not np.isfinite(x).all()):
+            raise ValueError(f'{path}: expected nonempty finite F32 vectors of width 2048, got {x.shape} {x.dtype}')
+        rows.append(x.reshape(-1, 2048))
+    out = np.concatenate(rows)
+    if len(out) != n_tokens:
+        raise ValueError(f'{directory}: layer {layer} has {len(out)} rows, expected {n_tokens}')
+    return out
+
+def dflash2_features(directory, n_tokens):
+    rows = [dflash2_tap_rows(directory, layer, n_tokens) for layer in DFLASH2_TAP_LAYERS]
+    return np.stack(rows, axis=1)
+
+def cmd_dflash2_taps(ref, mine, tol='2e-2'):
+    try:
+        limit = float(tol)
+        if not np.isfinite(limit) or limit < 0:
+            raise ValueError('tolerance must be finite and nonnegative')
+        ref_toks = dflash2_tap_tokens(ref, mine)
+        ok = True
+        n = len(ref_toks)
+        for layer in DFLASH2_TAP_LAYERS:
+            x = dflash2_tap_rows(ref, layer, n).astype(np.float64)
+            y = dflash2_tap_rows(mine, layer, n).astype(np.float64)
+            abs_err = np.abs(y - x).max(axis=1)
+            rel_err = abs_err / np.maximum(np.abs(x).max(axis=1), 1e-30)
+            for label, lo, hi in (('prefill', 0, n - 1), ('final token', n - 1, n)):
+                if lo == hi:
+                    continue
+                pos = lo + int(rel_err[lo:hi].argmax())
+                bad = rel_err[pos] > limit
+                ok &= not bad
+                print(f'layer {layer:2d} {label:11s} worst pos {pos:4d} id {ref_toks[pos]:6d} '
+                      f'abs {abs_err[pos]:.4g} rel {rel_err[pos]:.4g}' + ('  <-- over' if bad else ''))
+        return ok
+    except (OSError, ValueError) as e:
+        print(f'dflash2-taps: {e}', file=sys.stderr)
+        return False
+
+def cmd_dflash2_probe(binary, target, draft, *dirs):
+    try:
+        if not dirs or len(dirs) % 2:
+            raise ValueError('supply at least one pair of reference and Quartz dump directories')
+        with tempfile.TemporaryFile() as batch:
+            max_prompt = 0
+            for case, (ref, mine) in enumerate(zip(dirs[::2], dirs[1::2]), 1):
+                tokens = dflash2_tap_tokens(ref, mine)
+                if len(tokens) > 2048:
+                    raise ValueError(f'case {case}: the probe supports up to 2048 prompt tokens')
+                max_prompt = max(max_prompt, len(tokens))
+                batch.write(struct.pack('<i', len(tokens)))
+                batch.write(tokens.astype('<i4', copy=False).tobytes())
+                for directory in (ref, mine):
+                    batch.write(dflash2_features(directory, len(tokens)).astype('<f4', copy=False).tobytes())
+                print(f'case {case} reference {ref} quartz {mine}', flush=True)
+            batch.seek(0)
+            return subprocess.run([binary, target, draft, str(max_prompt)], stdin=batch).returncode == 0
+    except (OSError, ValueError) as e:
+        print(f'dflash2-probe: {e}', file=sys.stderr)
+        return False
+
+def dflash2_read_context(directory, like):
+    return {name: np.fromfile(os.path.join(directory, name + '.f32'), dtype='<f4').reshape(x.shape)
+            for name, x in like.items()}
+
+def dflash2_compare_context(actual, expected, limit):
+    ok = True
+    for name, reference in expected.items():
+        value = actual[name]
+        if not np.isfinite(reference).all() or not np.isfinite(value).all():
+            raise ValueError(f'{name}: nonfinite context values')
+        ab, rel = err(value, reference)
+        bad = rel > limit
+        ok &= not bad
+        print(f'{name}: max abs {ab:.4g} rel {rel:.4g}' + ('  <-- over' if bad else ''))
+    return ok
+
+def cmd_dflash2_context(draft, tap_dir, oracle_dir, tol='2e-3'):
+    from dflash2_context import project_context
+    try:
+        limit = float(tol)
+        if not np.isfinite(limit) or limit < 0:
+            raise ValueError('tolerance must be finite and nonnegative')
+        tokens = dflash2_tokens(tap_dir)
+        features = dflash2_features(tap_dir, len(tokens))
+        projected = project_context(GGUF(draft), features, np.arange(len(tokens)))
+        return dflash2_compare_context(projected, dflash2_read_context(oracle_dir, projected), limit)
+    except (OSError, ValueError, KeyError) as e:
+        print(f'dflash2-context: {e}', file=sys.stderr)
+        return False
+
+def cmd_dflash2_hip(binary, draft, tap_dir, output_dir, first_position='0'):
+    from dflash2_context import project_context
+    try:
+        n = len(dflash2_tokens(tap_dir))
+        start = int(first_position)
+        if n > 2048 or start < 0 or start + n - 1 > np.iinfo(np.int32).max:
+            raise ValueError('expected at most 2048 rows with nonnegative int32 positions')
+        features = dflash2_features(tap_dir, n)
+        positions = np.arange(start, start + n, dtype='<i4')
+        with tempfile.TemporaryFile() as batch:
+            batch.write(struct.pack('<i', n))
+            batch.write(positions.tobytes())
+            batch.write(features.astype('<f4', copy=False).tobytes())
+            batch.seek(0)
+            subprocess.run([binary, draft, output_dir], stdin=batch, check=True)
+        expected = project_context(GGUF(draft), features, positions)
+        return dflash2_compare_context(dflash2_read_context(output_dir, expected), expected, 2e-3)
+    except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as e:
+        print(f'dflash2-hip: {e}', file=sys.stderr)
+        return False
+
+def cmd_dflash2_block(*args):
+    from dflash2_block import compare_block
+    try:
+        return compare_block(*args)
+    except (OSError, ValueError, KeyError) as e:
+        print(f'dflash2-block: {e}', file=sys.stderr)
+        return False
+
 if __name__ == '__main__':
     cmd, args = sys.argv[1], sys.argv[2:]
-    r = {'ple-selftest': cmd_ple_selftest, 'ple': cmd_ple, 'router': cmd_router, 'gr': cmd_gr, 'diff': cmd_diff, 'cmp': cmd_cmp}[cmd](*args)
+    r = {'ple-selftest': cmd_ple_selftest, 'ple': cmd_ple, 'router': cmd_router, 'gr': cmd_gr,
+         'diff': cmd_diff, 'cmp': cmd_cmp, 'dflash2-taps': cmd_dflash2_taps,
+         'dflash2-probe': cmd_dflash2_probe, 'dflash2-context': cmd_dflash2_context, 'dflash2-hip': cmd_dflash2_hip,
+         'dflash2-block': cmd_dflash2_block}[cmd](*args)
     sys.exit(0 if r is None or r else 1)

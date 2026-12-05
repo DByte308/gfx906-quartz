@@ -4533,14 +4533,20 @@ struct q4c_engine : qr_engine {
         for (int k = 0; k < T; ++k) best_out[k] = res[Q4_TMAX + k];
     }
 
-    int step(int tok, int pos) {
+    int step(int tok, int pos, bool capture_mix = false) {
         const int n = (int) toks.size();
         q4c_batch batch = {{tok, 0}, {}};
         q40_ple_rows(tok, n ? toks[n - 1] : -1, n >= 2 ? toks[n - 2] : -1, hp, batch.rows[0].r);
         toks.push_back(tok);
-        launch<1>(batch, pos, dump.on ? 1 : 0);
+        launch<1>(batch, pos, dump.on || capture_mix ? 1 : 0);
         const int best = best_token();
-        if (dump.on) {
+        if (dump.dflash2_taps && dump.on) {
+            on(0);
+            const float * mixed = Y[0].h.dbg.mix;
+            for (int il : DF_TAP_LAYERS)
+                dump.addf(nm("dflash2_tap", il), 0, mixed + (size_t) il * 2 * D, {D});
+        }
+        if (dump.full()) {
             on(0);
             const q4c_dbg & G = Y[0].h.dbg;
             for (int il = 0; il < NL; il++) {
@@ -4555,7 +4561,7 @@ struct q4c_engine : qr_engine {
             }
             dump.addf("result_norm", 0, G.head, {D});
         }
-        if (dump.on) {
+        if (dump.full()) {
             last_logits.resize((size_t) 2 * nvl);
             for (int c = 0; c < 2; c++) { on(c); QR_CHECK(hipMemcpy(last_logits.data() + (size_t) c * nvl, C[c].logits, (size_t) nvl * 4, hipMemcpyDeviceToHost)); }
             dump.addh("result_output", 0, last_logits.data(), {2 * (int64_t) nvl});

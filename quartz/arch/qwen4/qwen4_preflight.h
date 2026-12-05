@@ -5,8 +5,13 @@
 // Included inside namespace q40, after qwen4_tp.h.
 #pragma once
 
+inline bool q40_dflash2_serial() {
+    return qz_env_on("QZ_QWEN4_DFLASH2_SERIAL");
+}
+
 inline bool q40_mtp_enabled() {
-    return qz_env_int("QZ_QWEN4_MTP", 1) != 0 && !qz_env_on("QZ_PLAIN") && qz_env_int("QWEN4_PREFILL", 1) != 0;
+    return qz_env_int("QZ_QWEN4_MTP", 1) != 0 && !qz_env_on("QZ_PLAIN") &&
+           !q40_dflash2_serial() && qz_env_int("QWEN4_PREFILL", 1) != 0;
 }
 
 // Trunk KV, and for sparse attention the replicated raw and pooled keys, converted
@@ -62,13 +67,13 @@ inline void q40_hooks(qz_loader & L, int c) {
 }
 
 // the ledger, from the GGUF alone (no GPU call); false when a plan fails
-inline bool q40_ledger(const qz_gguf & g, int ctx, q40_plan & p) {
+inline bool q40_ledger(const qz_gguf & g, int ctx, q40_plan & p, const double * draft_bytes, double draft_host) {
     for (int c = 0; c < QZ_NC; c++) {
         qz_loader L;
         q40_hooks(L, c);
         if (!L.plan(g, c)) return false;
-        p.w[c] = (double) L.need_bytes;
-        if (c == 0) p.host = (double) L.host_bytes;
+        p.w[c] = (double) L.need_bytes + (draft_bytes ? draft_bytes[c] : 0);
+        if (c == 0) p.host = (double) L.host_bytes + draft_host;
     }
     if (q40_prefix_enabled()) {
         p.snapshots = Q40_PREFIX_SLOTS * QZ_NC *

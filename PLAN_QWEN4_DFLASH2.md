@@ -42,13 +42,115 @@ Use the publisher's config for the checkpoint contract, the Qwen4 llama.cpp patc
 3. Keep verify taps staged per row. Advance committed DFlash2 state only through the accepted target rows, including the anchor under the reference's convention. Rejected rows are scratch. The correction or bonus token becomes the next anchor. Test that accepted rows remain durable across repeated rejection, wraparound, stop, abort and callback refusal.
 4. For the correctness milestone, run DFlash2 requests with cold target prefill. Enable prefix reuse after proving that a restored target checkpoint also has the draft's complete required context window. Prefer resident draft-ring range and prefix-lineage checks, with an earlier usable checkpoint or cold prefill when the window was overwritten. Test repeat prompts, divergent suffixes inside the window, long suffixes and full ring wraps. Keep the existing Qwen4 prefix machinery as the owner of target checkpoints. [Qwen4 prefix restore and final token](quartz/arch/qwen4/qwen4_model.cpp#L442)
 
+### Feature comparison workflow
+
+Build the [reference dumper](scripts/qwen4_ref/build.sh) against a pinned Qwen4 llama.cpp with a CPU build. Record the revision and use the same target GGUF on both sides. The reference captures the first `hc_mixed` node at each tap layer, which is the `attn_mix.cur` used in the Qwen4 DFlash2 patch. Both dumpers write the five attention features and the original token IDs. The reference runs the last prompt token in its own step.
+
+```bash
+mkdir -p "$REF" "$QUARTZ_TAPS"
+"$REF_DUMP" -m "$MODEL" -p "$PROMPT" -o "$REF" -c 2048 -n 0 -ngl 0 --dflash2-taps
+QWEN4_DFLASH2_TAPS=1 QWEN4_ENGINE=prefill "$M2_RUN" "$MODEL" "$REF" "$QUARTZ_TAPS" 0
+python3 scripts/qwen4_ref/check.py dflash2-taps "$REF" "$QUARTZ_TAPS"
+```
+
+Build [m2_run](scripts/qwen4_ref/m2_run.cpp) against the Quartz library being tested. The Quartz runner uses the GPUs. Use a fresh dump directory for `QWEN4_ENGINE=cycle` if checking the single-token path across the whole prompt. The comparator checks row counts and token IDs, then reports worst per-row error separately for the prefill positions and the final token. Its initial relative tolerance is 0.02, matching the existing Qwen4 dump comparator. Calibrate the tolerance on real Quartz dumps before relying on it as a regression gate.
+
+The first TP2 probe used the seven-token prompt `def add(a, b):\n` and CPU llama.cpp at `8c9895f1b`, matching the batch split for each runner. In each mode all 35 Quartz vectors were closest by cosine similarity to the intended reference attention input when compared with adjacent layers and the corresponding FFN inputs. The provisional numerical gate remains open. Worst relative errors were 10.2% for Quartz prefill rows and 11.0% for the final token, and 15.0% and 13.0% for the all-single-token run. CPU llama.cpp itself differed by up to 15.5% between those chunkings on this prompt. The run establishes the tap mapping on this fixture. Establishing numerical tolerances needs a wider set of prompts and a comparison against earlier target intermediates.
+
+Run the CPU DFlash2 oracle on each pair of feature dumps to measure the effect on proposals. It feeds the token-major concatenation of the five feature planes into the same Q8_0 draft context, resets between inputs, and uses the same greedy target anchor and continuation for scoring. Accepted tokens count only the contiguous matching prefix of the seven proposals. This isolates the feature source for one round at the end of each prompt. Quartz target parity, sustained acceptance, and throughput require their own checks.
+
+```bash
+OUT="$PROBE" BUILD=build-cpu bash scripts/qwen4_ref/build.sh dflash2_probe
+python3 scripts/qwen4_ref/check.py dflash2-probe "$PROBE" "$MODEL" "$DRAFT" "$REF" "$QUARTZ_TAPS"
+```
+
+In the first fixed-context run, the paired feature sources produced identical seven-token proposals in all four cases. The CPU target accepted 5/7 for the code prompt with either Quartz capture path, 0/7 for the prose prompt, and 4/7 for the tool-call prompt. These fixtures support continuing with Quartz's mixed attention inputs. They leave the draft's longer-context behavior and speedup open.
+
+### Context projection oracle
+
+Set `QWEN4_DFLASH2_CONTEXT_DUMP` on the CPU probe to dump `inp_g_embeddings` and the five K/V pairs before cache storage. Each case writes separate `llama` and `quartz` subdirectories. Compare a dump with the independent NumPy implementation using the same input features. On the code and tool-call fixtures, with both feature sources, the worst observed normalized error was 0.075% across the 44 tensors. The comparator defaults to 0.2%. [CPU projection](scripts/qwen4_ref/dflash2_context.py)
+
+```bash
+QWEN4_DFLASH2_CONTEXT_DUMP="$ORACLE" python3 scripts/qwen4_ref/check.py dflash2-probe "$PROBE" "$MODEL" "$DRAFT" "$REF" "$QUARTZ_TAPS"
+python3 scripts/qwen4_ref/check.py dflash2-context "$DRAFT" "$QUARTZ_TAPS" "$ORACLE/1/quartz"
+```
+
+For the GPU port, first reproduce the projected context and F32 K/V with a stand-alone HIP probe. Then validate FP16 rounding and address calculation in the TP2 ring, including window wrap. Wire those verified kernels into prompt chunks and accepted target rows after that. Each of these changes can be reviewed and timed with the same fixtures.
+
+The [standalone MI50 probe](scripts/qwen4_ref/dflash2_hip.cpp) reuses the Quartz Q8_0 loader, activation quantizer, and GEMV primitives. It passed 22 tensor comparisons directly against llama.cpp on the code and tool-call fixtures, with a worst relative error of 0.000024%. It passed all 44 comparisons against NumPy with a worst relative error of 0.0055%, including positions near 262,144 and 1,048,576. The initial FP32 RoPE phase exceeded tolerance at 262K. The probe now uses double-precision frequencies and phase while keeping the projected tensors in FP32.
+
+```bash
+OUT="$HIP_PROBE" bash scripts/qwen4_ref/build.sh dflash2_hip
+flock --exclusive /tmp/quartz-gpu.lock python3 scripts/qwen4_ref/check.py dflash2-hip "$HIP_PROBE" "$DRAFT" "$QUARTZ_TAPS" "$HIP_OUT" 0
+```
+
+The [FP16 ring probe](scripts/qwen4_ref/dflash2_ring.cpp) uses those F32 outputs to check one KV head per MI50 across all five draft layers. It compares every K and V element as raw binary16 after each operation, including untouched slots, partial and full rejection, and window wrap. It also checks ties-to-even and subnormal rounding. The writer takes a committed contiguous prefix. The model will own the validity range and prefix lineage when the writer is connected to prefill and verification.
+
+```bash
+OUT="$RING_PROBE" bash scripts/qwen4_ref/build.sh dflash2_ring
+flock --exclusive /tmp/quartz-gpu.lock env QZ_TP=2 QZ_VIRT=1 "$RING_PROBE" "$HIP_OUT"
+```
+
+All eight cases passed bit for bit on both MI50s under the lock. The wrap cases exercised a full window written from an unaligned start, partial commits near 262K and 1M, and a commit ending at the last signed 32-bit position.
+
+### Qwen4 prefill integration
+
+The experimental `QZ_QWEN4_DFLASH2_CONTEXT=1` mode with `--drafter` captures the attention inputs on both cards during each prefill chunk and the final prompt token. It projects tiled rows into one local draft K/V head per card and keeps the prompt's final 2,048 positions resident in FP16. Decode still uses the configured MTP or plain path.
+
+Reuse a target prefix snapshot only when its matching token prefix and the draft's contiguous resident range cover every old row needed in the new prompt's final window. Newly prefetched rows supply the rest of that window. Reject snapshots that would need overwritten draft rows, and truncate the resident range when a matching prefix is restored.
+
+```bash
+flock --exclusive /tmp/quartz-gpu.lock python3 scripts/qwen4_ref/dflash2_prefill.py "$QUARTZ_LIB" "$MODEL" "$DRAFT" "$QUARTZ_TAPS" "$HIP_OUT"
+```
+
+In the locked TP2 integration run, the 23-token prompt cache matched the standalone HIP output. Warm and cold caches matched bit for bit for an identical short prompt, a changed final token, and a 2,057-token prompt spanning a ring wrap. The warm wrapped request reused 2,056 target rows. A shortened 2,049-token request needed draft rows overwritten by the longer prompt and restarted cold. Its cache matched a fresh cold run. The short warm and cold requests also emitted identical greedy MTP continuations.
+
 ## 3. Implement a reference round, then extend the target verifier
+
+### Standalone draft block
+
+The [single-MI50 probe](scripts/qwen4_ref/dflash2_block.cpp) runs the anchor and seven mask rows through the five-layer draft, then projects only the seven proposal rows through the shared target vocabulary head. The [host selector](scripts/qwen4_ref/dflash2_block.py) orders each row's top-16 candidates and applies the low-rank conditional scores using the actual preceding proposal. The attention baseline uses the causal 2,048-position mask and cache-equivalent FP16 K/V. Target verification and TP2 draft placement follow this bring-up.
+
+On the code, tool-call and prose fixtures, all seven proposal IDs matched llama.cpp. Final logits and aligned selector scores differed by at most 0.826% and 0.825%, respectively. The worst chained intermediate differed by 2.538%, while same-input grouped-convolution checks stayed below 0.018%. The checker uses distinct provisional limits of 3% for chained intermediates, 2% for logits and scores, and 0.2% for same-input convolution, with exact proposal IDs required.
+
+A separate 2,048-context-row check changed the first masked value row and got bit-identical output across all 49 tensors. Changing the first visible value row affected attention.
+
+```bash
+OUT="$BLOCK_PROBE" bash scripts/qwen4_ref/build.sh dflash2_block
+QWEN4_DFLASH2_CONTEXT_DUMP="$ORACLE" QWEN4_DFLASH2_BLOCK_DUMP=1 python3 scripts/qwen4_ref/check.py dflash2-probe "$PROBE" "$MODEL" "$DRAFT" "$REF" "$QUARTZ_TAPS"
+flock --exclusive /tmp/quartz-gpu.lock "$BLOCK_PROBE" "$MODEL" "$DRAFT" "$ORACLE/1/quartz" "$BLOCK_OUT" "$ANCHOR" "$PROMPT_ROWS"
+python3 scripts/qwen4_ref/check.py dflash2-block "$DRAFT" "$BLOCK_OUT" "$ORACLE/1/quartz" "$ANCHOR"
+```
+
+### Fixed-proposal target verification
+
+The [verification probe](quartz/arch/qwen4/qwen4_verify_probe.h) feeds all eight fixed tokens through plain Quartz target steps, then compares the first two or three rows with the existing target-only fused verifier. The direct comparison inspects logits and token picks even after a candidate row that greedy decoding would reject. A separate forced acceptance schedule exercises the device argmax path and lazy replay at zero, partial, and full acceptance. It compares committed GDN convolution history, GDN state, and PLE history with plain steps at the same anchor.
+
+```bash
+flock --exclusive /tmp/quartz-gpu.lock python3 scripts/qwen4_ref/dflash2_verify.py "$QUARTZ_LIB" "$MODEL" "$FIXTURES"
+```
+
+The TP2 run compared 30 fixed-row picks and 72 picks across consecutive lazy-replay rounds. The three real draft blocks matched the target anchor and accepted 5/7 code, 4/7 tool-call, and 0/7 prose proposals in the serial oracle. All replay picks matched on this schedule, but the committed GDN and PLE buffers differed numerically. Worst normalized maximum error was 11.01% for logits and 14.62% for recurrent buffers across both widths, with the largest recurrent drift in GDN convolution history.
+
+Both fused widths failed the fixed-row gate with MTP drafting bypassed. T=3 picked token 15 instead of 18 at prose position 8, after the first rejection. On the synthetic 2,051-token prompt, both widths picked 460 instead of 687 on the first fully sparse row when fed the same external anchor. The synthetic rows test verifier arithmetic with fixed inputs rather than acceptance on a greedy continuation. Keep serial target steps as the correctness path for draft integration until the fused target verifier passes this gate. Reuse the exact-verifier work when it is ready, then replay these fixtures before widening.
 
 1. Run the fixed eight-row draft block on known context. Validate Q/K normalization, RoPE, sliding causal attention, both grouped convolutions, FFN, final norm and masked-row logits independently. Sweep prompt lengths 1, 2, 2,047, 2,048 and 2,049, then a wrapped window at high absolute positions. Use the same target/tensor seeds for both runners.
 2. Implement the selector on the host for initial comparison. Take the global top 16 from the shared target vocabulary projection for each proposed position. Combine the logit with the low-rank predecessor/successor interaction conditioned on the position's hidden state. The first predecessor is the real anchor ID. Follow the pinned reference's greedy conditional path and use a deterministic tie order. Dump candidate IDs, scores, predecessor indices and final draft IDs. Verify quantized near-ties with scores as well as IDs. Treat a whole-lattice search as a separate proposal-policy experiment.
 3. Use serial target steps on all proposed rows until first rejection as the bring-up oracle. Then feed external token IDs to the existing Qwen4 target-only `verify()`, starting at T=2 for fused parity. Qwen4's verifier currently supports T=2/3 and sizes several activation planes, mailboxes and replay buffers from `Q4_TMAX=3`. Separate target verification capacity from MTP proposal/catch-up capacity so widening DFlash2 does not widen MTP scratch or compile in larger MTP bodies. Keep verifier allocations available when DFlash2 is active with MTP disabled. [Current verifier](quartz/arch/qwen4/qwen4_cycle.h#L4450)
 4. Bring up T=4 and T=8 as explicit tiers, testing partial rounds or smaller dispatches near context or output limits. A T-row verify processes an anchor and T−1 candidates. Keep the contiguous accepted prefix and choose the next token from the first rejecting row or final verify row. Preserve normal C API emission, stop, abort and callback semantics. Preserve exact lazy replay/commit behavior for GDN convolution and recurrence, PLE history and positional attention/QSA rows. Include n-gram lookup at row boundaries, a half-filled QSA group, the dense-to-sparse transition and resumed decode after either full acceptance or first-row rejection.
 5. Treat T=2, 4 and 8 as independently gated. The existing experimental Qwen4 T=3 MTP has a documented greedy mismatch, so first isolate verifier versus proposer/state effects with external fixed candidates and consecutive rounds. Compare verified row picks and recurrent state to serial target replay even when an accepted token happens to match. Enable only tiers that pass parity. [MTP settings](docs/configuration.md#environment) · [Qwen4 MTP round](quartz/arch/qwen4/qwen4_model.cpp#L314)
+
+### Live draft with serial target steps
+
+`QZ_QWEN4_DFLASH2_SERIAL=1` enables the experimental greedy path with `--drafter`. The live and standalone paths share the eight-row block kernel sequence. The live path reconstructs the chronological FP16 draft context on rank 0, uses the target's two existing vocabulary shards, and scores the global top 16 on the host. Draft K/V advances with each target step over committed tokens. At rejection, the next anchor is the target's pick and the unaccepted draft suffix is discarded.
+
+The mode is a correctness reference. Draft attention uses host staging and each emitted token still requires one plain target step when the request continues. The production throughput work remains TP2 draft placement, device selection, and a fused verifier that passes serial parity.
+
+```bash
+flock --exclusive /tmp/quartz-gpu.lock python3 scripts/qwen4_ref/dflash2_serial.py "$QUARTZ_LIB" "$MODEL" "$DRAFT" "$FIXTURES"
+```
+
+On two MI50s, the live first-round proposal IDs matched all seven standalone IDs on code, tool-call, and prose. The standalone code fixture also reproduced all 49 tensors bit for bit after the block extraction. The C API run matched 12 plain-greedy output tokens on each of the three real prompts and on the wrapped and shortened synthetic prompts. The wrapped run accepted all seven candidates in one round and continued into the next. The shortened prompt exercised a cold restart after ring eviction, then reused 2,048 rows after reseeding. Output limits, a stop ID on an accepted candidate, callback refusal, abort, and retry all passed.
 
 ## 4. Optimize for MI50
 

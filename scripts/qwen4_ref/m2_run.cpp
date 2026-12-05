@@ -4,6 +4,8 @@
 //
 //   [QWEN4_ENGINE=cycle|prefill] m2_run <model-00001-of-00002.gguf> <ref dir> <out dir> [n_gen]
 //   python3 scripts/qwen4_ref/check.py cmp <ref dir> <out dir>
+//   QWEN4_DFLASH2_TAPS=1 QWEN4_ENGINE=prefill m2_run <model.gguf> <ref dir> <out dir> 0
+//   python3 scripts/qwen4_ref/check.py dflash2-taps <ref dir> <out dir>
 //
 // Build: g++ -O2 -std=c++17 m2_run.cpp -L build/bin -lquartz -Wl,-rpath,<abs build/bin>
 #include <cstdint>

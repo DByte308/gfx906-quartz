@@ -1,6 +1,7 @@
 // C API. qz_create picks the architecture from the GGUF, the rest forwards.
 #include "arch.h"
 #include "core/devices.h"
+#include "core/env.h"
 #include "gguf.h"
 
 #include <cstdio>
@@ -21,13 +22,21 @@ extern "C" {
 
 qz_ctx * qz_create(const char * model, int max_ctx, int slot_t, int adapt_slack) {
     if (!model) return nullptr;
-    if (qz_dev_select()) return nullptr;
     std::string arch;
     {
         qz_gguf g;
         if (!g.open(model)) { fprintf(stderr, "quartz: cannot open %s\n", model); return nullptr; }
         arch = g.str("general.architecture");
+        const char * drafter = qz_env_str("QZ_DRAFTER");
+        if (arch == "qwen4exp" && drafter) {
+            if (!qz_qwen4_check_drafter(g, drafter)) return nullptr;
+            if (!qz_env_on("QZ_QWEN4_DFLASH2_CONTEXT") && !qz_env_on("QZ_QWEN4_DFLASH2_SERIAL")) {
+                fprintf(stderr, "qwen4 dflash2: set QZ_QWEN4_DFLASH2_SERIAL=1 for experimental greedy decode, or use --check-drafter for validation.\n");
+                return nullptr;
+            }
+        }
     }
+    if (qz_dev_select()) return nullptr;
     qz_create_opts o;
     o.max_ctx = max_ctx; o.slot_t = slot_t; o.adapt_slack = adapt_slack;
     for (const auto & a : qz_archs)

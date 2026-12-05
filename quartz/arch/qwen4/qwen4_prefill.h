@@ -1446,6 +1446,9 @@ struct q4p_engine : q4c_engine {
     p4_card P[2];
     int xbuf = 0;
     bool pf_ready = false;
+    std::unique_ptr<q4_df_cache> df_cache;
+    // The target's matching token prefix supplies the lineage for this resident range.
+    int df_begin = 0, df_end = 0;
 
     ~q4p_engine() {
         for (int c = 0; c < 2; ++c) {
@@ -1467,6 +1470,81 @@ struct q4p_engine : q4c_engine {
 
     p4_plane pa(int K, int Mp) {
         return {alloc<int8_t>((size_t) K * Mp, false), alloc<float>((size_t) K / 32 * Mp)};
+    }
+
+    bool can_restore_df(int pos, int floor) const {
+        return !df_cache || pos <= floor || (df_begin <= floor && pos <= df_end);
+    }
+
+    void restore_df(int pos, int floor) {
+        if (!df_cache) return;
+        // Rows earlier than the requested prompt's last window can be discarded
+        // even when we restore a target checkpoint before that window.
+        df_begin = std::min(pos, floor);
+        df_end = pos;
+    }
+
+    void fill_df(int pos, int rows) {
+        if (!df_cache) return;
+        if (pos != df_end) {
+            fprintf(stderr, "qwen4 dflash2: context append at %d, expected %d\n", pos, df_end);
+            throw qr_error{};
+        }
+        for (int c = 0; c < 2; ++c) {
+            on(c);
+            df_cache->fill(c, pos, rows, P[c].st);
+        }
+    }
+
+    void commit_df(int end) {
+        if (!df_cache) return;
+        df_end = end;
+        df_begin = std::max(df_begin, end - DF_KV_WINDOW);
+    }
+
+    int prefill_last(int tok, int pos) {
+        const int next = step(tok, pos, df_cache != nullptr);
+        if (!df_cache) return next;
+        for (int c = 0; c < 2; ++c) {
+            on(c);
+            for (int tap = 0; tap < (int) std::size(DF_TAP_LAYERS); ++tap) {
+                const int il = DF_TAP_LAYERS[tap];
+                df_cache->capture(c, tap, Y[c].h.dbg.mix + (size_t) il * 2 * D, 1, P[c].st);
+            }
+        }
+        fill_df(pos, 1);
+        for (int c = 0; c < 2; ++c) {
+            on(c);
+            QR_CHECK(hipStreamSynchronize(P[c].st));
+        }
+        commit_df(pos + 1);
+        return next;
+    }
+
+    void dump_df(const char * dir) {
+        if (!df_cache) return;
+        const int rows = df_end - df_begin;
+        const std::string root = std::string(dir) + "/";
+        std::vector<int32_t> positions(rows);
+        std::iota(positions.begin(), positions.end(), df_begin);
+        qr_dump::npy(root + "positions.npy", "<i4", {rows}, positions.data(), positions.size() * sizeof(int32_t));
+        std::vector<uint16_t> ring((size_t) DF_KV_WINDOW * DF_KV_HEAD_DIM), data((size_t) rows * DF_KV_HEAD_DIM);
+        for (int c = 0; c < 2; ++c) {
+            on(c);
+            for (int il = 0; il < (int) std::size(DF_TAP_LAYERS); ++il) {
+                for (bool value : {false, true}) {
+                    QR_CHECK(hipMemcpy(ring.data(), df_cache->ring(c, il, value),
+                                       ring.size() * sizeof(uint16_t), hipMemcpyDeviceToHost));
+                    for (int r = 0; r < rows; ++r) {
+                        const int slot = (df_begin + r) % DF_KV_WINDOW;
+                        std::copy_n(ring.data() + (size_t) slot * DF_KV_HEAD_DIM, DF_KV_HEAD_DIM,
+                                    data.data() + (size_t) r * DF_KV_HEAD_DIM);
+                    }
+                    const std::string file = root + (value ? "V-" : "K-") + std::to_string(il) + "-card" + std::to_string(c) + ".npy";
+                    qr_dump::npy(file, "<f2", {rows, DF_KV_HEAD_DIM}, data.data(), data.size() * sizeof(uint16_t));
+                }
+            }
+        }
     }
 
     bool pf_alloc() {
@@ -1638,10 +1716,10 @@ struct q4p_engine : q4c_engine {
             on(c);
             p4_card & b = P[c];
             if (nnw[c])
-                k4_combine_mixnorm<<<m, 256, 0, b.st>>>(b.R, b.INJ, b.PART[xbuf], b.PEER[xbuf], c, dump.on ? b.BLK : nullptr,
+                k4_combine_mixnorm<<<m, 256, 0, b.st>>>(b.R, b.INJ, b.PART[xbuf], b.PEER[xbuf], c, dump.full() ? b.BLK : nullptr,
                                                         nnw[c], hp.eps, b.INV, b.P8K.q, b.P8K.s, Mp);
             else
-                k4_combine<<<m, 256, 0, b.st>>>(b.R, b.INJ, b.PART[xbuf], b.PEER[xbuf], c, dump.on ? b.BLK : nullptr);
+                k4_combine<<<m, 256, 0, b.st>>>(b.R, b.INJ, b.PART[xbuf], b.PEER[xbuf], c, dump.full() ? b.BLK : nullptr);
         }
         xbuf ^= 1;
     }
@@ -1733,6 +1811,7 @@ struct q4p_engine : q4c_engine {
                 pre_normed = false;
             }
             const bool recr = C[0].ly[il].recr;
+            const int tap = (df_cache || dump.dflash2_taps) ? df_tap_index(il) : -1;
             // ---- attention / GDN block
             for (int c = 0; c < 2; c++) {
                 on(c);
@@ -1740,6 +1819,7 @@ struct q4p_engine : q4c_engine {
                 qr_card & K = C[c];
                 const qr_layer & l = K.ly[il];
                 mix(c, l.hc_norm[0], l.hc_di[0], l.hc_up[0], m, Mp, nullptr, pre_normed);
+                if (df_cache && tap >= 0) df_cache->capture(c, tap, b.MIX, m, b.st);
                 if (recr) {
                     gemm(c, b.P2K, l.qkvz, b.Y, P4_NQ, P4_NQ, m, Mp);
                     gemm(c, b.P2K, l.ba, b.BA, 2 * QR_HVL, 2 * QR_HVL, m, Mp);
@@ -1769,9 +1849,12 @@ struct q4p_engine : q4c_engine {
                     gemm_part(c, b.PA, l.wo, m, Mp);
                 }
             }
-            if (dump.on) { sync0(); drows(nm("hc_mixed", il), 0, P[0].MIX, D, m); }
+            if (dump.full() || (dump.on && dump.dflash2_taps && tap >= 0)) {
+                sync0();
+                drows(nm(dump.dflash2_taps ? "dflash2_tap" : "hc_mixed", il), 0, P[0].MIX, D, m);
+            }
             exchange_combine(m, C[0].ly[il].hc_norm[1], C[1].ly[il].hc_norm[1], Mp);
-            if (dump.on) {
+            if (dump.full()) {
                 sync0();
                 drows(nm(recr ? "linear_attn_out" : "attn_output", il), 0, P[0].BLK, D, m);
                 drows(nm("hc_combine", il), 0, P[0].R, HCD, m);
@@ -1803,18 +1886,20 @@ struct q4p_engine : q4c_engine {
                 k4_moe_reduce<<<m, 256, 0, b.st>>>(b.YD, b.INV2, b.WTS, b.YS, b.SG, b.PART[xbuf],
                                                    qz_link == QZ_LINK_P2P ? P[1 - c].PEER[xbuf] : nullptr);
             }
-            if (dump.on) { sync0(); drows(nm("hc_mixed", il), 1, P[0].MIX, D, m); drows_i(nm("ffn_moe_topk", il), 0, P[0].IDS, NE_USED, m); }
+            if (dump.full()) { sync0(); drows(nm("hc_mixed", il), 1, P[0].MIX, D, m); drows_i(nm("ffn_moe_topk", il), 0, P[0].IDS, NE_USED, m); }
             const bool fuse_next = (il + 1 < NL) && (il + 1 != PLE_LAYER);
             exchange_combine(m, fuse_next ? C[0].ly[il + 1].hc_norm[0] : nullptr, fuse_next ? C[1].ly[il + 1].hc_norm[0] : nullptr, Mp);
             pre_normed = fuse_next;
-            if (dump.on) {
+            if (dump.full()) {
                 sync0();
                 drows(nm("ffn_out", il), 0, P[0].BLK, D, m);
                 drows(nm("l_last", il), 0, P[0].R, HCD, m);
             }
         }
         if (use_mtp) mtp_fill(tok, p0, m);
+        fill_df(p0, m);
         for (int c = 0; c < 2; c++) { on(c); QR_CHECK(hipStreamSynchronize(P[c].st)); QR_CHECK(hipGetLastError()); }
+        commit_df(p0 + m);
     }
 
     // the prompt: all but its last token prefilled in chunks, the last one stepped (its logits)
@@ -1829,7 +1914,7 @@ struct q4p_engine : q4c_engine {
         }
         const double tp = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         fprintf(stderr, "qwen4 m3: prefilled %d rows in %.3f s (%.0f tok/s)\n", n - 1, tp, (n - 1) / tp);
-        return step(prompt[n - 1], n - 1);
+        return prefill_last(prompt[n - 1], n - 1);
     }
 };
 

@@ -2,9 +2,17 @@
 #include "qwen4_prelude.h"
 
 #include "core/spec_accept.h"
+#include "qwen4_dflash2_block.h"
+#include "qwen4_dflash2_context_kernels.h"
+#include "qwen4_dflash2_kv_ring.h"
+#include "qwen4_dflash2_selector.h"
+#include "qwen4_dflash2_taps.h"
 
+#include <array>
+#include <iterator>
 #include <memory>
 #include <numeric>
+#include <string_view>
 
 namespace q40 {
 
@@ -15,8 +23,11 @@ namespace q40 {
 #include "qwen4_ref_kernels.h"
 #include "qwen4_qsa.h"
 #include "qwen4_ref.h"
+#include "qwen4_dflash2_cache.h"
 #include "qwen4_cycle.h"
 #include "qwen4_prefill.h"
+#include "qwen4_dflash2_serial.h"
+#include "qwen4_verify_probe.h"
 
 // The tensor families of the qwen4exp GGUF, as pinned by llama.cpp's MODEL_TENSORS
 // (merged #33626, gguf-py constants.py). Matched loosely over layer-name suffixes so a
@@ -207,7 +218,7 @@ public:
         snprintf(out->name, sizeof out->name, "%s", name.c_str());
         out->n_vocab = VOCAB;
         out->max_ctx = max_ctx();
-        out->dspine = engine.use_mtp;
+        out->dspine = serial_draft ? 2 : (int) engine.use_mtp;
     }
     void abort() override { aborted = true; }
     void clear_abort() override { aborted = false; }
@@ -223,9 +234,18 @@ public:
         }
     }
 
-    bool load(const char * model, const qz_gguf & gguf) {
+    bool load(const char * model, const qz_gguf & gguf, const char * draft, const qz_gguf & dg) {
         engine.use_mtp = q40_mtp_enabled();
         if (!engine.load(model, gguf) || !engine.pf_alloc()) return false;
+        if (draft) {
+            engine.df_cache = std::make_unique<q4_df_cache>();
+            if (!engine.df_cache->load(draft, dg)) return false;
+            fprintf(stderr, "qwen4 dflash2: prefilling draft context on both cards\n");
+            if (q40_dflash2_serial()) {
+                serial_draft = std::make_unique<q4_df_serial>();
+                if (!serial_draft->load(engine, draft, dg)) return false;
+            }
+        }
         if (const int64_t key = gguf.key("tokenizer.ggml.tokens"); key >= 0) {
             const size_t count = gguf_get_arr_n(gguf.ctx, key);
             for (size_t id = 0; id < count; ++id) {
@@ -311,7 +331,37 @@ public:
                 return per_round ? 0 : flush();
             };
             int why = 0;
-            if (engine.use_mtp && max_new > 1) {
+            if (serial_draft && !smp && max_new > 1) {
+                st.dspine = 2;
+                const bool log = qz_env_on("QZ_RLOG");
+                int proposals = 0, accepted = 0;
+                while (st.n_gen < max_new) {
+                    ++st.decode_cycles;
+                    if ((why = emit(next)) || st.n_gen == max_new) break;
+                    if (aborted) { why = 2; break; }
+                    const int anchor = next;
+                    const int pos = (int) engine.toks.size();
+                    const int count = std::min(q4_df_serial::rows, max_new - st.n_gen);
+                    const auto draft = serial_draft->propose(engine, anchor);
+                    proposals += count;
+                    if (log) {
+                        fprintf(stderr, "qwen4 dflash2: pos %d anchor %d proposals", pos, anchor);
+                        for (int id : draft) fprintf(stderr, " %d", id);
+                        fprintf(stderr, "\n");
+                    }
+                    if (aborted) { why = 2; break; }
+                    next = engine.prefill_last(anchor, pos);
+                    for (int i = 0; i < count && next == draft[i]; ++i) {
+                        ++accepted;
+                        if ((why = emit(next)) || st.n_gen == max_new) break;
+                        if (aborted) { why = 2; break; }
+                        next = engine.prefill_last(next, pos + i + 1);
+                    }
+                    if (why) break;
+                }
+                if (log)
+                    fprintf(stderr, "qwen4 dflash2: serial accepted %d/%d proposals\n", accepted, proposals);
+            } else if (engine.use_mtp && max_new > 1) {
                 per_round = true;
                 st.dspine = 1;
                 qz_sampler draft_sampler;
@@ -413,6 +463,7 @@ public:
     }
 
 private:
+    std::unique_ptr<q4_df_serial> serial_draft;
     std::atomic<bool> aborted{false};
     bool failed = false;
     float2 * topk[2] = {};
@@ -451,6 +502,7 @@ private:
         // message starts and absolute P4_M multiples. An end-of-prompt snapshot
         // can also serve a repeat ending at the same position.
         const int end = n - 1;
+        const int draft_floor = std::max(0, n - DF_KV_WINDOW);
         const int common = (int) (std::mismatch(engine.toks.begin(), engine.toks.end(),
                                                 prompt, prompt + n).second - prompt);
         qz_pcache::slot * use = nullptr;
@@ -458,10 +510,12 @@ private:
             const int pos = slot.pos;
             if (pos <= 0 || pos > common || pos > end) continue;
             if (pos != end && pos % P4_M != 0 && prompt[pos] != message_start) continue;
+            if (!engine.can_restore_df(pos, draft_floor)) continue;
             if (!use || pos > use->pos) use = &slot;
         }
 
         const int start = use ? use->pos : 0;
+        engine.restore_df(start, draft_floor);
         // The new suffix can replace every positional row after start, including
         // raw QSA keys in a partially filled group. Its later checkpoints expire.
         prefix.forget_past(start);
@@ -493,7 +547,8 @@ private:
         sync_prefill();   // the final token runs on the decode streams
         if (aborted) return -1;
         ++st.prefill_cycles;
-        const int next = engine.step(prompt[end], end);
+        const int next = engine.prefill_last(prompt[end], end);
+        if (const char * dir = qz_env_str("QZ_QWEN4_DFLASH2_CONTEXT_DUMP")) engine.dump_df(dir);
         if (engine.use_mtp) {
             for (int c = 0; c < 2; ++c) {
                 engine.on(c);
@@ -576,7 +631,20 @@ static qz_ctx * create(const char * model, const qz_create_opts & o) try {
     if (o.max_ctx > ctx)
         fprintf(stderr, "qwen4: capping context at the supported %d tokens\n", ctx);
     q40_plan p;
-    if (!q40_ledger(g, ctx, p)) return nullptr;
+    qz_gguf dg;
+    double draft_bytes[2] = {};
+    double draft_host = 0;
+    const char * draft = nullptr;
+    if (qz_env_on("QZ_QWEN4_DFLASH2_CONTEXT") || q40_dflash2_serial()) {
+        draft = qz_env_str("QZ_DRAFTER");
+        if (!draft || !q40_batched_prefill()) {
+            fprintf(stderr, "qwen4 dflash2: context mode requires --drafter and batched prefill\n");
+            return nullptr;
+        }
+        if (!dg.open(draft) || !q4_df_cache::estimate(dg, draft_bytes)) return nullptr;
+        if (q40_dflash2_serial() && !q4_df_serial::estimate(dg, draft_bytes, draft_host)) return nullptr;
+    }
+    if (!q40_ledger(g, ctx, p, draft_bytes, draft_host)) return nullptr;
     if (qz_env_on("QZ_QWEN4_PLAN")) {
         fprintf(stderr, "qwen4: QZ_QWEN4_PLAN set: stopping before any GPU call\n");
         return nullptr;
@@ -592,7 +660,7 @@ static qz_ctx * create(const char * model, const qz_create_opts & o) try {
     c->name = g.str("general.name");
     c->engine.hp = hp;
     c->engine.capacity = ctx;
-    if (!c->load(model, g)) return nullptr;
+    if (!c->load(model, g, draft, dg)) return nullptr;
     return c.release();
 } catch (const qr_error &) {
     return nullptr;

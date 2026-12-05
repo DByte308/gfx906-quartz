@@ -3,7 +3,7 @@
 // token's logits, and the greedy continuation. quartz's bring-up compares against these.
 //
 //   ref_dump -m <model-00001-of-0000N.gguf> -p <prompt.txt> -o <outdir>
-//            [-n 16] [-c 512] [-t threads] [-ngl 0] [--names <regex>] [--no-dump] [--ids]
+//            [-n 16] [-c 512] [-t threads] [-ngl 0] [--names <regex>] [--no-dump] [--ids] [--dflash2-taps]
 //
 // The prompt file is the exact text (chat template already applied); special tokens in it
 // are parsed. With --ids it is whitespace-separated token ids instead (for a model without
@@ -14,6 +14,7 @@
 #include "llama.h"
 #include "ggml.h"
 #include "ggml-backend.h"
+#include "../../quartz/arch/qwen4/qwen4_dflash2_taps.h"
 
 #include <cinttypes>
 #include <cstdio>
@@ -44,6 +45,7 @@ struct dump_state {
     std::string dir;
     int chunk = 0;
     bool on = true;
+    bool dflash2_taps = false;
     std::map<std::string, int> seen;   // per chunk: a name's occurrences so far
     int written = 0;
 };
@@ -74,6 +76,14 @@ static void dump_tensor(dump_state & s, const ggml_tensor * t) {
         fprintf(stderr, "ref_dump: skipping %s (type %s)\n", t->name, ggml_type_name(t->type));
         return;
     }
+    std::string name = t->name;
+    for (char & c : name) if (c == '/' || c == ' ') c = '_';
+    // The first hc_mixed at a layer is attn_mix.cur. The second is the FFN input.
+    const int occ = s.seen[name]++;
+    if (s.dflash2_taps) {
+        if (occ != 0) return;
+        name.replace(0, sizeof("hc_mixed") - 1, "dflash2_tap");
+    }
     std::vector<uint8_t> raw(ggml_nbytes(t));
     ggml_backend_tensor_get(t, raw.data(), 0, raw.size());
     const int64_t n = ggml_nelements(t);
@@ -93,11 +103,6 @@ static void dump_tensor(dump_state & s, const ggml_tensor * t) {
                 }
     std::vector<int64_t> shape;
     for (int d = 3; d >= 0; d--) if (t->ne[d] != 1 || d == 0 || !shape.empty()) shape.push_back(t->ne[d]);
-    std::string name = t->name;
-    for (char & c : name) if (c == '/' || c == ' ') c = '_';
-    // a layer's two GatedResidual instances share their cb names (hc_mixed-3 for the attention
-    // block, then again for the FFN): the occurrence number tells them apart, in graph order
-    const int occ = s.seen[name]++;
     const std::string path = s.dir + "/" + name + "__c" + std::to_string(s.chunk) + "__o" + std::to_string(occ) + ".npy";
     write_npy(path, is_i32 ? "<i4" : "<f4", shape, out.data(), out.size() * 4);
     s.written++;
@@ -112,14 +117,14 @@ static bool cb_eval(ggml_tensor * t, bool ask, void * ud) {
 }
 
 static void usage() {
-    fprintf(stderr, "usage: ref_dump -m model.gguf -p prompt.txt -o outdir [-n 16] [-c 512] [-t N] [-ngl 0] [--names re] [--no-dump] [--ids]\n");
+    fprintf(stderr, "usage: ref_dump -m model.gguf -p prompt.txt -o outdir [-n 16] [-c 512] [-t N] [-ngl 0] [--names re] [--no-dump] [--ids] [--dflash2-taps]\n");
 }
 
 int main(int argc, char ** argv) {
     std::string model, prompt_path, out;
     int n_gen = 16, chunk = 512, ngl = 0, threads = (int) std::thread::hardware_concurrency();
     std::string names = DEFAULT_NAMES;
-    bool dump = true, ids = false;
+    bool dump = true, ids = false, dflash2_taps = false;
     for (int i = 1; i < argc; i++) {
         const std::string a = argv[i];
         auto next = [&]() -> const char * { if (i + 1 >= argc) { usage(); exit(2); } return argv[++i]; };
@@ -133,9 +138,19 @@ int main(int argc, char ** argv) {
         else if (a == "--names") names = next();
         else if (a == "--no-dump") dump = false;
         else if (a == "--ids") ids = true;
+        else if (a == "--dflash2-taps") dflash2_taps = true;
         else { usage(); return 2; }
     }
-    if (model.empty() || prompt_path.empty() || out.empty()) { usage(); return 2; }
+    if (model.empty() || prompt_path.empty() || out.empty() || chunk < 1 ||
+        (dflash2_taps && (!dump || names != DEFAULT_NAMES))) { usage(); return 2; }
+    if (dflash2_taps) {
+        names = "^hc_mixed-(";
+        for (int il : q40::DF_TAP_LAYERS) {
+            if (il != q40::DF_TAP_LAYERS[0]) names += "|";
+            names += std::to_string(il);
+        }
+        names += ")$";
+    }
     std::ifstream pf(prompt_path, std::ios::binary);
     if (!pf) { fprintf(stderr, "ref_dump: cannot read %s\n", prompt_path.c_str()); return 1; }
     const std::string text((std::istreambuf_iterator<char>(pf)), std::istreambuf_iterator<char>());
@@ -164,6 +179,7 @@ int main(int argc, char ** argv) {
     s.re = std::regex(names);
     s.dir = out;
     s.on = dump;
+    s.dflash2_taps = dflash2_taps;
     llama_context_params cp = llama_context_default_params();
     cp.n_ctx = (uint32_t) (nt + n_gen + 16);
     cp.n_batch = cp.n_ubatch = (uint32_t) chunk;
@@ -175,12 +191,15 @@ int main(int argc, char ** argv) {
 
     write_npy(out + "/tokens.npy", "<i4", {(int64_t) nt}, toks.data(), toks.size() * 4);
     fprintf(stderr, "ref_dump: %d prompt tokens in chunks of %d\n", nt, chunk);
-    for (int p = 0; p < nt; p += chunk) {
-        const int n = std::min(chunk, nt - p);
+    for (int p = 0; p < nt;) {
+        // Match Quartz prefill's final-token step even when the prompt fits one chunk.
+        const int end = dflash2_taps && p < nt - 1 ? nt - 1 : nt;
+        const int n = std::min(chunk, end - p);
         if (llama_decode(ctx, llama_batch_get_one(toks.data() + p, n)) != 0) { fprintf(stderr, "ref_dump: decode failed at %d\n", p); return 1; }
         fprintf(stderr, "ref_dump: chunk %d (%d tokens), %d tensors written\n", s.chunk, n, s.written);
         s.chunk++;
         s.seen.clear();
+        p += n;
     }
     s.on = false;   // the continuation only records tokens and the first logits
 
