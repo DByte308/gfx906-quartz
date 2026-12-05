@@ -130,6 +130,21 @@ public:
         sn->owner = owner;
         sn->use = ++clock;
     }
+    // take / take_staged / restore are async on the cards' streams and a slot reads as
+    // valid as soon as they are queued. Wait for them before the host reads or writes a
+    // slot's buffers (the sequence store copies them host to host): a yield before the
+    // first decode round leaves the last chunk's snapshot in flight, and the next
+    // request's save can start within the copy. True when a copy was still running.
+    bool settle() {
+        bool busy = false;
+        for (int i = 0; i < ncard; i++) {
+            chk(hipSetDevice(qz_dev_of(i)));
+            if (hipStreamQuery(st[i]) == hipErrorNotReady) busy = true;
+            chk(hipStreamSynchronize(st[i]));
+        }
+        chk(hipSetDevice(qz_dev_of(0)));
+        return busy;
+    }
     // Slot into live state, async. The caller resets the rest and syncs.
     void restore(slot & sn) {
         for (int i = 0; i < ncard; i++) {

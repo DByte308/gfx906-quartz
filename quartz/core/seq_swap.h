@@ -60,6 +60,11 @@ inline void qz_seq_swap_out(qz_seq_store & seq, qz_pcache & pc, const qz_seq_swa
     if (!pf_yield && (int) pc.keys.size() - 1 - d < seq.min_rows) return;
     for (const auto & e : seq.entries)
         if (e.keys == pc.keys) return;          // an identical entry is already stored
+    // the saves below read pcache slots host to host: their snapshot copies must be done
+    if (pc.settle() && qz_env_on("QZ_SCHED_LOG")) {
+        qz_stamp(stderr);
+        fprintf(stderr, "kv: swap-out waited for a snapshot copy in flight\n");
+    }
     // a yielded resident resumes: a continuation, whether it yielded in decode
     // (live_ok) or at a prefill chunk (its deepest snapshot below)
     const int hint = res.yielded ? qz_seq_store::HINT_CONT
@@ -145,6 +150,11 @@ inline bool qz_seq_swap_in(qz_seq_store & seq, qz_pcache & pc, const qz_seq_swap
     pc.keys.assign(best->keys.begin(), best->keys.begin() + bpos + 1);
     pc.forget_past(bs);       // the resident's snapshots past the divergence died with its rows
     qz_pcache::slot * sn = pc.pick(bpos);
+    // the blob goes into sn host to host: no snapshot copy may still be using its buffers
+    if (pc.settle() && qz_env_on("QZ_SCHED_LOG")) {
+        qz_stamp(stderr);
+        fprintf(stderr, "kv: swap-in waited for a snapshot copy in flight\n");
+    }
     for (int c = 0; c < seq.ncard; c++)
         hk.restore_blob(c, (const char *) (bw == 3 ? seq.entry_blob3(*best, c) :
                                            bw == 2 ? seq.entry_blob2(*best, c) : seq.entry_blob(*best, c)),
