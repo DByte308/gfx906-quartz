@@ -5,6 +5,7 @@
 #include "core/prefix_cache.h"
 #include "core/seq_store.h"
 #include "core/seq_swap.h"
+#include "core/seq_rows.h"
 #include "core/spec_accept.h"
 #include "core/round_log.h"
 #include "core/switch.h"
@@ -421,21 +422,14 @@ struct ink2_ctx : qz_ctx {
         const bool resume = req_slice > 0 && req_emitted > 0;
         // the rows this request writes go on pages private to the live table: the prompt
         // and a first stretch of the decode up front, the rest as the decode reaches it
+        // (plus the verify round's rows past max_new)
         seq.live_rows = (int) pc.keys.size();
-        const int wmax = std::min(n_prompt + max_new + VR, E.ctx) - 1;
-        int wend = std::min(n_prompt + 1024, wmax);
+        qz_seq_window wnd;
+        wnd.init(n_prompt, max_new, VR, E.ctx);
         bool mapped = false;
-        auto map_rows = [&](int a) {
-            if (mapped || !seq.npg) { mapped = true; return true; }
-            seq.live_rows = a;
-            if (!seq.ensure(a, wend)) return false;
-            seq.commit();
-            mapped = true;
-            return true;
-        };
         h.chunk = [&](int a, int b, int mid) {
             if (yfl && yfl->load()) return -1;
-            if (!map_rows(a)) return -1;
+            if (!wnd.map(seq, mapped, a)) return -1;
             if (!resume && b == n_prompt - 1 && n_prompt - a <= PF_M) {
                 ring_mark(a, n_prompt - 1);
                 did_last = true;
@@ -455,24 +449,18 @@ struct ink2_ctx : qz_ctx {
         }
         struct unset { ink2_pf & f; ~unset() { f.irow = nullptr; } } un{EPF};
         if (irow.empty()) yfl = &yield_flag;
-        // 0c: the owner of this request's snapshots, the server's session id or the
-        // prompt through the end of the second message
         // the resident sequence into the store before its rows are overwritten, then the
-        // deepest stored history back if it beats the resident snapshots
-        qz_seq_swap_out(seq, pc, swap_hk, res, keys);
-        res.live_ok = false;
-        res.yielded = false;
-        res.req = req_id;
-        pc.owner = owner_req.empty() ? qz_pcache::owner_of(keys, END_MESSAGE)
-                                     : qz_pcache::owner_hash(owner_req.data(), owner_req.size());
-        qz_seq_swap_in(seq, pc, swap_hk, keys, n_prompt);
+        // resets, the request's owner tag and the deepest stored history back if it
+        // beats the resident snapshots
+        qz_seq_begin(seq, pc, swap_hk, res, keys, req_id);
+        qz_seq_enter(seq, pc, swap_hk, keys, n_prompt, owner_req);
         const int start = pc.prefill(prompt, n_prompt, keys, END_MESSAGE, PF_M, tail, h);
         if (start < 0) {   // an abort or a yield is not a failure: the cache kept what was written
             st.stop = abort_flag ? 2 : yfl && yfl->load() ? 5 : -1;
             res.yielded = st.stop == 5;
             return fin(st.stop == 2 || st.stop == 5 ? 0 : -1);
         }
-        if (!map_rows(n_prompt - 1)) {   // the whole prompt was cached: the last row and the decode
+        if (!wnd.map(seq, mapped, n_prompt - 1)) {   // the whole prompt was cached: the last row and the decode
             pc.drop();
             st.stop = -1;
             return fin(-1);
@@ -705,12 +693,7 @@ struct ink2_ctx : qz_ctx {
             }
             const bool mk_run = mk.active && mk.req != req_id && mk.bi < (int) mk.bref.size();
             const int nr = std::min(std::min(pick_rows(), rows_cap), mk_run && !mk.wide ? VR - 2 : VR), nd = nr - 1;
-            if (seq.npg && pos + VR + 64 > wend && wend < wmax) {   // the next stretch of pages
-                const int to = std::min(wend + 2048, wmax);
-                if (!seq.ensure(wend + 1, to)) { st.stop = -1; break; }
-                seq.commit();
-                wend = to;
-            }
+            if (!wnd.grow(seq, pos, VR + 64)) { st.stop = -1; break; }   // the next stretch of pages
             if (!dsr || pos + nr > E.ctx || !spec) {
                 const auto ts0 = clk::now();
                 ring_mark(pos, pos);
@@ -878,22 +861,21 @@ struct ink2_ctx : qz_ctx {
         // rows follow the same commit. The next turn's prefill then recomputes at
         // most one row of the output.
         if ((st.stop == 0 || st.stop == 1 || st.stop == 5) && (!gen.empty() || stop_tok)) {
+            const auto commit_tail = [&] {
+                const int s = n_prompt + (int) gen.size() - (st.stop == 1 ? 0 : 1);
+                if (pend && s > pend_pos) {
+                    E.commit(s - pend_pos);
+                    if (ds_on) DS.fill(E.vtap, 4 * D, pend_pos, s - pend_pos);
+                }
+                for (int32_t t : gen) pc.keys.push_back((uint64_t) (uint32_t) t);
+                if (st.stop == 1) pc.keys.push_back((uint64_t) (uint32_t) stop_tok);
+                pc.take(s);
+                return true;
+            };
             // a yield's snapshot supersedes this request's previous one, so the slices of
-            // one request do not evict other sessions' snapshots
-            if (st.stop == 5) {
-                if (res.y_prev >= 0) pc.forget_owned(res.y_prev, pc.owner);
-                res.y_prev = n_prompt + (int) gen.size() - 1;
-            }
-            const int s = n_prompt + (int) gen.size() - (st.stop == 1 ? 0 : 1);
-            if (pend && s > pend_pos) {
-                E.commit(s - pend_pos);
-                if (ds_on) DS.fill(E.vtap, 4 * D, pend_pos, s - pend_pos);
-            }
-            for (int32_t t : gen) pc.keys.push_back((uint64_t) (uint32_t) t);
-            if (st.stop == 1) pc.keys.push_back((uint64_t) (uint32_t) stop_tok);
-            pc.take(s);
-            res.live_ok = true;
-            res.yielded = st.stop == 5;
+            // one request do not evict other sessions' snapshots (qz_seq_yield)
+            if (st.stop == 5) qz_seq_yield(pc, res, commit_tail);
+            else { commit_tail(); res.live_ok = true; }
         }
         if (dsr && DS.rounds > r0) {
             char b[160];                              // the rounds per width, as n<width>=<rounds>
