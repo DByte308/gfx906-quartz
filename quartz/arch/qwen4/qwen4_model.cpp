@@ -204,6 +204,24 @@ static bool q40_yield_enabled() {
     return on;
 }
 
+// The carried round (QZ_QWEN4_YIELD, greedy MTP): the yield's snapshot also holds the
+// decode loop's state after its last round - the loop scalars and the staged rows the
+// next round reads - so the resume re-enters the loop there. A resumed request that
+// recomputes a row instead cannot be bit-exact: the row would run as `step` where the
+// uninterrupted run computed it inside a round (sparse attention's union pools, the MoE
+// dedup order of verify rows t >= 1). The header rides in the round blob; it names the
+// one exact continuation the round is valid for (the request and its keys through the
+// claim), every other prompt must not touch the snapshot.
+constexpr int Q4_ROUND_MAGIC = 0x71347264;   // "q4rd"
+struct q4_round_hdr {
+    int magic = 0, req = 0, pos = 0;   // the claim row: keys[0..pos], the state after pos - 1
+    uint64_t hash = 0;                // owner_hash of keys[0..pos]
+    int prev_n_acc = 0, last_pos = -1; // the last round's accepted count and its position
+    int32_t next = 0;                  // the target at row pos, the next round's anchor
+    int32_t cu_tok[Q4_TMAX - 1] = {};  // the catch-up rows: token and position
+    int cu_pos[Q4_TMAX - 1] = {};
+};
+
 class q4_ctx final : public qz_ctx {
 public:
     q4p_engine engine;
@@ -252,6 +270,7 @@ public:
             }
         }
         if (q40_prefix_enabled()) {
+            if (q40_yield_enabled() && engine.use_mtp) round_init();   // the carried round's blob
             qz_blob state;
             state.bytes = QR_RECURRENT * sizeof(float);
             qz_blob hidden;
@@ -264,6 +283,12 @@ public:
             }
             std::vector<qz_blob> blobs{state};
             if (engine.use_mtp) blobs.push_back(hidden);
+            if (round_dev[0]) {
+                qz_blob round;
+                round.bytes = round_bytes;
+                for (int c = 0; c < 2; ++c) round.live[c] = round_dev[c];
+                blobs.push_back(round);
+            }
             prefix.init(blobs, Q40_PREFIX_SLOTS, streams, 2);
             store_init();   // the store's saves and restores go through the pcache slots
         }
@@ -311,6 +336,7 @@ public:
             // (no images); the write window covers the prompt, the decode and the round
             // overhang past max_new (map / grow are no-ops at npg 0, called as the archs do)
             if (req_slice == 0) res.y_prev = -1;
+            rr_live = false;   // prefill sets it back when it restored a carried round
             const std::vector<uint64_t> keys(prompt, prompt + n_prompt);
             seq.live_rows = (int) prefix.keys.size();
             win.init(n_prompt, max_new, Q4_TMAX - 1, max_ctx());
@@ -353,14 +379,29 @@ public:
             int prev_n_acc = 0;
             q4c_mtp_cu prev_cu[2] = {};
             const float * draft_hid[2] = {engine.Y[0].h.R, engine.Y[1].h.R};
-            if (engine.use_mtp && max_new > 1) {
+            // a carried round runs the MTP loop even at max_new 1: its round is what
+            // produces the remaining token (the plain path would re-emit the anchor)
+            if (engine.use_mtp && (max_new > 1 || rr_live)) {
                 per_round = true;
                 mtp_ran = true;
                 st.dspine = 1;
                 qz_sampler draft_sampler;
                 draft_sampler.set(smp ? &sampling : nullptr);
                 draft_sampler.rng.seed(sampling.seed ^ 0x5bd1e995u);
-                next = smp ? sample(sampler) : next;
+                if (rr_live) {
+                    // the carried round's scalars: the loop re-enters at the round the
+                    // yield stopped before, its anchor the prompt's last token
+                    next = rr_hdr.next;
+                    prev_n_acc = std::min(rr_hdr.prev_n_acc, Q4_TMAX - 1);
+                    last_pos = rr_hdr.last_pos;
+                    for (int k = 0; k < prev_n_acc; ++k)
+                        for (int c = 0; c < 2; ++c) {
+                            prev_cu[c].tok[k] = rr_hdr.cu_tok[k];
+                            prev_cu[c].pos[k] = rr_hdr.cu_pos[k];
+                            prev_cu[c].hid[k] = engine.Y[c].rows[k].R;
+                        }
+                    for (int c = 0; c < 2; ++c) draft_hid[c] = engine.Y[c].rows[prev_n_acc].R;
+                } else next = smp ? sample(sampler) : next;
                 ++st.decode_cycles;
                 int T = 2;
                 if (const char * ev = getenv("QZ_QWEN4_MTP")) {
@@ -370,10 +411,11 @@ public:
                 if (smp) T = 2;   // sampled speculative verify runs T=2
                 const int n_draft = T - 1;
                 int proposals = 0, accepted = 0;
-                while (st.n_gen < max_new && !(why = emit(next)) && st.n_gen < max_new) {
+                bool rres = rr_live;   // the first round resumes the carried one: its anchor was the earlier slice's last token
+                while (st.n_gen < max_new && !(rres ? (rres = false, 0) : (why = emit(next))) && st.n_gen < max_new) {
                     if ((why = flush())) break;   // the last round's tokens + this anchor
-                    // the round boundary: the anchor is emitted, no round is pending, the
-                    // resumed request recomputes its row through the prefill tail
+                    // the round boundary: the anchor is emitted, no round is pending; a
+                    // yield here carries the round (0f), the resume re-enters the loop
                     if (q40_yield_enabled() && yield_flag.load()) { why = 5; break; }
                     const int32_t anchor = next;
                     const int pos = (int) engine.toks.size();
@@ -459,7 +501,10 @@ public:
             // 0e + 0a, behind the yield opt-in: the last round's lazy state into the
             // persistent state (the GDN / PLE replay rows, the MTP K/V catch-up), then the
             // decode-end snapshot at the last row the request can speak for, keys extended
-            // by the emitted tokens (+ the stop id). The plain path with the MTP layer on
+            // by the emitted tokens (+ the stop id). A greedy MTP yield instead carries
+            // the round (0f): nothing is committed, the snapshot holds the loop's state
+            // after its last round and the resume re-enters the loop there. The plain path
+            // with the MTP layer on
             // (max_new <= 1) skips it: its decoded rows have no MTP entries, which the
             // resume's prefill tail cannot rebuild, so the swap-out saves the prefill's
             // snapshots instead.
@@ -470,6 +515,41 @@ public:
                     const int f = n_prompt + (int) gen.size() - (stop_tok ? 0 : 1);
                     const int32_t tok_f = stop_tok ? stop_tok : gen.back();
                     win.grow(seq, f, 1);   // the commit's MTP row at f (a no-op at npg 0)
+                    for (int32_t g : gen) prefix.keys.push_back((uint64_t) (uint32_t) g);
+                    if (stop_tok) prefix.keys.push_back((uint64_t) (uint32_t) stop_tok);
+                    if (round_dev[0]) {
+                        // every carried snapshot this request holds is superseded by the
+                        // one about to be taken: its persistent state is mid-replay, so no
+                        // victim pick or restore point (a sibling, the next turn) may take it
+                        prefix.settle();   // a slot's round blob may still be copying
+                        for (auto & sn : prefix.slots) {
+                            if (sn.pos < 0) continue;
+                            const q4_round_hdr & h = * (const q4_round_hdr *) sn.host[0][2];
+                            if (h.magic == Q4_ROUND_MAGIC && h.pos == sn.pos) sn.pos = -1;
+                        }
+                    }
+                    if (mtp_ran && why == 5 && !smp && last_pos >= 0) {
+                        // the round rides along as it is (0f): the replay stays staged and
+                        // the MTP catch-up stays with the round (its own launch_mtp), so
+                        // the resume re-enters the loop at the round instead of recomputing
+                        // row f - nothing is committed, `recurrent` and `mtp_hidden` go as
+                        // they are, the next verify commits the pending rows as usual
+                        q4_round_hdr h{};
+                        h.magic = Q4_ROUND_MAGIC;
+                        h.req = req_id;
+                        h.pos = f;
+                        h.hash = qz_pcache::owner_hash(prefix.keys.data(), (size_t) (f + 1) * sizeof(uint64_t));
+                        h.prev_n_acc = std::min(prev_n_acc, Q4_TMAX - 1);
+                        h.last_pos = last_pos;
+                        h.next = tok_f;
+                        for (int k = 0; k < h.prev_n_acc; ++k) {
+                            h.cu_tok[k] = prev_cu[0].tok[k];
+                            h.cu_pos[k] = prev_cu[0].pos[k];
+                        }
+                        round_gather(h);
+                        prefix.take(f);
+                        return true;
+                    }
                     if (mtp_ran) {
                         // the replay rows f - k .. f - 1: exactly the rows the next verify's
                         // lazy replay would commit, in its order, and the MTP entries the
@@ -493,8 +573,6 @@ public:
                         // prefill's state already is it)
                         engine.step(gen.back(), f - 1);
                     }
-                    for (int32_t g : gen) prefix.keys.push_back((uint64_t) (uint32_t) g);
-                    if (stop_tok) prefix.keys.push_back((uint64_t) (uint32_t) stop_tok);
                     prefix.take(f);
                     return true;
                 };
@@ -524,6 +602,70 @@ private:
     std::vector<seq_buf> seq_bufs[2];
     size_t seq_page_bytes = 0, seq_blob_bytes = 0;
 
+    // the carried round: the loop's state between rounds gathered into one block per
+    // card (the staged GDN / PLE replay of the pending rows, the round's three hidden
+    // rows), riding in a pcache blob and the store's blob like `recurrent`; rr holds the
+    // scalars a prefill that restored one hands generate
+    std::vector<seq_buf> round_bufs[2];
+    float * round_dev[2] = {};
+    size_t round_bytes = 0;
+    q4_round_hdr rr_hdr{};
+    bool rr_live = false;
+
+    // the round blob's piece table and its device block: the pieces are the staged rows
+    // the next round reads before it writes any of them (verify's lazy replay over
+    // gdn_rep_y / conv / ba and ple_pending, the catch-up hiddens prev_cu.hid and the
+    // draft input draft_hid, i.e. rows[0..prev_n_acc].R)
+    void round_init() {
+        for (int c = 0; c < 2; ++c) {
+            engine.on(c);
+            size_t off = sizeof(q4_round_hdr);   // the header, then the pieces, the same layout per card
+            auto add = [&](const void * dev, size_t bytes) {
+                round_bufs[c].push_back({ (char *) dev, off, bytes });
+                off += bytes;
+            };
+            for (int il = 0; il < NL; ++il)
+                if (engine.Y[c].h.L[il].gdn_rep_y) {
+                    add(engine.Y[c].h.L[il].gdn_rep_y, (size_t) (Q4_TMAX - 1) * QR_CCHL * sizeof(float));
+                    add(engine.Y[c].h.L[il].gdn_rep_conv, (size_t) (Q4_TMAX - 1) * QR_CCHL * sizeof(float));
+                    add(engine.Y[c].h.L[il].gdn_rep_ba, (size_t) (Q4_TMAX - 1) * 2 * QR_HVL * sizeof(float));
+                }
+            add(engine.Y[c].h.ple_pending, (size_t) (Q4_TMAX - 1) * HCD * sizeof(float));
+            add(engine.C[c].R, (size_t) HCD * sizeof(float));          // rows[0].R, the anchor's hidden
+            add(engine.Y[c].rows[1].R, (size_t) HCD * sizeof(float));
+            add(engine.Y[c].rows[2].R, (size_t) HCD * sizeof(float));
+            round_bytes = off;
+        }
+        for (int c = 0; c < 2; ++c) {
+            engine.on(c);
+            round_dev[c] = engine.alloc<float>(round_bytes / sizeof(float), false);
+        }
+    }
+
+    // the round's pieces into the blob's block, stream-ordered before the snapshot's D2H
+    void round_gather(const q4_round_hdr & h) {
+        for (int c = 0; c < 2; ++c) {
+            engine.on(c);
+            QR_CHECK(hipMemcpyAsync(round_dev[c], &h, sizeof h, hipMemcpyHostToDevice, engine.P[c].st));
+            for (const auto & b : round_bufs[c])
+                QR_CHECK(hipMemcpyAsync((char *) round_dev[c] + b.off, b.dev, b.slice,
+                                        hipMemcpyDeviceToDevice, engine.P[c].st));
+        }
+    }
+
+    // the blob's block back into the engine's pieces (the blobs were queued to the block
+    // first, the same streams), and the scalars into rr
+    void round_scatter(const q4_round_hdr & h) {
+        rr_hdr = h;
+        rr_live = true;
+        for (int c = 0; c < 2; ++c) {
+            engine.on(c);
+            for (const auto & b : round_bufs[c])
+                QR_CHECK(hipMemcpyAsync(b.dev, (const char *) round_dev[c] + b.off, b.slice,
+                                        hipMemcpyDeviceToDevice, engine.P[c].st));
+        }
+    }
+
     // the sequence store's hooks: every positional per-row buffer the engine keeps on both
     // cards (the trunk full-attention K/V, the QSA raw and pooled keys of every indexed
     // layer, the MTP layer's K/V and QSA keys), gathered into one contiguous block per
@@ -550,7 +692,8 @@ private:
                 }
         }
         seq_page_bytes = seq_bufs[0].empty() ? 0 : seq_bufs[0].back().off + seq_bufs[0].back().slice;
-        seq_blob_bytes = QR_RECURRENT * sizeof(float) + (engine.use_mtp ? HCD * sizeof(float) : 0);
+        seq_blob_bytes = QR_RECURRENT * sizeof(float) + (engine.use_mtp ? HCD * sizeof(float) : 0)
+                       + (round_dev[0] ? round_bytes : 0);
         qz_seq_store::hooks sh;
         sh.kv_page_bytes = [this](int) { return seq_page_bytes; };
         sh.kv_buffers = [](int) { return 1; };   // the block is the gathered page
@@ -574,33 +717,38 @@ private:
             }
         };
         sh.blob_bytes = [this](int) { return seq_blob_bytes; };
-        sh.blob_copy = [this](int i, void * host, int dir, hipStream_t stm) {   // recurrent, then mtp_hidden
+        sh.blob_copy = [this](int i, void * host, int dir, hipStream_t stm) {   // recurrent, mtp_hidden, the round
             QR_CHECK(hipSetDevice(qz_dev_of(i)));
             const size_t rb = QR_RECURRENT * sizeof(float);
+            const size_t hb = engine.use_mtp ? HCD * sizeof(float) : 0;
             char * hd = (char *) host;
             if (dir == qz_seq_store::D2H) {
                 QR_CHECK(hipMemcpyAsync(hd, engine.C[i].recurrent, rb, hipMemcpyDeviceToHost, stm));
                 if (engine.use_mtp)
-                    QR_CHECK(hipMemcpyAsync(hd + rb, engine.C[i].mtp_hidden, HCD * sizeof(float),
-                                            hipMemcpyDeviceToHost, stm));
+                    QR_CHECK(hipMemcpyAsync(hd + rb, engine.C[i].mtp_hidden, hb, hipMemcpyDeviceToHost, stm));
+                if (round_dev[0])
+                    QR_CHECK(hipMemcpyAsync(hd + rb + hb, round_dev[i], round_bytes, hipMemcpyDeviceToHost, stm));
             } else {
                 QR_CHECK(hipMemcpyAsync(engine.C[i].recurrent, hd, rb, hipMemcpyHostToDevice, stm));
                 if (engine.use_mtp)
-                    QR_CHECK(hipMemcpyAsync(engine.C[i].mtp_hidden, hd + rb, HCD * sizeof(float),
-                                            hipMemcpyHostToDevice, stm));
+                    QR_CHECK(hipMemcpyAsync(engine.C[i].mtp_hidden, hd + rb, hb, hipMemcpyHostToDevice, stm));
+                if (round_dev[0])
+                    QR_CHECK(hipMemcpyAsync(round_dev[i], hd + rb + hb, round_bytes, hipMemcpyHostToDevice, stm));
             }
         };
         // the MTP catch-up state is rebuilt from every prompt; a swap invalidates nothing of it
         sh.invalidate_drafter = [](int) {};
         // the swap policy's model pieces: the message boundary, and the entry blob
-        // (recurrent then mtp_hidden) into the pcache slot, host to host
+        // (recurrent, mtp_hidden, the round) into the pcache slot, host to host
         swap_hk.boundary = message_start;
         // a yielded sequence resumes exact only from its own rows (no page binds at phase 1)
         if (q40_yield_enabled()) swap_hk.min_host_rows = 1;
         swap_hk.restore_blob = [this](int i, const char * b, int, qz_pcache::slot & sn) {
-            memcpy(sn.host[i][0], b, QR_RECURRENT * sizeof(float));
-            if (engine.use_mtp)
-                memcpy(sn.host[i][1], b + QR_RECURRENT * sizeof(float), HCD * sizeof(float));
+            const size_t rb = QR_RECURRENT * sizeof(float);
+            const size_t hb = engine.use_mtp ? HCD * sizeof(float) : 0;
+            memcpy(sn.host[i][0], b, rb);
+            if (engine.use_mtp) memcpy(sn.host[i][1], b + rb, hb);
+            if (round_dev[0]) memcpy(sn.host[i][2], b + rb + hb, round_bytes);
         };
         hipStream_t streams[2] = { engine.P[0].st, engine.P[1].st };
         if (!seq.init(sh, 2, streams)) {
@@ -680,11 +828,30 @@ private:
         qz_seq_enter(seq, prefix, swap_hk, k, n, owner_req);
         if (!q40_yield_enabled())   // today's owner rule (0 without a session id): slot
             prefix.owner = owner_req.empty() ? 0 : qz_pcache::owner_hash(owner_req.data(), owner_req.size());
+        // 0f: a yield's snapshot can carry the round it stopped before. Only its own
+        // request's exact continuation may resume it - its persistent state is
+        // mid-replay, so any other prompt that matches it must not restore it - and the
+        // header must claim the slot's own position (a header from an older gather
+        // riding in an ordinary slot's round blob is stale, that slot stays ordinary).
+        qz_pcache::slot * csn = nullptr;
+        if (round_dev[0]) {
+            prefix.settle();   // a slot's round blob may still be copying
+            const uint64_t ch = qz_pcache::owner_hash(k.data(), (size_t) n * sizeof(uint64_t));
+            for (auto & sn : prefix.slots) {
+                if (sn.pos < 0) continue;
+                const q4_round_hdr & h = * (const q4_round_hdr *) sn.host[0][2];
+                if (h.magic != Q4_ROUND_MAGIC || h.pos != sn.pos) continue;
+                if (h.req == req_id && sn.pos == n - 1 && h.hash == ch) csn = &sn;
+                else sn.pos = -1;   // a carried snapshot is only its own continuation's
+            }
+        }
         const qz_pcache::slot * pre = prefix.match(k, n);   // the failure path's n_cached
         const int pre_start = pre ? pre->pos : 0;
         qz_pcache::hooks h;
         h.reset = [&] { reset(); };   // engine.toks cleared inside
-        h.restored = [&] {};          // the blobs are stream-ordered before the chunks
+        h.restored = [&] {   // the blobs are stream-ordered before the chunks; a carried
+            if (csn) round_scatter(* (const q4_round_hdr *) csn->host[0][2]);   // round's pieces back
+        };
         bool mapped = false;
         h.chunk = [&](int a, int b, int) {
             if (aborted || (yfl && yfl->load())) return -1;   // 0b: an abort or a yield keeps the cache
@@ -719,6 +886,15 @@ private:
         if (!win.map(seq, mapped, end)) {   // the whole prompt cached: the decode writes from end on
             prefix.drop();
             return -1;
+        }
+        if (rr_live) {
+            // the carried round covers the whole prompt: the prompt's last token is the
+            // next round's anchor and the round computes its row - no tail to recompute,
+            // toks already the rows before it. (rr_live means the scan's slot was the
+            // one restored; a mismatch with the cached depth cannot happen - refused.)
+            if (start != end) { prefix.drop(); return -1; }
+            sync_prefill();
+            return prompt[end];
         }
         if (engine.use_mtp && !aborted) {
             const float * hidden[] = {engine.C[0].mtp_hidden, engine.C[1].mtp_hidden};
