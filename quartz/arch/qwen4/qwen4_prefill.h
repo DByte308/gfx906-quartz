@@ -820,7 +820,7 @@ __global__ void __launch_bounds__(512, 1) p4_flash2(
         const float * __restrict__ qg, int p0, int n, float * __restrict__ out,
         const uint8_t * keep, int first_sparse, int index_stride,
         const int * __restrict__ tiles, const int * __restrict__ tcount, int tstride) {
-    constexpr int KT = 16, KS = 264, QKP = 1, NW = 8, NT = 512, DW = 256 / NW, QB = 64, QL = 2, KG = 2, KL = KT / KG;
+    constexpr int KT = 16, KS = 264, NW = 8, NT = 512, DW = 256 / NW, QB = 64, QL = 2, KG = 2, KL = KT / KG;
     __shared__ __attribute__((aligned(16))) __half Ks[KT * KS], Vs[KT * KS];
     __shared__ __attribute__((aligned(16))) float Sp[NW][QB][KT];
     auto spc = [](int q, int c) { return c ^ ((q >> 1) & 3); };
@@ -828,7 +828,8 @@ __global__ void __launch_bounds__(512, 1) p4_flash2(
     auto kcol = [](int row, int col) { return col ^ ((row / KL) * 8); };
     __shared__ __attribute__((aligned(16))) p4_h2 Pt[KT / 2][QB + 4];
     __shared__ __attribute__((aligned(16))) float cr[QB], ls[QB];
-    const int h = blockIdx.y, t = threadIdx.x, w = t >> 6, lane = t & 63;
+    const int h = blockIdx.y, t = threadIdx.x, lane = t & 63;
+    const int w = __builtin_amdgcn_readfirstlane(t >> 6);
     const int m0 = (gridDim.x - 1 - blockIdx.x) * QB;
     const int kmax = p0 + min(m0 + QB - 1, n - 1);
     const int qg_i = lane / KG, kg = lane % KG;
@@ -859,7 +860,7 @@ __global__ void __launch_bounds__(512, 1) p4_flash2(
             if (kp <= kmax) nk[u] = *(const uint4 *) (kv_k + (size_t) kp * HD + lc);
         }
         {
-            const int ke = kt + 2 * (t >> 6), dd = (t & 63) * 4;
+            const int ke = kt + 2 * w, dd = lane * 4;
             ve = vo = make_uint2(0, 0);
             if (ke <= kmax)     ve = *(const uint2 *) (kv_v + (size_t) ke * HD + dd);
             if (ke + 1 <= kmax) vo = *(const uint2 *) (kv_v + (size_t) (ke + 1) * HD + dd);
@@ -881,7 +882,7 @@ __global__ void __launch_bounds__(512, 1) p4_flash2(
         {
             auto lo = [](uint32_t a, uint32_t b) { return __builtin_amdgcn_perm(b, a, 0x05040100u); };
             auto hi = [](uint32_t a, uint32_t b) { return __builtin_amdgcn_perm(b, a, 0x07060302u); };
-            *(uint4 *) ((uint32_t *) Vs + (t >> 6) * KS + (t & 63) * 4) =
+            *(uint4 *) ((uint32_t *) Vs + w * KS + lane * 4) =
                 make_uint4(lo(ve.x, vo.x), hi(ve.x, vo.x), lo(ve.y, vo.y), hi(ve.y, vo.y));
         }
         storeK();
@@ -895,15 +896,12 @@ __global__ void __launch_bounds__(512, 1) p4_flash2(
                 for (int j = 0; j < KL; j++) s[r][j] = 0.f;
             {
                 constexpr int NS = DW / 8 * KL;
-                auto kaddr = [&](int it) { const int row = qkey(kg, it % KL); return (const uint4 *) &Ks[row * KS + kcol(row, w * DW + (it / KL) * 8)]; };
-                uint4 kb[QKP + 1];
-                #pragma unroll
-                for (int it = 0; it < QKP; it++) kb[it] = *kaddr(it);
+                // Load one score fragment at a time to limit VGPR pressure.
                 #pragma unroll
                 for (int it = 0; it < NS; it++) {
-                    if (it + QKP < NS) kb[(it + QKP) % (QKP + 1)] = *kaddr(it + QKP);
-                    const uint4 k4 = kb[it % (QKP + 1)];
                     const int c = it / KL, j = it % KL;
+                    const int row = qkey(kg, j);
+                    const uint4 k4 = *(const uint4 *) &Ks[row * KS + kcol(row, w * DW + c * 8)];
                     const uint32_t kk[4] = { k4.x, k4.y, k4.z, k4.w };
                     #pragma unroll
                     for (int u = 0; u < 4; u++) {
@@ -924,7 +922,7 @@ __global__ void __launch_bounds__(512, 1) p4_flash2(
         {
             int lid = __lane_id();
             asm volatile("" : "+v"(lid));
-            const int sk = (lid & 7) * 2, sq_ = __builtin_amdgcn_readfirstlane(w) * 8 + (lid >> 3);
+            const int sk = (lid & 7) * 2, sq_ = w * 8 + (lid >> 3);
             const int sp_col = 4 * spc(sq_, sk >> 2) + (sk & 3);
             float a2[2] = { 0.f, 0.f };
             #pragma unroll
@@ -936,15 +934,15 @@ __global__ void __launch_bounds__(512, 1) p4_flash2(
                 a2[0] = (((a2[0] + f0.x) + f1.x) + f2.x) + f3.x;
                 a2[1] = (((a2[1] + f0.y) + f1.y) + f2.y) + f3.y;
             }
-            float x[2];
-            #pragma unroll
-            for (int u = 0; u < 2; u++) {
-                const int key = kt + sk + u, pool = key / CRATIO;
-                const bool visible = key <= sqpos &&
-                    (!keep || sqpos < first_sparse || sqpos > kmax || pool >= (sqpos + 1) / CRATIO ||
-                     keep[(size_t) (sqpos - first_sparse) * index_stride + pool]);
-                x[u] = visible ? a2[u] * (1.4426950408889634f / 16.f) : -INFINITY;
-            }
+            static_assert(KT % CRATIO == 0 && CRATIO % 2 == 0);
+            // Both keys in the lane's pair share one pool. Only the causal check is per key.
+            const int key = kt + sk, pool = key / CRATIO;
+            const bool visible = key <= sqpos &&
+                (!keep || sqpos < first_sparse || sqpos > kmax || pool >= (sqpos + 1) / CRATIO ||
+                 keep[(size_t) (sqpos - first_sparse) * index_stride + pool]);
+            constexpr float scale = 1.4426950408889634f / 16.f;
+            const float x[2] = { visible ? a2[0] * scale : -INFINITY,
+                                 visible && key < sqpos ? a2[1] * scale : -INFINITY };
             float tm = fmaxf(x[0], x[1]);
             tm = fmaxf(tm, qz_dpp<0xb1, false>(tm)); tm = fmaxf(tm, qz_dpp<0x4e, false>(tm)); tm = fmaxf(tm, qz_dpp<0x141, false>(tm));
             const float nm = fmaxf(mx, tm);

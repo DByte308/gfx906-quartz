@@ -217,7 +217,8 @@ __global__ void qsa_score_tiles(const __half * pooled, const float * q, float * 
 // ((m0+m4)+(m2+m6))+((m1+m5)+(m3+m7)) followed by xor 4 / 2 / 1 exchanges adds the 64 per-lane
 // terms in qr_wsum's order (xor 32 down to 1), each term is fma(q_lo, k_lo, k_hi * q_hi) as
 // qsa_scores compiles, and heads add in order from 0: the scores are bit-identical.
-constexpr int QSG_ROWS = 2, QSG_WAVES = 4, QSG_SUB = 64, QSG_PAD = 24;
+// One query row per wave keeps two waves resident per SIMD on gfx906.
+constexpr int QSG_ROWS = 1, QSG_WAVES = 4, QSG_SUB = 64, QSG_PAD = 24;
 __global__ void __launch_bounds__(256) qsa_score_gemm(const __half * __restrict__ pooled, const float * __restrict__ q,
                                                       float * __restrict__ scores, int first_pos, int stride, int nrows) {
     __shared__ __attribute__((aligned(16))) __half ks[QSG_SUB][8][QSG_PAD];   // [pool][c][lo m 0..7 | hi m 0..7]
@@ -272,9 +273,11 @@ __global__ void __launch_bounds__(256) qsa_score_gemm(const __half * __restrict_
                     #pragma unroll
                     for (int m = 0; m < 8; ++m) tt[m] = __builtin_fmaf(qlo[r][h][m], klo[m], __fmul_rn(khi[m], qhi[r][h][m]));
                     float x = ((tt[0] + tt[4]) + (tt[2] + tt[6])) + ((tt[1] + tt[5]) + (tt[3] + tt[7]));
-                    x += __shfl_xor(x, 4, 64);
-                    x += __shfl_xor(x, 2, 64);
-                    x += __shfl_xor(x, 1, 64);
+                    // The storing lane uses the low quad and its neighbour, so
+                    // row_ror:12 supplies the +4 terms without an LDS shuffle.
+                    x += qz_dpp<0x12c, false>(x);
+                    x += qz_dpp<0x4e, false>(x);
+                    x += qz_dpp<0xb1, false>(x);
                     sum += fmaxf(0.f, x);
                 }
                 if (c == 0 && pp < rend[r]) scores[(size_t) (row0 + r) * stride + pp] = sum;

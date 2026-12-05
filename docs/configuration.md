@@ -85,7 +85,7 @@ Qwen4 runs one request at a time and keeps prefix checkpoints for the resident s
 | `QZ_ROUND_LOG` | unset | Path of a JSONL file: a line per request, per decode round (drafter, rows, accepted, ms, tokens) and per answer end, for requests that run through the batched prefill (`quartz/core/round_log.h`) |
 | `QZ_QWEN4_GATHER` | on | Qwen4: past the first 2,051 positions, decode, MTP verify and MTP draft attend only to the positions QSA selected (512 groups of 4 plus the unfinished last group) instead of scanning every position under a mask. Same math, rounding-level differences. `0` scans with the mask |
 | `QZ_QWEN4_TILESKIP` | on | Qwen4 prefill: attention skips 16-key tiles that no row of a 64-row query tile can see under QSA. Bit-identical. `0` scans every tile |
-| `QZ_QWEN4_SCOREGEMM` | on | Qwen4 prefill: score the QSA indexer for 8 rows per block (`qsa_score_gemm`). Bit-identical. `0` uses the per-row kernel (`qsa_score_tiles`) |
+| `QZ_QWEN4_SCOREGEMM` | on | Qwen4 prefill scores the QSA indexer for four rows per block (`qsa_score_gemm`). `0` uses the bit-identical per-row kernel (`qsa_score_tiles`) |
 | `QZ_QWEN4_SCORECHK` | off | Qwen4 prefill: run both indexer scoring kernels and print how many scores differ bitwise (`qwen4 scorechk:` lines). Slow; a unit test |
 | `QZ_PLAIN` | off | Qwen: decode plain autoregressive (one target forward per token, no MTP head and no DSpine draft/verify) for the whole answer, a reference for A/B runs; with `--drafter`, DSpine's feature context rings are still kept filled |
 | `QZ_DS_ROWS` | unset | Inkling: `2`..`8` fixes the DSpark round's rows, the anchor and its drafts. Unset, each round picks its width from the recent acceptance and the measured round times |
