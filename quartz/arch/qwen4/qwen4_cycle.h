@@ -567,6 +567,84 @@ __device__ __forceinline__ void cy_gemv_2k_paired_t(const qw & W, int n, const i
     }
 }
 
+// The vocabulary scan reuses the same activation for every weight row. Keep
+// its two 1024-byte chunks in registers and use scalar offsets into the
+// weight/scale buffers, so the loop only streams the vocabulary weights.
+// The vocabulary matrix is packed with 2048 values and 64 fp16 scales per row.
+template <int T, class OUT>
+__device__ __forceinline__ void cy_vocab_gemv(const qw & W, int n, const int8_t * aq, const float * as, OUT out) {
+    const int lane = threadIdx.x & 63;
+    const int first = (threadIdx.x >> 6) * gridDim.x + blockIdx.x;
+    const int stride = gridDim.x * CY_W;
+    const unsigned int voff = lane * 16;
+    const unsigned int soff = (lane >> 1) * 2;
+    const auto rv = __builtin_amdgcn_make_buffer_rsrc(
+            (void *) qz_sptr(W.v), (short) 0, (unsigned int) (n * D), 0x00027000);
+    const auto rs = __builtin_amdgcn_make_buffer_rsrc(
+            (void *) qz_sptr(W.s), (short) 0, (unsigned int) (n * (D / 16)), 0x00027000);
+    uint4 a0[T], a1[T];
+    float sa0[T], sa1[T];
+    #pragma unroll
+    for (int t = 0; t < T; ++t) {
+        a0[t] = *(const uint4 *) (aq + t * D + voff);
+        a1[t] = *(const uint4 *) (aq + t * D + 1024 + voff);
+        sa0[t] = as[t * (D / 32) + (lane >> 1)];
+        sa1[t] = as[t * (D / 32) + 32 + (lane >> 1)];
+    }
+    int r = first;
+    #pragma unroll 1
+    for (; r + stride < n; r += 2 * stride) {
+        const unsigned int row = __builtin_amdgcn_readfirstlane(r);
+        const unsigned int step = __builtin_amdgcn_readfirstlane(stride);
+        qz_v4u w0[2], w1[2];
+        unsigned short sh0[2], sh1[2];
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const unsigned int wi = row + i * step;
+            w0[i] = __builtin_bit_cast(qz_v4u, __builtin_amdgcn_raw_buffer_load_b128(rv, voff, wi * D, 3));
+            w1[i] = __builtin_bit_cast(qz_v4u, __builtin_amdgcn_raw_buffer_load_b128(rv, voff + 1024, wi * D, 3));
+            sh0[i] = __builtin_amdgcn_raw_buffer_load_b16(rs, soff, wi * (D / 16), 3);
+            sh1[i] = __builtin_amdgcn_raw_buffer_load_b16(rs, soff + 64, wi * (D / 16), 3);
+        }
+        // Keep both rows' loads in flight before issuing the first dot.
+        asm volatile ("" : "+v"(w0[0].x) : "v"(w1[1].w), "v"(sh1[1]));
+        float acc[2 * T];
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const float sw0 = __half2float(__ushort_as_half(sh0[i]));
+            const float sw1 = __half2float(__ushort_as_half(sh1[i]));
+            #pragma unroll
+            for (int t = 0; t < T; ++t) {
+                int d0, d1;
+                DOT4Z(d0, w0[i].x, a0[t].x); DOT4(d0, w0[i].y, a0[t].y); DOT4(d0, w0[i].z, a0[t].z); DOT4(d0, w0[i].w, a0[t].w);
+                DOT4Z(d1, w1[i].x, a1[t].x); DOT4(d1, w1[i].y, a1[t].y); DOT4(d1, w1[i].z, a1[t].z); DOT4(d1, w1[i].w, a1[t].w);
+                d0 += __builtin_amdgcn_update_dpp(0, d0, 0xB1, 0xF, 0xF, true);
+                d1 += __builtin_amdgcn_update_dpp(0, d1, 0xB1, 0xF, 0xF, true);
+                const float lo = (float) d0 * sw0 * sa0[t];
+                const float hi = (float) d1 * sw1 * sa1[t];
+                // The verifier starts each chunk at +0, as in qz_gemv_coal16_t.
+                acc[i * T + t] = T == 1 ? lo + hi : (0.f + lo) + (0.f + hi);
+            }
+        }
+        cy_wsum_even32_batch(acc);
+        if (lane == 0) {
+            #pragma unroll
+            for (int t = 0; t < T; ++t) {
+                out(t, r, acc[t]);
+                out(t, r + stride, acc[T + t]);
+            }
+        }
+    }
+    if (r < n) {
+        float v[T];
+        qz_gemv_coal16_t<T, D, 3>((const unsigned char *) aq, as, (const char *) W.v, W.s, n, r, lane, v);
+        if (lane == 0) {
+            #pragma unroll
+            for (int t = 0; t < T; ++t) out(t, r, v[t]);
+        }
+    }
+}
+
 // ---- Split-K flash-decoding helpers (from qwen35_flash9c.h, specialized for HKV=1, HQ=8, T=1) ----
 typedef _Float16 cy_h2_t __attribute__((ext_vector_type(2)));
 typedef unsigned int cy_v4 __attribute__((ext_vector_type(4)));
@@ -3006,20 +3084,10 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
     float bv[T]; int bi[T];
     #pragma unroll
     for (int row = 0; row < T; ++row) { bv[row] = -INFINITY; bi[row] = 0x7fffffff; }
-    const int n = Ap[0].nvl;
-    const char * out_v = qz_sptr((const char *) Ap[0].out_w.v);
-    const __half * out_s = qz_sptr(Ap[0].out_w.s);
-    for (int r = wave * nb + blockIdx.x; r < n; r += nb * CY_W) {
-        float v[T];
-        qz_gemv_coal16_t<T, D, 3>((const unsigned char *) s_aq, s_as, out_v, out_s, n, r, lane, v);
-        if (lane == 0) {
-            #pragma unroll
-            for (int row = 0; row < T; ++row) {
-                if (!out_best) Ap[row].logits[r] = v[row];
-                if (v[row] > bv[row] || (v[row] == bv[row] && r < bi[row])) { bv[row] = v[row]; bi[row] = r; }
-            }
-        }
-    }
+    cy_vocab_gemv<T>(Ap[0].out_w, Ap[0].nvl, s_aq, s_as, [&](int row, int r, float v) {
+        if (!out_best) Ap[row].logits[r] = v;
+        if (v > bv[row] || (v == bv[row] && r < bi[row])) { bv[row] = v; bi[row] = r; }
+    });
 
     __shared__ float s_bv[CY_W];
     __shared__ int s_bi[CY_W];
@@ -4000,7 +4068,7 @@ __global__ void __launch_bounds__(CY_T) q4_mtp_cycle(
     mix12_1(A.head_norm, A.head_down, A.head_up, false);
     mix3_1(false);
     float bv = -INFINITY; int bi = 0x7fffffff;
-    cy_gemv_2k_paired(A.out_w, A.nvl, s_aq, s_as, [&](int r, float v) {
+    cy_vocab_gemv<1>(A.out_w, A.nvl, s_aq, s_as, [&](int, int r, float v) {
         if (!out_drafts) A.logits[r] = v;
         if (v > bv || (v == bv && r < bi)) { bv = v; bi = r; }
     });
