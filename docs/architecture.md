@@ -192,11 +192,20 @@ against `qwen4_hparams.h` and prints what the file carries when they differ.
   the anchor and the draft as two rows through the trunk. A rejected draft costs
   no rollback copy: the GDN state of the accepted rows is replayed lazily at the
   start of the next round. Greedy keeps the draft only when it equals the
-  row's pick, so the output equals plain decoding. Under a sampler the draft is
-  sampled and accepted with probability `min(1, p / q)`. `QZ_QWEN4_MTP=3` drafts
-  two tokens and verifies three rows; it is experimental, and its greedy output
-  differs from plain decoding.
-- **One request at a time.** There is no sequence store, time slicing or
-  batched decode yet; requests wait in the queue. Image input is refused.
+  row's pick. Under a sampler the draft is sampled and accepted with probability
+  `min(1, p / q)`. `QZ_QWEN4_MTP=3` drafts two tokens and verifies three rows.
+- **Verify rows equal the decode step bit for bit**, so greedy output is the
+  same with plain decoding, MTP 2 and MTP 3. The arch compiles without FP
+  contraction (`qwen4_prelude.h`), because the compiler fused different mul+add
+  pairs in the two kernels; and every verify row runs the step's own orders:
+  its experts summed in its own slot order, its own QSA selection list and
+  attention pass, the step's shared-expert gate and cross-card tie rule. A 1-ulp
+  difference would not stay small: int8 activation rounding and MoE router
+  near-ties turn it into a different token within tens of tokens.
+  `QZ_Q4_FAST=1` keeps the older, faster shared schedule without this guarantee.
+- **Sequence store and time slicing** behind `QZ_QWEN4_YIELD=1` (phase 1: the
+  contiguous caches are saved and restored as 64-row pages, no page pool yet).
+  Without it requests run one at a time. There is no batched decode yet. Image
+  input is refused.
 - **Memory** is checked before the load by `qwen4_preflight.h`: VRAM per card,
   and the pinned host memory, which must be under 90 % of what is available.
