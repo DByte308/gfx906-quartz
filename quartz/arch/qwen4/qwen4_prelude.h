@@ -5,6 +5,13 @@
 // vision/qwen3vl.h joins in phase 7, when the Qwen4 mmproj encoder is known.
 #pragma once
 
+// No FP contraction anywhere in the arch: the plain step and the MTP verify megakernels
+// hold the same source arithmetic over the same data, and a compiler that is free to fuse
+// mul+add per context can pick differently in the two kernels, seeding 1-ulp row
+// differences. Off, every product and sum rounds exactly as written, so both
+// paths compute the same bits. The explicit __builtin_fmaf sites keep their fma.
+#pragma clang fp contract(off)
+
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
 #include <rocblas/rocblas.h>
