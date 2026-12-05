@@ -154,6 +154,19 @@ On two MI50s, the live first-round proposal IDs matched all seven standalone IDs
 
 ## 4. Optimize for MI50
 
+The [TP2 draft block](quartz/arch/qwen4/qwen4_dflash2_fast.h) reads each rank's FP16 ring directly and merges the vocabulary top 16 on-device. Its split-window attention follows DSpine's tiled reduction. Its DPP reductions and vectorized Q8 weight loads follow DSpark. The standalone benchmark measured 1.19–1.23 ms median per draft block with graphs on the three short fixtures, and 1.36–1.41 ms with direct launches. The seven proposals matched the standalone reference in both launch modes. Serial decode uses this block by default. Set `QZ_QWEN4_DFLASH2_REF=1` with serial mode to recover the original draft implementation.
+
+The initial warmed 100-token coding run measured 153.0 tok/s plain, 217.2 tok/s MTP T=2, 226.2 tok/s DFlash2 T=4, and 137.2 tok/s DFlash2 T=8. T=4 and T=8 disagreed with plain at output tokens 32 and 7 respectively, so their speeds describe experimental runs. In the initial fused binary, gfx906 metadata reported 59 dense and 117 sparse VGPR spills for T=4, rising to 411 and 510 for T=8. The wider attention schedule also had more tasks than its 60 resident blocks, leaving some work unassigned. The corrected schedule strides the remaining split-K reductions and assigns QSA work to resident blocks. Fused mode stays opt-in and its default width is four.
+
+After the scheduling fix, T=4 reached 230.8 tok/s with 70 of 87 proposals accepted. T=8 reached 114.0 tok/s after running the missing attention work. The first divergences from plain remained at tokens 32 and 7. The corrected gfx906 build still has 407 dense and 464 sparse VGPR spills at T=8, versus 55 and 110 at T=4.
+
+An isolated build adapted the exact arithmetic from `4f3799b` to the wider verifier. The wider shared-expert gate reads each row's global mixed activations because only the short tiers stage them in LDS. On the coding benchmark, exact T=4 matched its own plain build for all 100 tokens and reached 212.2 tok/s versus 152.7 tok/s plain. Its plain build changed the existing branch's output starting at token 2. That arithmetic change stays isolated from the branch and the existing plain decoder remains the parity oracle.
+
+```bash
+OUT="$DRAFT_BENCH" bash scripts/qwen4_ref/build.sh dflash2_bench
+flock --exclusive /tmp/quartz-gpu.lock python3 scripts/qwen4_ref/dflash2_coding_bench.py "$QUARTZ_LIB" "$MODEL" "$DRAFT" dflash2_t4
+```
+
 | Work | Pattern to follow | What to measure |
 |---|---|---|
 | Draft dense projections | Start with eight-row Q8 GEMVs that stream each weight tile once, fusing activation quantization and compatible Q/K/V or gate/up work when profiling supports it. Reuse existing gfx906 dot and DPP reductions. Keep small norm and convolution tensors in the precision indicated by the GGUF/reference. | GPU time per layer, effective bandwidth, VGPR/LDS pressure, spills and occupancy. [DSpine block](quartz/arch/qwen35/dspine_block.h) · [DSpark block](quartz/arch/inkling2/ink2_dspark.h) · [Shared GEMV](quartz/kernels/gemv.h) |

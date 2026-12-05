@@ -30,8 +30,10 @@ qz_ctx * qz_create(const char * model, int max_ctx, int slot_t, int adapt_slack)
         const char * drafter = qz_env_str("QZ_DRAFTER");
         if (arch == "qwen4exp" && drafter) {
             if (!qz_qwen4_check_drafter(g, drafter)) return nullptr;
-            if (!qz_env_on("QZ_QWEN4_DFLASH2_CONTEXT") && !qz_env_on("QZ_QWEN4_DFLASH2_SERIAL")) {
-                fprintf(stderr, "qwen4 dflash2: set QZ_QWEN4_DFLASH2_SERIAL=1 for experimental greedy decode, or use --check-drafter for validation.\n");
+            const bool fused = !qz_env_on("QZ_PLAIN") &&
+                (qz_env_on("QZ_QWEN4_DFLASH2_FUSED") || qz_env_str("QZ_QWEN4_DFLASH2_T"));
+            if (!qz_env_on("QZ_QWEN4_DFLASH2_CONTEXT") && !qz_env_on("QZ_QWEN4_DFLASH2_SERIAL") && !fused) {
+                fprintf(stderr, "qwen4 dflash2: set QZ_QWEN4_DFLASH2_SERIAL=1 or QZ_QWEN4_DFLASH2_FUSED=1 for experimental greedy decode.\n");
                 return nullptr;
             }
         }

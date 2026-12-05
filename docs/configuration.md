@@ -46,7 +46,10 @@ variable is on for any value but `0`.
 | `QZ_EMB_VRAM` | off | Qwen: keep the token embedding and the DSpine codebook on every card. Off, they are one copy in pinned host memory that the cards read over PCIe (a few rows per step), which saves 1.6 GB per card |
 | `QZ_QWEN4_MTP` | on | Qwen4: decode with the model's own MTP head, drafting one token per round and verifying it with the next in one pass (`1` or `2`). `0` decodes one token per step. `3` drafts two and verifies three rows; its greedy output is not yet equal to plain decoding. Sampled requests always use 2 rows. `QZ_PLAIN=1` also turns it off |
 | `QZ_QWEN4_DFLASH2_CONTEXT` | off | Qwen4 experimental prefill probe. With a DFlash2 `--drafter` and batched prefill, populate the draft's TP2 FP16 K/V cache for the prompt. Decode uses the configured MTP or plain path. |
-| `QZ_QWEN4_DFLASH2_SERIAL` | off | Qwen4 experimental DFlash2 greedy decode. Requires a DFlash2 `--drafter` and batched prefill. Generates a seven-token proposal block and verifies it with plain target steps. Sampled requests use plain target sampling. Intended for correctness checks. |
+| `QZ_QWEN4_DFLASH2_SERIAL` | off | Qwen4 experimental DFlash2 greedy decode. Requires a DFlash2 `--drafter` and batched prefill. The TP2 drafter proposes seven tokens and plain target steps verify them. Sampled requests use plain target sampling. |
+| `QZ_QWEN4_DFLASH2_REF` | off | With serial mode, use the original single-card drafter and host selector as a reference. |
+| `QZ_QWEN4_DFLASH2_FUSED` | off | Experimental greedy DFlash2 with fused target verification. The fused verifier can pick different tokens from plain Qwen4. Requires a DFlash2 `--drafter` and batched prefill. |
+| `QZ_QWEN4_DFLASH2_T` | `4` | Set the experimental fused verify width to 2, 4, or 8 rows including the anchor. Short rounds use a width that fits. Setting this variable also enables fused mode. |
 | `QZ_NO_SWITCH` | off | Keep the drafter for the whole answer. Without it, with `--drafter`, Qwen switches between DSpine and MTP by its trigger table, and Inkling between DSpark rounds and single steps on measured speed (below) |
 | `QZ_SW_MARGIN`, `QZ_SW_WIN` | Qwen: `0.95`, `128`; Inkling: `0.82`, `24` | The speed rule. Qwen: DSpine leaves when its tok/s over the last `win` tokens drops below `margin` times MTP's last measured rate (kept across requests). Inkling: DSpark leaves when its tok/s over `win` tokens drops below `margin` times the single step's (timed at the start and whenever the context has moved 2048 positions) |
 | `QZ_SW_DSPROBE` | `1024` | Qwen: MTP tokens before a blind DSpine probe outside the triggers; doubled up to 8192 each time DSpine is left by rate within 4 windows, reset after a longer DSpine stretch. `0`: no blind probes |
@@ -116,7 +119,7 @@ One line per finished request:
 17:44:55 1402 tok 103.5 t/s 5.90/rnd dspine | prompt 28055, 26324 cached, 3.4 s
 ```
 
-Output tokens, decode speed, tokens per round, decode mode (`mtp`, `dspine`, `dflash2-serial`,
+Output tokens, decode speed, tokens per round, decode mode (`mtp`, `dspine`, `dflash2-serial`, `dflash2-fused`,
 or `plain` for Qwen, `plain` or `dspark` for Inkling), prompt tokens, tokens taken from the
 prefix cache, prefill time, and the finish reason when it is not `stop`.
 

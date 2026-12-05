@@ -43,6 +43,30 @@ __global__ void df_context_quant(const float * x, unsigned char * codes, float *
 // (T <= QZ_GEMV_BUF_TMAX), which gemv.h documents as bit-equal to plain loads.
 // acc[0][0] holds the row dot in lane 0. An r >= n_out tail is skipped
 // uniformly per wave (the core would clamp its reads to N-1 anyway).
+// Multi-row dequantizing GEMV over repacked Q8_0 planes: streams each weight row
+// ONCE across T token rows (T = 1, 2, 4, 8), cutting HBM weight traffic up to 8x
+// while keeping bit-exact per-row dot products.
+template <int T>
+__global__ void __launch_bounds__(256) df_context_gemv_t(
+        const unsigned char * codes, const float * scales,
+        const char * w, const __half * ws, int width, int n_out, int n_rows, float * out) {
+    const int wave = threadIdx.x >> 6;
+    const int lane = threadIdx.x & 63;
+    const int r = blockIdx.x * 4 + wave;
+    const int row0 = blockIdx.y * T;
+    if (r < n_out && row0 < n_rows) {
+        float acc[T][1];
+        qz_gemv_rows_t<T, 1>(codes + (size_t) row0 * width,
+                             scales + (size_t) row0 * (width >> 5),
+                             width, w, ws, n_out, r, lane, acc);
+        if (lane == 0) {
+            #pragma unroll
+            for (int t = 0; t < T; ++t)
+                if (row0 + t < n_rows) out[(size_t)(row0 + t) * n_out + r] = acc[t][0];
+        }
+    }
+}
+
 __global__ void df_context_gemv(const unsigned char * codes, const float * scales,
         const char * w, const __half * ws, int width, int n_out, float * out) {
     const int wave = threadIdx.x >> 6;                              // 4 complete waves per 256-thread block

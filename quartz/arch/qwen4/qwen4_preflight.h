@@ -9,9 +9,18 @@ inline bool q40_dflash2_serial() {
     return qz_env_on("QZ_QWEN4_DFLASH2_SERIAL");
 }
 
+inline bool q40_dflash2_fused() {
+    return !qz_env_on("QZ_PLAIN") && !q40_dflash2_serial() &&
+           (qz_env_on("QZ_QWEN4_DFLASH2_FUSED") || qz_env_str("QZ_QWEN4_DFLASH2_T"));
+}
+
+inline bool q40_dflash2_decode() {
+    return q40_dflash2_serial() || q40_dflash2_fused();
+}
+
 inline bool q40_mtp_enabled() {
     return qz_env_int("QZ_QWEN4_MTP", 1) != 0 && !qz_env_on("QZ_PLAIN") &&
-           !q40_dflash2_serial() && qz_env_int("QWEN4_PREFILL", 1) != 0;
+           !q40_dflash2_decode() && qz_env_int("QWEN4_PREFILL", 1) != 0;
 }
 
 // Trunk KV, and for sparse attention the replicated raw and pooled keys, converted

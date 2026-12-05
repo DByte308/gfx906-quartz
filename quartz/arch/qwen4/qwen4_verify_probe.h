@@ -23,6 +23,7 @@ struct q4_verify_probe_diff {
 
 struct q4_verify_probe {
     static constexpr int block = 8;
+    static constexpr int widths[] = {2, 3, 4, 8};
     q4p_engine engine;
     int pick_mismatches = 0;
     float worst_logits[Q4_TMAX + 1] = {};
@@ -33,7 +34,6 @@ struct q4_verify_probe {
         for (int c = 0; c < 2; ++c) {
             engine.on(c);
             QR_CHECK(hipMemsetAsync(engine.C[c].recurrent, 0, QR_RECURRENT * sizeof(float), engine.P[c].st));
-            QR_CHECK(hipMemsetAsync(engine.C[c].mtp_hidden, 0, HCD * sizeof(float), engine.P[c].st));
             QR_CHECK(hipStreamSynchronize(engine.P[c].st));
         }
         return engine.run_prompt(tokens, n);
@@ -68,7 +68,7 @@ struct q4_verify_probe {
                next, input[0], accepted, block - 1);
         print_picks(picks.data(), block);
 
-        for (int width = 2; width <= Q4_TMAX; ++width) {
+        for (int width : widths) {
             reset_prompt(prompt, n);
             // This variant writes the logits and leaves each rank's argmax for
             // inspection. The replay check below also exercises device selection.
@@ -169,7 +169,7 @@ extern "C" int qz_qwen4_verify_probe(const char * model, const int32_t * prompts
     if (!g.open(model) || !parse(g, engine.hp) || !check_tensors(g)) return -1;
     if (qz_dev_select() || qz_link_check()) return -1;
     engine.capacity = capacity;
-    engine.use_mtp = true; // Allocates the existing verifier rows. Never calls MTP drafting.
+    engine.use_verify = true;
     if (!engine.load(model, g) || !engine.pf_alloc()) return -1;
 
     prompt = prompts;
@@ -177,11 +177,11 @@ extern "C" int qz_qwen4_verify_probe(const char * model, const int32_t * prompts
         const int n = lengths[i];
         printf("case %d, prompt %d\n", i + 1, n);
         probe->fixed(prompt, n, proposals + (size_t) i * q4_verify_probe::block);
-        for (int width = 2; width <= Q4_TMAX; ++width) probe->replay(prompt, n, width);
+        for (int width : probe->widths) probe->replay(prompt, n, width);
         fflush(stdout);
         prompt += n;
     }
-    for (int width = 2; width <= Q4_TMAX; ++width)
+    for (int width : probe->widths)
         printf("T=%d worst relative logit diff %.6g, recurrent diff %.6g\n",
                width, probe->worst_logits[width], probe->worst_state[width]);
     printf("qwen4 verify probe: %d token-pick mismatches\n", probe->pick_mismatches);

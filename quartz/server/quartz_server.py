@@ -203,6 +203,8 @@ class Engine:
                 return "plain"
             return "dspine" if drafted else "mtp"
         if self.arch == "qwen4exp":
+            if drafted == 3:
+                return "dflash2-fused"
             if drafted == 2:
                 return "dflash2-serial"
             return "mtp" if drafted else "plain"

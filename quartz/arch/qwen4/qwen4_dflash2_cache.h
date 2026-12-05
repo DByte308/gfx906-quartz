@@ -116,8 +116,41 @@ struct q4_df_cache {
             const int n = std::min(tile, rows - offset);
             auto project = [&](const qz_dev_tensor & w, float * dst) {
                 const int out = w.ne1;
-                df_context_gemv<<<dim3((out + 3) / 4, n), 256, 0, stream>>>(b.codes, b.scales,
-                    static_cast<const char *>(w.vals), static_cast<const __half *>(w.scal), w.ne0, out, dst);
+                const int gx = (out + 3) / 4;
+                const char * wv = static_cast<const char *>(w.vals);
+                const __half * ws = static_cast<const __half *>(w.scal);
+                int r = 0;
+                if (n >= 8) {
+                    const int n8 = n & ~7;
+                    df_context_gemv_t<8><<<dim3(gx, n8 / 8), 256, 0, stream>>>(
+                        b.codes, b.scales, wv, ws, w.ne0, out, n8, dst);
+                    r = n8;
+                }
+                const int rem = n - r;
+                if (rem > 0) {
+                    const unsigned char * rc = b.codes + (size_t)r * w.ne0;
+                    const float * rs = b.scales + (size_t)r * (w.ne0 >> 5);
+                    float * rd = dst + (size_t)r * out;
+                    if (rem >= 4) {
+                        df_context_gemv_t<4><<<dim3(gx, 1), 256, 0, stream>>>(rc, rs, wv, ws, w.ne0, out, 4, rd);
+                        r += 4;
+                    }
+                    const int rem2 = n - r;
+                    if (rem2 > 0) {
+                        const unsigned char * rc2 = b.codes + (size_t)r * w.ne0;
+                        const float * rs2 = b.scales + (size_t)r * (w.ne0 >> 5);
+                        float * rd2 = dst + (size_t)r * out;
+                        if (rem2 >= 2) {
+                            df_context_gemv_t<2><<<dim3(gx, 1), 256, 0, stream>>>(rc2, rs2, wv, ws, w.ne0, out, 2, rd2);
+                            r += 2;
+                        }
+                        if (r < n) {
+                            df_context_gemv_t<1><<<dim3(gx, 1), 256, 0, stream>>>(
+                                b.codes + (size_t)r * w.ne0, b.scales + (size_t)r * (w.ne0 >> 5),
+                                wv, ws, w.ne0, out, 1, dst + (size_t)r * out);
+                        }
+                    }
+                }
             };
             df_context_quant<<<n * (input / 256), 256, 0, stream>>>(b.taps + (size_t) offset * input, b.codes, b.scales);
             project(*b.fc, b.enc);

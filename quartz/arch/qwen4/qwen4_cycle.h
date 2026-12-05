@@ -16,7 +16,8 @@ constexpr int CY_T = 512, CY_W = CY_T / 64;
 constexpr int Q4_FL_NS = 60, Q4_FL_TP = 64;   // split-K flash-decoding: 60 splits (1/CU), 64 pos/tile
 constexpr int CY_ACT = NE_USED * FFE / 2 + FFS / 2;   // the experts' then the shared expert's activations
 constexpr float Q4_FBIG = -1e30f;
-constexpr int Q4_TMAX = 3;   // verify rows: the host launches T = 2 and 3
+constexpr int Q4_TMAX = 8;   // verify rows: the host launches T = 2, 3, 4, and 8
+constexpr int Q4_MTP_TMAX = 3;
 
 struct q4c_layer {
     const float * hc_norm[2];
@@ -70,6 +71,7 @@ struct q4c_args {
     qw mtp_eh;
     const float * mtp_enorm, * mtp_hnorm, * mtp_hidden;
     float * recurrent, * rollback;
+    float * df_taps;
     // exchange
     float * xin_mine, * xin_px;
     unsigned int * xflag_mine, * xflag_px, * xseq;
@@ -85,9 +87,9 @@ struct q4c_batch {
     q4c_rows rows[Q4_TMAX];
 };
 struct q4c_mtp_cu {
-    int tok[Q4_TMAX - 1];
-    int pos[Q4_TMAX - 1];
-    const float * hid[Q4_TMAX - 1];
+    int tok[Q4_MTP_TMAX - 1];
+    int pos[Q4_MTP_TMAX - 1];
+    const float * hid[Q4_MTP_TMAX - 1];
 };
 
 __device__ __forceinline__ float cy_bsum(float x, float * red) {
@@ -1041,11 +1043,11 @@ __device__ __forceinline__ void cy_fl_flash_t(
 template <int T>
 struct cy_gdn_sm_t {
     float q[T][SS];
-    float k[2 * T - 1][SS];
+    float k[Q4_TMAX - 1 + T][SS];
     float part[CY_W][64];
     float dl[64];
-    float beta[2 * T - 1];
-    float dec[2 * T - 1];
+    float beta[Q4_TMAX - 1 + T];
+    float dec[Q4_TMAX - 1 + T];
 };
 
 template <int T>
@@ -1062,27 +1064,26 @@ __device__ __forceinline__ void cy_gdn_step_t(
     #pragma unroll
     for (int i = 0; i < 16; i++) s[i] = __builtin_nontemporal_load(st + i * SS);
 
-    // Precompute k, beta, dec for all (n_rep + T) rows AND q for all T verify rows in parallel across the 8 waves!
-    // For T=2: n_rep<=1 => n_rep + 2*T <= 5 <= 8. For T=3: n_rep<=2 => n_rep + 2*T <= 8 == CY_W.
+    // Precompute k, beta, dec for all (n_rep + T) rows AND q for all T verify rows across the 8 waves.
     const int total = n_rep + T;
-    if (wave < total) {
-        const float * conv = (wave < n_rep)
-                ? (L.gdn_rep_conv + (size_t) wave * QR_CCHL)
-                : Ap[wave - n_rep].conv;
-        const float * ba = (wave < n_rep)
-                ? (L.gdn_rep_ba + (size_t) wave * 2 * QR_HVL)
-                : (Ap[wave - n_rep].y + NQ);
+    for (int w = wave; w < total; w += CY_W) {
+        const float * conv = (w < n_rep)
+                ? (L.gdn_rep_conv + (size_t) w * QR_CCHL)
+                : Ap[w - n_rep].conv;
+        const float * ba = (w < n_rep)
+                ? (L.gdn_rep_ba + (size_t) w * 2 * QR_HVL)
+                : (Ap[w - n_rep].y + NQ);
         const float k0 = conv[QR_HKL * SS + kh * SS + lane], k1 = conv[QR_HKL * SS + kh * SS + 64 + lane];
         const float ki = 1.f / sqrtf(qz_wsum_dpp(k0 * k0 + k1 * k1) + eps);
-        g->k[wave][lane] = k0 * ki; g->k[wave][64 + lane] = k1 * ki;
+        g->k[w][lane] = k0 * ki; g->k[w][64 + lane] = k1 * ki;
         if (lane == 0) {
-            g->beta[wave] = qr_sigm(ba[j]);
+            g->beta[w] = qr_sigm(ba[j]);
             const float a = ba[QR_HVL + j] + L.dt[j];
             const float sp = a > 20.f ? a : log1pf(expf(a));
-            g->dec[wave] = expf(sp * L.a[j]);
+            g->dec[w] = expf(sp * L.a[j]);
         }
-    } else if (wave < total + T) {
-        const int t = wave - total;
+    }
+    for (int t = wave; t < T; t += CY_W) {
         const float * conv = Ap[t].conv;
         const float q0 = conv[kh * SS + lane], q1 = conv[kh * SS + 64 + lane];
         const float qi = 1.f / sqrtf(qz_wsum_dpp(q0 * q0 + q1 * q1) + eps);
@@ -2074,12 +2075,12 @@ template <int T, bool SPARSE = false>
 __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const q4c_args * Ap,
                                                   const q4c_batch * batch_p, int pos0, int n_rep,
                                                   int * out_best) {
-    static_assert(T >= 2 && T <= Q4_TMAX, "q4_verify supports T in [2..3]");
+    static_assert(T >= 2 && T <= Q4_TMAX, "q4_verify supports T in [2..8]");
     __shared__ __attribute__((aligned(16))) union {
         struct {
             int8_t aq[T * (CY_ACT > D ? CY_ACT : D)];
             float as[T * (CY_ACT / 32)];
-            float mix[T * D];
+            float mix[T <= 3 ? T * D : 1];
             float x[HD];
             float ws[65];
         } w;
@@ -2366,7 +2367,9 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
         #pragma unroll
         for (int t = 0; t < T; ++t) {
             const float4 v = ((const float4 *) Ap[t].mixed)[tid];
-            if (need_smix) ((float4 *) (s_mix + t * D))[tid] = v;
+            if constexpr (T <= 3) {
+                if (need_smix) ((float4 *) (s_mix + t * D))[tid] = v;
+            }
             float am = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
             am = fmaxf(am, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(am), 0xB1, 0xF, 0xF, true)));
             am = fmaxf(am, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(am), 0x4E, 0xF, 0xF, true)));
@@ -2527,6 +2530,16 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
                 is_head ? A0.head_up   : L.hc_up[slot], !is_head, pre_q);
         const bool index = !is_head && slot == 0 && L.index.raw;
         mix3_t((!is_head && slot == 1) || index);
+        if (!is_head && slot == 0 && A0.df_taps) {
+            const int tap = df_tap_index(il);
+            if (tap >= 0) {
+                for (int i = cy_gt(); i < D; i += nb * CY_T) {
+                    #pragma unroll
+                    for (int t = 0; t < T; ++t)
+                        A0.df_taps[((size_t) t * 5 + tap) * D + i] = Ap[t].mixed[i];
+                }
+            }
+        }
         if (is_head) break;
 
         xs++;
@@ -2644,7 +2657,10 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
                             for (int i = lane; i < D; i += 64) {
                                 const float w = weight[i];
                                 #pragma unroll
-                                for (int t = 0; t < T; ++t) acc[t] = fmaf(w, s_mix[t * D + i], acc[t]);
+                                for (int t = 0; t < T; ++t) {
+                                    const float mx = (T <= 3) ? s_mix[t * D + i] : Ap[t].mixed[i];
+                                    acc[t] = fmaf(w, mx, acc[t]);
+                                }
                             }
                             #pragma unroll
                             for (int t = 0; t < T; ++t) {
@@ -2682,8 +2698,8 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
                     }
                     __syncthreads();
                 }
-                if (index && blockIdx.x >= QK_UNITS && blockIdx.x < QK_UNITS + T) {
-                    const int t = blockIdx.x - QK_UNITS;
+                // Wrap the QSA work onto resident blocks at wider verify widths.
+                for (int t = (blockIdx.x + nb - QK_UNITS % nb) % nb; index && t < T; t += nb) {
                     const int pos = pos0 + t;
                     const int complete = (pos + 1) / CRATIO;
                     if (wave < NIDX && pos >= QSA_FIRST)
@@ -2761,8 +2777,8 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
                 const int npv = gather ? Ap[0].index_list[0] * CRATIO + pos0 + T - (pos0 + 1) / CRATIO * CRATIO : pos0 + T;
                 const int ntile = (npv + Q4_FL_TP - 1) / Q4_FL_TP;
                 const int ns_act = ntile < ns ? ntile : ns;
-                if (blockIdx.x < T * QR_HQL) {
-                    const int t = blockIdx.x / QR_HQL, h = blockIdx.x % QR_HQL;
+                for (int u = blockIdx.x; u < T * QR_HQL; u += nb) {
+                    const int t = u / QR_HQL, h = u % QR_HQL;
                     const size_t base = (size_t) h * ns;
                     if (tid < 64) {
                         const float mi = tid < ns_act ? Ap[t].fl_pm[base + tid] : Q4_FBIG;
@@ -2780,6 +2796,7 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
                         const float g = Ap[t].qg[(size_t) h * 2 * HD + HD + tid];
                         Ap[t].ao[h * HD + tid] = os * qr_sigm(g);
                     }
+                    if (u + nb < T * QR_HQL) __syncthreads();
                 }
                 bar();
                 #pragma unroll
@@ -2830,7 +2847,7 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
                             asm volatile ("" : "+v"(w0.x) : "v"(w1.w));
                             #pragma unroll
                             for (int t = 0; t < T; ++t) {
-                                const float4 * xm = (const float4 *) (s_mix + t * D);
+                                const float4 * xm = (const float4 *) ((T <= 3) ? (s_mix + t * D) : Ap[t].mixed);
                                 const float4 x0 = xm[k + lane], x1 = xm[k + 64 + lane];
                                 acc[t] = __builtin_fmaf(w0.x, x0.x, acc[t]); acc[t] = __builtin_fmaf(w0.y, x0.y, acc[t]);
                                 acc[t] = __builtin_fmaf(w0.z, x0.z, acc[t]); acc[t] = __builtin_fmaf(w0.w, x0.w, acc[t]);
@@ -2850,7 +2867,10 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
                         for (int i = lane; i < D; i += 64) {
                             const float w = L.sgw[i];
                             #pragma unroll
-                            for (int t = 0; t < T; ++t) acc[t] = __builtin_fmaf(w, s_mix[t * D + i], acc[t]);
+                            for (int t = 0; t < T; ++t) {
+                                const float mx = (T <= 3) ? s_mix[t * D + i] : Ap[t].mixed[i];
+                                acc[t] = __builtin_fmaf(w, mx, acc[t]);
+                            }
                         }
                         #pragma unroll
                         for (int t = 0; t < T; ++t) {
@@ -3126,35 +3146,41 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
         exch_sum_t(next_nw);
     }
 
-    // LM head: s_aq/s_as already hold all T rows' quantized head activations!
-    float bv[T]; int bi[T];
-    #pragma unroll
-    for (int row = 0; row < T; ++row) { bv[row] = -INFINITY; bi[row] = 0x7fffffff; }
-    cy_vocab_gemv<T>(Ap[0].out_w, Ap[0].nvl, s_aq, s_as, [&](int row, int r, float v) {
-        if (!out_best) Ap[row].logits[r] = v;
-        if (v > bv[row] || (v == bv[row] && r < bi[row])) { bv[row] = v; bi[row] = r; }
-    });
-
+    // Tile the eight-row head to limit the live quantized activations and picks.
+    // The per-row dot and tie order are the same in both tiles.
+    constexpr int V = T == 8 ? 4 : T;
     __shared__ float s_bv[CY_W];
     __shared__ int s_bi[CY_W];
-    for (int row = 0; row < T; ++row) {
+    #pragma unroll 1
+    for (int first = 0; first < T; first += V) {
+        float bv[V]; int bi[V];
         #pragma unroll
-        for (int o = 32; o > 0; o >>= 1) {
-            const float ov = __shfl_xor(bv[row], o, 64);
-            const int oi = __shfl_xor(bi[row], o, 64);
-            if (ov > bv[row] || (ov == bv[row] && oi < bi[row])) { bv[row] = ov; bi[row] = oi; }
+        for (int row = 0; row < V; ++row) { bv[row] = -INFINITY; bi[row] = 0x7fffffff; }
+        cy_vocab_gemv<V>(Ap[0].out_w, Ap[0].nvl, s_aq + first * D, s_as + first * (D / 32),
+                         [&](int row, int r, float v) {
+            if (!out_best) Ap[first + row].logits[r] = v;
+            if (v > bv[row] || (v == bv[row] && r < bi[row])) { bv[row] = v; bi[row] = r; }
+        });
+
+        for (int row = 0; row < V; ++row) {
+            #pragma unroll
+            for (int o = 32; o > 0; o >>= 1) {
+                const float ov = __shfl_xor(bv[row], o, 64);
+                const int oi = __shfl_xor(bi[row], o, 64);
+                if (ov > bv[row] || (ov == bv[row] && oi < bi[row])) { bv[row] = ov; bi[row] = oi; }
+            }
+            if (lane == 0) { s_bv[wave] = bv[row]; s_bi[wave] = bi[row]; }
+            __syncthreads();
+            if (tid == 0) {
+                for (int w = 1; w < CY_W; w++)
+                    if (s_bv[w] > s_bv[0] || (s_bv[w] == s_bv[0] && s_bi[w] < s_bi[0])) {
+                        s_bv[0] = s_bv[w]; s_bi[0] = s_bi[w];
+                    }
+                Ap[first + row].best_v[1 + blockIdx.x] = s_bv[0];
+                Ap[first + row].best_i[1 + blockIdx.x] = s_bi[0];
+            }
+            __syncthreads();
         }
-        if (lane == 0) { s_bv[wave] = bv[row]; s_bi[wave] = bi[row]; }
-        __syncthreads();
-        if (tid == 0) {
-            for (int w = 1; w < CY_W; w++)
-                if (s_bv[w] > s_bv[0] || (s_bv[w] == s_bv[0] && s_bi[w] < s_bi[0])) {
-                    s_bv[0] = s_bv[w]; s_bi[0] = s_bi[w];
-                }
-            Ap[row].best_v[1 + blockIdx.x] = s_bv[0];
-            Ap[row].best_i[1 + blockIdx.x] = s_bi[0];
-        }
-        __syncthreads();
     }
     bar();
     if (out_best) xs++;
@@ -4205,6 +4231,7 @@ struct q4c_card {
 
 struct q4c_engine : qr_engine {
     q4c_card Y[2];
+    bool use_verify = false;
 
     static void bind(q4c_layer & y, const qr_card & K, int il) {
         const qr_layer & l = K.ly[il];
@@ -4222,35 +4249,47 @@ struct q4c_engine : qr_engine {
     bool load(const char * model, const qz_gguf & g) {
         sparse_attention = capacity > QSA_FIRST;
         if (!qr_engine::load(model, g)) return false;
+        const bool need_v = use_mtp || use_verify;
+        const int verify_rows = use_verify ? Q4_TMAX : Q4_MTP_TMAX;
         for (int c = 0; c < 2; c++) {
             on(c);
             qr_card & K = C[c];
             q4c_card & Q = Y[c];
             q4c_args & A = Q.h;
             Q.ncu = qz_card_ncu(c);
-            const qz_resident_kernel ks[] = {
+            std::vector<qz_resident_kernel> ks = {
                 {(const void *) q4_cycle<1>, 0, "q4_cycle"},
-                {(const void *) q4_verify<2, false>, 0, "q4_verify2"},
-                {(const void *) q4_verify<2, true>, 0, "q4_verify2s"},
-                {(const void *) q4_verify<3, false>, 0, "q4_verify3"},
-                {(const void *) q4_verify<3, true>, 0, "q4_verify3s"},
-                {(const void *) q4_mtp_cycle<2>, 0, "q4_mtp2"},
-                {(const void *) q4_mtp_cycle<3>, 0, "q4_mtp3"},
             };
-            if (!qz_resident(K.dev, ks, use_mtp ? 7 : 1, Q.ncu, CY_T)) return false;
+            if (need_v) {
+                ks.push_back({(const void *) q4_verify<2, false>, 0, "q4_verify2"});
+                ks.push_back({(const void *) q4_verify<2, true>,  0, "q4_verify2s"});
+                ks.push_back({(const void *) q4_verify<3, false>, 0, "q4_verify3"});
+                ks.push_back({(const void *) q4_verify<3, true>,  0, "q4_verify3s"});
+            }
+            if (use_verify) {
+                ks.push_back({(const void *) q4_verify<4, false>, 0, "q4_verify4"});
+                ks.push_back({(const void *) q4_verify<4, true>,  0, "q4_verify4s"});
+                ks.push_back({(const void *) q4_verify<8, false>, 0, "q4_verify8"});
+                ks.push_back({(const void *) q4_verify<8, true>,  0, "q4_verify8s"});
+            }
+            if (use_mtp) {
+                ks.push_back({(const void *) q4_mtp_cycle<2>, 0, "q4_mtp2"});
+                ks.push_back({(const void *) q4_mtp_cycle<3>, 0, "q4_mtp3"});
+            }
+            if (!qz_resident(K.dev, ks.data(), (int) ks.size(), Q.ncu, CY_T)) return false;
             for (int il = 0; il < NL; il++) {
                 bind(A.L[il], K, il);
-                if (use_mtp && A.L[il].recr) {
-                    A.L[il].gdn_rep_y = alloc<float>((size_t) (Q4_TMAX - 1) * QR_CCHL, false);
-                    A.L[il].gdn_rep_conv = alloc<float>((size_t) (Q4_TMAX - 1) * QR_CCHL, false);
-                    A.L[il].gdn_rep_ba = alloc<float>((size_t) (Q4_TMAX - 1) * 2 * QR_HVL, false);
+                if (need_v && A.L[il].recr) {
+                    A.L[il].gdn_rep_y = alloc<float>((size_t) (verify_rows - 1) * QR_CCHL, false);
+                    A.L[il].gdn_rep_conv = alloc<float>((size_t) (verify_rows - 1) * QR_CCHL, false);
+                    A.L[il].gdn_rep_ba = alloc<float>((size_t) (verify_rows - 1) * 2 * QR_HVL, false);
                 }
             }
             const qr_layer & lp = K.ly[PLE_LAYER];
             A.ple_key = lp.ple_key; A.ple_value = lp.ple_value;
             A.pnk = lp.pnk; A.pnq = lp.pnq; A.pnc = lp.pnc; A.pconv = lp.pconv;
             A.ple_hist = K.ple_hist;
-            if (use_mtp) A.ple_pending = alloc<float>((size_t) (Q4_TMAX - 1) * HCD, false);
+            if (need_v) A.ple_pending = alloc<float>((size_t) (verify_rows - 1) * HCD, false);
             A.ple_v = K.ple_v; A.ple_s = K.ple_s; A.ple_ld = K.ple_ld;
             A.emb_v = K.emb_v; A.emb_s = K.emb_s; A.emb_ld = K.emb_ld;
             A.out_w = K.out_w; A.head_down = K.head_down; A.head_up = K.head_up; A.head_norm = K.head_norm;
@@ -4277,7 +4316,7 @@ struct q4c_engine : qr_engine {
             A.sg = K.sg; A.emb = K.emb; A.key = K.key; A.val = K.val; A.logits = K.logits;
             A.best_v = alloc<float>(Q.ncu + 1);
             A.best_i = alloc<int>(Q.ncu + 1, false);
-            A.xin_mine = mailbox<float>(2 * Q4_TMAX * D * sizeof(float), c, "qwen4 xin");
+            A.xin_mine = mailbox<float>(2 * (need_v ? verify_rows : 1) * D * sizeof(float), c, "qwen4 xin");
             A.xflag_mine = mailbox<unsigned int>(64, c, "qwen4 xflag");
             A.xseq = alloc<unsigned int>(1);
             A.xerr = alloc<int>(8);
@@ -4287,10 +4326,10 @@ struct q4c_engine : qr_engine {
             A.dbg.head = alloc<float>(D); A.dbg.mix = alloc<float>((size_t) NL * 2 * D);
             Q.bst = alloc<qz_barrier_state>(1, false);
             Q.d = alloc<q4c_args>(1, false);
-            if (use_mtp) {
+            if (need_v) {
                 A.recurrent = K.recurrent;
                 Q.rows[0] = A;
-                for (int t = 1; t < Q4_TMAX; ++t) {
+                for (int t = 1; t < verify_rows; ++t) {
                     auto & S = Q.rows[t];
                     S = A;
                     S.R = alloc<float>(HCD, false);
@@ -4328,12 +4367,14 @@ struct q4c_engine : qr_engine {
                     S.best_v = alloc<float>(Q.ncu + 1, false);
                     S.best_i = alloc<int>(Q.ncu + 1, false);
                 }
-                Q.verify = alloc<q4c_args>(Q4_TMAX, false);
-                Q.draft = alloc<q4c_args>(Q4_TMAX, false);
+                Q.verify = alloc<q4c_args>(verify_rows, false);
                 Q.batch_d = alloc<q4c_batch>(1, false);
-                Q.hp_d = alloc<hparams>(1, false);
-                QR_CHECK(hipMemcpy(Q.hp_d, &hp, sizeof(hparams), hipMemcpyHostToDevice));
-                Q.out_drafts = alloc<int>(2 * Q4_TMAX, false);
+                Q.out_drafts = alloc<int>(std::max(verify_rows, use_mtp ? 2 * Q4_MTP_TMAX : 0), false);
+                if (use_mtp) {
+                    Q.draft = alloc<q4c_args>(Q4_MTP_TMAX, false);
+                    Q.hp_d = alloc<hparams>(1, false);
+                    QR_CHECK(hipMemcpy(Q.hp_d, &hp, sizeof(hparams), hipMemcpyHostToDevice));
+                }
             }
         }
         for (int c = 0; c < 2; c++) {
@@ -4344,13 +4385,14 @@ struct q4c_engine : qr_engine {
             on(c);
             auto & Q = Y[c];
             QR_CHECK(hipMemcpy(Q.d, &Q.h, sizeof(q4c_args), hipMemcpyHostToDevice));
-            if (!use_mtp) continue;
+            if (!need_v) continue;
             Q.rows[0] = Q.h;
-            for (int t = 1; t < Q4_TMAX; ++t) {
+            for (int t = 1; t < verify_rows; ++t) {
                 Q.rows[t].xin_px = Q.h.xin_px;
                 Q.rows[t].xflag_px = Q.h.xflag_px;
             }
-            QR_CHECK(hipMemcpy(Q.verify, Q.rows, sizeof(q4c_args) * Q4_TMAX, hipMemcpyHostToDevice));
+            QR_CHECK(hipMemcpy(Q.verify, Q.rows, sizeof(q4c_args) * verify_rows, hipMemcpyHostToDevice));
+            if (!use_mtp) continue;
             q4c_args M = Q.h;
             const auto & K = C[c];
             bind(M.L[0], K, MTP);
@@ -4363,7 +4405,7 @@ struct q4c_engine : qr_engine {
             M.mtp_hnorm = K.mtp_hnorm;
             M.mtp_hidden = K.mtp_hidden;
             QR_CHECK(hipMemcpy(Q.draft, &M, sizeof(q4c_args), hipMemcpyHostToDevice));
-            for (int t = 1; t < Q4_TMAX; ++t) {
+            for (int t = 1; t < Q4_MTP_TMAX; ++t) {
                 q4c_args M_cu = M;
                 M_cu.R = alloc<float>(HCD, false);
                 M_cu.inv = alloc<float>(HC, false);
@@ -4447,6 +4489,17 @@ struct q4c_engine : qr_engine {
         return bv[1] > bv[0] ? bi[1] : bi[0];
     }
 
+    void bind_df_taps(float * t0, float * t1) {
+        float * pt[2] = {t0, t1};
+        for (int c = 0; c < 2; ++c) {
+            on(c);
+            Y[c].h.df_taps = pt[c];
+            Y[c].rows[0].df_taps = pt[c];
+            if (Y[c].verify)
+                QR_CHECK(hipMemcpy(Y[c].verify, Y[c].rows, sizeof(q4c_args), hipMemcpyHostToDevice));
+        }
+    }
+
     void verify(int T, const int * vtoks, int pos, int n_rep, int * best_out = nullptr) {
         const int n = (int) toks.size();
         q4c_batch batch{};
@@ -4466,9 +4519,15 @@ struct q4c_engine : qr_engine {
             if (T == 2) {
                 if (!sp) hipLaunchKernelGGL((q4_verify<2, false>), dim3(Q.ncu), dim3(CY_T), 0, 0, Q.bst, Q.verify, Q.batch_d, pos, n_rep, ob);
                 else     hipLaunchKernelGGL((q4_verify<2, true>),  dim3(Q.ncu), dim3(CY_T), 0, 0, Q.bst, Q.verify, Q.batch_d, pos, n_rep, ob);
-            } else {
+            } else if (T == 3) {
                 if (!sp) hipLaunchKernelGGL((q4_verify<3, false>), dim3(Q.ncu), dim3(CY_T), 0, 0, Q.bst, Q.verify, Q.batch_d, pos, n_rep, ob);
                 else     hipLaunchKernelGGL((q4_verify<3, true>),  dim3(Q.ncu), dim3(CY_T), 0, 0, Q.bst, Q.verify, Q.batch_d, pos, n_rep, ob);
+            } else if (T == 4) {
+                if (!sp) hipLaunchKernelGGL((q4_verify<4, false>), dim3(Q.ncu), dim3(CY_T), 0, 0, Q.bst, Q.verify, Q.batch_d, pos, n_rep, ob);
+                else     hipLaunchKernelGGL((q4_verify<4, true>),  dim3(Q.ncu), dim3(CY_T), 0, 0, Q.bst, Q.verify, Q.batch_d, pos, n_rep, ob);
+            } else {
+                if (!sp) hipLaunchKernelGGL((q4_verify<8, false>), dim3(Q.ncu), dim3(CY_T), 0, 0, Q.bst, Q.verify, Q.batch_d, pos, n_rep, ob);
+                else     hipLaunchKernelGGL((q4_verify<8, true>),  dim3(Q.ncu), dim3(CY_T), 0, 0, Q.bst, Q.verify, Q.batch_d, pos, n_rep, ob);
             }
             QR_CHECK(hipGetLastError());
         }
@@ -4513,11 +4572,11 @@ struct q4c_engine : qr_engine {
                                    Q.batch_d, Q.hp_d, prev1, prev2);
             QR_CHECK(hipMemsetAsync(Q.bst, 0, sizeof(qz_barrier_state), 0));
             if (T == 2) {
-                if (!sp) hipLaunchKernelGGL((q4_verify<2, false>), dim3(Q.ncu), dim3(CY_T), 0, 0, Q.bst, Q.verify, Q.batch_d, pos, n_cu, Q.out_drafts + Q4_TMAX);
-                else     hipLaunchKernelGGL((q4_verify<2, true>),  dim3(Q.ncu), dim3(CY_T), 0, 0, Q.bst, Q.verify, Q.batch_d, pos, n_cu, Q.out_drafts + Q4_TMAX);
+                if (!sp) hipLaunchKernelGGL((q4_verify<2, false>), dim3(Q.ncu), dim3(CY_T), 0, 0, Q.bst, Q.verify, Q.batch_d, pos, n_cu, Q.out_drafts + Q4_MTP_TMAX);
+                else     hipLaunchKernelGGL((q4_verify<2, true>),  dim3(Q.ncu), dim3(CY_T), 0, 0, Q.bst, Q.verify, Q.batch_d, pos, n_cu, Q.out_drafts + Q4_MTP_TMAX);
             } else {
-                if (!sp) hipLaunchKernelGGL((q4_verify<3, false>), dim3(Q.ncu), dim3(CY_T), 0, 0, Q.bst, Q.verify, Q.batch_d, pos, n_cu, Q.out_drafts + Q4_TMAX);
-                else     hipLaunchKernelGGL((q4_verify<3, true>),  dim3(Q.ncu), dim3(CY_T), 0, 0, Q.bst, Q.verify, Q.batch_d, pos, n_cu, Q.out_drafts + Q4_TMAX);
+                if (!sp) hipLaunchKernelGGL((q4_verify<3, false>), dim3(Q.ncu), dim3(CY_T), 0, 0, Q.bst, Q.verify, Q.batch_d, pos, n_cu, Q.out_drafts + Q4_MTP_TMAX);
+                else     hipLaunchKernelGGL((q4_verify<3, true>),  dim3(Q.ncu), dim3(CY_T), 0, 0, Q.bst, Q.verify, Q.batch_d, pos, n_cu, Q.out_drafts + Q4_MTP_TMAX);
             }
             QR_CHECK(hipGetLastError());
         }
@@ -4526,11 +4585,11 @@ struct q4c_engine : qr_engine {
             QR_CHECK(hipDeviceSynchronize());
             qz_xerr_check(c, Y[c].h.xerr, (long long) pos);
         }
-        int res[2 * Q4_TMAX];
+        int res[2 * Q4_MTP_TMAX];
         on(0);
         QR_CHECK(hipMemcpy(res, Y[0].out_drafts, sizeof(res), hipMemcpyDeviceToHost));
         for (int k = 0; k < n_draft; ++k) drafts_out[k] = res[k];
-        for (int k = 0; k < T; ++k) best_out[k] = res[Q4_TMAX + k];
+        for (int k = 0; k < T; ++k) best_out[k] = res[Q4_MTP_TMAX + k];
     }
 
     int step(int tok, int pos, bool capture_mix = false) {
