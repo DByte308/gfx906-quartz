@@ -123,7 +123,51 @@ __device__ __forceinline__ uint64_t qsa_key(const float * scores, int p) {
     return (uint64_t(__float_as_uint(scores[p])) << QSA_POOL_BITS) | (QSA_LAST_POOL - p);
 }
 
+// After the four score bytes, only pools equal to the cutoff need the
+// position tie-break. All ties in earlier tiles are kept.
 template <int THREADS>
+__device__ __forceinline__ void qsa_keep_score_ties(const float * scores, uint8_t * keep, int complete,
+                                                   qsa_radix_storage<THREADS> & work) {
+    // Count ties in contiguous tiles with coalesced reads. Only the tile
+    // containing the last kept tie needs a per-lane prefix count.
+    constexpr int MAX_TILES = (QSA_MAXCTX / CRATIO + THREADS - 1) / THREADS;
+    static_assert(MAX_TILES * 2 <= 256 && THREADS >= 128);
+    const int tid = threadIdx.x, wave = tid >> 6, lane = tid & 63;
+    const unsigned int cutoff = (unsigned int) work.cutoff;
+    const int tiles = (complete + THREADS - 1) / THREADS;
+    // Reuse the histogram for per-wave counts and block totals by tile.
+    for (int tile = 0; tile < tiles; ++tile) {
+        const int p = tile * THREADS + tid;
+        const unsigned long long tied = __ballot(p < complete && __float_as_uint(scores[p]) == cutoff);
+        if (lane == 0) work.hist[wave][tile] = __popcll(tied);
+    }
+    __syncthreads();
+    if (tid < tiles) {
+        unsigned int n = work.hist[0][tid];
+        for (int w = 1; w < (THREADS / 64); ++w) n += work.hist[w][tid];
+        work.hist[0][MAX_TILES + tid] = n;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        int tile = 0, rank = work.rank;
+        while (rank > (int) work.hist[0][MAX_TILES + tile]) rank -= work.hist[0][MAX_TILES + tile++];
+        work.hist[1][MAX_TILES] = tile;
+        work.rank = rank;
+    }
+    __syncthreads();
+    const int tile = work.hist[1][MAX_TILES];
+    const int p0 = tile * THREADS + tid;
+    const unsigned long long tied = __ballot(p0 < complete && __float_as_uint(scores[p0]) == cutoff);
+    int tie_rank = __popcll(tied & ((1ull << lane) - 1)) + 1;
+    for (int w = 0; w < wave; ++w) tie_rank += work.hist[w][tile];
+    const int rank = work.rank;
+    for (int p = tid; p < complete; p += THREADS) {
+        const unsigned int score = __float_as_uint(scores[p]);
+        keep[p] = score > cutoff || (score == cutoff && (p < tile * THREADS || (p == p0 && tie_rank <= rank)));
+    }
+}
+
+template <int THREADS, bool SCORE_ONLY = false>
 __device__ __forceinline__ void qsa_select_large(const float * scores, uint8_t * keep, int complete,
                                                  qsa_radix_storage<THREADS> & work) {
     const int tid = threadIdx.x, wave = tid >> 6;
@@ -132,15 +176,29 @@ __device__ __forceinline__ void qsa_select_large(const float * scores, uint8_t *
         work.rank = QSA_KEEP;
     }
     __syncthreads();
-    for (int shift = 40; shift >= 0; shift -= 8) {
+    for (int shift = SCORE_ONLY ? 24 : 40; shift >= 0; shift -= 8) {
         for (int bin = tid; bin < THREADS / 64 * 256; bin += THREADS)
             work.hist[bin / 256][bin % 256] = 0;
         __syncthreads();
-        const uint64_t prefix = work.cutoff >> (shift + 8);
+        using prefix_type = std::conditional_t<SCORE_ONLY, uint32_t, uint64_t>;
+        const prefix_type prefix = (prefix_type) (work.cutoff >> (shift + 8));
         for (int p = tid; p < complete; p += THREADS) {
-            const uint64_t key = qsa_key(scores, p);
-            if ((key >> (shift + 8)) == prefix)
-                atomicAdd(&work.hist[wave][(key >> shift) & 255], 1u);
+            const uint64_t key = SCORE_ONLY ? __float_as_uint(scores[p]) : qsa_key(scores, p);
+            if ((key >> (shift + 8)) == prefix) {
+                const unsigned int bin = (key >> shift) & 255;
+                if constexpr (SCORE_ONLY) {
+                    // Similar scores often share a byte. Use one LDS atomic
+                    // for the wave's first bin and count its lanes by ballot.
+                    const unsigned int common = __builtin_amdgcn_readfirstlane(bin);
+                    const unsigned long long same = __ballot(bin == common);
+                    if (bin != common)
+                        atomicAdd(&work.hist[wave][bin], 1u);
+                    else if ((tid & 63) == __ffsll(same) - 1)
+                        atomicAdd(&work.hist[wave][common], __popcll(same));
+                } else {
+                    atomicAdd(&work.hist[wave][bin], 1u);
+                }
+            }
         }
         __syncthreads();
         if (tid < 256) {
@@ -158,8 +216,12 @@ __device__ __forceinline__ void qsa_select_large(const float * scores, uint8_t *
         }
         __syncthreads();
     }
-    for (int p = tid; p < complete; p += THREADS)
-        keep[p] = qsa_key(scores, p) >= work.cutoff;
+    if constexpr (SCORE_ONLY) {
+        qsa_keep_score_ties<THREADS>(scores, keep, complete, work);
+    } else {
+        for (int p = tid; p < complete; p += THREADS)
+            keep[p] = qsa_key(scores, p) >= work.cutoff;
+    }
 }
 
 // Decode: the kept pools in ascending order, list[0] = count, list[1..] = the pools. One block,

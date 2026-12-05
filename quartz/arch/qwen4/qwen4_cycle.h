@@ -2741,7 +2741,7 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
                             if (complete <= QSA_SHORT_POOLS)
                                 qsa_select<CY_T>(Ap[t].index_scores, Ap[t].index_keep, complete, sm.index_sort);
                             else
-                                qsa_select_large<CY_T>(Ap[t].index_scores, Ap[t].index_keep, complete, sm.index_radix);
+                                qsa_select_large<CY_T, true>(Ap[t].index_scores, Ap[t].index_keep, complete, sm.index_radix);
                         }
                         bar();
                         if (pos0 >= QSA_FIRST && Ap[0].index_gather) {
