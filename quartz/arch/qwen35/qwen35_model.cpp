@@ -77,10 +77,8 @@ struct q35_ctx : qz_ctx {
 
     qz_dsrun ds;
     qz_seq_store seq;             // saved sequences swapped to host (kv sessions phase 1)
-    bool live_ok = false;         // the live state sits at pc.keys' claim row (commit_tail ran)
-    int y_prev = -1;              // this request's previous yield snapshot's pos
-    bool res_yielded = false;     // the resident sequence yielded and will resume (always park it)
-    int res_req = 0;              // the resident sequence's request id (seq_store entry::req)
+    qz_seq_resident res;          // the previous request's end: the core swap policy's input
+    qz_seq_swap_hooks swap_hk;    // the swap policy's model pieces (seq_swap.h)
     bool plain = false;   // QZ_PLAIN: decode plain autoregressive (no MTP, no DSpine)
     // drafter switch, on with DSpine unless QZ_NO_SWITCH: DSpine or MTP, mid-answer
     struct {
@@ -233,13 +231,23 @@ static void qz_pf_setup(q35_ctx * c) {
         };
         if (!c->seq.init(sh, QZ_NC, ps))
             fprintf(stderr, "quartz: sequence store off (no host staging or QZ_KV_STORE=0)\n");
-        else if (qz_env_int("QZ_KV_POOL", 1)) {   // phase 2: the page pool (QZ_KV_POOL=0: phase 1 only)
-            const int n = c->eng.C[0].pool_pages - 1;   // the last page is the unmapped rows' sink
-            // QZ_KV_POOL_PAGES caps the pages handed out (tests of the page-out path)
-            const int cap = qz_env_int("QZ_KV_POOL_PAGES", n);
-            c->seq.init_pool(std::max(1, std::min(n, cap)), n);
-            c->seq.live_keys = &c->pc.keys;
-            c->eng.kv_keep = true;   // the pool holds parked sequences: a reset must not zero it
+        else {
+            // the swap policy's model pieces: the message boundary, and the entry blob
+            // (dn then cs) into the pcache slot at the restore point, host to host
+            c->swap_hk.boundary = QZ_IM_START;
+            c->swap_hk.restore_blob = [c](int i, const char * b, int, qz_pcache::slot & sn) {
+                const size_t dn = qz_dn_bytes(c->eng), cs = qz_cs_bytes(c->eng);
+                memcpy(sn.host[i][0], b, dn);
+                memcpy(sn.host[i][1], b + dn, cs);
+            };
+            if (qz_env_int("QZ_KV_POOL", 1)) {   // phase 2: the page pool (QZ_KV_POOL=0: phase 1 only)
+                const int n = c->eng.C[0].pool_pages - 1;   // the last page is the unmapped rows' sink
+                // QZ_KV_POOL_PAGES caps the pages handed out (tests of the page-out path)
+                const int cap = qz_env_int("QZ_KV_POOL_PAGES", n);
+                c->seq.init_pool(std::max(1, std::min(n, cap)), n);
+                c->seq.live_keys = &c->pc.keys;
+                c->eng.kv_keep = true;   // the pool holds parked sequences: a reset must not zero it
+            }
         }
     }
     CHECK(hipSetDevice(qz_dev_of(0)));
@@ -567,133 +575,6 @@ static bool qz_commit_tail(q35_ctx * c, int tsrc, const std::vector<int32_t> & g
     return true;
 }
 
-// The phase 1 swap-out: the resident sequence (pc.keys, the previous request) is
-// saved whole into the host store before this request overwrites its rows from the
-// divergence down. Skipped when the store is off, the resident is empty or carries
-// image rows, or the new prompt keeps the resident's whole history (a continuation).
-static void qz_seq_swap_out(q35_ctx * c, const std::vector<uint64_t> & k) {
-    qz_pcache & pc = c->pc;
-    if (!c->seq.on || pc.keys.empty()) return;
-    for (uint64_t x : pc.keys)
-        if (x >> 63) return;                    // image rows are not stored (phase 1)
-    const int d = qz_seq_store::lcp(pc.keys, k);
-    // a yield mid-prefill: the resident's chunks up to its deepest snapshot are the
-    // progress its resume starts from. Saved even when the next prompt extends every
-    // row of it (a sibling with the same head): that prompt runs past the snapshot,
-    // the sibling's own entries keep no restore point there, and the resume would
-    // prefill those chunks again.
-    const bool pf_yield = c->res_yielded && !c->live_ok;
-    c->seq.cur_req = c->res_req;
-    c->seq.cur_pf = pf_yield;
-    // too little of its own to be worth a save, unless it yielded: it resumes for
-    // sure, and a lost snapshot means its whole prefill again
-    c->seq.min_rows = pf_yield ? 0 : c->res_yielded ? 1 : 256;
-    if (!pf_yield && (int) pc.keys.size() - 1 - d < c->seq.min_rows) return;
-    for (const auto & e : c->seq.entries)
-        if (e.keys == pc.keys) return;          // an identical entry is already stored
-    // a yielded resident resumes: a continuation, whether it yielded in decode
-    // (live_ok) or at a prefill chunk (its deepest snapshot below)
-    const int hint = c->res_yielded ? qz_seq_store::HINT_CONT
-                   : c->live_ok ? qz_seq_store::HINT_DONE : qz_seq_store::HINT_ABORT;
-    if (c->live_ok) {
-        // the deepest prompt snapshot below the claim, the entry's second restore point
-        const qz_pcache::slot * s2 = nullptr;
-        const int claim = (int) pc.keys.size() - 1;
-        for (const auto & x : pc.slots)
-            if (x.pos >= d + 256 && x.pos < claim && (!s2 || x.pos > s2->pos)) s2 = &x;
-        // the third: the shallowest snapshot past the divergence at a message start, the
-        // end of the messages this request shares with its siblings when it is a subagent
-        // (the rows past it are its own task), where a new sibling restores
-        const qz_pcache::slot * s3 = nullptr;
-        for (const auto & x : pc.slots)
-            if (x.pos > d && x.pos < (s2 ? s2->pos : claim) && (int32_t) pc.keys[x.pos] == QZ_IM_START &&
-                (!s3 || x.pos < s3->pos)) s3 = &x;
-        c->seq.save_live(pc.keys, pc.owner, hint, d, s2, &pc.blobs, s3);
-        return;
-    }
-    // an unclean end (abort, refused callback): the live state is mid-decode, so the
-    // deepest surviving snapshot is the state to keep and the keys stop at its row
-    qz_pcache::slot * sn = nullptr;
-    for (auto & x : pc.slots)
-        if (x.pos >= 0 && (!sn || x.pos > sn->pos)) sn = &x;
-    if (!sn) return;
-    if (pf_yield) {
-        if (sn->pos <= 0) return;
-        for (const auto & e : c->seq.entries)   // an entry ending at this snapshot is stored
-            if (e.claim == sn->pos && qz_seq_store::lcp(e.keys, pc.keys) >= sn->pos + 1) return;
-    }
-    c->seq.save_slot(pc.keys, pc.owner, hint, pf_yield ? std::min(d, sn->pos) : d, *sn, pc.blobs);
-}
-
-// The phase 1 swap-in: a store entry whose whole history is a prefix of this prompt
-// restores deeper than the resident snapshots can. The entry's rows past the
-// divergence with the resident go back into the arena, its blob into a pcache slot
-// at its claim row (pc.prefill's match then restores it like any snapshot, with the
-// same rings and control-word reset), and the drafter's ring rows past the
-// divergence are dropped so its window starts partial. True when the swap ran.
-static bool qz_seq_swap_in(q35_ctx * c, const std::vector<uint64_t> & k, int P) {
-    qz_pcache & pc = c->pc;
-    qz_seq_store & ss = c->seq;
-    if (!ss.on || ss.entries.empty()) return false;
-    for (uint64_t x : k)
-        if (x >> 63) return false;               // no image restore (phase 1)
-    // today's best: the deepest resident snapshot that matches this prompt. match
-    // also drops the snapshots this prompt invalidates, which pc.prefill would do
-    // anyway, and re-running it there changes nothing.
-    qz_pcache::slot * rs = pc.keys.empty() ? nullptr : pc.match(k, P);
-    const int s_res = rs ? rs->pos : -1;
-    // per entry the deepest restore point this prompt allows: the claim when the prompt
-    // extends the whole history, else the prompt snapshot pos2 when it extends keys[0..pos2],
-    // else the siblings' head pos3 when it extends keys[0..pos3]
-    qz_seq_store::entry * best = nullptr;
-    int bs = 0, bpos = -1, bw = 1;
-    for (auto & e : ss.entries) {
-        const int L = qz_seq_store::lcp(e.keys, k);
-        int pos = -1, w = 1;
-        if (L == (int) e.keys.size()) pos = e.claim;
-        else if (e.pos2 >= 0 && L >= e.pos2 + 1) { pos = e.pos2; w = 2; }
-        else if (e.pos3 >= 0 && L >= e.pos3 + 1) { pos = e.pos3; w = 3; }
-        if (pos < 0) continue;
-        const int s = qz_seq_store::lcp(e.keys, pc.keys);   // rows the arena still holds
-        if (e.vpg.empty() && (s >> 6) < e.pg0) continue;   // the arena misses rows below the entry's first page
-        // the swap must save rows. A VRAM bind is a table swap (~8 ms), cheaper than any
-        // recompute, and exact: a recompute goes through the batched prefill, whose rows
-        // differ in the last bits from the decode's, so a yielded or batched sequence
-        // (a yield or a batch) would not resume equal to its solo run at a near-tie.
-        if (pos - s_res < (e.vpg.empty() ? 256 : 1)) continue;
-        if (!best || pos > bpos) { best = &e; bs = s; bpos = pos; bw = w; }
-    }
-    if (!best) return false;
-    const auto t0 = std::chrono::steady_clock::now();
-    size_t bytes = 0;
-    const bool vram = !best->vpg.empty();
-    // a page-out during the load sees the live table as holding rows below bs only
-    ss.live_rows = std::min(ss.live_rows, bs);
-    if (vram) ss.bind_entry(*best, bpos >> 6);
-    else ss.load_pages(*best, bs, &bytes);
-    ss.live_rows = bpos + 1;
-    pc.keys.assign(best->keys.begin(), best->keys.begin() + bpos + 1);
-    pc.forget_past(bs);       // the resident's snapshots past the divergence died with its rows
-    qz_pcache::slot * sn = pc.pick(bpos);
-    const size_t dn = qz_dn_bytes(c->eng), cs = qz_cs_bytes(c->eng);
-    for (int i = 0; i < QZ_NC; i++) {
-        const char * b = (const char *) (bw == 3 ? ss.entry_blob3(*best, i) :
-                                         bw == 2 ? ss.entry_blob2(*best, i) : ss.entry_blob(*best, i));
-        memcpy(sn->host[i][0], b, dn);
-        memcpy(sn->host[i][1], b + dn, cs);
-    }
-    sn->pos = bpos;
-    sn->owner = best->owner;
-    sn->use = ++pc.clock;
-    ss.h.invalidate_drafter(bs);
-    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    qz_stamp(stderr);
-    fprintf(stderr, "kv: %s %06lx rows %d..%d%s %.0f MB %.1f ms (resident match was %d)\n",
-            vram ? "bind" : "load", best->owner & 0xffffff, bs, bpos, bw == 3 ? " (shared head)" : bw == 2 ? " (prompt snapshot)" : "",
-            (bytes + (dn + cs) * QZ_NC) / 1e6, ms, s_res);
-    return true;
-}
-
 static bool qz_sched_log() { static const bool on = qz_env_on("QZ_SCHED_LOG"); return on; }
 
 // prompt through the batched prefill and decode, or the engine's own path. rc as in
@@ -708,7 +589,7 @@ static int qz_run(q35_ctx * c, const std::vector<int32_t> & p, int max_new, cons
     // (their decode is MTP-only and the vision rows pin the prefill). A fresh request
     // has no slice snapshot to supersede.
     c->eng.yflag = mm ? nullptr : &c->yield_flag;
-    if (c->req_slice == 0) c->y_prev = -1;
+    if (c->req_slice == 0) c->res.y_prev = -1;
     // generate() refused a request that does not fit the arena before this: no cache is
     // dropped for one, and nothing here may write past max_ctx()
     if (P + max_new > c->max_ctx()) { if (st) st->stop = -1; return -1; }
@@ -737,12 +618,12 @@ static int qz_run(q35_ctx * c, const std::vector<int32_t> & p, int max_new, cons
     // to host first (even when this request takes the engine's own path below and
     // resets the arena), then swap the deepest stored history in if it beats the
     // resident snapshots
-    qz_seq_swap_out(c, k);
-    c->res_yielded = false;
-    c->res_req = c->req_id;
+    qz_seq_swap_out(c->seq, c->pc, c->swap_hk, c->res, k);
+    c->res.yielded = false;
+    c->res.req = c->req_id;
     if (!c->pf_ok || (P < c->pf_min && !mm)) {
         qz_cache_drop(c);   // the engine's own path resets the arena
-        c->live_ok = false;
+        c->res.live_ok = false;
         if (mm) { if (st) st->stop = -1; return -1; }   // image rows need the batched prefill
         if (ss.npg) {
             ss.release_live(0);
@@ -809,7 +690,7 @@ static int qz_run(q35_ctx * c, const std::vector<int32_t> & p, int max_new, cons
     // through the end of the second message
     c->pc.owner = c->owner_req.empty() ? qz_pcache::owner_of(k, QZ_IM_START)
                                        : qz_pcache::owner_hash(c->owner_req.data(), c->owner_req.size());
-    qz_seq_swap_in(c, k, P);
+    qz_seq_swap_in(c->seq, c->pc, c->swap_hk, k, P);
     const auto tp0 = std::chrono::steady_clock::now();
     const int start = c->pc.prefill(p.data(), P, k, QZ_IM_START, 1920, c->tail, h);
     if (qz_sched_log())
@@ -818,8 +699,8 @@ static int qz_run(q35_ctx * c, const std::vector<int32_t> & p, int max_new, cons
     if (start < 0) {   // an abort or a yield is not a failure: the cache keeps its
         const bool ab = c->eng.abort_flag;   // snapshots, the live state is stale
         const bool yl = !ab && c->eng.yflag && c->eng.yflag->load() != 0;
-        c->live_ok = false;
-        c->res_yielded = yl;
+        c->res.live_ok = false;
+        c->res.yielded = yl;
         c->last_cached = std::max(first_row, 0);   // a yield's slice still reports its cached rows
         if (st) st->stop = ab ? 2 : yl ? 5 : -1;
         return (ab || yl) ? 0 : -1;
@@ -827,10 +708,10 @@ static int qz_run(q35_ctx * c, const std::vector<int32_t> & p, int max_new, cons
     c->last_cached = start;
     if (!mapped) {   // the whole prompt was cached: the decode writes from P - 1 on
         ss.live_rows = P - 1;
-        if (!ss.ensure(P - 1, wend)) { c->live_ok = false; c->pc.drop(); if (st) st->stop = -1; return -1; }
+        if (!ss.ensure(P - 1, wend)) { c->res.live_ok = false; c->pc.drop(); if (st) st->stop = -1; return -1; }
         ss.commit();
     }
-    if (c->mvs_cap >= 0) { qz_mvs_take(c, p); c->live_ok = false; if (st) st->stop = 0; return 0; }
+    if (c->mvs_cap >= 0) { qz_mvs_take(c, p); c->res.live_ok = false; if (st) st->stop = 0; return 0; }
     const double pf_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     if (qz_rlog_on())
         qz_rlog_req("qwen35", c->plain ? "plain" : ds_on && c->sw.on ? "switch" : ds_on ? "dspine" : "mtp", p.data(), P);
@@ -862,24 +743,24 @@ static int qz_run(q35_ctx * c, const std::vector<int32_t> & p, int max_new, cons
     }
     // a yield (stop 5) ends like max_new for the commit and the live state, so
     // the resume is exact; the core resubmits the continuation. The new slice snapshot
-    // supersedes this request's previous one (y_prev, set below), which is dropped so N
+    // supersedes this request's previous one (res.y_prev, set below), which is dropped so N
     // slices of one request do not evict other sessions' snapshots. When no round ran
     // (an early yield, the tails clear) the commit no-ops and the resume recomputes
     // from the deepest surviving snapshot.
     if (st && st->stop == 5) {
-        c->res_yielded = true;
-        if (c->y_prev >= 0) c->pc.forget_owned(c->y_prev, c->pc.owner);
+        c->res.yielded = true;
+        if (c->res.y_prev >= 0) c->pc.forget_owned(c->res.y_prev, c->pc.owner);
         const auto tc0 = std::chrono::steady_clock::now();
         const bool ok = qz_commit_tail(c, tsrc, gen, P);
-        c->y_prev = ok ? (int) c->pc.keys.size() - 1 : -1;
-        c->live_ok = ok;
+        c->res.y_prev = ok ? (int) c->pc.keys.size() - 1 : -1;
+        c->res.live_ok = ok;
         if (qz_sched_log())
-            fprintf(stderr, "qz_sched: yield snapshot pos %d %s, %.1f ms\n", c->y_prev,
+            fprintf(stderr, "qz_sched: yield snapshot pos %d %s, %.1f ms\n", c->res.y_prev,
                     ok ? "claimed" : "no round pending",
                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc0).count());
     } else {
         if (st && (st->stop == 0 || st->stop == 1)) qz_commit_tail(c, tsrc, gen, P);
-        c->live_ok = st && (st->stop == 0 || st->stop == 1);   // the live state sits at the claim row
+        c->res.live_ok = st && (st->stop == 0 || st->stop == 1);   // the live state sits at the claim row
     }
     if (st) { st->prefill_ms += pf_ms; st->n_prompt = P; }
     if (qz_rlog_on()) qz_rlog_end(st ? st->n_gen : 0, st ? st->decode_ms : 0.0, st ? st->stop : 0);

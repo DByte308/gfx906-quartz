@@ -323,30 +323,15 @@ void ink2_ctx::decode_batch(qz_req * const * rs, int n) {
         if (b.stop != -1) {
             // the claim row f: the row of the last key's token (the stop id's, else the last
             // emitted one's); the slot's rows through f - 1 are committed
-            std::vector<uint64_t> keys(r.prompt.begin(), r.prompt.begin() + r.n_prompt);
-            const uint64_t owner = r.owner.empty() ? qz_pcache::owner_of(keys, END_MESSAGE)
-                                                   : qz_pcache::owner_hash(r.owner.data(), r.owner.size());
-            for (int32_t g : b.gen) keys.push_back((uint64_t) (uint32_t) g);
-            if (b.stop == 1) keys.push_back((uint64_t) (uint32_t) b.stop_id);
-            const int f = (int) keys.size() - 1;
-            const int hint = b.stop == 5 ? qz_seq_store::HINT_CONT
-                           : (b.stop == 0 || b.stop == 1) ? qz_seq_store::HINT_DONE : qz_seq_store::HINT_ABORT;
-            bool saved = false;
-            if (f == b.pos && (f >> 6) < INK_PTAB_MAX) {
-                std::vector<int> vpg(bs[s].tab.begin(), bs[s].tab.begin() + (f >> 6) + 1);
-                seq.min_rows = 1;   // it resumes for sure (a yield) or is the next turn's reuse
-                seq.cur_req = r.id;
-                seq.cur_pf = false;
-                saved = seq.save_parked(keys, owner, hint, vpg, [&](int i, void * dst) {
-                    ICHECK(hipSetDevice(qz_dev_of(i)));
-                    ICHECK(hipMemcpyAsync(dst, E.hist_of(i, s), hist_bytes(), hipMemcpyDeviceToHost, E.C[i].st));
-                    win_copy(i, f, (char *) dst + hist_bytes(), qz_seq_store::D2H, E.C[i].st, s);
-                    ICHECK(hipStreamSynchronize(E.C[i].st));
-                });
-                ICHECK(hipSetDevice(qz_dev_of(0)));
-                if (saved)   // the entry holds these references now
-                    for (int lp = 0; lp <= f >> 6; lp++) bs[s].tab[lp] = -1;
-            }
+            const int f = r.n_prompt + (int) b.gen.size() + (b.stop == 1 ? 1 : 0) - 1;
+            const bool saved = qz_seq_park(seq, swap_hk, r.prompt, r.owner, r.id, b.gen, b.stop, b.stop_id,
+                                           f == b.pos && (f >> 6) < INK_PTAB_MAX, bs[s].tab,
+                                           [&](int i, void * dst) {
+                ICHECK(hipSetDevice(qz_dev_of(i)));
+                ICHECK(hipMemcpyAsync(dst, E.hist_of(i, s), hist_bytes(), hipMemcpyDeviceToHost, E.C[i].st));
+                win_copy(i, f, (char *) dst + hist_bytes(), qz_seq_store::D2H, E.C[i].st, s);
+                ICHECK(hipStreamSynchronize(E.C[i].st));
+            });
             if (!saved) {
                 qz_stamp(stderr);
                 fprintf(stderr, "qz_sched: batch id %d not parked (claim %d, pos %d): its resume recomputes\n", r.id, f, b.pos);

@@ -440,35 +440,20 @@ static void qz_mvb_slot_clear(q35_ctx * c, int s) {
 static bool qz_mvb_leave(q35_ctx * c, mvb_stream & b) {
     qz_req & r = *b.r;
     q35_ctx::mvs_slot & m = c->mvs[b.slot];
-    qz_seq_store & ss = c->seq;
     bool saved = false;
     if (b.stop != -1) {
         // the claim row f: the row of the last key's token (the stop id's, else the last
         // emitted one's). The state stops one row short of it, as qz_commit_tail leaves it:
         // of the last round's rows tpos .. tpos + tn - 1, rows up to f - 1 are committed.
-        std::vector<uint64_t> keys = qz_keys(r.prompt, nullptr, nullptr);
-        // the owner tag as qz_run takes it: the session id, else the prompt's head
-        const uint64_t owner = r.owner.empty() ? qz_pcache::owner_of(keys, QZ_IM_START)
-                                               : qz_pcache::owner_hash(r.owner.data(), r.owner.size());
-        for (int32_t g : b.gen) keys.push_back((uint64_t) (uint32_t) g);
-        if (b.stop == 1) keys.push_back((uint64_t) (uint32_t) b.stop_id);
-        const int f = (int) keys.size() - 1;
+        const int f = (int) r.prompt.size() + (int) b.gen.size() + (b.stop == 1 ? 1 : 0) - 1;
+        // the pending rows (the last round's accepted prefix) into the slot state first
         qz_mvb_commit(c, b, std::min(std::max(f - b.tpos, 0), b.tn));
-        const int hint = b.stop == 5 ? qz_seq_store::HINT_CONT
-                       : (b.stop == 0 || b.stop == 1) ? qz_seq_store::HINT_DONE : qz_seq_store::HINT_ABORT;
-        if ((f >> 6) < (int) m.tab.size()) {
-            std::vector<int> vpg(m.tab.begin(), m.tab.begin() + (f >> 6) + 1);
-            const size_t dnb = qz_dn_bytes(c->eng), csb = qz_cs_bytes(c->eng);
-            ss.min_rows = 1;   // it resumes for sure (a yield) or is the next turn's reuse
-            ss.cur_req = r.id;
-            ss.cur_pf = false;
-            saved = ss.save_parked(keys, owner, hint, vpg, [&](int i, void * dst) {
-                CHECK(hipMemcpy(dst, m.dn[i], dnb, hipMemcpyDeviceToHost));
-                CHECK(hipMemcpy((char *) dst + dnb, m.cs[i], csb, hipMemcpyDeviceToHost));
-            });
-            if (saved)   // the entry holds these references now
-                for (int lp = 0; lp <= f >> 6; lp++) m.tab[lp] = -1;
-        }
+        const size_t dnb = qz_dn_bytes(c->eng), csb = qz_cs_bytes(c->eng);
+        saved = qz_seq_park(c->seq, c->swap_hk, r.prompt, r.owner, r.id, b.gen, b.stop, b.stop_id,
+                           (f >> 6) < (int) m.tab.size(), m.tab, [&](int i, void * dst) {
+            CHECK(hipMemcpy(dst, m.dn[i], dnb, hipMemcpyDeviceToHost));
+            CHECK(hipMemcpy((char *) dst + dnb, m.cs[i], csb, hipMemcpyDeviceToHost));
+        });
         if (!saved) {
             qz_stamp(stderr);
             fprintf(stderr, "qz_sched: batch id %d not parked (claim %d): its resume recomputes\n", r.id, f);

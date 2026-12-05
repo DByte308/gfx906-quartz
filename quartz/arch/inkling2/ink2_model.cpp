@@ -4,6 +4,7 @@
 #include "ink2_prelude.h"
 #include "core/prefix_cache.h"
 #include "core/seq_store.h"
+#include "core/seq_swap.h"
 #include "core/spec_accept.h"
 #include "core/round_log.h"
 #include "core/switch.h"
@@ -68,9 +69,8 @@ struct ink2_ctx : qz_ctx {
         int req = -1, bpos = 0, banc = 0, g0 = 0, bi = 0, rounds = 0, a_bad = 0, b_bad = 0;
         std::vector<int> bref, pg;
     } mk;
-    bool live_ok = false;         // the resident sequence ended cleanly (its decode-end snapshot was taken)
-    bool res_yielded = false;     // the resident yielded (it resumes for sure)
-    int res_req = 0;              // the resident sequence's request id
+    qz_seq_resident res;          // the previous request's end: the core swap policy's input
+    qz_seq_swap_hooks swap_hk;    // the swap policy's model pieces (seq_swap.h)
     static constexpr int NSWB = 2 * (NAPP - 8);   // SWA ring buffers per card (K and V of 40 slots)
     static size_t win_bytes() { return (size_t) NSWB * (WIN - 1) * KVL * sizeof(__half); }
     static size_t hist_bytes() { return (size_t) NAPP * 3 * CHL * 4; }
@@ -283,7 +283,6 @@ struct ink2_ctx : qz_ctx {
         }
         return na;
     }
-    int y_prev = -1;      // this request's previous yield snapshot's pos
     void clear_abort() override { abort_flag = false; }
     void sync2() {
         for (int c = 0; c < QZ_NC; c++) { ICHECK(hipSetDevice(qz_dev_of(c))); ICHECK(hipStreamSynchronize(E.C[c].st)); }
@@ -344,6 +343,19 @@ struct ink2_ctx : qz_ctx {
         hipStream_t ps[QZ_NC];
         for (int i = 0; i < QZ_NC; i++) ps[i] = E.C[i].st;
         if (!seq.init(sh, QZ_NC, ps)) { fprintf(stderr, "inkling2: sequence store off (no host staging or QZ_KV_STORE=0)\n"); return; }
+        // the swap policy's model pieces: the ring window a snapshot / restore point needs,
+        // and the entry blob into the slot plus the SWA window back into the rings
+        swap_hk.boundary = END_MESSAGE;
+        swap_hk.valid = [this](int s) { return ring_valid(s); };
+        swap_hk.restore_blob = [this](int i, const char * b, int pos, qz_pcache::slot & sn) {
+            memcpy(sn.host[i][0], b, hist_bytes());
+            ICHECK(hipSetDevice(qz_dev_of(i)));
+            win_copy(i, pos, (char *) b + hist_bytes(), qz_seq_store::H2D, E.C[i].st);
+        };
+        swap_hk.restored = [this](int pos) {   // after the blobs, before the block may go
+            sync2();                            // (an eviction)
+            ring_mark(pos - WIN + 1, pos - 1);
+        };
         for (int i = 0; i < QZ_NC; i++) seq.tail_bytes[i] = win_bytes();
         if (qz_env_int("QZ_KV_POOL", 1)) {
             const int n = E.C[0].pool_pages - 1;     // the last page is the unmapped rows' sink
@@ -351,104 +363,6 @@ struct ink2_ctx : qz_ctx {
             seq.init_pool(std::max(1, std::min(n, cap)), n);
             seq.live_keys = &pc.keys;
         }
-    }
-    // The resident sequence (pc.keys, the previous request) into the store before this
-    // request overwrites its rows from the divergence on. Skipped when the store is off,
-    // the resident is empty or carries image rows, or the new prompt keeps its whole history.
-    void swap_out(const std::vector<uint64_t> & k) {
-        if (!seq.on || pc.keys.empty()) return;
-        for (uint64_t x : pc.keys)
-            if (x >> 63) return;                    // image rows are not stored
-        const int d = qz_seq_store::lcp(pc.keys, k);
-        // a yield mid-prefill: the chunks up to its deepest snapshot are the progress its
-        // resume starts from, saved even when the next prompt extends every row of it
-        const bool pf_yield = res_yielded && !live_ok;
-        seq.cur_req = res_req;
-        seq.cur_pf = pf_yield;
-        seq.min_rows = pf_yield ? 0 : res_yielded ? 1 : 256;
-        if (!pf_yield && (int) pc.keys.size() - 1 - d < seq.min_rows) return;
-        for (const auto & e : seq.entries)
-            if (e.keys == pc.keys) return;          // an identical entry is already stored
-        const int hint = res_yielded ? qz_seq_store::HINT_CONT
-                       : live_ok ? qz_seq_store::HINT_DONE : qz_seq_store::HINT_ABORT;
-        if (live_ok) {
-            const int claim = (int) pc.keys.size() - 1;
-            if (!ring_valid(claim)) return;
-            // the deepest prompt snapshot below the claim, and the shallowest past the
-            // divergence at a message end (the siblings' shared head); each needs its window
-            const qz_pcache::slot * s2 = nullptr, * s3 = nullptr;
-            for (const auto & x : pc.slots)
-                if (x.pos >= d + 256 && x.pos < claim && ring_valid(x.pos) && (!s2 || x.pos > s2->pos)) s2 = &x;
-            for (const auto & x : pc.slots)
-                if (x.pos > d && x.pos < (s2 ? s2->pos : claim) && (int32_t) pc.keys[x.pos] == END_MESSAGE &&
-                    ring_valid(x.pos) && (!s3 || x.pos < s3->pos)) s3 = &x;
-            seq.save_live(pc.keys, pc.owner, hint, d, s2, &pc.blobs, s3);
-            return;
-        }
-        // an unclean end: the deepest surviving snapshot is the state to keep
-        qz_pcache::slot * sn = nullptr;
-        for (auto & x : pc.slots)
-            if (x.pos >= 0 && ring_valid(x.pos) && (!sn || x.pos > sn->pos)) sn = &x;
-        if (!sn) return;
-        if (pf_yield) {
-            if (sn->pos <= 0) return;
-            for (const auto & e : seq.entries)
-                if (e.claim == sn->pos && qz_seq_store::lcp(e.keys, pc.keys) >= sn->pos + 1) return;
-        }
-        seq.save_slot(pc.keys, pc.owner, hint, pf_yield ? std::min(d, sn->pos) : d, *sn, pc.blobs);
-    }
-    // A store entry whose history (or restore point) is a prefix of this prompt and beats
-    // the resident snapshots: its pages become the live table's, its hist goes into a
-    // pcache slot at the restore point (pc.prefill's match restores it) and its SWA window
-    // back into the rings. True when the swap ran.
-    bool swap_in(const std::vector<uint64_t> & k, int P) {
-        if (!seq.on || seq.entries.empty()) return false;
-        for (uint64_t x : k)
-            if (x >> 63) return false;
-        qz_pcache::slot * rs = pc.keys.empty() ? nullptr : pc.match(k, P, [&](int s) { return ring_valid(s); });
-        const int s_res = rs ? rs->pos : -1;
-        qz_seq_store::entry * best = nullptr;
-        int bs = 0, bpos = -1, bw = 1;
-        for (auto & e : seq.entries) {
-            const int L = qz_seq_store::lcp(e.keys, k);
-            int pos = -1, w = 1;
-            if (L == (int) e.keys.size()) pos = e.claim;
-            else if (e.pos2 >= 0 && L >= e.pos2 + 1) { pos = e.pos2; w = 2; }
-            else if (e.pos3 >= 0 && L >= e.pos3 + 1) { pos = e.pos3; w = 3; }
-            if (pos < 0 || pos > P - 1) continue;
-            const int s = qz_seq_store::lcp(e.keys, pc.keys);
-            if (e.vpg.empty() && (s >> 6) < e.pg0) continue;
-            if (pos - s_res < (e.vpg.empty() ? 256 : 1)) continue;
-            if (!best || pos > bpos) { best = &e; bs = s; bpos = pos; bw = w; }
-        }
-        if (!best) return false;
-        const auto t0 = std::chrono::steady_clock::now();
-        size_t bytes = 0;
-        const bool vram = !best->vpg.empty();
-        seq.live_rows = std::min(seq.live_rows, bs);
-        if (vram) seq.bind_entry(*best, bpos >> 6);
-        else seq.load_pages(*best, bs, &bytes);
-        seq.live_rows = bpos + 1;
-        pc.keys.assign(best->keys.begin(), best->keys.begin() + bpos + 1);
-        pc.forget_past(bs);
-        qz_pcache::slot * sn = pc.pick(bpos);
-        for (int i = 0; i < QZ_NC; i++) {
-            char * b = (char *) (bw == 3 ? seq.entry_blob3(*best, i) : bw == 2 ? seq.entry_blob2(*best, i) : seq.entry_blob(*best, i));
-            memcpy(sn->host[i][0], b, hist_bytes());
-            ICHECK(hipSetDevice(qz_dev_of(i)));
-            win_copy(i, bpos, b + hist_bytes(), qz_seq_store::H2D, E.C[i].st);
-        }
-        sync2();                                     // the host block may go with an eviction
-        ring_mark(bpos - WIN + 1, bpos - 1);
-        sn->pos = bpos;
-        sn->owner = best->owner;
-        sn->use = ++pc.clock;
-        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-        qz_stamp(stderr);
-        fprintf(stderr, "kv: %s %06lx rows %d..%d%s %.0f MB %.1f ms (resident match was %d)\n",
-                vram ? "bind" : "load", best->owner & 0xffffff, bs, bpos, bw == 3 ? " (shared head)" : bw == 2 ? " (prompt snapshot)" : "",
-                (bytes + (hist_bytes() + win_bytes()) * QZ_NC) / 1e6, ms, s_res);
-        return true;
     }
 
     int generate(const int32_t * prompt, int n_prompt, const int * images, int n_images, int max_new,
@@ -503,7 +417,7 @@ struct ink2_ctx : qz_ctx {
         // slices give the unsliced tokens
         // (only when the earlier slices emitted tokens: a yield mid-prefill resumes as the
         // unsliced prefill)
-        if (req_slice == 0) y_prev = -1;
+        if (req_slice == 0) res.y_prev = -1;
         const bool resume = req_slice > 0 && req_emitted > 0;
         // the rows this request writes go on pages private to the live table: the prompt
         // and a first stretch of the decode up front, the rest as the decode reaches it
@@ -545,17 +459,17 @@ struct ink2_ctx : qz_ctx {
         // prompt through the end of the second message
         // the resident sequence into the store before its rows are overwritten, then the
         // deepest stored history back if it beats the resident snapshots
-        swap_out(keys);
-        live_ok = false;
-        res_yielded = false;
-        res_req = req_id;
+        qz_seq_swap_out(seq, pc, swap_hk, res, keys);
+        res.live_ok = false;
+        res.yielded = false;
+        res.req = req_id;
         pc.owner = owner_req.empty() ? qz_pcache::owner_of(keys, END_MESSAGE)
                                      : qz_pcache::owner_hash(owner_req.data(), owner_req.size());
-        swap_in(keys, n_prompt);
+        qz_seq_swap_in(seq, pc, swap_hk, keys, n_prompt);
         const int start = pc.prefill(prompt, n_prompt, keys, END_MESSAGE, PF_M, tail, h);
         if (start < 0) {   // an abort or a yield is not a failure: the cache kept what was written
             st.stop = abort_flag ? 2 : yfl && yfl->load() ? 5 : -1;
-            res_yielded = st.stop == 5;
+            res.yielded = st.stop == 5;
             return fin(st.stop == 2 || st.stop == 5 ? 0 : -1);
         }
         if (!map_rows(n_prompt - 1)) {   // the whole prompt was cached: the last row and the decode
@@ -967,8 +881,8 @@ struct ink2_ctx : qz_ctx {
             // a yield's snapshot supersedes this request's previous one, so the slices of
             // one request do not evict other sessions' snapshots
             if (st.stop == 5) {
-                if (y_prev >= 0) pc.forget_owned(y_prev, pc.owner);
-                y_prev = n_prompt + (int) gen.size() - 1;
+                if (res.y_prev >= 0) pc.forget_owned(res.y_prev, pc.owner);
+                res.y_prev = n_prompt + (int) gen.size() - 1;
             }
             const int s = n_prompt + (int) gen.size() - (st.stop == 1 ? 0 : 1);
             if (pend && s > pend_pos) {
@@ -978,8 +892,8 @@ struct ink2_ctx : qz_ctx {
             for (int32_t t : gen) pc.keys.push_back((uint64_t) (uint32_t) t);
             if (st.stop == 1) pc.keys.push_back((uint64_t) (uint32_t) stop_tok);
             pc.take(s);
-            live_ok = true;
-            res_yielded = st.stop == 5;
+            res.live_ok = true;
+            res.yielded = st.stop == 5;
         }
         if (dsr && DS.rounds > r0) {
             char b[160];                              // the rounds per width, as n<width>=<rounds>
