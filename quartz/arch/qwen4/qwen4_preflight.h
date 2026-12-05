@@ -50,6 +50,13 @@ inline double q40_state_bytes() {
 }
 
 constexpr int Q40_PREFIX_SLOTS = 6;
+// the carried round's blob per card (QZ_QWEN4_YIELD, greedy MTP): the staged GDN / PLE
+// replay rows (Q4_TMAX = 3 verify rows, 2 staged per GDN layer), the round's hiddens
+inline double q40_round_bytes() {
+    constexpr int Q40_ROUND_ROWS = 2;   // Q4_TMAX - 1, qwen4_cycle.h
+    const double gdn = (double) NRECR * Q40_ROUND_ROWS * (2 * (CCH / QZ_NC) + 2 * (HV / QZ_NC)) * 4;
+    return gdn + (double) (Q40_ROUND_ROWS + 3) * HCD * 4 + 64;
+}
 inline bool q40_batched_prefill() {
     const char * mode = qz_env_str("QWEN4_PREFILL");
     return !mode || strcmp(mode, "0") != 0;
@@ -87,6 +94,8 @@ inline bool q40_ledger(const qz_gguf & g, int ctx, q40_plan & p, const double * 
     if (q40_prefix_enabled()) {
         p.snapshots = Q40_PREFIX_SLOTS * QZ_NC *
             (q40_state_bytes() + (q40_mtp_enabled() ? HCD * sizeof(float) : 0));
+        if (q40_mtp_enabled() && qz_env_on("QZ_QWEN4_YIELD"))
+            p.snapshots += Q40_PREFIX_SLOTS * QZ_NC * q40_round_bytes();
         p.host += p.snapshots;
     }
     p.ctx_b = q40_ctx_bytes(ctx);

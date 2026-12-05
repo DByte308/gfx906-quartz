@@ -163,7 +163,8 @@ python3 quartz/server/quartz_server.py \
 The server listens on `127.0.0.1:8090` (`--host 0.0.0.0` exposes it). It has
 **no authentication**: keep it behind a firewall or a reverse proxy. Concurrent
 requests take turns in time slices and decode together in batches
-([concurrent serving](docs/concurrent-serving.md)); on Qwen4 they run one at a time.
+([concurrent serving](docs/concurrent-serving.md)); on Qwen4 they run one at a time
+unless `QZ_QWEN4_YIELD=1` turns on time slicing.
 
 If it does not start, see [Troubleshooting](docs/troubleshooting.md).
 

@@ -79,12 +79,28 @@ struct q4_verify_probe {
             for (int row = 0; row < width; ++row) {
                 got[row] = engine.best_token(row);
                 compare_pick(got[row], picks[row], width, n + row, "fixed rows");
+                // Per-row diagnostic: rel error, bitwise-diff count and both
+                // paths' top-1 (value, index) so near-ties are distinguishable
+                // from a real forward difference.
+                q4_verify_probe_diff rdiff;
+                float w_top1 = -INFINITY, w_top2 = -INFINITY; int w_top1i = -1;
+                float h_top1 = -INFINITY; int h_top1i = -1;
                 for (int c = 0; c < 2; ++c) {
                     engine.on(c);
                     QR_CHECK(hipMemcpy(card_logits.data(), engine.Y[c].rows[row].logits,
                                        (size_t) engine.nvl * sizeof(float), hipMemcpyDeviceToHost));
-                    diff.add(card_logits.data(), logits[row].data() + (size_t) c * engine.nvl, engine.nvl);
+                    const float * want = logits[row].data() + (size_t) c * engine.nvl;
+                    rdiff.add(card_logits.data(), want, engine.nvl);
+                    for (int r = 0; r < engine.nvl; ++r) {
+                        if (want[r] > w_top1) { w_top2 = w_top1; w_top1 = want[r]; w_top1i = c * engine.nvl + r; }
+                        else if (want[r] > w_top2) w_top2 = want[r];
+                        if (card_logits[r] > h_top1) { h_top1 = card_logits[r]; h_top1i = c * engine.nvl + r; }
+                    }
+                    diff.add(card_logits.data(), want, engine.nvl);
                 }
+                printf("  row %d pos %d: rel %.6g, %zu/%d logits differ, serial top1 %d=%.5f (2nd %.5f), verify top1 %d=%.5f\n",
+                       row, n + row, rdiff.relative(), rdiff.changed, 2 * engine.nvl,
+                       w_top1i, w_top1, w_top2, h_top1i, h_top1);
             }
             worst_logits[width] = std::max(worst_logits[width], diff.relative());
             printf("fixed T=%d: %zu logit values differ bitwise, rel %.6g, picks",
