@@ -941,6 +941,7 @@ struct q4_df_fast {
         int * out_ids_h = nullptr;
         int * out_ids_d = nullptr;
         int * xerr = nullptr;
+        int * xerr_h = nullptr;
         unsigned * done_ctr = nullptr;
 
         // Layer activations
@@ -1002,6 +1003,7 @@ struct q4_df_fast {
             if (b.st) (void)hipStreamDestroy(b.st);
             if (b.meta_h) (void)hipHostFree(b.meta_h);
             if (b.out_ids_h) (void)hipHostFree(b.out_ids_h);
+            if (b.xerr_h) (void)hipHostFree(b.xerr_h);
             void * devs[] = {b.meta_d, b.out_ids_d, b.xerr, b.done_ctr,
                              b.x, b.norm, b.coeff, b.q, b.k, b.v, b.attn_part,
                              b.part, b.gate, b.up, b.aq, b.as,
@@ -1102,6 +1104,8 @@ struct q4_df_fast {
             if (!b.weights.load(path, g, qz_dev_of(c), c)) return false;
             if (hipStreamCreateWithFlags(&b.st, hipStreamNonBlocking) != hipSuccess) return false;
             if (hipHostMalloc(&b.meta_h, sizeof(df_round_meta), hipHostMallocPortable) != hipSuccess) return false;
+            if (hipHostMalloc(&b.xerr_h, sizeof(int), hipHostMallocPortable) != hipSuccess) return false;
+            *b.xerr_h = 0;
             if (c == 0 && hipHostMalloc(&b.out_ids_h, DFF_P * sizeof(int), hipHostMallocPortable) != hipSuccess) return false;
 
             auto dalloc = [&](auto ** p, size_t n, const char * tag) -> bool {
@@ -1182,11 +1186,11 @@ struct q4_df_fast {
     }
 
     // Enqueue one card's entire draft round on stream st (used for both direct launch & graph capture).
-    void enqueue_card(int c, int nspl,
-                      const char * emb_v, const __half * emb_s,
-                      const char * out_v, const __half * out_s,
-                      const double * inv_freq,
-                      const __half * ring_k, const __half * ring_v) {
+    hipError_t enqueue_card(int c, int nspl,
+                            const char * emb_v, const __half * emb_s,
+                            const char * out_v, const __half * out_s,
+                            const double * inv_freq,
+                            const __half * ring_k, const __half * ring_v) {
         auto & b = C[c];
         auto & peer = C[1 - c];
         hipStream_t st = b.st;
@@ -1346,16 +1350,22 @@ struct q4_df_fast {
                 static_cast<const char *>(b.sel_pred->vals), static_cast<const __half *>(b.sel_pred->scal),
                 static_cast<const char *>(b.sel_succ->vals), static_cast<const __half *>(b.sel_succ->scal),
                 b.out_ids_d);
-            (void)hipMemcpyAsync(b.out_ids_h, b.out_ids_d, DFF_P * sizeof(int), hipMemcpyDeviceToHost, st);
+            hipError_t err = hipMemcpyAsync(b.out_ids_h, b.out_ids_d, DFF_P * sizeof(int), hipMemcpyDeviceToHost, st);
+            if (err != hipSuccess) return err;
         }
+        hipError_t err = hipMemcpyAsync(b.xerr_h, b.xerr, sizeof(int), hipMemcpyDeviceToHost, st);
+        if (err != hipSuccess) return err;
+        return hipGetLastError();
     }
 
-    std::array<int, DFF_P> propose(
+    bool propose_checked(
             int anchor, int abs_pos,
             const char * const emb_v[2], const __half * const emb_s[2],
             const char * const out_v[2], const __half * const out_s[2],
             const double * const inv_freq[2],
-            const __half * const ring_k[2], const __half * const ring_v[2]) {
+            const __half * const ring_k[2], const __half * const ring_v[2],
+            std::array<int, DFF_P> & out) {
+        out.fill(-1);
         const int lo = std::max(0, abs_pos - (DFF_WIN - 1));
         const int n_scan = abs_pos - lo;
         const int total = n_scan + DFF_T;
@@ -1364,34 +1374,105 @@ struct q4_df_fast {
         const int cks = ((total + nspl - 1) / nspl + DFF_ATILE - 1) & ~(DFF_ATILE - 1);
         const unsigned tok = ++xtok;
 
-        for (int c = 0; c < 2; ++c) {
-            (void)hipSetDevice(qz_dev_of(c));
-            auto & b = C[c];
-            *b.meta_h = {anchor, abs_pos, lo, n_scan, nspl, cks, tok, 0};
-            (void)hipMemcpyAsync(b.meta_d, b.meta_h, sizeof(df_round_meta), hipMemcpyHostToDevice, b.st);
-
-            if (use_graphs) {
-                if (!b.graph[nspl]) {
-                    hipGraph_t gr = nullptr;
-                    (void)hipStreamBeginCapture(b.st, hipStreamCaptureModeThreadLocal);
-                    enqueue_card(c, nspl, emb_v[c], emb_s[c], out_v[c], out_s[c], inv_freq[c], ring_k[c], ring_v[c]);
-                    (void)hipStreamEndCapture(b.st, &gr);
-                    (void)hipGraphInstantiate(&b.graph[nspl], gr, nullptr, nullptr, 0);
-                    (void)hipGraphDestroy(gr);
+        // Prepare both rank graphs before dispatching either card; fall back to direct on capture/instantiate failure.
+        if (use_graphs && (!C[0].graph[nspl] || !C[1].graph[nspl])) {
+            bool cap_ok = true;
+            for (int c = 0; c < 2 && cap_ok; ++c) {
+                if (C[c].graph[nspl]) continue;
+                hipError_t err = hipSetDevice(qz_dev_of(c));
+                hipGraph_t gr = nullptr;
+                if (err == hipSuccess)
+                    err = hipStreamBeginCapture(C[c].st, hipStreamCaptureModeThreadLocal);
+                if (err == hipSuccess) {
+                    hipError_t enq = enqueue_card(c, nspl, emb_v[c], emb_s[c], out_v[c], out_s[c],
+                                                  inv_freq[c], ring_k[c], ring_v[c]);
+                    hipError_t end_e = hipStreamEndCapture(C[c].st, &gr);
+                    err = (enq != hipSuccess) ? enq : end_e;
                 }
-                (void)hipGraphLaunch(b.graph[nspl], b.st);
-            } else {
-                enqueue_card(c, nspl, emb_v[c], emb_s[c], out_v[c], out_s[c], inv_freq[c], ring_k[c], ring_v[c]);
+                if (err == hipSuccess)
+                    err = hipGraphInstantiate(&C[c].graph[nspl], gr, nullptr, nullptr, 0);
+                if (gr) (void)hipGraphDestroy(gr);
+                if (err != hipSuccess) {
+                    fprintf(stderr, "qwen4 dflash2: graph capture failed on card %d (nspl=%d, err=%s); falling back to direct\n",
+                            c, nspl, hipGetErrorString(err));
+                    cap_ok = false;
+                }
+            }
+            if (!cap_ok) {
+                for (int c = 0; c < 2; ++c) {
+                    if (C[c].graph[nspl]) {
+                        (void)hipSetDevice(qz_dev_of(c));
+                        (void)hipGraphExecDestroy(C[c].graph[nspl]);
+                        C[c].graph[nspl] = nullptr;
+                    }
+                }
+                use_graphs = false;
             }
         }
-        // Wait for card 0 (which waits for card 1 via peer flags)
-        (void)hipSetDevice(qz_dev_of(0));
-        (void)hipStreamSynchronize(C[0].st);
-        (void)hipSetDevice(qz_dev_of(1));
-        (void)hipStreamSynchronize(C[1].st);
 
-        std::array<int, DFF_P> out{};
+        hipError_t launch_err = hipSuccess;
+        int launched = 0;
+        for (int c = 0; c < 2; ++c) {
+            hipError_t err = hipSetDevice(qz_dev_of(c));
+            auto & b = C[c];
+            *b.meta_h = {anchor, abs_pos, lo, n_scan, nspl, cks, tok, 0};
+            *b.xerr_h = 0;
+            if (err == hipSuccess)
+                err = hipMemcpyAsync(b.meta_d, b.meta_h, sizeof(df_round_meta), hipMemcpyHostToDevice, b.st);
+            if (err == hipSuccess) {
+                if (use_graphs && b.graph[nspl]) {
+                    err = hipGraphLaunch(b.graph[nspl], b.st);
+                } else {
+                    err = enqueue_card(c, nspl, emb_v[c], emb_s[c], out_v[c], out_s[c],
+                                       inv_freq[c], ring_k[c], ring_v[c]);
+                }
+            }
+            if (err != hipSuccess) {
+                launch_err = err;
+                fprintf(stderr, "qwen4 dflash2: draft launch failed on card %d (pos=%d, err=%s)\n",
+                        c, abs_pos, hipGetErrorString(err));
+                break;
+            }
+            ++launched;
+        }
+
+        // Always synchronize every launched card so buffers/flags are idle before returning.
+        hipError_t sync_err = hipSuccess;
+        for (int c = 0; c < launched; ++c) {
+            hipError_t e1 = hipSetDevice(qz_dev_of(c));
+            hipError_t e2 = (e1 == hipSuccess) ? hipStreamSynchronize(C[c].st) : e1;
+            if (e2 != hipSuccess && sync_err == hipSuccess) {
+                sync_err = e2;
+                fprintf(stderr, "qwen4 dflash2: draft sync failed on card %d (pos=%d, err=%s)\n",
+                        c, abs_pos, hipGetErrorString(e2));
+            }
+        }
+        if (launch_err != hipSuccess || sync_err != hipSuccess)
+            return false;
+        if (*C[0].xerr_h != 0 || *C[1].xerr_h != 0) {
+            fprintf(stderr, "qwen4 dflash2: draft peer exchange timeout (card0=%d card1=%d pos=%d)\n",
+                    *C[0].xerr_h, *C[1].xerr_h, abs_pos);
+            for (int c = 0; c < 2; ++c) {
+                (void)hipSetDevice(qz_dev_of(c));
+                (void)hipMemset(C[c].xerr, 0, sizeof(int));
+                *C[c].xerr_h = 0;
+            }
+            return false;
+        }
+
         for (int i = 0; i < DFF_P; ++i) out[i] = C[0].out_ids_h[i];
+        return true;
+    }
+
+    std::array<int, DFF_P> propose(
+            int anchor, int abs_pos,
+            const char * const emb_v[2], const __half * const emb_s[2],
+            const char * const out_v[2], const __half * const out_s[2],
+            const double * const inv_freq[2],
+            const __half * const ring_k[2], const __half * const ring_v[2]) {
+        std::array<int, DFF_P> out{};
+        if (!propose_checked(anchor, abs_pos, emb_v, emb_s, out_v, out_s, inv_freq, ring_k, ring_v, out))
+            out.fill(-1);
         return out;
     }
 };

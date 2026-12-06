@@ -420,12 +420,14 @@ public:
             // the commit_tail's inputs: the MTP path's lazy state (which rows the last
             // round left uncommitted) and the hidden the next mtp_fill reads
             bool mtp_ran = false;
+            bool df_ran = false;
             int last_pos = -1;
             int prev_n_acc = 0;
             q4c_mtp_cu prev_cu[2] = {};
             const float * draft_hid[2] = {engine.Y[0].h.R, engine.Y[1].h.R};
             if (fast_draft && engine.use_verify && !smp && max_new > 1) {
                 per_round = true;
+                df_ran = true;
                 st.dspine = 3;
                 const bool log = qz_env_on("QZ_RLOG");
                 const int max_t = qz_env_int("QZ_QWEN4_DFLASH2_T", 4);
@@ -439,6 +441,7 @@ public:
                 const double * inv_freq[2] = {engine.df_cache->cards[0].freq, engine.df_cache->cards[1].freq};
                 const __half * ring_k[2] = {engine.df_cache->cards[0].ring_k, engine.df_cache->cards[1].ring_k};
                 const __half * ring_v[2] = {engine.df_cache->cards[0].ring_v, engine.df_cache->cards[1].ring_v};
+                int pending_rows = 0;
                 while (st.n_gen < max_new && !(why = emit(next)) && st.n_gen < max_new) {
                     if ((why = flush())) break;
                     const int anchor = next;
@@ -451,13 +454,15 @@ public:
                     else if (room >= 2) T = 2;
                     else break;
                     const int n_draft = T - 1;
-                    const auto draft = fast_draft->propose(anchor, pos, emb_v, emb_s, out_v, out_s, inv_freq, ring_k, ring_v);
+                    std::array<int, DFF_P> draft{};
+                    if (!fast_draft->propose_checked(anchor, pos, emb_v, emb_s, out_v, out_s, inv_freq, ring_k, ring_v, draft))
+                        throw qr_error{};
                     if (aborted) { why = 2; break; }
                     int vtoks[Q4_TMAX] = {};
                     int vbest[Q4_TMAX] = {};
                     vtoks[0] = anchor;
                     for (int k = 0; k < n_draft; ++k) vtoks[1 + k] = draft[k];
-                    engine.verify(T, vtoks, pos, prev_n_acc, vbest);
+                    engine.verify(T, vtoks, pos, pending_rows, vbest);
                     ++st.decode_cycles;
                     proposals += n_draft;
                     engine.toks.push_back(anchor);
@@ -467,18 +472,27 @@ public:
                         ++m;
                         target = vbest[m];
                     }
-                    prev_n_acc = m;
-                    accepted += m;
-                    engine.fill_df(pos, 1 + m);
-                    for (int c = 0; c < 2; ++c) { engine.on(c); QR_CHECK(hipStreamSynchronize(engine.P[c].st)); }
-                    engine.commit_df(pos + 1 + m);
+                    int retained_draft = 0;
                     for (int k = 0; k < m; ++k) {
-                        engine.toks.push_back(draft[k]);
                         why = emit(draft[k]);
-                        if (why || st.n_gen == max_new) break;
+                        if (why == 1 || why == 2) break;
+                        engine.toks.push_back(draft[k]);
+                        ++retained_draft;
+                        if (st.n_gen == max_new) break;
+                    }
+                    accepted += retained_draft;
+                    pending_rows = retained_draft;
+                    if (why != 2) {
+                        engine.fill_df(pos, 1 + retained_draft);
+                        for (int c = 0; c < 2; ++c) { engine.on(c); QR_CHECK(hipStreamSynchronize(engine.P[c].st)); }
+                        engine.commit_df(pos + 1 + retained_draft);
                     }
                     if (why || st.n_gen == max_new) break;
                     next = target;
+                }
+                if (pending_rows > 0) {
+                    engine.commit_pending((int) engine.toks.size(), pending_rows);
+                    pending_rows = 0;
                 }
                 if (why != 2) {
                     const int callback_stop = flush();
@@ -508,9 +522,13 @@ public:
                     const int anchor = next;
                     const int pos = (int) engine.toks.size();
                     const int count = std::min(q4_df_serial::rows, max_new - st.n_gen);
-                    const auto draft = fast_draft
-                        ? fast_draft->propose(anchor, pos, emb_v, emb_s, out_v, out_s, inv_freq, ring_k, ring_v)
-                        : serial_draft->propose(engine, anchor);
+                    std::array<int, DFF_P> draft{};
+                    if (fast_draft) {
+                        if (!fast_draft->propose_checked(anchor, pos, emb_v, emb_s, out_v, out_s, inv_freq, ring_k, ring_v, draft))
+                            throw qr_error{};
+                    } else {
+                        draft = serial_draft->propose(engine, anchor);
+                    }
                     proposals += count;
                     if (log) {
                         fprintf(stderr, "qwen4 dflash2: pos %d anchor %d proposals", pos, anchor);
@@ -707,6 +725,10 @@ public:
                                 QR_CHECK(hipMemcpyAsync(engine.C[c].mtp_hidden, engine.Y[c].rows[k].R,
                                                          HCD * sizeof(float), hipMemcpyDeviceToDevice, engine.P[c].st));
                             }
+                    } else if (df_ran) {
+                        // Fused DFlash2 already committed its pending GDN/PLE/draft rows at loop exit.
+                        // Only take a decode-end snapshot when engine.toks matches the exact snapshot row f.
+                        if ((int) engine.toks.size() != f) return false;
                     } else if (stop_tok && !gen.empty()) {
                         // the plain path never fed the last emitted token: one step makes the
                         // live state the state after row f - 1 (nothing emitted: the

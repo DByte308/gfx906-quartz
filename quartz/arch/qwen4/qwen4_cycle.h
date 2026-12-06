@@ -4426,7 +4426,7 @@ __global__ void __launch_bounds__(CY_T) q4_mtp_cycle(
 // gdn_rep_conv / gdn_rep_ba with cy_gdn_step_t's replay ops). A one-shot launch per card,
 // no grid barriers: the window shift and the state replay touch disjoint state.
 __global__ void __launch_bounds__(CY_T) q4_commit(const q4c_args * Ap, int pos0, int n_rep) {
-    __shared__ __attribute__((aligned(16))) cy_gdn_sm_t<2> gdn;
+    __shared__ __attribute__((aligned(16))) cy_gdn_sm_t<Q4_TMAX> gdn;
     const int tid = threadIdx.x, nb = gridDim.x, wave = tid >> 6, lane = tid & 63;
     // the PLE ring rows (the verify's commit block)
     {
@@ -4534,6 +4534,7 @@ struct q4c_engine : qr_engine {
     q4c_card Y[2];
     bool use_verify = false;
     bool v8_use_graphs = false;
+    bool v8_graph_init = false;
 
     std::mutex v8_mu;
     std::condition_variable v8_cv;
@@ -4887,21 +4888,45 @@ struct q4c_engine : qr_engine {
             meta.n_rep = n_rep;
             meta.write_best = best_out ? 1 : 0;
             meta.batch = batch;
-            const bool use_gr = !no_graphs && (qz_link == QZ_LINK_P2P);
-            if (use_gr && (!Y[0].v8_graph || !Y[1].v8_graph)) {
-                for (int c = 0; c < 2; ++c) {
+            if (!v8_graph_init) {
+                v8_use_graphs = !no_graphs && (qz_link == QZ_LINK_P2P);
+                v8_graph_init = true;
+            }
+            if (v8_use_graphs && (!Y[0].v8_graph || !Y[1].v8_graph)) {
+                bool cap_ok = true;
+                for (int c = 0; c < 2 && cap_ok; ++c) {
                     on(c);
                     auto & Q = Y[c];
-                    if (!Q.v8_graph) {
-                        hipGraph_t gr = nullptr;
-                        QR_CHECK(hipStreamBeginCapture(Q.v8_st, hipStreamCaptureModeThreadLocal));
+                    if (Q.v8_graph) continue;
+                    hipGraph_t gr = nullptr;
+                    hipError_t err = hipStreamBeginCapture(Q.v8_st, hipStreamCaptureModeThreadLocal);
+                    if (err == hipSuccess) {
                         q4_v8_enqueue(Q.h, Q.verify, Q.v8_ws, Q.out_drafts, Q.ncu, Q.v8_st);
-                        QR_CHECK(hipStreamEndCapture(Q.v8_st, &gr));
-                        QR_CHECK(hipGraphInstantiate(&Q.v8_graph, gr, nullptr, nullptr, 0));
-                        QR_CHECK(hipGraphDestroy(gr));
+                        hipError_t enq = hipGetLastError();
+                        hipError_t end_e = hipStreamEndCapture(Q.v8_st, &gr);
+                        err = (enq != hipSuccess) ? enq : end_e;
+                    }
+                    if (err == hipSuccess)
+                        err = hipGraphInstantiate(&Q.v8_graph, gr, nullptr, nullptr, 0);
+                    if (gr) (void) hipGraphDestroy(gr);
+                    if (err != hipSuccess) {
+                        fprintf(stderr, "qwen4 v8: graph capture failed on card %d (%s); falling back to direct\n",
+                                c, hipGetErrorString(err));
+                        cap_ok = false;
                     }
                 }
+                if (!cap_ok) {
+                    for (int c = 0; c < 2; ++c) {
+                        if (Y[c].v8_graph) {
+                            on(c);
+                            (void) hipGraphExecDestroy(Y[c].v8_graph);
+                            Y[c].v8_graph = nullptr;
+                        }
+                    }
+                    v8_use_graphs = false;
+                }
             }
+            const bool use_gr = v8_use_graphs && Y[0].v8_graph && Y[1].v8_graph;
             v8_start_c1_worker();
             *Y[0].v8_meta_h = meta;
             *Y[1].v8_meta_h = meta;
