@@ -4499,6 +4499,8 @@ __global__ void __launch_bounds__(CY_T) q4_commit(const q4c_args * Ap, int pos0,
     }
 }
 
+#include "qwen4_verify8_graph.h"
+
 // ---- host: the bring-up engine's weights and state, one cycle launch per card per token
 struct q4c_card {
     q4c_args h{}, rows[Q4_TMAX];
@@ -4507,6 +4509,9 @@ struct q4c_card {
     hparams * hp_d = nullptr;
     int * out_drafts = nullptr;
     qz_barrier_state * bst = nullptr;
+    q4_v8_ws * v8_ws = nullptr;
+    hipStream_t v8_st = nullptr;
+    hipGraphExec_t v8_graph = nullptr;
     int ncu = 0;
 };
 
@@ -4526,6 +4531,17 @@ template <int T, bool SPARSE> static inline q4_vk_t q4c_vk() {
 struct q4c_engine : qr_engine {
     q4c_card Y[2];
     bool use_verify = false;
+    bool v8_use_graphs = false;
+
+    ~q4c_engine() {
+        for (int c = 0; c < 2; ++c) {
+            if (Y[c].v8_graph || Y[c].v8_st) {
+                on(c);
+                if (Y[c].v8_graph) { (void) hipGraphExecDestroy(Y[c].v8_graph); Y[c].v8_graph = nullptr; }
+                if (Y[c].v8_st) { (void) hipStreamDestroy(Y[c].v8_st); Y[c].v8_st = nullptr; }
+            }
+        }
+    }
 
     static void bind(q4c_layer & y, const qr_card & K, int il) {
         const qr_layer & l = K.ly[il];
@@ -4665,6 +4681,10 @@ struct q4c_engine : qr_engine {
                 Q.verify = alloc<q4c_args>(verify_rows, false);
                 Q.batch_d = alloc<q4c_batch>(1, false);
                 Q.out_drafts = alloc<int>(std::max(verify_rows, use_mtp ? 2 * Q4_MTP_TMAX : 0), false);
+                if (use_verify) {
+                    Q.v8_ws = alloc<q4_v8_ws>(1, false);
+                    QR_CHECK(hipStreamCreateWithFlags(&Q.v8_st, hipStreamNonBlocking));
+                }
                 if (use_mtp) {
                     Q.draft = alloc<q4c_args>(Q4_MTP_TMAX, false);
                     Q.hp_d = alloc<hparams>(1, false);
@@ -4805,6 +4825,45 @@ struct q4c_engine : qr_engine {
             q40_ple_rows(vtoks[t], prev1, prev2, hp, batch.rows[t].r);
         }
         const bool sp = sparse_attention && (pos + T - 1) >= QSA_FIRST;
+        static const bool v8_graph_on = qz_env_int("QZ_QWEN4_V8_GRAPH", 1) != 0;
+        static const bool no_graphs = qz_env_on("QZ_NO_GRAPHS");
+        if (T == V8_T && !sp && v8_graph_on && Y[0].v8_ws && Y[1].v8_ws) {
+            q4_v8_meta meta{};
+            meta.pos0 = pos;
+            meta.n_rep = n_rep;
+            meta.write_best = best_out ? 1 : 0;
+            meta.batch = batch;
+            const bool use_gr = !no_graphs && (qz_link == QZ_LINK_P2P);
+            for (int c = 0; c < 2; ++c) {
+                on(c);
+                auto & Q = Y[c];
+                QR_CHECK(hipMemcpyAsync(&Q.v8_ws->meta, &meta, sizeof(q4_v8_meta), hipMemcpyHostToDevice, Q.v8_st));
+                if (use_gr) {
+                    if (!Q.v8_graph) {
+                        hipGraph_t gr = nullptr;
+                        QR_CHECK(hipStreamBeginCapture(Q.v8_st, hipStreamCaptureModeThreadLocal));
+                        q4_v8_enqueue(Q.h, Q.verify, Q.v8_ws, Q.out_drafts, Q.ncu, Q.v8_st);
+                        QR_CHECK(hipStreamEndCapture(Q.v8_st, &gr));
+                        QR_CHECK(hipGraphInstantiate(&Q.v8_graph, gr, nullptr, nullptr, 0));
+                        QR_CHECK(hipGraphDestroy(gr));
+                    }
+                    QR_CHECK(hipGraphLaunch(Q.v8_graph, Q.v8_st));
+                } else {
+                    q4_v8_enqueue(Q.h, Q.verify, Q.v8_ws, Q.out_drafts, Q.ncu, Q.v8_st);
+                    QR_CHECK(hipGetLastError());
+                }
+            }
+            for (int c = 0; c < 2; ++c) {
+                on(c);
+                QR_CHECK(hipStreamSynchronize(Y[c].v8_st));
+                qz_xerr_check(c, Y[c].h.xerr, (long long) pos);
+            }
+            if (best_out) {
+                on(0);
+                QR_CHECK(hipMemcpy(best_out, Y[0].out_drafts, (size_t) T * sizeof(int), hipMemcpyDeviceToHost));
+            }
+            return;
+        }
         for (int c = 0; c < 2; c++) {
             on(c);
             auto & Q = Y[c];
