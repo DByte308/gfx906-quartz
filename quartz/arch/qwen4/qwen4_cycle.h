@@ -1470,14 +1470,18 @@ __global__ void __launch_bounds__(CY_T) q4_cycle(qz_barrier_state * bst, const q
         // the exchange after the partials were pushed (and a barrier): 4 blocks (1 per stream!) wait for peer,
         // do parallel float4 combine on their stream, compute A.inv[s], AND pre-quantize their stream into A.aq8k/A.as8k!
         auto exch_sum = [&](int il, int slot, const float * next_nw) {
-            __threadfence_system();
             bar();
+            if (blockIdx.x == 0) {
+                ((float4 *) (A.xin_px + (size_t) (xs & 1) * D))[tid] = ((const float4 *) A.part)[tid];
+                __syncthreads();
+                if (tid == 0) {
+                    __threadfence_system();
+                    __hip_atomic_store(A.xflag_px, xs, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+                }
+            }
             if (blockIdx.x < HC) {
                 const int s = blockIdx.x;
-                if (tid == 0) {
-                    if (s == 0) __hip_atomic_store(A.xflag_px, xs, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
-                    cy_wait_flag(A, xs);
-                }
+                if (tid == 0) cy_wait_flag(A, xs);
                 __syncthreads();
                 __builtin_amdgcn_buffer_wbinvl1();
                 const float inj_s = 2.f * qr_sigm(A.inj[s]);
@@ -1530,7 +1534,6 @@ __global__ void __launch_bounds__(CY_T) q4_cycle(qz_barrier_state * bst, const q
         };
         auto push = [&](int d, float v) {
             A.part[d] = v;
-            A.xin_px[(size_t) (xs & 1) * D + d] = v;
         };
 
         const bool is_head = (sub_i == 2 * layers);
@@ -1682,8 +1685,16 @@ __global__ void __launch_bounds__(CY_T) q4_cycle(qz_barrier_state * bst, const q
                         const bool key = r < IDXD;
                         const float * weight = key ? L.index.wk + (size_t) r * D :
                                                     L.index.wq + (size_t) (r - IDXD) * D;
+                        const float4 * w4 = (const float4 *) weight;
+                        const float4 * x4 = (const float4 *) s_mix;
                         float acc = 0.f;
-                        for (int i = lane; i < D; i += 64) acc = fmaf(weight[i], s_mix[i], acc);
+                        for (int i = lane; i < D / 4; i += 64) {
+                            const float4 w = w4[i], x = x4[i];
+                            acc = fmaf(w.x, x.x, acc);
+                            acc = fmaf(w.y, x.y, acc);
+                            acc = fmaf(w.z, x.z, acc);
+                            acc = fmaf(w.w, x.w, acc);
+                        }
                         acc = qr_wsum(acc);
                         if (lane == 0) {
                             if (key) L.index.raw[(size_t) pos * IDXD + r] = __float2half(acc);
@@ -2385,19 +2396,25 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
 
     auto push_t = [&](int t, int d, float v) {
         Ap[t].part[d] = v;
-        Ap[0].xin_px[(size_t) ((xs & 1) * T + t) * D + d] = v;
     };
 
-    // Batched TP2 exchange for ALL T rows in ONE P2P fence + wait + T*HC parallel combine blocks!
+    // Batched TP2 exchange for ALL T rows in ONE coalesced float4 P2P push + wait + T*HC parallel combine blocks!
     auto exch_sum_t = [&](const float * next_nw) {
-        __threadfence_system();
         bar();
+        if (blockIdx.x == 0) {
+            #pragma unroll
+            for (int t = 0; t < T; ++t) {
+                ((float4 *) (Ap[0].xin_px + (size_t) ((xs & 1) * T + t) * D))[tid] = ((const float4 *) Ap[t].part)[tid];
+            }
+            __syncthreads();
+            if (tid == 0) {
+                __threadfence_system();
+                __hip_atomic_store(Ap[0].xflag_px, xs, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+            }
+        }
         if (blockIdx.x < T * HC) {
             const int t = blockIdx.x / HC, s = blockIdx.x % HC;
-            if (tid == 0) {
-                if (blockIdx.x == 0) __hip_atomic_store(Ap[0].xflag_px, xs, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
-                cy_wait_flag(Ap[0], xs);
-            }
+            if (tid == 0) cy_wait_flag(Ap[0], xs);
             __syncthreads();
             __builtin_amdgcn_buffer_wbinvl1();
             const auto & A = Ap[t];
@@ -3804,17 +3821,20 @@ __global__ void __launch_bounds__(CY_T) q4_mtp_cycle(
 
     auto push = [&](int d, float v) {
         A.part[d] = v;
-        A.xin_px[(size_t) (xs & 1) * D + d] = v;
     };
     auto exch_sum = [&](const float * next_nw) {
-        __threadfence_system();
         bar();
+        if (blockIdx.x == 0) {
+            ((float4 *) (A.xin_px + (size_t) (xs & 1) * D))[tid] = ((const float4 *) A.part)[tid];
+            __syncthreads();
+            if (tid == 0) {
+                __threadfence_system();
+                __hip_atomic_store(A.xflag_px, xs, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+            }
+        }
         if (blockIdx.x < HC) {
             const int s = blockIdx.x;
-            if (tid == 0) {
-                if (s == 0) __hip_atomic_store(A.xflag_px, xs, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
-                cy_wait_flag(A, xs);
-            }
+            if (tid == 0) cy_wait_flag(A, xs);
             __syncthreads();
             __builtin_amdgcn_buffer_wbinvl1();
             const float inj_s = 2.f * qr_sigm(A.inj[s]);
