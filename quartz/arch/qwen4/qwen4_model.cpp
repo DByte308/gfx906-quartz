@@ -368,7 +368,10 @@ public:
         qz_stats st{};
         st.n_prompt = n_prompt;
         auto finish = [&](int why) {
-            if (req_img) { engine.set_mm(0, nullptr, nullptr, 0); req_img = false; }
+            if (req_img) {
+                req_img = false;
+                if (!failed) engine.set_mm(0, nullptr, nullptr, 0);
+            }
             st.stop = why;
             if (out) *out = st;
             return why < 0 ? -1 : 0;
@@ -398,11 +401,10 @@ public:
             q4_mm_view mm;
             std::vector<int> irow, rpos;
             std::vector<uint64_t> row_hash;
-            bool has_img = false;
-            for (int q = 0; q < n_prompt; q++) has_img |= prompt[q] == img_pad;
-            if (has_img || n_images) {
-                req_img = true;   // image requests never yield (their rows pin the prefill)
+            const auto image_rows = std::count(prompt, prompt + n_prompt, img_pad);
+            if (image_rows || n_images) {
                 if (img_pad < 0 || !vis) return invalid("image input needs the server started with --mmproj");
+                if (n_images > image_rows) return invalid("more images than image tokens");
                 if (prompt[n_prompt - 1] == img_pad) return invalid("the prompt ends in an image row");
                 std::vector<const img *> im(n_images);
                 size_t R = 0;
@@ -411,6 +413,7 @@ public:
                     if (!im[k]) return invalid("an image id is not in the cache");
                     R += (size_t) im[k]->nx * im[k]->ny;
                 }
+                if (R != (size_t) image_rows) return invalid("image grids do not match the image token count");
                 irow.assign(n_prompt, -1);
                 rpos.resize((size_t) 3 * n_prompt);
                 row_hash.resize(R);
@@ -499,6 +502,7 @@ public:
                 }
                 mm.n_pos = n_prompt;
                 mm.shift = r - n_prompt;
+                req_img = true;   // image requests never yield (their rows pin the prefill)
                 engine.set_mm(mm.shift, rope3_dev[0], rope3_dev[1], n_prompt);
             }
             qz_sampler sampler;

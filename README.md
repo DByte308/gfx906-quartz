@@ -96,7 +96,7 @@ The forward pass quartz implements is in [docs/inkling2.md](docs/inkling2.md).
 | Role | Model |
 |:---|:---|
 | **Target** | [Qwen4-35B-A3B Q8_0](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/Q8_0) (`qwen4exp`): the 2-file split GGUF, the model and its engram table. Pass the first file (`…-00001-of-00002.gguf`) |
-| **Vision projector** *(optional)* | The `qwen3vl_merger` mmproj (F16, ~0.9 GB, same encoder as Qwen3.8-27B's), passed with `--mmproj` |
+| **Vision projector** *(optional)* | The Qwen4-35B-A3B `qwen3vl_merger` mmproj (F16, ~0.9 GB), passed with `--mmproj` |
 
 | Feature | Details |
 |:---|:---|

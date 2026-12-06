@@ -12,7 +12,7 @@ commands are in the [README](../README.md), flags and environment variables in
 | Toolchain | ROCm (`hipcc`, HIP runtime, rocBLAS, rocPRIM headers), a C++17 compiler. Tested on TheRock HIP 7.14 | build, run |
 | Model (`--model`) | Qwen3.8-27B or a fine-tune as Q8_0 GGUF with the nextn (MTP) block, ~28 GB; Inkling-2-Mini as Q8_0 GGUF, ~28 GB; Qwen4-35B-A3B Q8_0 as a 2-file split GGUF (model 38.2 GB + engram table 21.8 GB), passed as its first file | all |
 | Drafter (`--drafter`) | Qwen3.8: DSpine draft GGUF, ~2.1 GB. Inkling: DSpark draft GGUF, ~0.4 GB. Qwen4: none (MTP is in the model) | speculative decode |
-| Projector (`--mmproj`) | Qwen3.8: `qwen3vl_merger` GGUF, ~0.9 GB. Inkling: `inkling2v` GGUF, ~0.6 GB. Qwen4: `qwen3vl_merger` GGUF, ~0.9 GB (mmproj-F16_35B) | images |
+| Projector (`--mmproj`) | Qwen3.8: `qwen3vl_merger` GGUF, ~0.9 GB. Inkling: `inkling2v` GGUF, ~0.6 GB. Qwen4: the Qwen4-35B-A3B `qwen3vl_merger` GGUF, ~0.9 GB | images |
 | Host RAM | Qwen4: about 25 GB free, for the 22.7 GB it pins | Qwen4 |
 | Runtime | Python 3 with `jinja2` | server |
 
