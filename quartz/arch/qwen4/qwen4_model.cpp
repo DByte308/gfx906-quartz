@@ -246,6 +246,20 @@ public:
     qz_seq_resident res;
     qz_seq_swap_hooks swap_hk;
     qz_seq_window win;
+    // the images (as qwen35's): the projector, the encoded-image LRU cache and the
+    // request's device row buffers. irow indexes rows across the images of one request,
+    // so the buffers hold the images' rows back to back.
+    struct img { uint64_t hash = 0; int id = 0, nx = 0, ny = 0; unsigned long use = 0; std::vector<float> rows; };
+    qwen3vl::qz_vision * vis = nullptr;
+    std::vector<img> imgs;
+    unsigned long img_clock = 0;
+    int img_next = 0;
+    float * img_dev[2] = {};
+    size_t img_cap = 0;
+    // the prompt's per-row M-RoPE positions (t, y, x), on both cards: the QSA indexer's
+    // pools and queries rope at them, and decode's pools look up prompt rows through them
+    int * rope3_dev[2] = {};
+    size_t rope3_cap = 0;
     int max_ctx() const override { return engine.capacity; }
     void info(qz_model_info * out) const override {
         snprintf(out->arch, sizeof out->arch, "qwen4exp");
@@ -253,7 +267,12 @@ public:
         out->n_vocab = VOCAB;
         out->max_ctx = max_ctx();
         out->dspine = engine.use_verify ? 3 : (int) engine.use_mtp;
+        out->img_pad = engine.hp.ple_img;
+        out->vision = vis != nullptr;
     }
+    int    vision_attach(const char * mmproj) override;
+    int    image_add(const void * bytes, size_t n, int * nx, int * ny) override;
+    double image_last_ms() const override;
     void abort() override { aborted = true; }
     void clear_abort() override { aborted = false; }
     // time slicing behind the opt-in: with QZ_QWEN4_YIELD the decode loops and the
@@ -270,6 +289,12 @@ public:
                 for (void * data : slot.host[c])
                     if (data) (void) hipHostFree(data);
         }
+        for (int c = 0; c < 2; ++c) {
+            (void) hipSetDevice(qz_dev_of(c));
+            if (img_dev[c]) (void) qz_dfree(img_dev[c]);
+            if (rope3_dev[c]) (void) qz_dfree(rope3_dev[c]);
+        }
+        if (vis) qwen3vl::qz_vision_free(vis);
     }
 
     bool load(const char * model, const qz_gguf & gguf, const char * draft, const qz_gguf & dg) {
@@ -1203,6 +1228,61 @@ private:
     }
 };
 
+// ---------------------------------------------------------------- vision ----
+// The qwen3vl_merger encoder, as qwen35's: the file's ViT and merger are the 27B's
+// (qwen3vl.cpp reads its widths from the file), and its output width is qwen4's D.
+
+int q4_ctx::vision_attach(const char * mmproj) {
+    if (vis) return -1;
+    if (QZ_NC != 2) { fprintf(stderr, "quartz: images are two cards only (the encoder is split in two), not QZ_TP=%d\n", QZ_NC); return -1; }
+    if (!q40_batched_prefill()) { fprintf(stderr, "quartz: images need the batched prefill\n"); return -1; }
+    // both cards, half the encoder each
+    vis = qwen3vl::qz_vision_load(mmproj);
+    if (!vis) return -1;
+    if (qwen3vl::qz_vision_n_embd(vis) != D) {
+        fprintf(stderr, "quartz: projector width %d != model width %d\n", qwen3vl::qz_vision_n_embd(vis), D);
+        qwen3vl::qz_vision_free(vis); vis = nullptr; return -1;
+    }
+    return 0;
+}
+
+static uint64_t q40_fnv(const void * b, size_t n) {
+    uint64_t h = 1469598103934665603ull;
+    for (size_t i = 0; i < n; i++) { h ^= ((const unsigned char *) b)[i]; h *= 1099511628211ull; }
+    return h;
+}
+
+int q4_ctx::image_add(const void * bytes, size_t n, int * nx, int * ny) {
+    if (!vis) return -1;
+    const uint64_t h = q40_fnv(bytes, n) ^ (uint64_t) n;
+    for (auto & im : imgs)
+        if (im.hash == h) {
+            im.use = ++img_clock;
+            if (nx) *nx = im.nx;
+            if (ny) *ny = im.ny;
+            return im.id;
+        }
+    int gx = 0, gy = 0;
+    const int nt = qwen3vl::qz_vision_encode(vis, bytes, n, &gx, &gy);
+    if (nt <= 0) return -1;
+    const int cap = 8;
+    if ((int) imgs.size() >= cap) {
+        auto lru = std::min_element(imgs.begin(), imgs.end(),
+                                    [](const q4_ctx::img & a, const q4_ctx::img & b) { return a.use < b.use; });
+        imgs.erase(lru);
+    }
+    q4_ctx::img im;
+    im.hash = h; im.id = img_next++; im.nx = gx; im.ny = gy; im.use = ++img_clock;
+    im.rows.resize((size_t) nt * D);
+    if (qwen3vl::qz_vision_copy_rows(vis, im.rows.data()) != nt) return -1;
+    imgs.push_back(std::move(im));
+    if (nx) *nx = gx;
+    if (ny) *ny = gy;
+    return imgs.back().id;
+}
+
+double q4_ctx::image_last_ms() const { return vis ? qwen3vl::qz_vision_last_ms(vis) : 0.0; }
+
 static qz_ctx * create(const char * model, const qz_create_opts & o) try {
     qz_gguf g;
     if (!g.open(model)) { fprintf(stderr, "qwen4: cannot open %s\n", model); return nullptr; }
@@ -1239,6 +1319,15 @@ static qz_ctx * create(const char * model, const qz_create_opts & o) try {
             return nullptr;
     }
     if (!q40_ledger(g, ctx, p, draft_bytes, draft_host)) return nullptr;
+    if (const char * mmp = qz_env_str("QZ_MMPROJ")) {
+        // the server sets QZ_MMPROJ before qz_create and attaches the projector after it;
+        // the ledger budgets it per card so the refusal names the largest context that fits
+        if (!q40_batched_prefill()) {
+            fprintf(stderr, "qwen4: QZ_MMPROJ set but QWEN4_PREFILL=0: images need the batched prefill\n");
+            return nullptr;
+        }
+        p.vision = q40_file_bytes(mmp) + Q40_PF_MMPROJ_EXTRA;
+    }
     if (qz_env_on("QZ_QWEN4_PLAN")) {
         fprintf(stderr, "qwen4: QZ_QWEN4_PLAN set: stopping before any GPU call\n");
         return nullptr;

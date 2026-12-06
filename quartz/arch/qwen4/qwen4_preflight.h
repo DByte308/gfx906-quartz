@@ -5,6 +5,14 @@
 // Included inside namespace q40, after qwen4_tp.h.
 #pragma once
 
+#include <sys/stat.h>
+
+// The size of a file in bytes, 0 when it cannot be read (QZ_MMPROJ's ledger term)
+inline double q40_file_bytes(const char * p) {
+    struct stat st;
+    return p && stat(p, &st) == 0 ? (double) st.st_size : 0.0;
+}
+
 inline bool q40_dflash2_enabled() {
     return !qz_env_on("QZ_PLAIN") && qz_env_str("QZ_DRAFTER") != nullptr &&
            qz_env_int("QWEN4_PREFILL", 1) != 0;
@@ -58,12 +66,18 @@ inline bool q40_prefix_enabled() {
     return q40_batched_prefill() && (!mode || strcmp(mode, "0") != 0);
 }
 
+// With --mmproj both cards grow by the projector's split weights plus scratch, and one by
+// another ~0.3 GB once an image is encoded; the projector is 0.90 GB, so budget its file
+// size + 1 GB, as qwen35_preflight.h does.
+constexpr double Q40_PF_MMPROJ_EXTRA = 1.0e9;
+
 struct q40_plan {
     double w[QZ_NC] = {};     // VRAM weights per card
     double host = 0;          // pinned host: token embedding, PLE table and prefix checkpoints
     double snapshots = 0;
     double ctx_b = 0, fixed = 0;
-    double need(int c) const { return w[c] + ctx_b + fixed; }
+    double vision = 0;        // the --mmproj term per card (QZ_MMPROJ), 0 without one
+    double need(int c) const { return w[c] + ctx_b + fixed + vision; }
 };
 
 // the loader's placement hooks for card c: the TP slice, the two host tensors on card 0
@@ -94,8 +108,8 @@ inline bool q40_ledger(const qz_gguf & g, int ctx, q40_plan & p, const double * 
     p.fixed = q40_state_bytes() + Q40_PF_FIXED + Q40_PF_HEADROOM;
     if (q40_mtp_enabled())
         p.fixed += q40_state_bytes() + (double) P4_M * HCD * sizeof(float) + 32e6;
-    fprintf(stderr, "qwen4: memory per card: weights %.2f + context/indexer %.2f (ctx %d) + state and buffers %.2f = %.2f GB",
-            p.w[0] / 1e9, p.ctx_b / 1e9, ctx, p.fixed / 1e9, p.need(0) / 1e9);
+    fprintf(stderr, "qwen4: memory per card: weights %.2f + context/indexer %.2f (ctx %d) + state and buffers %.2f%s = %.2f GB",
+            p.w[0] / 1e9, p.ctx_b / 1e9, ctx, p.fixed / 1e9, p.vision > 0 ? " + vision" : "", p.need(0) / 1e9);
     for (int c = 1; c < QZ_NC; c++) fprintf(stderr, ", card %d %.2f GB", c, p.need(c) / 1e9);
     fprintf(stderr, "\nqwen4: pinned host memory: %.2f GB (including %.2f GB of prefix checkpoints)\n",
             p.host / 1e9, p.snapshots / 1e9);

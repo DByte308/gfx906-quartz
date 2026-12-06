@@ -2,7 +2,6 @@
 // system, HIP and shared quartz headers. The arch's TUs include this first, then
 // their own headers inside namespace q40, where the include guards make the nested
 // includes no-ops, so no qwen4 symbol can collide with another arch's in libquartz.so.
-// vision/qwen3vl.h joins in phase 7, when the Qwen4 mmproj encoder is known.
 #pragma once
 
 // No FP contraction anywhere in the arch: the plain step and the MTP verify megakernels
@@ -53,3 +52,4 @@
 #include "loader.h"
 #include "gguf.h"
 #include "preflight.h"
+#include "vision/qwen3vl.h"   // the qwen3vl_merger image encoder, split over the two cards
