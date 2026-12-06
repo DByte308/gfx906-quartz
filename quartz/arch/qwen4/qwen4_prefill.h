@@ -1546,9 +1546,9 @@ struct q4p_engine : q4c_engine {
                 b.index_keep = alloc<uint8_t>((size_t) M * (capacity / CRATIO), false);
                 b.tile_list = alloc<int>((size_t) (M / P4_QB + 1) * (capacity / P4_KT + 1), false);
                 b.tile_count = alloc<int>(M / P4_QB + 1, false);
-                if (capacity / CRATIO > QSA_SHORT_POOLS)
+                if (capacity / CRATIO > QSA_KEEP)
                     b.index_scores = alloc<float>((size_t) M * (capacity / CRATIO), false);
-                if (capacity / CRATIO > QSA_SHORT_POOLS && qz_env_on("QZ_QWEN4_SCORECHK")) {
+                if (capacity / CRATIO > QSA_KEEP && qz_env_on("QZ_QWEN4_SCORECHK")) {
                     b.index_chk = alloc<float>((size_t) M * (capacity / CRATIO), false);
                     b.index_bad = alloc<unsigned int>(1, false);
                 }
@@ -1580,42 +1580,44 @@ struct q4p_engine : q4c_engine {
         throw qr_error{};
     }
 
-    void prefill_index(p4_card & b, const qsa_layer & layer, int p0, int m, int first_sparse) {
+    void prefill_index(p4_card & b, const qsa_layer & layer, int p0, int m, int first_sparse, hipStream_t st = nullptr) {
+        hipStream_t s = st ? st : b.st;
+        index_blas_check(rocblas_set_stream(b.index_blas, s));
         auto project = [&](const float * weights, const float * inputs, float * output, int width, int rows) {
             const float alpha = 1.f, beta = 0.f;
             index_blas_check(rocblas_sgemm(b.index_blas, rocblas_operation_transpose, rocblas_operation_none,
                                            width, rows, D, &alpha, weights, D, inputs, D, &beta, output, width));
         };
         project(layer.wk, b.MIX, b.index_raw, IDXD, m);
-        qsa_store_raw<<<(m * IDXD + 255) / 256, 256, 0, b.st>>>(b.index_raw, layer.raw + (size_t) p0 * IDXD, m * IDXD);
+        qsa_store_raw<<<(m * IDXD + 255) / 256, 256, 0, s>>>(b.index_raw, layer.raw + (size_t) p0 * IDXD, m * IDXD);
         const int pooled = (p0 + m) / CRATIO - p0 / CRATIO;
-        if (pooled > 0) qsa_pool_rows<<<pooled, 64, 0, b.st>>>(layer, p0 / CRATIO, hp.rope_base, hp.eps);
+        if (pooled > 0) qsa_pool_rows<<<pooled, 64, 0, s>>>(layer, p0 / CRATIO, hp.rope_base, hp.eps);
         const int sparse_rows = p0 + m - first_sparse;
         if (sparse_rows > 0) {
             project(layer.wq, b.MIX + (size_t) (first_sparse - p0) * D, b.index_q, NIDX * IDXD, sparse_rows);
-            qsa_query_rows<<<sparse_rows, NIDX * 64, 0, b.st>>>(b.index_q, layer.qnorm, first_sparse, hp.rope_base, hp.eps);
+            qsa_query_rows<<<sparse_rows, NIDX * 64, 0, s>>>(b.index_q, layer.qnorm, first_sparse, hp.rope_base, hp.eps);
             const int stride = capacity / CRATIO;
             const int complete = (p0 + m) / CRATIO;
-            if (complete <= QSA_SHORT_POOLS) {
-                qsa_mask_rows<<<sparse_rows, QSA_PF_THREADS, 0, b.st>>>(layer.pooled, b.index_q, b.index_keep, first_sparse, stride);
+            if (!b.index_scores) {
+                qsa_mask_rows<<<sparse_rows, QSA_PF_THREADS, 0, s>>>(layer.pooled, b.index_q, b.index_keep, first_sparse, stride);
             } else {
                 const int tiles = (complete + QSA_SCORE_TILE - 1) / QSA_SCORE_TILE;
                 static const bool score_gemm = qz_env_int("QZ_QWEN4_SCOREGEMM", 1) != 0;
                 if (score_gemm)
-                    qsa_score_gemm<<<dim3(tiles, (sparse_rows + QSG_ROWS * QSG_WAVES - 1) / (QSG_ROWS * QSG_WAVES)), 256, 0, b.st>>>(
+                    qsa_score_gemm<<<dim3(tiles, (sparse_rows + QSG_ROWS * QSG_WAVES - 1) / (QSG_ROWS * QSG_WAVES)), 256, 0, s>>>(
                         layer.pooled, b.index_q, b.index_scores, first_sparse, stride, sparse_rows);
                 else
-                    qsa_score_tiles<<<dim3(tiles, sparse_rows), QSA_PF_THREADS, 0, b.st>>>(layer.pooled, b.index_q, b.index_scores, first_sparse, stride);
+                    qsa_score_tiles<<<dim3(tiles, sparse_rows), QSA_PF_THREADS, 0, s>>>(layer.pooled, b.index_q, b.index_scores, first_sparse, stride);
                 if (b.index_chk) {
-                    qsa_score_tiles<<<dim3(tiles, sparse_rows), QSA_PF_THREADS, 0, b.st>>>(layer.pooled, b.index_q, b.index_chk, first_sparse, stride);
-                    (void) hipMemsetAsync(b.index_bad, 0, sizeof(unsigned int), b.st);
-                    qsa_score_cmp<<<sparse_rows, 256, 0, b.st>>>(b.index_scores, b.index_chk, first_sparse, stride, b.index_bad);
+                    qsa_score_tiles<<<dim3(tiles, sparse_rows), QSA_PF_THREADS, 0, s>>>(layer.pooled, b.index_q, b.index_chk, first_sparse, stride);
+                    (void) hipMemsetAsync(b.index_bad, 0, sizeof(unsigned int), s);
+                    qsa_score_cmp<<<sparse_rows, 256, 0, s>>>(b.index_scores, b.index_chk, first_sparse, stride, b.index_bad);
                     unsigned int bad = 0;
-                    (void) hipMemcpyAsync(&bad, b.index_bad, sizeof bad, hipMemcpyDeviceToHost, b.st);
-                    (void) hipStreamSynchronize(b.st);
+                    (void) hipMemcpyAsync(&bad, b.index_bad, sizeof bad, hipMemcpyDeviceToHost, s);
+                    (void) hipStreamSynchronize(s);
                     fprintf(stderr, "qwen4 scorechk: p0 %d rows %d pools %d: %u scores differ\n", p0, sparse_rows, complete, bad);
                 }
-                qsa_mask_large<<<sparse_rows, QSA_PF_THREADS, 0, b.st>>>(b.index_scores, b.index_keep, first_sparse, stride);
+                qsa_mask_large<<<sparse_rows, QSA_PF_THREADS, 0, s>>>(b.index_scores, b.index_keep, first_sparse, stride);
             }
         }
     }
@@ -1803,12 +1805,18 @@ struct q4p_engine : q4c_engine {
                     k4_gdn_out<<<m * QR_HVL, SS, 0, b.st>>>(b.O, b.Y, l.ssm_norm, hp.eps, b.PA.q, b.PA.s, Mp);
                     gemm_part(c, b.PA, l.ssm_out, m, Mp);
                 } else {
+                    const int first_sparse = std::max(p0, QSA_FIRST);
+                    if (sparse_attention) {
+                        QR_CHECK(hipEventRecord(b.ev_sh0, b.st));
+                        QR_CHECK(hipStreamWaitEvent(b.aux, b.ev_sh0, 0));
+                        prefill_index(b, l.index, p0, m, first_sparse, b.aux);
+                        QR_CHECK(hipEventRecord(b.ev_sh1, b.aux));
+                    }
                     gemm(c, b.P2K, l.wq, b.QG, QR_HQL * 2 * HD, QR_HQL * 2 * HD, m, Mp);
                     gemm(c, b.P2K, l.wk, b.KR, HD, HD, m, Mp);
                     gemm(c, b.P2K, l.wv, b.VR, HD, HD, m, Mp);
                     k4_attn_prep<><<<m * (QR_HQL + 1), HD, 0, b.st>>>(b.QG, b.KR, b.VR, l.qn, l.kn, b.Q16, K.kc[il], K.vc[il], p0, hp.rope_base, hp.eps);
-                    const int first_sparse = std::max(p0, QSA_FIRST);
-                    if (sparse_attention) prefill_index(b, l.index, p0, m, first_sparse);
+                    if (sparse_attention) QR_CHECK(hipStreamWaitEvent(b.st, b.ev_sh1, 0));
                     const bool masked = sparse_attention && p0 + m > first_sparse;
                     static const bool tile_skip = qz_env_int("QZ_QWEN4_TILESKIP", 1) != 0;
                     const bool skip = masked && tile_skip;
