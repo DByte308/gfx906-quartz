@@ -1442,7 +1442,6 @@ static qz_ctx * create(const char * model, const qz_create_opts & o) try {
             !q4_df_fast::estimate(dg, draft_bytes, false))
             return nullptr;
     }
-    if (!q40_ledger(g, ctx, p, draft_bytes, draft_host)) return nullptr;
     if (const char * mmp = qz_env_str("QZ_MMPROJ")) {
         // the server sets QZ_MMPROJ before qz_create and attaches the projector after it;
         // the ledger budgets it per card so the refusal names the largest context that fits
@@ -1452,6 +1451,7 @@ static qz_ctx * create(const char * model, const qz_create_opts & o) try {
         }
         p.vision = q40_file_bytes(mmp) + Q40_PF_MMPROJ_EXTRA;
     }
+    if (!q40_ledger(g, ctx, p, draft_bytes, draft_host)) return nullptr;
     if (qz_env_on("QZ_QWEN4_PLAN")) {
         fprintf(stderr, "qwen4: QZ_QWEN4_PLAN set: stopping before any GPU call\n");
         return nullptr;

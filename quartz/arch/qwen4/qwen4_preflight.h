@@ -108,8 +108,10 @@ inline bool q40_ledger(const qz_gguf & g, int ctx, q40_plan & p, const double * 
     p.fixed = q40_state_bytes() + Q40_PF_FIXED + Q40_PF_HEADROOM;
     if (q40_mtp_enabled())
         p.fixed += q40_state_bytes() + (double) P4_M * HCD * sizeof(float) + 32e6;
+    char vterm[48] = "";
+    if (p.vision > 0) snprintf(vterm, sizeof vterm, " + vision %.2f", p.vision / 1e9);
     fprintf(stderr, "qwen4: memory per card: weights %.2f + context/indexer %.2f (ctx %d) + state and buffers %.2f%s = %.2f GB",
-            p.w[0] / 1e9, p.ctx_b / 1e9, ctx, p.fixed / 1e9, p.vision > 0 ? " + vision" : "", p.need(0) / 1e9);
+            p.w[0] / 1e9, p.ctx_b / 1e9, ctx, p.fixed / 1e9, vterm, p.need(0) / 1e9);
     for (int c = 1; c < QZ_NC; c++) fprintf(stderr, ", card %d %.2f GB", c, p.need(c) / 1e9);
     fprintf(stderr, "\nqwen4: pinned host memory: %.2f GB (including %.2f GB of prefix checkpoints)\n",
             p.host / 1e9, p.snapshots / 1e9);
