@@ -4510,6 +4510,8 @@ struct q4c_card {
     int * out_drafts = nullptr;
     qz_barrier_state * bst = nullptr;
     q4_v8_ws * v8_ws = nullptr;
+    q4_v8_meta * v8_meta_h = nullptr;
+    int * v8_best_h = nullptr;
     hipStream_t v8_st = nullptr;
     hipGraphExec_t v8_graph = nullptr;
     int ncu = 0;
@@ -4535,10 +4537,12 @@ struct q4c_engine : qr_engine {
 
     ~q4c_engine() {
         for (int c = 0; c < 2; ++c) {
-            if (Y[c].v8_graph || Y[c].v8_st) {
+            if (Y[c].v8_graph || Y[c].v8_st || Y[c].v8_meta_h || Y[c].v8_best_h) {
                 on(c);
                 if (Y[c].v8_graph) { (void) hipGraphExecDestroy(Y[c].v8_graph); Y[c].v8_graph = nullptr; }
                 if (Y[c].v8_st) { (void) hipStreamDestroy(Y[c].v8_st); Y[c].v8_st = nullptr; }
+                if (Y[c].v8_meta_h) { (void) hipHostFree(Y[c].v8_meta_h); Y[c].v8_meta_h = nullptr; }
+                if (Y[c].v8_best_h) { (void) hipHostFree(Y[c].v8_best_h); Y[c].v8_best_h = nullptr; }
             }
         }
     }
@@ -4683,6 +4687,8 @@ struct q4c_engine : qr_engine {
                 Q.out_drafts = alloc<int>(std::max(verify_rows, use_mtp ? 2 * Q4_MTP_TMAX : 0), false);
                 if (use_verify) {
                     Q.v8_ws = alloc<q4_v8_ws>(1, true);
+                    QR_CHECK(hipHostMalloc(&Q.v8_meta_h, sizeof(q4_v8_meta), hipHostMallocDefault));
+                    QR_CHECK(hipHostMalloc(&Q.v8_best_h, V8_T * sizeof(int), hipHostMallocDefault));
                     QR_CHECK(hipStreamCreateWithFlags(&Q.v8_st, hipStreamNonBlocking));
                 }
                 if (use_mtp) {
@@ -4837,7 +4843,12 @@ struct q4c_engine : qr_engine {
             for (int c = 0; c < 2; ++c) {
                 on(c);
                 auto & Q = Y[c];
-                QR_CHECK(hipMemcpyAsync(&Q.v8_ws->meta, &meta, sizeof(q4_v8_meta), hipMemcpyHostToDevice, Q.v8_st));
+                *Q.v8_meta_h = meta;
+                QR_CHECK(hipMemcpyAsync(&Q.v8_ws->meta, Q.v8_meta_h, sizeof(q4_v8_meta), hipMemcpyHostToDevice, Q.v8_st));
+            }
+            for (int c = 0; c < 2; ++c) {
+                on(c);
+                auto & Q = Y[c];
                 if (use_gr) {
                     if (!Q.v8_graph) {
                         hipGraph_t gr = nullptr;
@@ -4853,15 +4864,17 @@ struct q4c_engine : qr_engine {
                     QR_CHECK(hipGetLastError());
                 }
             }
+            if (best_out) {
+                on(0);
+                QR_CHECK(hipMemcpyAsync(Y[0].v8_best_h, Y[0].out_drafts, (size_t) T * sizeof(int), hipMemcpyDeviceToHost, Y[0].v8_st));
+            }
             for (int c = 0; c < 2; ++c) {
                 on(c);
                 QR_CHECK(hipStreamSynchronize(Y[c].v8_st));
                 qz_xerr_check(c, Y[c].h.xerr, (long long) pos);
             }
-            if (best_out) {
-                on(0);
-                QR_CHECK(hipMemcpy(best_out, Y[0].out_drafts, (size_t) T * sizeof(int), hipMemcpyDeviceToHost));
-            }
+            if (best_out)
+                memcpy(best_out, Y[0].v8_best_h, (size_t) T * sizeof(int));
             return;
         }
         for (int c = 0; c < 2; c++) {
