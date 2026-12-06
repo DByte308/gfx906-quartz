@@ -23,7 +23,7 @@ constexpr int NIDX = 4, IDXD = 128, IDX_TOPK = 2048, CRATIO = 4;   // QSA indexe
 constexpr int QSA_MAXCTX = 262144;        // supported single-stream serving context
 constexpr int QSA_SHORT_POOLS = 2048;    // single-block sort up to 8K tokens
 constexpr int QSA_FIRST = IDX_TOPK + CRATIO - 1;    // position of the first pruned group
-constexpr int P4_M = 2048;                // maximum rows per prefill chunk
+constexpr int P4_M = 4096;                // maximum rows per prefill chunk
 constexpr int PLE_LAYER = 1, PLE_DIM = 128, NGRAM = 3, PLE_HPN = 8;
 constexpr int PLE_HEADS = (NGRAM - 1) * PLE_HPN;     // 16 table heads: n = 2, 3 x 8
 constexpr int64_t PLE_ROWS = 160003584;              // the table, padded by the converter
