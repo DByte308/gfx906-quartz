@@ -105,11 +105,11 @@ __device__ __forceinline__ void qsa_select(const float * scores, uint8_t * keep,
     }
 }
 
-// At long context score in tiles, then select an exact global cutoff. A 48-bit
+// At long context score in tiles, then select an exact global cutoff. A 50-bit
 // key orders nonnegative float scores first and earlier pool positions second.
 // Only the cutoff is needed because the flash kernels consume a keep mask.
 constexpr int QSA_SCORE_TILE = 512;
-constexpr int QSA_POOL_BITS = 16;
+constexpr int QSA_POOL_BITS = 18;
 constexpr int QSA_LAST_POOL = (1 << QSA_POOL_BITS) - 1;
 static_assert(QSA_MAXCTX / CRATIO <= QSA_LAST_POOL + 1);
 
@@ -134,37 +134,36 @@ __device__ __forceinline__ void qsa_keep_score_ties(const float * scores, uint8_
     // Count ties in contiguous tiles with coalesced reads. Only the tile
     // containing the last kept tie needs a per-lane prefix count.
     constexpr int MAX_TILES = (QSA_MAXCTX / CRATIO + THREADS - 1) / THREADS;
-    static_assert(MAX_TILES * 2 <= 256 && THREADS >= 128);
+    static_assert(MAX_TILES + 1 + (THREADS / 64) <= (THREADS / 64) * 256 && THREADS >= 128);
     const int tid = threadIdx.x, wave = tid >> 6, lane = tid & 63;
     const unsigned int cutoff = (unsigned int) work.cutoff;
     const int tiles = (complete + THREADS - 1) / THREADS;
     int tie_tile = tiles, tie_rank = 0, rank = 0;
     if (!all_ties) {
-        // Reuse the histogram for per-wave counts and block totals by tile.
+        unsigned int * tile_cnt = &work.hist[0][0];
+        unsigned int * wave_cnt = tile_cnt + MAX_TILES + 1;
+        for (int tile = tid; tile < tiles; tile += THREADS) tile_cnt[tile] = 0u;
+        __syncthreads();
         for (int tile = 0; tile < tiles; ++tile) {
             const int p = tile * THREADS + tid;
             const unsigned long long tied = __ballot(p < complete && __float_as_uint(scores[p]) == cutoff);
-            if (lane == 0) work.hist[wave][tile] = __popcll(tied);
-        }
-        __syncthreads();
-        if (tid < tiles) {
-            unsigned int n = work.hist[0][tid];
-            for (int w = 1; w < (THREADS / 64); ++w) n += work.hist[w][tid];
-            work.hist[0][MAX_TILES + tid] = n;
+            if (lane == 0) atomicAdd(&tile_cnt[tile], __popcll(tied));
         }
         __syncthreads();
         if (tid == 0) {
             int tile = 0, rk = work.rank;
-            while (rk > (int) work.hist[0][MAX_TILES + tile]) rk -= work.hist[0][MAX_TILES + tile++];
-            work.hist[1][MAX_TILES] = tile;
+            while (rk > (int) tile_cnt[tile]) rk -= tile_cnt[tile++];
+            tile_cnt[MAX_TILES] = tile;
             work.rank = rk;
         }
         __syncthreads();
-        tie_tile = work.hist[1][MAX_TILES];
+        tie_tile = tile_cnt[MAX_TILES];
         const int p0 = tie_tile * THREADS + tid;
         const unsigned long long tied = __ballot(p0 < complete && __float_as_uint(scores[p0]) == cutoff);
+        if (lane == 0) wave_cnt[wave] = __popcll(tied);
+        __syncthreads();
         tie_rank = __popcll(tied & ((1ull << lane) - 1)) + 1;
-        for (int w = 0; w < wave; ++w) tie_rank += work.hist[w][tie_tile];
+        for (int w = 0; w < wave; ++w) tie_rank += wave_cnt[w];
         rank = work.rank;
     }
     if (list) __syncthreads();
@@ -209,7 +208,7 @@ __device__ __forceinline__ void qsa_select_large(const float * scores, uint8_t *
         work.rank = QSA_KEEP;
     }
     __syncthreads();
-    for (int shift = SCORE_ONLY ? 24 : 40; shift >= 0; shift -= 8) {
+    for (int shift = SCORE_ONLY ? 24 : 48; shift >= 0; shift -= 8) {
         for (int bin = tid; bin < THREADS / 64 * 256; bin += THREADS)
             work.hist[bin / 256][bin % 256] = 0;
         __syncthreads();
