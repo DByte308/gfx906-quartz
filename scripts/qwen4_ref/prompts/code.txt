@@ -1,6 +1,0 @@
-<|im_start|>system
-Reasoning effort is set to off.<|im_end|>
-<|im_start|>user
-Write a Python function that returns the n-th Fibonacci number iteratively.<|im_end|>
-<|im_start|>assistant
-<think></think>
