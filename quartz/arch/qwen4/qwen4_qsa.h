@@ -125,9 +125,12 @@ __device__ __forceinline__ uint64_t qsa_key(const float * scores, int p) {
 
 // After the four score bytes, only pools equal to the cutoff need the
 // position tie-break. All ties in earlier tiles are kept.
+// When `list != nullptr`, also compacts the kept pool indices in ascending order
+// in the same coalesced pass (avoiding a separate uncoalesced scan of `keep`).
 template <int THREADS>
 __device__ __forceinline__ void qsa_keep_score_ties(const float * scores, uint8_t * keep, int complete,
-                                                   qsa_radix_storage<THREADS> & work) {
+                                                   qsa_radix_storage<THREADS> & work,
+                                                   int * list = nullptr, bool all_ties = false) {
     // Count ties in contiguous tiles with coalesced reads. Only the tile
     // containing the last kept tie needs a per-lane prefix count.
     constexpr int MAX_TILES = (QSA_MAXCTX / CRATIO + THREADS - 1) / THREADS;
@@ -135,41 +138,71 @@ __device__ __forceinline__ void qsa_keep_score_ties(const float * scores, uint8_
     const int tid = threadIdx.x, wave = tid >> 6, lane = tid & 63;
     const unsigned int cutoff = (unsigned int) work.cutoff;
     const int tiles = (complete + THREADS - 1) / THREADS;
-    // Reuse the histogram for per-wave counts and block totals by tile.
-    for (int tile = 0; tile < tiles; ++tile) {
-        const int p = tile * THREADS + tid;
-        const unsigned long long tied = __ballot(p < complete && __float_as_uint(scores[p]) == cutoff);
-        if (lane == 0) work.hist[wave][tile] = __popcll(tied);
+    int tie_tile = tiles, tie_rank = 0, rank = 0;
+    if (!all_ties) {
+        // Reuse the histogram for per-wave counts and block totals by tile.
+        for (int tile = 0; tile < tiles; ++tile) {
+            const int p = tile * THREADS + tid;
+            const unsigned long long tied = __ballot(p < complete && __float_as_uint(scores[p]) == cutoff);
+            if (lane == 0) work.hist[wave][tile] = __popcll(tied);
+        }
+        __syncthreads();
+        if (tid < tiles) {
+            unsigned int n = work.hist[0][tid];
+            for (int w = 1; w < (THREADS / 64); ++w) n += work.hist[w][tid];
+            work.hist[0][MAX_TILES + tid] = n;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            int tile = 0, rk = work.rank;
+            while (rk > (int) work.hist[0][MAX_TILES + tile]) rk -= work.hist[0][MAX_TILES + tile++];
+            work.hist[1][MAX_TILES] = tile;
+            work.rank = rk;
+        }
+        __syncthreads();
+        tie_tile = work.hist[1][MAX_TILES];
+        const int p0 = tie_tile * THREADS + tid;
+        const unsigned long long tied = __ballot(p0 < complete && __float_as_uint(scores[p0]) == cutoff);
+        tie_rank = __popcll(tied & ((1ull << lane) - 1)) + 1;
+        for (int w = 0; w < wave; ++w) tie_rank += work.hist[w][tie_tile];
+        rank = work.rank;
     }
-    __syncthreads();
-    if (tid < tiles) {
-        unsigned int n = work.hist[0][tid];
-        for (int w = 1; w < (THREADS / 64); ++w) n += work.hist[w][tid];
-        work.hist[0][MAX_TILES + tid] = n;
+    if (list) __syncthreads();
+    int base_off = 0;
+    for (int t_idx = 0; t_idx < tiles; ++t_idx) {
+        const int p = t_idx * THREADS + tid;
+        bool k = false;
+        if (p < complete) {
+            const unsigned int score = __float_as_uint(scores[p]);
+            k = all_ties ? (score >= cutoff)
+                         : (score > cutoff || (score == cutoff && (t_idx < tie_tile || (t_idx == tie_tile && tie_rank <= rank))));
+            keep[p] = k;
+        }
+        if (list) {
+            const unsigned long long kmask = __ballot(k);
+            if (lane == 0) work.hist[0][wave] = __popcll(kmask);
+            __syncthreads();
+            int wave_off = 0, tile_tot = 0;
+            #pragma unroll
+            for (int w = 0; w < THREADS / 64; ++w) {
+                const int wc = (int) work.hist[0][w];
+                if (w < wave) wave_off += wc;
+                tile_tot += wc;
+            }
+            if (k) {
+                const int lane_off = __popcll(kmask & ((1ull << lane) - 1));
+                list[1 + base_off + wave_off + lane_off] = p;
+            }
+            base_off += tile_tot;
+            __syncthreads();
+        }
     }
-    __syncthreads();
-    if (tid == 0) {
-        int tile = 0, rank = work.rank;
-        while (rank > (int) work.hist[0][MAX_TILES + tile]) rank -= work.hist[0][MAX_TILES + tile++];
-        work.hist[1][MAX_TILES] = tile;
-        work.rank = rank;
-    }
-    __syncthreads();
-    const int tile = work.hist[1][MAX_TILES];
-    const int p0 = tile * THREADS + tid;
-    const unsigned long long tied = __ballot(p0 < complete && __float_as_uint(scores[p0]) == cutoff);
-    int tie_rank = __popcll(tied & ((1ull << lane) - 1)) + 1;
-    for (int w = 0; w < wave; ++w) tie_rank += work.hist[w][tile];
-    const int rank = work.rank;
-    for (int p = tid; p < complete; p += THREADS) {
-        const unsigned int score = __float_as_uint(scores[p]);
-        keep[p] = score > cutoff || (score == cutoff && (p < tile * THREADS || (p == p0 && tie_rank <= rank)));
-    }
+    if (list && tid == 0) list[0] = base_off;
 }
 
 template <int THREADS, bool SCORE_ONLY = false>
 __device__ __forceinline__ void qsa_select_large(const float * scores, uint8_t * keep, int complete,
-                                                 qsa_radix_storage<THREADS> & work) {
+                                                 qsa_radix_storage<THREADS> & work, int * list = nullptr) {
     const int tid = threadIdx.x, wave = tid >> 6;
     if (tid == 0) {
         work.cutoff = 0;
@@ -213,15 +246,268 @@ __device__ __forceinline__ void qsa_select_large(const float * scores, uint8_t *
                 rank -= work.hist[0][bin--];
             work.rank = rank;
             work.cutoff |= uint64_t(bin) << shift;
+            if constexpr (SCORE_ONLY) {
+                if (shift == 0) work.hist[1][0] = (rank == (int) work.hist[0][bin]) ? 1u : 0u;
+            }
         }
         __syncthreads();
     }
     if constexpr (SCORE_ONLY) {
-        qsa_keep_score_ties<THREADS>(scores, keep, complete, work);
+        const bool all_ties = work.hist[1][0] != 0;
+        __syncthreads();
+        qsa_keep_score_ties<THREADS>(scores, keep, complete, work, list, all_ties);
     } else {
         for (int p = tid; p < complete; p += THREADS)
             keep[p] = qsa_key(scores, p) >= work.cutoff;
     }
+}
+
+// Fast 2-pass top-512 selector + ascending list compaction for 512-thread blocks (V8_T sparse gather).
+// Pass 1: 12-bit top-of-float histogram (4096 bins in 16 KB LDS) + parallel 512-thread cutoff scan.
+// Pass 2: single coalesced pass collecting `above` pools (> cutoff_hi) and `cand` pools (== cutoff_hi) in ascending order.
+// LDS: 3-pass radix on <= 2048 candidates + 512-element bitonic sort -> single coalesced write to `list`.
+// Falls back to `qsa_select_large<512, true>` if > 2048 pools fall into the cutoff bin.
+constexpr int QSA_FAST12_MAX_CAND = 2048;
+struct qsa_fast12_storage {
+    union {
+        uint32_t hist[4096];
+        struct {
+            uint32_t cand_u[QSA_FAST12_MAX_CAND];
+            int      cand_p[QSA_FAST12_MAX_CAND];
+        } c;
+        qsa_radix_storage<512> fallback;
+    } u;
+    int      above_p[QSA_KEEP];
+    uint32_t h256[256];
+    uint32_t wtot[8];
+    uint32_t cutoff_hi;
+    int      above;
+    int      in_bin;
+    uint32_t cutoff_u;
+    int      rank;
+    int      all_ties;
+};
+
+__device__ __forceinline__ void qsa_select_fast12(const float * scores, uint8_t * keep, int complete,
+                                                  qsa_fast12_storage & sm, int * list) {
+    static_assert(QSA_KEEP == 512);
+    const int tid = threadIdx.x, wave = tid >> 6, lane = tid & 63;
+
+    // Pass 1: 12-bit histogram over non-negative float scores (bits [30:19]).
+    for (int b = tid; b < 4096; b += 512) sm.u.hist[b] = 0u;
+    __syncthreads();
+    for (int p = tid; p < complete; p += 512) {
+        const uint32_t bin = __float_as_uint(scores[p]) >> 19;
+        const uint32_t common = __builtin_amdgcn_readfirstlane(bin);
+        const unsigned long long same = __ballot(bin == common);
+        if (bin != common)
+            atomicAdd(&sm.u.hist[bin], 1u);
+        else if (lane == __ffsll(same) - 1)
+            atomicAdd(&sm.u.hist[common], __popcll(same));
+    }
+    __syncthreads();
+
+    // Parallel descending prefix sum over 4096 bins (8 bins per thread).
+    const int chunk_base = (511 - tid) * 8;
+    int s = 0;
+    #pragma unroll
+    for (int k = 7; k >= 0; --k) s += (int) sm.u.hist[chunk_base + k];
+    int x = s;
+    #pragma unroll
+    for (int o = 1; o < 64; o <<= 1) {
+        const int y = __shfl_up(x, o, 64);
+        if (lane >= o) x += y;
+    }
+    if (lane == 63) sm.wtot[wave] = (uint32_t) x;
+    __syncthreads();
+    int w_off = 0;
+    #pragma unroll
+    for (int w = 0; w < 8; ++w) if (w < wave) w_off += (int) sm.wtot[w];
+    const int incl = w_off + x;
+    const int excl = incl - s;
+    if (excl < QSA_KEEP && incl >= QSA_KEEP) {
+        int acc = excl;
+        for (int k = 7; k >= 0; --k) {
+            const int b = chunk_base + k;
+            const int c = (int) sm.u.hist[b];
+            if (acc + c >= QSA_KEEP) {
+                sm.cutoff_hi = (uint32_t) b;
+                sm.above = acc;
+                sm.in_bin = c;
+                break;
+            }
+            acc += c;
+        }
+    }
+    __syncthreads();
+
+    const uint32_t cutoff_hi = sm.cutoff_hi;
+    const int above = sm.above;
+    const int in_bin = sm.in_bin;
+    if (in_bin > QSA_FAST12_MAX_CAND) {
+        qsa_select_large<512, true>(scores, keep, complete, sm.u.fallback, list);
+        return;
+    }
+
+    // Pass 2: single coalesced tile scan to collect above_p[] and cand_u[]/cand_p[] in ascending p order.
+    const bool take_all_bin = (above + in_bin == QSA_KEEP);
+    const int tiles = (complete + 511) >> 9;
+    int a_base = 0, c_base = 0;
+    for (int t_idx = 0; t_idx < tiles; ++t_idx) {
+        const int p = t_idx * 512 + tid;
+        uint32_t u = 0u;
+        bool is_a = false, is_c = false;
+        if (p < complete) {
+            u = __float_as_uint(scores[p]);
+            const uint32_t bin = u >> 19;
+            is_a = take_all_bin ? (bin >= cutoff_hi) : (bin > cutoff_hi);
+            is_c = !take_all_bin && (bin == cutoff_hi);
+        }
+        const unsigned long long am = __ballot(is_a);
+        const unsigned long long cm = __ballot(is_c);
+        if (lane == 0) sm.wtot[wave] = (uint32_t) __popcll(am) | ((uint32_t) __popcll(cm) << 16);
+        __syncthreads();
+        int aw_off = 0, a_tot = 0, cw_off = 0, c_tot = 0;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            const uint32_t pk = sm.wtot[w];
+            const int ac = (int) (pk & 0xffffu), cc = (int) (pk >> 16);
+            if (w < wave) { aw_off += ac; cw_off += cc; }
+            a_tot += ac; c_tot += cc;
+        }
+        const unsigned long long lmask = (1ull << lane) - 1ull;
+        if (is_a) sm.above_p[a_base + aw_off + __popcll(am & lmask)] = p;
+        if (is_c) {
+            const int idx = c_base + cw_off + __popcll(cm & lmask);
+            sm.u.c.cand_u[idx] = u;
+            sm.u.c.cand_p[idx] = p;
+        }
+        a_base += a_tot;
+        c_base += c_tot;
+        __syncthreads();
+    }
+
+    if (take_all_bin) {
+        // above_p[0..511] is already in strictly ascending order!
+        list[1 + tid] = sm.above_p[tid];
+        if (tid == 0) list[0] = QSA_KEEP;
+        return;
+    }
+
+    // LDS 3-pass radix on the <= 2048 candidates (bits [18:11], [10:3], [2:0]).
+    if (tid == 0) {
+        sm.cutoff_u = cutoff_hi << 19;
+        sm.rank = QSA_KEEP - above;
+        sm.all_ties = 0;
+    }
+    __syncthreads();
+    constexpr int shifts[3] = {11, 3, 0};
+    constexpr int pshifts[3] = {19, 11, 3};
+    constexpr int nbins_a[3] = {256, 256, 8};
+    #pragma unroll
+    for (int pass = 0; pass < 3; ++pass) {
+        const int sh = shifts[pass], psh = pshifts[pass], nb = nbins_a[pass];
+        if (tid < nb) sm.h256[tid] = 0u;
+        __syncthreads();
+        const uint32_t prefix = sm.cutoff_u >> psh;
+        for (int i = tid; i < in_bin; i += 512) {
+            const uint32_t u = sm.u.c.cand_u[i];
+            if ((u >> psh) == prefix) atomicAdd(&sm.h256[(u >> sh) & (nb - 1)], 1u);
+        }
+        __syncthreads();
+        if (tid < 256) {
+            const int b = nb - 1 - tid;
+            const int c = (tid < nb) ? (int) sm.h256[b] : 0;
+            int cx = c;
+            #pragma unroll
+            for (int o = 1; o < 64; o <<= 1) {
+                const int y = __shfl_up(cx, o, 64);
+                if (lane >= o) cx += y;
+            }
+            if (lane == 63) sm.wtot[wave] = (uint32_t) cx;
+            __syncthreads();
+            int wo = 0;
+            #pragma unroll
+            for (int w = 0; w < 4; ++w) if (w < wave) wo += (int) sm.wtot[w];
+            const int ci = wo + cx, ce = ci - c;
+            const int rk = sm.rank;
+            if (tid < nb && ce < rk && ci >= rk) {
+                sm.cutoff_u |= ((uint32_t) b) << sh;
+                sm.rank = rk - ce;
+                if (pass == 2) sm.all_ties = (sm.rank == c) ? 1 : 0;
+            }
+        } else {
+            __syncthreads();
+        }
+        __syncthreads();
+    }
+
+    // Append the winning (QSA_KEEP - above) candidates into sm.above_p[above..511].
+    const uint32_t cutoff_u = sm.cutoff_u;
+    const int rk = sm.rank;
+    const bool all_ties = sm.all_ties != 0;
+    const int c_tiles = (in_bin + 511) >> 9;
+    int out_base = above, tie_base = 0;
+    for (int ct = 0; ct < c_tiles; ++ct) {
+        const int i = ct * 512 + tid;
+        bool is_gt = false, is_eq = false;
+        if (i < in_bin) {
+            const uint32_t u = sm.u.c.cand_u[i];
+            is_gt = u > cutoff_u;
+            is_eq = (u == cutoff_u);
+        }
+        bool keep_c = false;
+        if (all_ties) {
+            keep_c = is_gt || is_eq;
+        } else {
+            const unsigned long long em = __ballot(is_eq);
+            if (lane == 0) sm.wtot[wave] = (uint32_t) __popcll(em);
+            __syncthreads();
+            int ew_off = 0, e_tot = 0;
+            #pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                const int ec = (int) sm.wtot[w];
+                if (w < wave) ew_off += ec;
+                e_tot += ec;
+            }
+            const int tie_idx = tie_base + ew_off + __popcll(em & ((1ull << lane) - 1ull));
+            keep_c = is_gt || (is_eq && tie_idx < rk);
+            tie_base += e_tot;
+            __syncthreads();
+        }
+        const unsigned long long km = __ballot(keep_c);
+        if (lane == 0) sm.wtot[wave] = (uint32_t) __popcll(km);
+        __syncthreads();
+        int kw_off = 0, k_tot = 0;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            const int kc = (int) sm.wtot[w];
+            if (w < wave) kw_off += kc;
+            k_tot += kc;
+        }
+        if (keep_c) sm.above_p[out_base + kw_off + __popcll(km & ((1ull << lane) - 1ull))] = sm.u.c.cand_p[i];
+        out_base += k_tot;
+        __syncthreads();
+    }
+
+    // Bitonic sort 512 kept pool indices in LDS -> strictly ascending order.
+    for (int k = 2; k <= 512; k <<= 1) {
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            const int ixj = tid ^ j;
+            if (ixj > tid) {
+                const int a = sm.above_p[tid];
+                const int b = sm.above_p[ixj];
+                const bool asc = (tid & k) == 0;
+                if ((asc && a > b) || (!asc && a < b)) {
+                    sm.above_p[tid] = b;
+                    sm.above_p[ixj] = a;
+                }
+            }
+            __syncthreads();
+        }
+    }
+    list[1 + tid] = sm.above_p[tid];
+    if (tid == 0) list[0] = QSA_KEEP;
 }
 
 // Decode: the kept pools in ascending order, list[0] = count, list[1..] = the pools. One block,

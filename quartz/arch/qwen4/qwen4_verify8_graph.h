@@ -506,13 +506,19 @@ __global__ void __launch_bounds__(256) k_v8_wkv_idx(const q4c_args * Ap, const q
             const float * weight = is_key ? (L.index.wk + (size_t) r * D)
                                           : (L.index.wq + (size_t) (r - IDXD) * D);
             const int pos0 = ws->meta.pos0;
+            const float * mx[V8_T];
             float acc[V8_T];
             #pragma unroll
-            for (int t = 0; t < V8_T; ++t) acc[t] = 0.f;
-            for (int i = lane; i < D; i += 64) {
-                const float w = weight[i];
+            for (int t = 0; t < V8_T; ++t) { mx[t] = Ap[t].mixed; acc[t] = 0.f; }
+            for (int i = lane; i < D; i += 128) {
+                const float w0 = weight[i];
+                const float w1 = weight[i + 64];
                 #pragma unroll
-                for (int t = 0; t < V8_T; ++t) acc[t] = fmaf(w, Ap[t].mixed[i], acc[t]);
+                for (int t = 0; t < V8_T; ++t) {
+                    const float m0 = mx[t][i], m1 = mx[t][i + 64];
+                    acc[t] = fmaf(w0, m0, acc[t]);
+                    acc[t] = fmaf(w1, m1, acc[t]);
+                }
             }
             #pragma unroll
             for (int t = 0; t < V8_T; ++t) {
@@ -569,49 +575,66 @@ __global__ void __launch_bounds__(512) k_v8_qsa_pool_query(const q4c_args * Ap, 
         qsa_pool(L.index, (pos + 1) / CRATIO - 1, Ap[0].rope_base, Ap[0].eps);
 }
 
+// Adapted from qsa_score_gemm (qwen4_qsa.h): ncu blocks x 512 threads (8 waves = V8_T rows).
+// Each wave owns 1 row t = w, keeps its q[4][128] in VGPRs, and all 8 waves share the
+// 64-pool key tile in 24 KB LDS. Zero ds_bpermute shuffles (only 3 single-cycle DPP ops),
+// 8x HBM reuse of L.index.pooled, and 100% bit-identical to qsa_scores.
 __global__ void __launch_bounds__(512) k_v8_qsa_score(const q4c_args * Ap, const q4_v8_ws * ws, int il) {
+    __shared__ __attribute__((aligned(16))) __half ks[QSG_SUB][8][QSG_PAD]; // 24 KB
     const q4c_layer & L = Ap[0].L[il];
     if (!L.index.raw) return;
     const int pos0 = ws->meta.pos0;
     const int first = max(0, QSA_FIRST - pos0);
     if (first >= V8_T) return;
-    const int tid = threadIdx.x, wave = tid >> 6, lane = tid & 63;
-    const int nb = gridDim.x;
-    constexpr int QS_V = 4;
-    #pragma unroll 1
-    for (int t0 = 0; t0 < V8_T; t0 += QS_V) {
-        if (t0 + QS_V <= first) continue;
-        float lo[QS_V][NIDX], hi[QS_V][NIDX];
+    const int tid = threadIdx.x, w = tid >> 6, lane = tid & 63, c = lane & 7, slot = lane >> 3;
+    const int last_complete = (pos0 + V8_T) / CRATIO;
+    const bool row_ok = w >= first;
+    const int rend = row_ok ? (pos0 + w + 1) / CRATIO : 0;
+    float * const sc_row = Ap[w].index_scores;
+    float qlo[NIDX][8], qhi[NIDX][8];
+    const float * const qr = Ap[w].index_q;
+    #pragma unroll
+    for (int h = 0; h < NIDX; ++h) {
         #pragma unroll
-        for (int dt = 0; dt < QS_V; ++dt) {
-            const int t = t0 + dt;
-            if (t < first) continue;
-            const float * q = Ap[t].index_q;
+        for (int m = 0; m < 8; ++m) {
+            qlo[h][m] = row_ok ? qr[h * IDXD + c + 8 * m] : 0.f;
+            qhi[h][m] = row_ok ? qr[h * IDXD + 64 + c + 8 * m] : 0.f;
+        }
+    }
+    const __half * const pooled = L.index.pooled;
+    for (int base = blockIdx.x * QSG_SUB; base < last_complete; base += gridDim.x * QSG_SUB) {
+        __syncthreads();
+        for (int i = tid; i < QSG_SUB * (IDXD / 8); i += 512) {
+            const int pl = i / (IDXD / 8), e0 = (i % (IDXD / 8)) * 8, pp = base + pl;
+            uint4 v = make_uint4(0, 0, 0, 0);
+            if (pp < last_complete) v = *(const uint4 *) (pooled + (size_t) pp * IDXD + e0);
+            const __half * hv = (const __half *) &v;
+            const int m = (e0 & 63) >> 3, off = e0 >= 64 ? 8 : 0;
+            #pragma unroll
+            for (int cc = 0; cc < 8; ++cc) ks[pl][cc][off + m] = hv[cc];
+        }
+        __syncthreads();
+        const int nsub = min(QSG_SUB, last_complete - base);
+        for (int pl = slot; pl < nsub; pl += 8) {
+            const uint4 a = *(const uint4 *) &ks[pl][c][0], b = *(const uint4 *) &ks[pl][c][8];
+            const __half * ha = (const __half *) &a, * hb = (const __half *) &b;
+            float klo[8], khi[8];
+            #pragma unroll
+            for (int m = 0; m < 8; ++m) { klo[m] = __half2float(ha[m]); khi[m] = __half2float(hb[m]); }
+            float sum = 0.f;
             #pragma unroll
             for (int h = 0; h < NIDX; ++h) {
-                lo[dt][h] = q[h * IDXD + lane];
-                hi[dt][h] = q[h * IDXD + lane + 64];
-            }
-        }
-        const int last_complete = (pos0 + t0 + QS_V) / CRATIO;
-        for (int p = wave * nb + blockIdx.x; p < last_complete; p += nb * CY_W) {
-            const __half * key = L.index.pooled + (size_t) p * IDXD;
-            const float k0 = __half2float(key[lane]), k1 = __half2float(key[lane + 64]);
-            #pragma unroll
-            for (int dt = 0; dt < QS_V; ++dt) {
-                const int t = t0 + dt;
-                if (t < first || p >= (pos0 + t + 1) / CRATIO) continue;
-                float term[NIDX];
+                float tt[8];
                 #pragma unroll
-                for (int h = 0; h < NIDX; ++h)
-                    term[h] = k0 * lo[dt][h] + k1 * hi[dt][h];
-                cy_wsum_even32_batch(term);
-                float score = 0.f;
-                #pragma unroll
-                for (int h = 0; h < NIDX; ++h)
-                    score += fmaxf(0.f, term[h] + qz_dpp<0xB1>(term[h]));
-                if (lane == 0) Ap[t].index_scores[p] = score;
+                for (int m = 0; m < 8; ++m) tt[m] = __builtin_fmaf(qlo[h][m], klo[m], __fmul_rn(khi[m], qhi[h][m]));
+                float x = ((tt[0] + tt[4]) + (tt[2] + tt[6])) + ((tt[1] + tt[5]) + (tt[3] + tt[7]));
+                x += qz_dpp<0x12c, false>(x);
+                x += qz_dpp<0x4e, false>(x);
+                x += qz_dpp<0xb1, false>(x);
+                sum += fmaxf(0.f, x);
             }
+            const int pp = base + pl;
+            if (c == 0 && pp < rend) sc_row[pp] = sum;
         }
     }
 }
@@ -620,6 +643,7 @@ __global__ void __launch_bounds__(512) k_v8_qsa_select_compact(const q4c_args * 
     __shared__ union {
         qsa_sort<CY_T>::storage_type index_sort;
         qsa_radix_storage<CY_T> index_radix;
+        qsa_fast12_storage fast12;
     } sm;
     const q4c_layer & L = Ap[0].L[il];
     if (!L.index.raw) return;
@@ -627,13 +651,16 @@ __global__ void __launch_bounds__(512) k_v8_qsa_select_compact(const q4c_args * 
     const int pos = ws->meta.pos0 + t;
     if (pos < QSA_FIRST) return;
     const int complete = (pos + 1) / CRATIO;
-    if (complete <= QSA_SHORT_POOLS)
+    if (complete <= QSA_SHORT_POOLS) {
         qsa_select<CY_T>(Ap[t].index_scores, Ap[t].index_keep, complete, sm.index_sort);
-    else
-        qsa_select_large<CY_T>(Ap[t].index_scores, Ap[t].index_keep, complete, sm.index_radix);
-    if (Ap[0].index_gather) {
-        __syncthreads();
-        qsa_compact<CY_T>(Ap[t].index_keep, complete, Ap[t].index_list);
+        if (Ap[0].index_gather) {
+            __syncthreads();
+            qsa_compact<CY_T>(Ap[t].index_keep, complete, Ap[t].index_list);
+        }
+    } else if (Ap[0].index_gather) {
+        qsa_select_fast12(Ap[t].index_scores, Ap[t].index_keep, complete, sm.fast12, Ap[t].index_list);
+    } else {
+        qsa_select_large<CY_T, true>(Ap[t].index_scores, Ap[t].index_keep, complete, sm.index_radix, nullptr);
     }
 }
 
@@ -1316,12 +1343,14 @@ static inline void q4_v8_enqueue(const q4c_args & Ah, const q4c_args * verify_d,
                         hipLaunchKernelGGL(k_v8_qsa_select_compact, dim3(V8_T), dim3(512), 0, st, verify_d, ws_d, il);
                     }
                 }
+                constexpr int NS_SP_MAX = (QSA_KEEP * CRATIO + CRATIO - 1 + Q4_FL_TP - 1) / Q4_FL_TP;
+                const int ns_sp = (SPARSE && Ah.index_gather && NS_SP_MAX < ns) ? NS_SP_MAX : ns;
                 if constexpr (SPARSE) {
-                    hipLaunchKernelGGL(k_v8_flash_sparse, dim3(ns, V8_T), dim3(512), 0, st, verify_d, ws_d, il, ns);
+                    hipLaunchKernelGGL(k_v8_flash_sparse, dim3(ns_sp, V8_T), dim3(512), 0, st, verify_d, ws_d, il, ns_sp);
                 } else {
                     hipLaunchKernelGGL(k_v8_flash_dense, dim3(ns, 2), dim3(512), 0, st, verify_d, ws_d, il, ns);
                 }
-                hipLaunchKernelGGL((k_v8_flash_reduce<SPARSE>), dim3(V8_T * QR_HQL), dim3(256), 0, st, verify_d, ws_d, il, ns);
+                hipLaunchKernelGGL((k_v8_flash_reduce<SPARSE>), dim3(V8_T * QR_HQL), dim3(256), 0, st, verify_d, ws_d, il, ns_sp);
                 hipLaunchKernelGGL((k_v8_quant_d<2>), dim3(V8_T), dim3(512), 0, st, verify_d, ws_d, -1);
                 hipLaunchKernelGGL((k_v8_gemv_2k<1>), dim3(180), dim3(256), 0, st, verify_d, ws_d,
                                    (const char *) L.wo.v, L.wo.s, D);
