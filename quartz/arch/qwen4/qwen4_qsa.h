@@ -22,9 +22,11 @@ __global__ void qsa_bf16_to_float(const uint16_t * in, float * out, int n) {
     if (i < n) out[i] = __uint_as_float((uint32_t) in[i] << 16);
 }
 
-// One wave handles a 128-channel head. Text positions share the three M-RoPE axes.
+// One wave handles a 128-channel head. The three positions are the M-RoPE (t, y, x) of the
+// row's first member (a pool) or of the row itself (a query); text rows pass one value three
+// times, which keeps the text-only arithmetic bit-identical.
 __device__ __forceinline__ float2 qsa_norm_rope(float lo, float hi, const float * norm,
-                                               int pos, float base, float eps) {
+                                               int pt, int py, int px, float base, float eps) {
     const int lane = threadIdx.x & 63;
     const float inv = 1.f / sqrtf(qr_wsum(lo * lo + hi * hi) / IDXD + eps);
     lo = lo * inv * norm[lane];
@@ -32,14 +34,16 @@ __device__ __forceinline__ float2 qsa_norm_rope(float lo, float hi, const float 
     const float other = __shfl_xor(lo, ROPE / 2, 64);
     if (lane < ROPE) {
         const int i = lane % (ROPE / 2);
-        const float theta = (float) pos * powf(base, -2.f * i / ROPE);
+        const int ax = i % 3 == 0 ? pt : (i % 3 == 1 ? py : px);
+        const float theta = (float) ax * powf(base, -2.f * i / ROPE);
         const float c = cosf(theta), s = sinf(theta);
         lo = lane < ROPE / 2 ? lo * c - other * s : other * s + lo * c;
     }
     return make_float2(lo, hi);
 }
 
-__device__ __forceinline__ void qsa_pool(const qsa_layer & layer, int pool, float base, float eps) {
+__device__ __forceinline__ void qsa_pool(const qsa_layer & layer, int pool,
+                                         int pt, int py, int px, float base, float eps) {
     const int lane = threadIdx.x & 63;
     const __half * raw = layer.raw + (size_t) pool * CRATIO * IDXD;
     float lo = 0.f, hi = 0.f;
@@ -48,15 +52,18 @@ __device__ __forceinline__ void qsa_pool(const qsa_layer & layer, int pool, floa
         lo += __half2float(raw[j * IDXD + lane]);
         hi += __half2float(raw[j * IDXD + lane + 64]);
     }
-    const float2 key = qsa_norm_rope(lo / CRATIO, hi / CRATIO, layer.knorm, pool * CRATIO, base, eps);
+    // a pooled key is rotated to the M-RoPE position of its first member, as llama.cpp's
+    // new_pool_pos does
+    const float2 key = qsa_norm_rope(lo / CRATIO, hi / CRATIO, layer.knorm, pt, py, px, base, eps);
     __half * dst = layer.pooled + (size_t) pool * IDXD;
     dst[lane] = __float2half(key.x);
     dst[lane + 64] = __float2half(key.y);
 }
 
-__device__ __forceinline__ void qsa_query(float * q, const float * norm, int pos, float base, float eps) {
+__device__ __forceinline__ void qsa_query(float * q, const float * norm,
+                                          int pt, int py, int px, float base, float eps) {
     const int lane = threadIdx.x & 63;
-    const float2 v = qsa_norm_rope(q[lane], q[lane + 64], norm, pos, base, eps);
+    const float2 v = qsa_norm_rope(q[lane], q[lane + 64], norm, pt, py, px, base, eps);
     q[lane] = v.x;
     q[lane + 64] = v.y;
 }
@@ -659,13 +666,16 @@ __global__ void qsa_store_raw(const float * from, __half * raw, int count) {
     if (i < count) raw[i] = __float2half(from[i]);
 }
 
-__global__ void qsa_pool_rows(qsa_layer layer, int first, float base, float eps) {
-    qsa_pool(layer, first + blockIdx.x, base, eps);
+__global__ void qsa_pool_rows(qsa_layer layer, int first, const int * rope3, float base, float eps) {
+    const int pool = first + blockIdx.x, j = pool * CRATIO;
+    if (rope3) qsa_pool(layer, pool, rope3[3 * j], rope3[3 * j + 1], rope3[3 * j + 2], base, eps);
+    else qsa_pool(layer, pool, j, j, j, base, eps);
 }
 
-__global__ void qsa_query_rows(float * query, const float * norm, int first_pos, float base, float eps) {
-    const int row = blockIdx.x, head = threadIdx.x >> 6;
-    qsa_query(query + ((size_t) row * NIDX + head) * IDXD, norm, first_pos + row, base, eps);
+__global__ void qsa_query_rows(float * query, const float * norm, int first_pos, const int * rope3, float base, float eps) {
+    const int row = blockIdx.x, head = threadIdx.x >> 6, j = first_pos + row;
+    if (rope3) qsa_query(query + ((size_t) row * NIDX + head) * IDXD, norm, rope3[3 * j], rope3[3 * j + 1], rope3[3 * j + 2], base, eps);
+    else qsa_query(query + ((size_t) row * NIDX + head) * IDXD, norm, j, j, j, base, eps);
 }
 
 __global__ void qsa_mask_rows(const __half * pooled, const float * q, uint8_t * keep,

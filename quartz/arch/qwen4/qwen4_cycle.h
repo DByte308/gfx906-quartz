@@ -78,6 +78,12 @@ struct q4c_args {
     int * xerr;
     int card;
     float eps, rope_base, escale;
+    // images move the rope behind the arena: a decode position q ropes at q + rope_shift,
+    // and a QSA pool of prompt rows ropes at the stored (t, y, x) (rope3, rope3_n rows;
+    // pools past the prompt rope at their first member's q + rope_shift)
+    int rope_shift = 0;
+    const int * rope3 = nullptr;
+    int rope3_n = 0;
     q4c_dbg dbg;
 };
 
@@ -86,6 +92,19 @@ struct q4c_batch {
     int tok[Q4_TMAX];
     q4c_rows rows[Q4_TMAX];
 };
+
+// The decode QSA rope positions: a query row is text, roped at pos + rope_shift on all
+// three axes; a completed pool ropes at its first member's M-RoPE position - the stored
+// (t, y, x) for prompt rows, q + rope_shift past them (as llama.cpp's new_pool_pos).
+__device__ __forceinline__ void cy_qsa_query(const q4c_args & A, const qsa_layer & L, float * q, int pos) {
+    const int r = pos + A.rope_shift;
+    qsa_query(q, L.qnorm, r, r, r, A.rope_base, A.eps);
+}
+__device__ __forceinline__ void cy_qsa_pool(const q4c_args & A, const qsa_layer & L, int pool) {
+    const int j = pool * CRATIO;
+    if (A.rope3 && j < A.rope3_n) qsa_pool(L, pool, A.rope3[3 * j], A.rope3[3 * j + 1], A.rope3[3 * j + 2], A.rope_base, A.eps);
+    else { const int r = j + A.rope_shift; qsa_pool(L, pool, r, r, r, A.rope_base, A.eps); }
+}
 struct q4c_mtp_cu {
     int tok[Q4_MTP_TMAX - 1];
     int pos[Q4_MTP_TMAX - 1];
@@ -1745,7 +1764,7 @@ __global__ void __launch_bounds__(CY_T) q4_cycle(qz_barrier_state * bst, const q
                     float o = sm.w.x[tid];
                     if (tid < ROPE) {
                         const int i = tid % (ROPE / 2);
-                        const float th = (float) pos * powf(A.rope_base, -2.f * i / ROPE);
+                        const float th = (float) (pos + A.rope_shift) * powf(A.rope_base, -2.f * i / ROPE);
                         const float c = cosf(th), sn = sinf(th);
                         o = tid < ROPE / 2 ? sm.w.x[i] * c - sm.w.x[i + ROPE / 2] * sn : sm.w.x[i] * sn + sm.w.x[i + ROPE / 2] * c;
                     }
@@ -1757,9 +1776,9 @@ __global__ void __launch_bounds__(CY_T) q4_cycle(qz_barrier_state * bst, const q
             const int complete = (pos + 1) / CRATIO;
             if (index && blockIdx.x == QR_HQL + 1) {
                 if (wave < NIDX && sparse)
-                    qsa_query(A.index_q + wave * IDXD, L.index.qnorm, pos, A.rope_base, eps);
+                    cy_qsa_query(A, L.index, A.index_q + wave * IDXD, pos);
                 if (wave == NIDX && (pos + 1) % CRATIO == 0)
-                    qsa_pool(L.index, complete - 1, A.rope_base, eps);
+                    cy_qsa_pool(A, L.index, complete - 1);
             }
             bar();
             if (sparse) {
@@ -2736,7 +2755,7 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
                         float o = sm.w.x[tid];
                         if (tid < ROPE) {
                             const int i = tid % (ROPE / 2);
-                            const float th = (float) pos * powf(A0.rope_base, -2.f * i / ROPE);
+                            const float th = (float) (pos + A0.rope_shift) * powf(A0.rope_base, -2.f * i / ROPE);
                             const float c = cosf(th), sn = sinf(th);
                             o = tid < ROPE / 2 ? sm.w.x[i] * c - sm.w.x[i + ROPE / 2] * sn : sm.w.x[i] * sn + sm.w.x[i + ROPE / 2] * c;
                         }
@@ -2750,9 +2769,9 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
                     const int pos = pos0 + t;
                     const int complete = (pos + 1) / CRATIO;
                     if (wave < NIDX && pos >= QSA_FIRST)
-                        qsa_query(Ap[t].index_q + wave * IDXD, L.index.qnorm, pos, A0.rope_base, eps);
+                        cy_qsa_query(Ap[t], L.index, Ap[t].index_q + wave * IDXD, pos);
                     if (wave == NIDX && (pos + 1) % CRATIO == 0)
-                        qsa_pool(L.index, complete - 1, A0.rope_base, eps);
+                        cy_qsa_pool(A0, L.index, complete - 1);
                 }
                 bar();
                 const uint8_t * keep[T];
@@ -3771,7 +3790,7 @@ __global__ void __launch_bounds__(CY_T) q4_mtp_cycle(
                 float o = sm.w.x[tid];
                 if (tid < ROPE) {
                     const int i = tid % (ROPE / 2);
-                    const float th = (float) pos * powf(A.rope_base, -2.f * i / ROPE);
+                    const float th = (float) (pos + A.rope_shift) * powf(A.rope_base, -2.f * i / ROPE);
                     const float c = cosf(th), sn = sinf(th);
                     o = tid < ROPE / 2 ? sm.w.x[i] * c - sm.w.x[i + ROPE / 2] * sn : sm.w.x[i] * sn + sm.w.x[i + ROPE / 2] * c;
                 }
@@ -3782,13 +3801,13 @@ __global__ void __launch_bounds__(CY_T) q4_mtp_cycle(
         }
         if (index && blockIdx.x == n_units) {
             if (wave < NIDX && sparse)
-                qsa_query(A.index_q + wave * IDXD, L.index.qnorm, cur_pos, A.rope_base, eps);
+                cy_qsa_query(A, L.index, A.index_q + wave * IDXD, cur_pos);
             if (wave == NIDX) {
                 for (int k = 0; k < cur_cu; ++k)
                     if ((cu.pos[k] + 1) % CRATIO == 0)
-                        qsa_pool(L.index, (cu.pos[k] + 1) / CRATIO - 1, A.rope_base, eps);
+                        cy_qsa_pool(A, L.index, (cu.pos[k] + 1) / CRATIO - 1);
                 if ((cur_pos + 1) % CRATIO == 0)
-                    qsa_pool(L.index, (cur_pos + 1) / CRATIO - 1, A.rope_base, eps);
+                    cy_qsa_pool(A, L.index, (cur_pos + 1) / CRATIO - 1);
             }
         }
     }
@@ -4402,6 +4421,7 @@ __global__ void __launch_bounds__(CY_T) q4_commit(const q4c_args * Ap, int pos0,
 // ---- host: the bring-up engine's weights and state, one cycle launch per card per token
 struct q4c_card {
     q4c_args h{}, rows[Q4_TMAX];
+    q4c_args draft_h[Q4_MTP_TMAX];   // host copies of the draft args, for set_mm's re-upload
     q4c_args * d = nullptr, * verify = nullptr, * draft = nullptr;
     q4c_batch * batch_d = nullptr;
     hparams * hp_d = nullptr;
@@ -4663,6 +4683,7 @@ struct q4c_engine : qr_engine {
             M.mtp_hnorm = K.mtp_hnorm;
             M.mtp_hidden = K.mtp_hidden;
             QR_CHECK(hipMemcpy(Q.draft, &M, sizeof(q4c_args), hipMemcpyHostToDevice));
+            Q.draft_h[0] = M;
             for (int t = 1; t < Q4_MTP_TMAX; ++t) {
                 q4c_args M_cu = M;
                 M_cu.R = alloc<float>(HCD, false);
@@ -4673,6 +4694,7 @@ struct q4c_engine : qr_engine {
                 M_cu.kr = alloc<float>(HD, false);
                 M_cu.vr = alloc<float>(HD, false);
                 QR_CHECK(hipMemcpy(Q.draft + t, &M_cu, sizeof(q4c_args), hipMemcpyHostToDevice));
+                Q.draft_h[t] = M_cu;
             }
         }
         fprintf(stderr, "qwen4 m2b: cycle grids %d / %d blocks of %d\n", Y[0].ncu, Y[1].ncu, CY_T);
@@ -4680,6 +4702,31 @@ struct q4c_engine : qr_engine {
     }
 
     int run_prompt(const int32_t * prompt, int n) { return run_prompt_as<q4c_engine>(prompt, n); }
+    // Images move the rope behind the arena: decode position q ropes at q + shift, and the
+    // QSA indexer's pools of prompt rows rope at rope3's (t, y, x) (rope3_n prompt rows;
+    // null rope3 and shift 0 is the text-only behaviour). Set per request, reset after.
+    void set_mm(int shift, const int * rope3_0, const int * rope3_1, int rope3_n) {
+        const int vrows = use_verify ? Q4_TMAX : Q4_MTP_TMAX;
+        const int * rope3[2] = {rope3_0, rope3_1};
+        for (int c = 0; c < 2; c++) {
+            on(c);
+            auto & Q = Y[c];
+            Q.h.rope_shift = shift; Q.h.rope3 = rope3[c]; Q.h.rope3_n = rope3_n;
+            QR_CHECK(hipMemcpy(Q.d, &Q.h, sizeof(q4c_args), hipMemcpyHostToDevice));
+            if (Q.verify) {
+                for (int t = 0; t < vrows; ++t) {
+                    Q.rows[t].rope_shift = shift; Q.rows[t].rope3 = rope3[c]; Q.rows[t].rope3_n = rope3_n;
+                }
+                QR_CHECK(hipMemcpy(Q.verify, Q.rows, sizeof(q4c_args) * vrows, hipMemcpyHostToDevice));
+            }
+            if (Q.draft && use_mtp) {
+                for (int t = 0; t < Q4_MTP_TMAX; ++t) {
+                    Q.draft_h[t].rope_shift = shift; Q.draft_h[t].rope3 = rope3[c]; Q.draft_h[t].rope3_n = rope3_n;
+                }
+                QR_CHECK(hipMemcpy(Q.draft, Q.draft_h, sizeof(q4c_args) * Q4_MTP_TMAX, hipMemcpyHostToDevice));
+            }
+        }
+    }
     void fetch_logits() {
         last_logits.resize((size_t) 2 * nvl);
         for (int c = 0; c < 2; c++) { on(c); QR_CHECK(hipMemcpy(last_logits.data() + (size_t) c * nvl, C[c].logits, (size_t) nvl * 4, hipMemcpyDeviceToHost)); }

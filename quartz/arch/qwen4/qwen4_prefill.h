@@ -21,6 +21,18 @@ constexpr int P4_NP = P4_M * NE_USED;         // (row, expert) pairs per chunk
 constexpr int P4_FL = FFE / 2, P4_FSL = FFS / 2;
 constexpr int P4_NQ = QR_CCHL + QR_HVL * SS;  // the GDN qkvz rows per card
 
+// A request's images (as qwen35's qz_mm_view): the encoded rows and the prompt's
+// per-row data, on each card. irow[m] is the image row prompt position m reads (-1
+// for a token); rope3[3m..] its M-RoPE (t, y, x). Every kernel keeps its text-only
+// arithmetic when the view is null or the row is a token, so text-only stays bit-identical.
+struct q4_mm_view {
+    const float * rows[2] = {};   // the request's image rows, D floats each, per card
+    const int * irow[2] = {};     // [n_pos] image row per prompt position, -1 for a token
+    const int * rope3[2] = {};    // [n_pos] (t, y, x) per prompt position
+    int n_pos = 0;                // the prompt's length
+    int shift = 0;                // decode rope shift: position q >= n_pos ropes at q + shift
+};
+
 // ---------------------------------------------------------------- helpers ----
 __device__ __forceinline__ float p4_bsum(float x, float * red) {   // 256 threads
     __syncthreads();
@@ -32,8 +44,22 @@ __device__ __forceinline__ float p4_bsum(float x, float * red) {   // 256 thread
 }
 
 // ------------------------------------------------------- GatedResidual ----
-__global__ void __launch_bounds__(256) k4_embed(const int * tok, const int8_t * ev, const __half * es, int64_t ld, float * R) {
-    const int row = blockIdx.x, id = tok[row];
+// Token embeddings. With irow (per prompt position, absolute), a row whose irow is >= 0
+// takes the image row's D floats into every stream, as llama.cpp repeats the projector
+// output over the hyper-connection streams ("hc_init").
+__global__ void __launch_bounds__(256) k4_embed(const int * tok, const int8_t * ev, const __half * es, int64_t ld, float * R,
+                                                int p0 = 0, const int * irow = nullptr, const float * img = nullptr) {
+    const int row = blockIdx.x, m = p0 + row;
+    if (irow && irow[m] >= 0) {
+        const float * ir = img + (size_t) irow[m] * D;
+        for (int d = threadIdx.x; d < D; d += 256) {
+            const float v = ir[d];
+            #pragma unroll
+            for (int s = 0; s < HC; s++) R[(size_t) row * HCD + s * D + d] = v;
+        }
+        return;
+    }
+    const int id = tok[row];
     for (int d = threadIdx.x; d < D; d += 256) {
         const float v = (float) ev[(int64_t) id * ld + d] * __half2float(es[(int64_t) id * (D / 32) + d / 32]);
         #pragma unroll
@@ -734,13 +760,15 @@ __global__ void __launch_bounds__(SS) k4_gdn_out(const float * o, const float * 
 }
 
 // ------------------------------------------------------------ attention ----
-// q (heads 0 .. HQL-1 -> q16) and k (head HQL -> kc, vc): RMS norm, rope, f16 store
+// q (heads 0 .. HQL-1 -> q16) and k (head HQL -> kc, vc): RMS norm, rope, f16 store.
+// With rope3 (per prompt position, absolute) pair i of row r ropes at rope3's (t, y, x)
+// chosen by i % 3 - the imrope sections - and at pos without it.
 template <bool KV_ONLY = false>
 __global__ void __launch_bounds__(HD) k4_attn_prep(const float * __restrict__ qg, const float * __restrict__ kr,
                                                    const float * __restrict__ vr, const float * __restrict__ qnw,
                                                    const float * __restrict__ knw, __half * __restrict__ q16,
                                                    __half * __restrict__ kc, __half * __restrict__ vc,
-                                                   int p0, float base, float eps) {
+                                                   int p0, float base, float eps, const int * rope3 = nullptr) {
     __shared__ float sx[HD], red[HD / 64];
     constexpr int heads = KV_ONLY ? 1 : QR_HQL + 1;
     const int row = blockIdx.x / heads, h = KV_ONLY ? QR_HQL : blockIdx.x % heads;
@@ -761,7 +789,8 @@ __global__ void __launch_bounds__(HD) k4_attn_prep(const float * __restrict__ qg
     float o = sx[t];
     if (t < ROPE) {
         const int i = t % (ROPE / 2);
-        const float th = (float) pos * powf(base, -2.f * i / ROPE);
+        const int rpos = rope3 ? rope3[3 * (p0 + row) + i % 3] : pos;
+        const float th = (float) rpos * powf(base, -2.f * i / ROPE);
         const float c = cosf(th), sn = sinf(th);
         o = t < ROPE / 2 ? sx[i] * c - sx[i + ROPE / 2] * sn : sx[i] * sn + sx[i + ROPE / 2] * c;
     }
@@ -1714,13 +1743,17 @@ __global__ void __launch_bounds__(256) k4_ple_hist(const float * xn, int p0, int
 }
 
 // The draft cache at position p pairs token[p] with target residual[p-1].
+// MTP entry inputs: the token embedding (the image row when irow says so, as the mixed
+// embd input does in llama.cpp) followed by the normalized hidden of the previous row.
 __global__ void k4_mtp_input(const int * tokens, const int8_t * emb, const __half * scale, int64_t ld,
                              const float * previous, const float * batch_h, const float * enorm,
-                             const float * hnorm, float eps, int stream, float * out) {
-    const int row = blockIdx.x, t = threadIdx.x, tok = tokens[row];
+                             const float * hnorm, float eps, int stream, float * out,
+                             int p0 = 0, const int * irow = nullptr, const float * img = nullptr) {
+    const int row = blockIdx.x, t = threadIdx.x, m = p0 + row, tok = tokens[row];
     const float * h = (row == 0 ? previous : batch_h + (size_t) (row - 1) * HCD) + stream * D;
+    const float * ir = irow && irow[m] >= 0 ? img + (size_t) irow[m] * D : nullptr;
     auto e = [&](int i) {
-        return (float) emb[(int64_t) tok * ld + i] * __half2float(scale[(int64_t) tok * (D / 32) + i / 32]);
+        return ir ? ir[i] : (float) emb[(int64_t) tok * ld + i] * __half2float(scale[(int64_t) tok * (D / 32) + i / 32]);
     };
     float es = 0.f, hs = 0.f;
     for (int i = t; i < D; i += blockDim.x) { const float x = e(i); es += x * x; hs += h[i] * h[i]; }
@@ -1905,7 +1938,8 @@ struct q4p_engine : q4c_engine {
         throw qr_error{};
     }
 
-    void prefill_index(p4_card & b, const qsa_layer & layer, int p0, int m, int first_sparse, hipStream_t st = nullptr) {
+    void prefill_index(p4_card & b, const qsa_layer & layer, int p0, int m, int first_sparse, hipStream_t st = nullptr,
+                       const int * rope3 = nullptr) {
         hipStream_t s = st ? st : b.st;
         index_blas_check(rocblas_set_stream(b.index_blas, s));
         auto project = [&](const float * weights, const float * inputs, float * output, int width, int rows) {
@@ -1916,11 +1950,11 @@ struct q4p_engine : q4c_engine {
         project(layer.wk, b.MIX, b.index_raw, IDXD, m);
         qsa_store_raw<<<(m * IDXD + 255) / 256, 256, 0, s>>>(b.index_raw, layer.raw + (size_t) p0 * IDXD, m * IDXD);
         const int pooled = (p0 + m) / CRATIO - p0 / CRATIO;
-        if (pooled > 0) qsa_pool_rows<<<pooled, 64, 0, s>>>(layer, p0 / CRATIO, hp.rope_base, hp.eps);
+        if (pooled > 0) qsa_pool_rows<<<pooled, 64, 0, s>>>(layer, p0 / CRATIO, rope3, hp.rope_base, hp.eps);
         const int sparse_rows = p0 + m - first_sparse;
         if (sparse_rows > 0) {
             project(layer.wq, b.MIX + (size_t) (first_sparse - p0) * D, b.index_q, NIDX * IDXD, sparse_rows);
-            qsa_query_rows<<<sparse_rows, NIDX * 64, 0, s>>>(b.index_q, layer.qnorm, first_sparse, hp.rope_base, hp.eps);
+            qsa_query_rows<<<sparse_rows, NIDX * 64, 0, s>>>(b.index_q, layer.qnorm, first_sparse, rope3, hp.rope_base, hp.eps);
             const int stride = capacity / CRATIO;
             const int complete = (p0 + m) / CRATIO;
             if (!b.index_scores) {
@@ -2046,19 +2080,22 @@ struct q4p_engine : q4c_engine {
 
     // Fill only the draft K/V and indexer cache for known tokens. The FFN and
     // vocabulary projection are needed for a proposal, never for catch-up.
-    void mtp_fill(const int32_t * tokens, int p0, int m, const float * const * input = nullptr) {
+    void mtp_fill(const int32_t * tokens, int p0, int m, const float * const * input = nullptr,
+                  const q4_mm_view * mm = nullptr) {
         const int Mp = (m + PF_MT - 1) / PF_MT * PF_MT;
         for (int c = 0; c < 2; ++c) {
             on(c);
             auto & b = P[c];
             const auto & K = C[c];
             const auto & l = K.ly[MTP];
+            const int * irow = mm ? mm->irow[c] : nullptr;
+            const float * imgr = mm ? mm->rows[c] : nullptr;
             if (input)
                 QR_CHECK(hipMemcpyAsync(b.TOK, tokens, (size_t) m * sizeof(int32_t), hipMemcpyHostToDevice, b.st));
             const float * previous = input ? input[c] : K.mtp_hidden;
             for (int stream = 0; stream < HC; ++stream) {
                 k4_mtp_input<<<m, 256, 0, b.st>>>(b.TOK, K.emb_v, K.emb_s, K.emb_ld,
-                    previous, b.R, K.mtp_enorm, K.mtp_hnorm, hp.eps, stream, b.Y);
+                    previous, b.R, K.mtp_enorm, K.mtp_hnorm, hp.eps, stream, b.Y, p0, irow, imgr);
                 pf_quant<<<m, 256, 0, b.st>>>(b.Y, 2 * D, 2 * D, b.P8K.q, b.P8K.s, Mp, 0);
                 gemm(c, b.P8K, K.mtp_eh, b.MIX, D, D, m, Mp);
                 k4_mtp_put<<<m, 256, 0, b.st>>>(b.MIX, b.mtp_R, stream);
@@ -2069,16 +2106,16 @@ struct q4p_engine : q4c_engine {
             gemm(c, b.P2K, l.wk, b.KR, HD, HD, m, Mp);
             gemm(c, b.P2K, l.wv, b.VR, HD, HD, m, Mp);
             k4_attn_prep<true><<<m, HD, 0, b.st>>>(nullptr, b.KR, b.VR, nullptr, l.kn, nullptr,
-                K.kc[MTP], K.vc[MTP], p0, hp.rope_base, hp.eps);
-            if (sparse_attention) prefill_index(b, l.index, p0, m, p0 + m);
+                K.kc[MTP], K.vc[MTP], p0, hp.rope_base, hp.eps, mm ? mm->rope3[c] : nullptr);
+            if (sparse_attention) prefill_index(b, l.index, p0, m, p0 + m, nullptr, mm ? mm->rope3[c] : nullptr);
             if (!input)
                 QR_CHECK(hipMemcpyAsync(K.mtp_hidden, b.R + (size_t) (m - 1) * HCD,
                                          HCD * sizeof(float), hipMemcpyDeviceToDevice, b.st));
         }
     }
 
-    // rows p0 .. p0 + m - 1 of the prompt
-    void chunk(const int32_t * tok, int p0, int m, int df_floor = 0) {
+    // rows p0 .. p0 + m - 1 of the prompt; mm carries the request's images
+    void chunk(const int32_t * tok, int p0, int m, int df_floor = 0, const q4_mm_view * mm = nullptr) {
         const int Mp = (m + PF_MT - 1) / PF_MT * PF_MT;
         const int df_start = std::max(p0, std::max(df_floor, p0 + m - DF_KV_WINDOW));
         const int df_skip = df_start - p0;
@@ -2094,7 +2131,8 @@ struct q4p_engine : q4c_engine {
             p4_card & b = P[c];
             QR_CHECK(hipMemcpyAsync(b.TOK, tok, (size_t) m * 4, hipMemcpyHostToDevice, b.st));
             QR_CHECK(hipMemcpyAsync(b.RW, rw.data(), rw.size() * 4, hipMemcpyHostToDevice, b.st));
-            k4_embed<<<m, 256, 0, b.st>>>(b.TOK, C[c].emb_v, C[c].emb_s, C[c].emb_ld, b.R);
+            k4_embed<<<m, 256, 0, b.st>>>(b.TOK, C[c].emb_v, C[c].emb_s, C[c].emb_ld, b.R,
+                                          p0, mm ? mm->irow[c] : nullptr, mm ? mm->rows[c] : nullptr);
         }
         auto sync0 = [&]() { on(0); QR_CHECK(hipStreamSynchronize(P[0].st)); };
         bool pre_normed = false;
@@ -2138,13 +2176,13 @@ struct q4p_engine : q4c_engine {
                     if (sparse_attention) {
                         QR_CHECK(hipEventRecord(b.ev_sh0, b.st));
                         QR_CHECK(hipStreamWaitEvent(b.aux, b.ev_sh0, 0));
-                        prefill_index(b, l.index, p0, m, first_sparse, b.aux);
+                        prefill_index(b, l.index, p0, m, first_sparse, b.aux, mm ? mm->rope3[c] : nullptr);
                         QR_CHECK(hipEventRecord(b.ev_sh1, b.aux));
                     }
                     gemm(c, b.P2K, l.wq, b.QG, QR_HQL * 2 * HD, QR_HQL * 2 * HD, m, Mp);
                     gemm(c, b.P2K, l.wk, b.KR, HD, HD, m, Mp);
                     gemm(c, b.P2K, l.wv, b.VR, HD, HD, m, Mp);
-                    k4_attn_prep<><<<m * (QR_HQL + 1), HD, 0, b.st>>>(b.QG, b.KR, b.VR, l.qn, l.kn, b.Q16, K.kc[il], K.vc[il], p0, hp.rope_base, hp.eps);
+                    k4_attn_prep<><<<m * (QR_HQL + 1), HD, 0, b.st>>>(b.QG, b.KR, b.VR, l.qn, l.kn, b.Q16, K.kc[il], K.vc[il], p0, hp.rope_base, hp.eps, mm ? mm->rope3[c] : nullptr);
                     if (sparse_attention) QR_CHECK(hipStreamWaitEvent(b.st, b.ev_sh1, 0));
                     const bool masked = sparse_attention && p0 + m > first_sparse;
                     static const bool tile_skip = qz_env_int("QZ_QWEN4_TILESKIP", 1) != 0;
@@ -2215,7 +2253,7 @@ struct q4p_engine : q4c_engine {
                 drows(nm("l_last", il), 0, P[0].R, HCD, m);
             }
         }
-        if (use_mtp) mtp_fill(tok, p0, m);
+        if (use_mtp) mtp_fill(tok, p0, m, nullptr, mm);
         if (df_rows > 0) fill_df(p0 + df_skip, df_rows);
         for (int c = 0; c < 2; c++) { on(c); QR_CHECK(hipStreamSynchronize(P[c].st)); QR_CHECK(hipGetLastError()); }
         commit_df(p0 + m, df_rows > 0 ? p0 + df_skip : p0 + m);

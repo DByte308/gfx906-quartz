@@ -96,6 +96,7 @@ The forward pass quartz implements is in [docs/inkling2.md](docs/inkling2.md).
 | Role | Model |
 |:---|:---|
 | **Target** | [Qwen4-35B-A3B Q8_0](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/Q8_0) (`qwen4exp`): the 2-file split GGUF, the model and its engram table. Pass the first file (`…-00001-of-00002.gguf`) |
+| **Vision projector** *(optional)* | The `qwen3vl_merger` mmproj (F16, ~0.9 GB, same encoder as Qwen3.8-27B's), passed with `--mmproj` |
 
 | Feature | Details |
 |:---|:---|
@@ -106,7 +107,8 @@ The forward pass quartz implements is in [docs/inkling2.md](docs/inkling2.md).
 | **Batched prefill** | 2048-token chunks, grouped expert GEMMs |
 | **Prefix cache** | Up to six recurrent-state checkpoints in host memory; a prompt that extends one reuses its KV rows on the cards |
 | **Context** | Up to 262,144 tokens |
-| **Not supported** | Images, a separate drafter, four cards, concurrent batching: requests run one at a time |
+| **Images** | With `--mmproj`: the qwen3vl_merger encoder, images in chat as on Qwen3.8 (8..4096 tokens each) |
+| **Not supported** | A separate drafter, four cards, concurrent batching: requests run one at a time |
 
 Measured on two MI50s with P2P:
 
@@ -198,7 +200,7 @@ curl http://127.0.0.1:8090/v1/chat/completions \
   }'
 ```
 
-Images (needs `--mmproj`; Qwen3.8 and Inkling) use OpenAI content parts:
+Images (needs `--mmproj`; Qwen3.8, Inkling and Qwen4) use OpenAI content parts:
 
 ```bash
 curl http://127.0.0.1:8090/v1/chat/completions \

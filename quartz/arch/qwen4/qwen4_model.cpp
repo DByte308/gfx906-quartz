@@ -256,10 +256,14 @@ public:
     int img_next = 0;
     float * img_dev[2] = {};
     size_t img_cap = 0;
-    // the prompt's per-row M-RoPE positions (t, y, x), on both cards: the QSA indexer's
-    // pools and queries rope at them, and decode's pools look up prompt rows through them
+    // the prompt's per-row data on both cards: irow[m] the image row position m reads
+    // (-1 for a token), rope3[3m..] its M-RoPE (t, y, x). The QSA indexer's pools and
+    // queries rope at them in prefill, and decode's pools look up prompt rows through them
+    int * irow_dev[2] = {};
+    size_t irow_cap = 0;
     int * rope3_dev[2] = {};
     size_t rope3_cap = 0;
+    bool req_img = false;   // the running request carries images: it never yields
     int max_ctx() const override { return engine.capacity; }
     void info(qz_model_info * out) const override {
         snprintf(out->arch, sizeof out->arch, "qwen4exp");
@@ -292,6 +296,7 @@ public:
         for (int c = 0; c < 2; ++c) {
             (void) hipSetDevice(qz_dev_of(c));
             if (img_dev[c]) (void) qz_dfree(img_dev[c]);
+            if (irow_dev[c]) (void) qz_dfree(irow_dev[c]);
             if (rope3_dev[c]) (void) qz_dfree(rope3_dev[c]);
         }
         if (vis) qwen3vl::qz_vision_free(vis);
@@ -363,6 +368,7 @@ public:
         qz_stats st{};
         st.n_prompt = n_prompt;
         auto finish = [&](int why) {
+            if (req_img) { engine.set_mm(0, nullptr, nullptr, 0); req_img = false; }
             st.stop = why;
             if (out) *out = st;
             return why < 0 ? -1 : 0;
@@ -378,7 +384,6 @@ public:
         qz_sampling sampling;
         if (smp && !qz_sampling_from_c(smp, sampling)) return invalid("the sampler chain is not supported");
         if (n_prompt > max_ctx() || max_new > max_ctx() - n_prompt) return invalid("prompt and output exceed the context");
-        if (n_images) return invalid("image input is not supported");
         if (n_stop < 0 || (n_stop && !stop)) return invalid("invalid stop arguments");
         if (std::any_of(prompt, prompt + n_prompt, [](int id) { return id < 0 || id >= VOCAB; }))
             return invalid("prompt contains an invalid token id");
@@ -387,22 +392,134 @@ public:
         using clock = std::chrono::steady_clock;
         try {
             if (aborted) return finish(2);
+            // the image rows: each run of image tokens takes the next image, nx * ny long.
+            // Every check happens before a cache or the engine is touched.
+            const int img_pad = engine.hp.ple_img;
+            q4_mm_view mm;
+            std::vector<int> irow, rpos;
+            std::vector<uint64_t> row_hash;
+            bool has_img = false;
+            for (int q = 0; q < n_prompt; q++) has_img |= prompt[q] == img_pad;
+            if (has_img || n_images) {
+                req_img = true;   // image requests never yield (their rows pin the prefill)
+                if (img_pad < 0 || !vis) return invalid("image input needs the server started with --mmproj");
+                if (prompt[n_prompt - 1] == img_pad) return invalid("the prompt ends in an image row");
+                std::vector<const img *> im(n_images);
+                size_t R = 0;
+                for (int k = 0; k < n_images; k++) {
+                    for (auto & e : imgs) if (e.id == images[k]) im[k] = &e;
+                    if (!im[k]) return invalid("an image id is not in the cache");
+                    R += (size_t) im[k]->nx * im[k]->ny;
+                }
+                irow.assign(n_prompt, -1);
+                rpos.resize((size_t) 3 * n_prompt);
+                row_hash.resize(R);
+                int r = 0, k = 0, row = 0;   // rope position, image, row
+                for (int q = 0; q < n_prompt;) {
+                    if (prompt[q] != img_pad) { rpos[3 * q] = rpos[3 * q + 1] = rpos[3 * q + 2] = r++; q++; continue; }
+                    int e = q;
+                    while (e < n_prompt && prompt[e] == img_pad) e++;
+                    if (k >= n_images || e - q != im[k]->nx * im[k]->ny) {
+                        fprintf(stderr, "qwen4: image run of %d tokens at %d does not match image %d\n", e - q, q, k);
+                        return invalid("an image run does not match its image");
+                    }
+                    const int nx = im[k]->nx, ny = im[k]->ny;
+                    for (int i = 0; i < e - q; i++) {
+                        irow[q + i] = row + i;
+                        rpos[3 * (q + i)] = r;
+                        rpos[3 * (q + i) + 1] = r + i / nx;
+                        rpos[3 * (q + i) + 2] = r + i % nx;
+                        uint64_t x = im[k]->hash + 0x9e3779b97f4a7c15ull * (uint64_t) (i + 1);
+                        x ^= x >> 31; x *= 0xbf58476d1ce4e5b9ull; x ^= x >> 29;
+                        row_hash[row + i] = x | (1ull << 63);   // never a token id
+                    }
+                    r += std::max(nx, ny);
+                    row += e - q;
+                    q = e;
+                    k++;
+                }
+                if (k != n_images) return invalid("the image count does not match the image runs");
+                // the device buffers, grow-on-demand: the rows back to back per card, then
+                // the prompt's irow and (t, y, x)
+                if (R > img_cap) {
+                    for (int c = 0; c < 2; c++) {
+                        (void) hipSetDevice(qz_dev_of(c));
+                        if (img_dev[c]) (void) qz_dfree(img_dev[c]);
+                        img_dev[c] = nullptr;
+                        qz_mem_scope mem("images");
+                        if (qz_dmalloc(&img_dev[c], R * D * sizeof(float)) != hipSuccess) {
+                            img_cap = 0;
+                            return invalid("no device memory for the image rows");
+                        }
+                    }
+                    img_cap = R;
+                }
+                for (int c = 0; c < 2; c++) {
+                    (void) hipSetDevice(qz_dev_of(c));
+                    size_t off = 0;
+                    for (int j = 0; j < n_images; j++) {
+                        const size_t b = (size_t) im[j]->nx * im[j]->ny * D;
+                        QR_CHECK(hipMemcpy(img_dev[c] + off, im[j]->rows.data(), b * sizeof(float), hipMemcpyHostToDevice));
+                        off += b;
+                    }
+                }
+                const size_t r3 = (size_t) 3 * n_prompt;
+                if (r3 > rope3_cap || (size_t) n_prompt > irow_cap) {
+                    for (int c = 0; c < 2; c++) {
+                        (void) hipSetDevice(qz_dev_of(c));
+                        if (r3 > rope3_cap) {
+                            if (rope3_dev[c]) (void) qz_dfree(rope3_dev[c]);
+                            rope3_dev[c] = nullptr;
+                            qz_mem_scope mem("image rope");
+                            if (qz_dmalloc(&rope3_dev[c], r3 * sizeof(int)) != hipSuccess) {
+                                rope3_cap = 0;
+                                return invalid("no device memory for the image rope positions");
+                            }
+                        }
+                        if ((size_t) n_prompt > irow_cap) {
+                            if (irow_dev[c]) (void) qz_dfree(irow_dev[c]);
+                            irow_dev[c] = nullptr;
+                            qz_mem_scope mem("image rows ledger");
+                            if (qz_dmalloc(&irow_dev[c], (size_t) n_prompt * sizeof(int)) != hipSuccess) {
+                                irow_cap = 0;
+                                return invalid("no device memory for the image row ledger");
+                            }
+                        }
+                    }
+                    rope3_cap = r3;
+                    irow_cap = (size_t) n_prompt;
+                }
+                for (int c = 0; c < 2; c++) {
+                    (void) hipSetDevice(qz_dev_of(c));
+                    QR_CHECK(hipMemcpy(rope3_dev[c], rpos.data(), r3 * sizeof(int), hipMemcpyHostToDevice));
+                    QR_CHECK(hipMemcpy(irow_dev[c], irow.data(), (size_t) n_prompt * sizeof(int), hipMemcpyHostToDevice));
+                    mm.rows[c] = img_dev[c];
+                    mm.irow[c] = irow_dev[c];
+                    mm.rope3[c] = rope3_dev[c];
+                }
+                mm.n_pos = n_prompt;
+                mm.shift = r - n_prompt;
+                engine.set_mm(mm.shift, rope3_dev[0], rope3_dev[1], n_prompt);
+            }
             qz_sampler sampler;
             sampler.set(smp ? &sampling : nullptr);
             const auto start = clock::now();
-            // a fresh request has no slice snapshot to supersede; the keys are the tokens
-            // (no images); the write window covers the prompt, the decode and the round
-            // overhang past max_new (map / grow are no-ops at npg 0, called as the archs do)
+            // a fresh request has no slice snapshot to supersede; the keys are the tokens,
+            // or for an image row the image's content hash mixed with the row (the image
+            // tokens all share one id); the write window covers the prompt, the decode and
+            // the round overhang past max_new (map / grow are no-ops at npg 0)
             if (req_slice == 0) res.y_prev = -1;
             rr_live = false;   // prefill sets it back when it restored a carried round
-            const std::vector<uint64_t> keys(prompt, prompt + n_prompt);
+            std::vector<uint64_t> keys(n_prompt);
+            for (int q = 0; q < n_prompt; q++)
+                keys[q] = irow.empty() || irow[q] < 0 ? (uint64_t) (uint32_t) prompt[q] : row_hash[irow[q]];
             seq.live_rows = (int) prefix.keys.size();
             win.init(n_prompt, max_new, Q4_TMAX - 1, max_ctx());
-            int next = prefill(prompt, n_prompt, keys, st);
+            int next = prefill(prompt, n_prompt, keys, st, mm.n_pos ? &mm : nullptr);
             const auto decode = clock::now();
             st.prefill_ms = std::chrono::duration<double, std::milli>(decode - start).count();
             if (next < 0) {
-                const bool yl = !aborted && q40_yield_enabled() && yield_flag.load();
+                const bool yl = !aborted && !req_img && q40_yield_enabled() && yield_flag.load();
                 res.yielded = yl;   // a yield mid-prefill: the chunks done are its progress
                 return finish(aborted ? 2 : yl ? 5 : -1);
             }
@@ -622,8 +739,9 @@ public:
                     emitted = false;
                     if ((why = flush())) break;   // the last round's tokens + this anchor
                     // the round boundary: the anchor is emitted, no round is pending; a
-                    // yield here carries the round, the resume re-enters the loop
-                    if (q40_yield_enabled() && yield_flag.load()) { why = 5; break; }
+                    // yield here carries the round, the resume re-enters the loop. Image
+                    // requests never yield (their rows pin the prefill and the decode).
+                    if (!req_img && q40_yield_enabled() && yield_flag.load()) { why = 5; break; }
                     const int32_t anchor = next;
                     const int pos = (int) engine.toks.size();
                     if (!win.grow(seq, pos, T - 1)) { why = -1; break; }   // the round's rows through pos + T - 1
@@ -700,8 +818,8 @@ public:
                     why = emit(next);
                     if (why) break;
                     // the round boundary: the emitted token's row is the continuation's last
-                    // prompt row, recomputed by the resume's step
-                    if (q40_yield_enabled() && yield_flag.load()) { why = 5; break; }
+                    // prompt row, recomputed by the resume's step. Image requests never yield.
+                    if (!req_img && q40_yield_enabled() && yield_flag.load()) { why = 5; break; }
                 }
             }
             if (why == 5) res.yielded = true;   // the swap-out parks the sequence for the resume
@@ -998,7 +1116,8 @@ private:
         }
     }
 
-    int prefill(const int32_t * prompt, int n, const std::vector<uint64_t> & k, qz_stats & st) {
+    int prefill(const int32_t * prompt, int n, const std::vector<uint64_t> & k, qz_stats & st,
+                const q4_mm_view * mm = nullptr) {
         if (!q40_batched_prefill()) {
             reset();
             sync_prefill();
@@ -1009,17 +1128,22 @@ private:
         if (engine.df_cache) {
             // DFlash2 prefix reuse: only restore a snapshot when the draft KV ring
             // still holds every row needed for the new prompt's sliding window.
+            // Image requests never restore: the draft rings and the snapshots were
+            // built from rows whose hidden states depend on the images, and two
+            // prompts of identical image tokens but different images mismatch nowhere.
             const int end = n - 1;
             const int draft_floor = std::max(0, n - DF_KV_WINDOW);
             const int common = (int) (std::mismatch(engine.toks.begin(), engine.toks.end(),
                                                     prompt, prompt + n).second - prompt);
             qz_pcache::slot * use = nullptr;
-            for (auto & slot : prefix.slots) {
-                const int pos = slot.pos;
-                if (pos <= 0 || pos > common || pos > end) continue;
-                if (pos != end && pos % P4_M != 0 && prompt[pos] != message_start) continue;
-                if (!engine.can_restore_df(pos, draft_floor)) continue;
-                if (!use || pos > use->pos) use = &slot;
+            if (!mm) {
+                for (auto & slot : prefix.slots) {
+                    const int pos = slot.pos;
+                    if (pos <= 0 || pos > common || pos > end) continue;
+                    if (pos != end && pos % P4_M != 0 && prompt[pos] != message_start) continue;
+                    if (!engine.can_restore_df(pos, draft_floor)) continue;
+                    if (!use || pos > use->pos) use = &slot;
+                }
             }
             const int start = use ? use->pos : 0;
             engine.restore_df(start, draft_floor);
@@ -1039,12 +1163,12 @@ private:
             for (int a = start; a < end && !aborted;) {
                 const int limit = std::min(end, (a / P4_M + 1) * P4_M);
                 const int b = (int) (std::find(prompt + a + 1, prompt + limit, message_start) - prompt);
-                engine.chunk(prompt + a, a, b - a, draft_floor);
+                engine.chunk(prompt + a, a, b - a, draft_floor, mm);
                 ++st.prefill_cycles;
                 if (!prefix.slots.empty()) prefix.take(b);
                 a = b;
             }
-            return prefill_tail(prompt, end, st);
+            return prefill_tail(prompt, end, st, mm);
         }
 
         // the prefix cache off: today's loop (its pcache steps are no-ops over the empty
@@ -1056,11 +1180,11 @@ private:
             for (int a = 0; a < end && !aborted;) {
                 const int limit = std::min(end, (a / P4_M + 1) * P4_M);
                 const int b = (int) (std::find(prompt + a + 1, prompt + limit, message_start) - prompt);
-                engine.chunk(prompt + a, a, b - a);
+                engine.chunk(prompt + a, a, b - a, 0, mm);
                 ++st.prefill_cycles;
                 a = b;
             }
-            return prefill_tail(prompt, end, st);
+            return prefill_tail(prompt, end, st, mm);
         }
 
         // Every request uses the same chunk boundaries for a matching prefix: message
@@ -1070,7 +1194,7 @@ private:
         // overwrites its rows, then the deepest stored history back if it beats the
         // resident snapshots (qz_seq_enter), so pc.prefill's match finds both.
         const int end = n - 1;
-        const std::atomic<int> * yfl = q40_yield_enabled() ? &yield_flag : nullptr;
+        const std::atomic<int> * yfl = (!req_img && q40_yield_enabled()) ? &yield_flag : nullptr;
         qz_seq_begin(seq, prefix, swap_hk, res, k, req_id);
         qz_seq_enter(seq, prefix, swap_hk, k, n, owner_req);
         if (!q40_yield_enabled())   // today's owner rule (0 without a session id): slot
@@ -1090,7 +1214,7 @@ private:
             if (aborted || (yfl && yfl->load())) return -1;   // 0b: an abort or a yield keeps the cache
             if (!win.map(seq, mapped, a)) return -1;
             if ((int) engine.toks.size() != a) engine.toks.assign(prompt, prompt + a);
-            engine.chunk(prompt + a, a, b - a);
+            engine.chunk(prompt + a, a, b - a, 0, mm);
             ++st.prefill_cycles;
             return 0;
         };
@@ -1128,15 +1252,15 @@ private:
             sync_prefill();
             return prompt[end];
         }
-        return prefill_tail(prompt, end, st);
+        return prefill_tail(prompt, end, st, mm);
     }
 
     // the prompt's last row: the MTP entry at end from the previous row's hidden, then the
     // decode step (on the decode streams), whose hidden feeds the first draft
-    int prefill_tail(const int32_t * prompt, int end, qz_stats & st) {
+    int prefill_tail(const int32_t * prompt, int end, qz_stats & st, const q4_mm_view * mm = nullptr) {
         if (engine.use_mtp && !aborted) {
             const float * hidden[] = {engine.C[0].mtp_hidden, engine.C[1].mtp_hidden};
-            engine.mtp_fill(prompt + end, end, 1, hidden);
+            engine.mtp_fill(prompt + end, end, 1, hidden, mm);
         }
         sync_prefill();
         if (aborted) return -1;

@@ -551,7 +551,7 @@ __global__ void __launch_bounds__(512) k_v8_qknorm_rope(const q4c_args * Ap, con
         float o = s_x[tid];
         if (tid < ROPE) {
             const int i = tid % (ROPE / 2);
-            const float th = (float) pos * powf(Ap[0].rope_base, -2.f * i / ROPE);
+            const float th = (float) (pos + Ap[0].rope_shift) * powf(Ap[0].rope_base, -2.f * i / ROPE);
             const float c = cosf(th), sn = sinf(th);
             o = tid < ROPE / 2 ? s_x[i] * c - s_x[i + ROPE / 2] * sn : s_x[i] * sn + s_x[i + ROPE / 2] * c;
         }
@@ -569,10 +569,10 @@ __global__ void __launch_bounds__(512) k_v8_qsa_pool_query(const q4c_args * Ap, 
     const int pos = ws->meta.pos0 + t;
     if constexpr (SPARSE) {
         if (wave < NIDX && pos >= QSA_FIRST)
-            qsa_query(Ap[t].index_q + wave * IDXD, L.index.qnorm, pos, Ap[0].rope_base, Ap[0].eps);
+            cy_qsa_query(Ap[t], L.index, Ap[t].index_q + wave * IDXD, pos);
     }
     if (wave == NIDX && (pos + 1) % CRATIO == 0)
-        qsa_pool(L.index, (pos + 1) / CRATIO - 1, Ap[0].rope_base, Ap[0].eps);
+        cy_qsa_pool(Ap[0], L.index, (pos + 1) / CRATIO - 1);
 }
 
 // Adapted from qsa_score_gemm (qwen4_qsa.h): ncu blocks x 512 threads (8 waves = V8_T rows).

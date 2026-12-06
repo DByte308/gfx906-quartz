@@ -12,7 +12,7 @@ commands are in the [README](../README.md), flags and environment variables in
 | Toolchain | ROCm (`hipcc`, HIP runtime, rocBLAS, rocPRIM headers), a C++17 compiler. Tested on TheRock HIP 7.14 | build, run |
 | Model (`--model`) | Qwen3.8-27B or a fine-tune as Q8_0 GGUF with the nextn (MTP) block, ~28 GB; Inkling-2-Mini as Q8_0 GGUF, ~28 GB; Qwen4-35B-A3B Q8_0 as a 2-file split GGUF (model 38.2 GB + engram table 21.8 GB), passed as its first file | all |
 | Drafter (`--drafter`) | Qwen3.8: DSpine draft GGUF, ~2.1 GB. Inkling: DSpark draft GGUF, ~0.4 GB. Qwen4: none (MTP is in the model) | speculative decode |
-| Projector (`--mmproj`) | Qwen3.8: `qwen3vl_merger` GGUF, ~0.9 GB. Inkling: `inkling2v` GGUF, ~0.6 GB. Qwen4: not supported | images |
+| Projector (`--mmproj`) | Qwen3.8: `qwen3vl_merger` GGUF, ~0.9 GB. Inkling: `inkling2v` GGUF, ~0.6 GB. Qwen4: `qwen3vl_merger` GGUF, ~0.9 GB (mmproj-F16_35B) | images |
 | Host RAM | Qwen4: about 25 GB free, for the 22.7 GB it pins | Qwen4 |
 | Runtime | Python 3 with `jinja2` | server |
 
@@ -76,7 +76,8 @@ and the KV cache with the indexer keys: 0.35 GB at 16384, about 4.6 GB at 262144
 (25.6 GB per card in all, the default and the maximum). The token embedding and
 the engram table are one copy in pinned host RAM, 22.3 GB, and the prefix
 checkpoints 0.4 GB more. The start refuses when the pinned total is over 90 % of
-the available host memory.
+the available host memory. With `--mmproj` the ledger adds the projector's file
+size plus 1 GB per card, so a 262,144-token start may need a smaller context.
 
 With four cards each card holds about a quarter of the weights (Qwen 8.3 GB,
 Inkling 7.4 GB) plus its own share of the KV cache and the buffers, which do not
@@ -111,7 +112,9 @@ each tensor's shape and type. Qwen3.8's loader rejects tensors it cannot slice.
 - Qwen3.8: images are resized to 8..4096 tokens and decode on MTP.
 - Qwen4: pass the first file of the split GGUF; the loader opens the second
   (the engram table) next to it. Decode drafts with MTP unless `QZ_QWEN4_MTP=0`. The
-  context is capped at 262,144 tokens.
+  context is capped at 262,144 tokens. Images use the qwen3vl_merger mmproj
+  (the same encoder as Qwen3.8's), resized to 8..4096 tokens, and need the
+  batched prefill (`QWEN4_PREFILL=0` refuses `--mmproj`).
 - Inkling: `general.architecture` must be `inkling2_loop` and the tensors must
   match [inkling2.md](inkling2.md); both are checked at load. Without a
   drafter, decode runs one token per step. The DSpark draft reads the target's
