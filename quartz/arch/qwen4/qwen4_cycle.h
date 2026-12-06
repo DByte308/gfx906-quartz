@@ -434,12 +434,12 @@ __device__ __forceinline__ void cy_dot_2k_pair_t_raw(
     for (int t = 0; t < T; t++) { out1[t] = acc[t]; out2[t] = acc[T + t]; }
 }
 
-// Masked variant: loads W1 and W2 (K=2048) ONCE, dots only against rows with sl[t] >= 0!
+// Masked variant: loads W1 and W2 (K=2048) ONCE, dots only against rows set in active_mask!
 template <int T>
 __device__ __forceinline__ void cy_dot_2k_pair_masked_raw(
         const char * vb1, const __half * sb1, const char * vb2, const __half * sb2, int64_t prow,
         const int8_t * aq, const float * as, int lane,
-        const int (&sl)[T], float (&out1)[T], float (&out2)[T]) {
+        unsigned int active_mask, float (&out1)[T], float (&out2)[T]) {
     const int64_t rb = (int64_t) __builtin_amdgcn_readfirstlane((unsigned int) prow) |
                        ((int64_t) __builtin_amdgcn_readfirstlane((unsigned int) ((uint64_t) prow >> 32)) << 32);
     const int k32 = lane >> 1;
@@ -461,9 +461,10 @@ __device__ __forceinline__ void cy_dot_2k_pair_masked_raw(
     asm volatile ("" : "+v"(w1[0].x) : "v"(w2[1].w), "v"(sh2[1]));
     const float sw10 = __half2float(__ushort_as_half(sh1[0])), sw11 = __half2float(__ushort_as_half(sh1[1]));
     const float sw20 = __half2float(__ushort_as_half(sh2[0])), sw21 = __half2float(__ushort_as_half(sh2[1]));
-    #pragma unroll 1
-    for (int t = 0; t < T; t++) {
-        if (sl[t] < 0) continue;
+    unsigned int m = __builtin_amdgcn_readfirstlane(active_mask);
+    while (m) {
+        const int t = __ffs(m) - 1;
+        m &= m - 1;
         const uint4 a0 = *(const uint4 *) (aq + t * D + lane * 16);
         const uint4 a1 = *(const uint4 *) (aq + t * D + 1024 + lane * 16);
         const float sa0 = as[t * (D / 32) + k32], sa1 = as[t * (D / 32) + 32 + k32];
@@ -2101,6 +2102,7 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
     __shared__ int s_ids[T][NE_USED];
     __shared__ int s_ueid[T * NE_USED];
     __shared__ int s_uslot[T * NE_USED][T];
+    __shared__ unsigned int s_umask[T * NE_USED];
     __shared__ int s_nu;
     const int tid_k = threadIdx.x, nb = gridDim.x;
     int tid = tid_k;
@@ -2209,7 +2211,7 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
                 for (int t = 0; t < T; ++t) {
                     const uint4 qat = *(const uint4 *) (Ap[t].aq8k + base);
                     const float sat = Ap[t].as8k[wave * 32 + k32];
-                    float acc[4];
+                    float acc[5];
                     #pragma unroll
                     for (int k = 0; k < 4; k++) {
                         int dt = 0;
@@ -2218,18 +2220,24 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
                         const float sw = k == 0 ? sw0 : (k == 1 ? sw1 : (k == 2 ? sw2 : sw3));
                         acc[k] = (float) dt * sw * sat;
                     }
-                    cy_wsum_even32_batch<4>(acc);
-                    if (lane == 0) {
-                        #pragma unroll
-                        for (int k = 0; k < 4; k++) s_red4[t][wave][k] = acc[k];
-                    }
                     if (r4 < di.N) {
                         int dt = 0;
                         DOT4(dt, w4.x, qat.x); DOT4(dt, w4.y, qat.y); DOT4(dt, w4.z, qat.z); DOT4(dt, w4.w, qat.w);
                         dt += __builtin_amdgcn_update_dpp(0, dt, 0xB1, 0xF, 0xF, true);
-                        float a4[1] = { (float) dt * sw4 * sat };
-                        cy_wsum_even32_batch<1>(a4);
-                        if (lane == 0) s_red2[t][wave] = a4[0];
+                        acc[4] = (float) dt * sw4 * sat;
+                        cy_wsum_even32_batch<5>(acc);
+                        if (lane == 0) {
+                            #pragma unroll
+                            for (int k = 0; k < 4; k++) s_red4[t][wave][k] = acc[k];
+                            s_red2[t][wave] = acc[4];
+                        }
+                    } else {
+                        float acc4[4] = { acc[0], acc[1], acc[2], acc[3] };
+                        cy_wsum_even32_batch<4>(acc4);
+                        if (lane == 0) {
+                            #pragma unroll
+                            for (int k = 0; k < 4; k++) s_red4[t][wave][k] = acc4[k];
+                        }
                     }
                 }
                 __syncthreads();
@@ -3034,8 +3042,13 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
                 if (keep) {
                     const int u = __popcll(kept & ((1ull << lane) - 1));
                     s_ueid[u] = eid;
+                    unsigned int mask = 0;
                     #pragma unroll
-                    for (int r = 0; r < T; ++r) s_uslot[u][r] = slots[r];
+                    for (int r = 0; r < T; ++r) {
+                        s_uslot[u][r] = slots[r];
+                        if (slots[r] >= 0) mask |= (1u << r);
+                    }
+                    s_umask[u] = mask;
                 }
                 if (lane == 0) s_nu = __popcll(kept);
             }
@@ -3071,18 +3084,17 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
                             if (lane == 0) { Ap[1].g[sl1 * FL + c] = g_v; Ap[1].u[sl1 * FL + c] = u_v; }
                         }
                     } else {
-                        int sl[T];
-                        #pragma unroll
-                        for (int t = 0; t < T; ++t) sl[t] = __builtin_amdgcn_readfirstlane(s_uslot[k][t]);
+                        const unsigned int mask = __builtin_amdgcn_readfirstlane(s_umask[k]);
                         float g_v[T], u_v[T];
-                        cy_dot_2k_pair_masked_raw<T>(ge_v, ge_s, ue_v, ue_s, prow, s_aq, s_as, lane, sl, g_v, u_v);
+                        cy_dot_2k_pair_masked_raw<T>(ge_v, ge_s, ue_v, ue_s, prow, s_aq, s_as, lane, mask, g_v, u_v);
                         if (lane == 0) {
-                            #pragma unroll
-                            for (int t = 0; t < T; ++t) {
-                                if (sl[t] >= 0) {
-                                    Ap[t].g[sl[t] * FL + c] = g_v[t];
-                                    Ap[t].u[sl[t] * FL + c] = u_v[t];
-                                }
+                            unsigned int m = mask;
+                            while (m) {
+                                const int t = __ffs(m) - 1;
+                                m &= m - 1;
+                                const int sl = s_uslot[k][t];
+                                Ap[t].g[sl * FL + c] = g_v[t];
+                                Ap[t].u[sl * FL + c] = u_v[t];
                             }
                         }
                     }
@@ -3259,21 +3271,21 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
                             asm volatile ("" : "+v"(w0a.x) : "v"(w1b.w), "v"(sh1b));
                             const float sw0a = __half2float(__ushort_as_half(sh0a)), sw0b = __half2float(__ushort_as_half(sh0b));
                             const float sw1a = __half2float(__ushort_as_half(sh1a)), sw1b = __half2float(__ushort_as_half(sh1b));
-                            #pragma unroll 1
-                            for (int t = 0; t < T; ++t) {
+                            unsigned int m0 = __builtin_amdgcn_readfirstlane(s_umask[k]);
+                            while (m0) {
+                                const int t = __ffs(m0) - 1;
+                                m0 &= m0 - 1;
                                 const int sl = __builtin_amdgcn_readfirstlane(s_uslot[k][t]);
-                                if (sl >= 0) {
-                                    const float v = s_wts[t][sl] * dot256_down(w0a, w0b, sw0a, sw0b, t, sl * FL, sl * (FL / 32));
-                                    if (li == 0) sm.w.down[((wave * T + t) * NE_USED + sl) * 8 + sub] = v;
-                                }
+                                const float v = s_wts[t][sl] * dot256_down(w0a, w0b, sw0a, sw0b, t, sl * FL, sl * (FL / 32));
+                                if (li == 0) sm.w.down[((wave * T + t) * NE_USED + sl) * 8 + sub] = v;
                             }
-                            #pragma unroll 1
-                            for (int t = 0; t < T; ++t) {
+                            unsigned int m1 = __builtin_amdgcn_readfirstlane(s_umask[k + 1]);
+                            while (m1) {
+                                const int t = __ffs(m1) - 1;
+                                m1 &= m1 - 1;
                                 const int sl = __builtin_amdgcn_readfirstlane(s_uslot[k + 1][t]);
-                                if (sl >= 0) {
-                                    const float v = s_wts[t][sl] * dot256_down(w1a, w1b, sw1a, sw1b, t, sl * FL, sl * (FL / 32));
-                                    if (li == 0) sm.w.down[((wave * T + t) * NE_USED + sl) * 8 + sub] = v;
-                                }
+                                const float v = s_wts[t][sl] * dot256_down(w1a, w1b, sw1a, sw1b, t, sl * FL, sl * (FL / 32));
+                                if (li == 0) sm.w.down[((wave * T + t) * NE_USED + sl) * 8 + sub] = v;
                             }
                         }
                         if (k < nu) {
@@ -3288,13 +3300,13 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
                             asm volatile ("" : "+v"(w0a.x) : "v"(w0b.w), "v"(sh0b));
                             const float sw0a = __half2float(__ushort_as_half(sh0a));
                             const float sw0b = __half2float(__ushort_as_half(sh0b));
-                            #pragma unroll 1
-                            for (int t = 0; t < T; ++t) {
+                            unsigned int m0 = __builtin_amdgcn_readfirstlane(s_umask[k]);
+                            while (m0) {
+                                const int t = __ffs(m0) - 1;
+                                m0 &= m0 - 1;
                                 const int sl = __builtin_amdgcn_readfirstlane(s_uslot[k][t]);
-                                if (sl >= 0) {
-                                    const float v = s_wts[t][sl] * dot256_down(w0a, w0b, sw0a, sw0b, t, sl * FL, sl * (FL / 32));
-                                    if (li == 0) sm.w.down[((wave * T + t) * NE_USED + sl) * 8 + sub] = v;
-                                }
+                                const float v = s_wts[t][sl] * dot256_down(w0a, w0b, sw0a, sw0b, t, sl * FL, sl * (FL / 32));
+                                if (li == 0) sm.w.down[((wave * T + t) * NE_USED + sl) * 8 + sub] = v;
                             }
                         }
                         {
