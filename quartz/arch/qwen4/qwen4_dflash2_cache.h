@@ -4,6 +4,7 @@
 struct q4_df_cache {
     static constexpr int layers = std::size(DF_TAP_LAYERS);
     static constexpr int input = layers * D, tile = 64, head = DF_KV_HEAD_DIM;
+    static constexpr int tap_rows = P4_M < DF_KV_WINDOW ? P4_M : DF_KV_WINDOW;
     static constexpr size_t plane = (size_t) DF_KV_WINDOW * head;
 
     struct card {
@@ -60,7 +61,7 @@ struct q4_df_cache {
     }
 
     static constexpr size_t scratch_bytes() {
-        return ((size_t) P4_M * input + tile * (input / 32 + D + 2 * head)) * sizeof(float) +
+        return ((size_t) tap_rows * input + tile * (input / 32 + D + 2 * head)) * sizeof(float) +
                (size_t) tile * input * sizeof(unsigned char) + 2 * layers * plane * sizeof(__half) +
                head / 2 * sizeof(double);
     }
@@ -91,7 +92,7 @@ struct q4_df_cache {
                 b.value[il] = b.weights.get(layer_tensor(il, "attn_v.weight").c_str());
                 b.key_norm[il] = static_cast<const float *>(b.weights.get(layer_tensor(il, "attn_k_norm.weight").c_str())->vals);
             }
-            QR_CHECK(qz_dmalloc(&b.taps, (size_t) P4_M * input * sizeof(float), "dflash2 taps"));
+            QR_CHECK(qz_dmalloc(&b.taps, (size_t) tap_rows * input * sizeof(float), "dflash2 taps"));
             QR_CHECK(qz_dmalloc(&b.codes, (size_t) tile * input, "dflash2 projection"));
             QR_CHECK(qz_dmalloc(&b.scales, (size_t) tile * (input / 32) * sizeof(float), "dflash2 projection"));
             QR_CHECK(qz_dmalloc(&b.enc, (size_t) tile * D * sizeof(float), "dflash2 projection"));
