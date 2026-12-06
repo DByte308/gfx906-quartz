@@ -51,6 +51,14 @@ __device__ __forceinline__ unsigned int qz_s_load_glc(const unsigned int * p) {
 __device__ __forceinline__ void qz_s_store_glc(unsigned int * p, unsigned int v) {
     asm volatile("s_store_dword %0, %1, 0x0 glc\n\ts_waitcnt lgkmcnt(0)" : : "s"(v), "s"(p) : "memory");
 }
+__device__ __forceinline__ void qz_s_store2_glc(unsigned int * p0, unsigned int v0,
+                                                unsigned int * p1, unsigned int v1) {
+    asm volatile(
+        "s_store_dword %0, %1, 0x0 glc\n\t"
+        "s_store_dword %2, %3, 0x0 glc\n\t"
+        "s_waitcnt lgkmcnt(0)"
+        : : "s"(v0), "s"(p0), "s"(v1), "s"(p1) : "memory");
+}
 #endif
 
 // Grid barrier with parity alternation and a monotonic generation.
@@ -66,8 +74,7 @@ __device__ __forceinline__ void qz_grid_barrier(qz_barrier_state * st, int k) {
         unsigned int * genp = qz_dev_sptr(&st->gen);
         const unsigned int arrived = qz_s_atomic_add(cntp, 1u);
         if (arrived == gridDim.x - 1) {
-            qz_s_store_glc(cntp, 0u);
-            qz_s_atomic_add(genp, 1u);
+            qz_s_store2_glc(cntp, 0u, genp, (unsigned int) k);
         } else {
             while (qz_s_load_glc(genp) < (unsigned int) k) { __builtin_amdgcn_s_sleep(1); }
         }
