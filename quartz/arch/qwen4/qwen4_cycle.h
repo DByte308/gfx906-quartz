@@ -4682,7 +4682,7 @@ struct q4c_engine : qr_engine {
                 Q.batch_d = alloc<q4c_batch>(1, false);
                 Q.out_drafts = alloc<int>(std::max(verify_rows, use_mtp ? 2 * Q4_MTP_TMAX : 0), false);
                 if (use_verify) {
-                    Q.v8_ws = alloc<q4_v8_ws>(1, false);
+                    Q.v8_ws = alloc<q4_v8_ws>(1, true);
                     QR_CHECK(hipStreamCreateWithFlags(&Q.v8_st, hipStreamNonBlocking));
                 }
                 if (use_mtp) {
