@@ -437,12 +437,11 @@ public:
                     const int pos = (int) engine.toks.size();
                     const int rem = max_new - st.n_gen;
                     const int room = engine.capacity - pos;
-                    int T = 2;
-                    if (max_t >= 8 && rem >= 7 && room >= 8) T = 8;
-                    else if (max_t >= 4 && rem >= 3 && room >= 4) T = 4;
-                    else if (room >= 2) T = 2;
+                    int max_fit_T = 2;
+                    if (max_t >= 8 && rem >= 7 && room >= 8) max_fit_T = 8;
+                    else if (max_t >= 4 && rem >= 3 && room >= 4) max_fit_T = 4;
+                    else if (room >= 2) max_fit_T = 2;
                     else break;
-                    const int n_draft = T - 1;
                     std::array<int, DFF_P> draft{};
                     df_draft_dist dist{};
                     if (smp) {
@@ -456,6 +455,8 @@ public:
                         for (int oi = 0; oi < sampling.n_order; ++oi) scfg.order[oi] = sampling.order[oi];
                         std::uniform_real_distribution<float> uf(0.0f, 1.0f);
                         for (int r = 0; r < DFF_P; ++r) scfg.u[r] = uf(sampler.rng);
+                        scfg.q_temp_scale = 1.0f;
+                        scfg.q_unfiltered = 0;
                         if (!fast_draft->propose_checked(anchor, pos, emb_v, emb_s, out_v, out_s,
                                                          inv_freq, ring_k, ring_v, draft, &scfg, &dist))
                             throw qr_error{};
@@ -465,6 +466,22 @@ public:
                             throw qr_error{};
                     }
                     if (aborted) { why = 2; break; }
+                    int T = max_fit_T;
+                    if (smp && sampling.temp > 0.0f && max_fit_T > 2) {
+                        double s = 1.0, e2 = 1.0, e4 = 1.0, e8 = 1.0;
+                        for (int k = 0; k < DFF_P; ++k) {
+                            s *= (double) std::clamp(dist.picked_q[k], 0.05f, 0.98f);
+                            if (k < 1) e2 += s;
+                            if (k < 3) e4 += s;
+                            e8 += s;
+                        }
+                        int best_T = 2;
+                        double best_rate = e2 / 11.0;
+                        if (max_fit_T >= 4 && e4 / 14.5 > best_rate) { best_T = 4; best_rate = e4 / 14.5; }
+                        if (max_fit_T >= 8 && e8 / 16.5 > best_rate) { best_T = 8; }
+                        T = best_T;
+                    }
+                    const int n_draft = T - 1;
                     int vtoks[Q4_TMAX] = {};
                     int vbest[Q4_TMAX] = {};
                     vtoks[0] = anchor;

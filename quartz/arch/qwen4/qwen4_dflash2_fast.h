@@ -34,7 +34,7 @@ inline constexpr int DFF_DYN   = 512;        // 2 sides * 2 taps * 128 groups
 inline constexpr int DFF_L     = 5;          // draft layers
 inline constexpr int DFF_WIN   = 2048;       // sliding window
 inline constexpr int DFF_RANK  = 256;        // selector rank
-inline constexpr int DFF_TOP   = 16;         // selector top-k
+inline constexpr int DFF_TOP   = 32;         // selector top-k (covers top_k=20+ for lossless sampling; greedy uses top-16)
 inline constexpr int DFF_V     = 248320;     // full vocab
 inline constexpr int DFF_VL    = 124160;     // per-card vocab (TP2)
 inline constexpr int DFF_NSPL  = 32;         // max attention K-splits (32 x 2 head-groups = 64 blocks on 60 CUs)
@@ -50,10 +50,13 @@ struct df_samp_cfg {
     int n_order = 0;
     int order[8] = {};
     float u[DFF_P] = {};
+    float q_temp_scale = 1.0f;   // draft temperature calibration multiplier (T_q = q_temp_scale * temp)
+    int q_unfiltered = 0;        // 1 = full softmax over all DFF_TOP candidates (no top_p/min_p cut on draft)
 };
 
 struct df_draft_dist {
     int n[DFF_P] = {};
+    float picked_q[DFF_P] = {};
     int ids[DFF_P * DFF_TOP] = {};
     float q[DFF_P * DFF_TOP] = {};
 };
@@ -826,7 +829,7 @@ __global__ void __launch_bounds__(256) dff_top16_a(
     dff_tk_select16<16>(v, id, pv + o, pi + o);
 }
 
-// Stage B: Grid DFF_P (7), Block 256 (31 * 16 = 496 candidates -> 2 per thread!)
+// Stage B: Grid DFF_P (7), Block 256 (31 * 32 = 992 candidates -> 4 per thread!)
 // On card 1, writes directly to card 0's peer mailbox and signals peer_flag!
 __global__ void __launch_bounds__(256) dff_top16_b(
         const float * __restrict__ pv, const int * __restrict__ pi,
@@ -835,17 +838,17 @@ __global__ void __launch_bounds__(256) dff_top16_b(
         const df_round_meta * __restrict__ meta = nullptr,
         unsigned * __restrict__ done_ctr = nullptr) {
     const int row = blockIdx.x, t = threadIdx.x;
-    constexpr int TOT = DFF_TK_NCH * DFF_TOP; // 496
+    constexpr int TOT = DFF_TK_NCH * DFF_TOP; // 992
     const float * rv = pv + (size_t)row * TOT;
     const int * ri = pi + (size_t)row * TOT;
-    float v[2]; int id[2];
+    float v[4]; int id[4];
     #pragma unroll
-    for (int j = 0; j < 2; ++j) {
+    for (int j = 0; j < 4; ++j) {
         const int idx = j * 256 + t;
         if (idx < TOT) { v[j] = rv[idx]; id[j] = ri[idx]; }
         else { v[j] = -INFINITY; id[j] = 0x7fffffff; }
     }
-    dff_tk_select16<2>(v, id, outv + (size_t)row * DFF_TOP, outi + (size_t)row * DFF_TOP);
+    dff_tk_select16<4>(v, id, outv + (size_t)row * DFF_TOP, outi + (size_t)row * DFF_TOP);
 
     if (peer_flag) {
         __syncthreads();
@@ -861,12 +864,12 @@ __global__ void __launch_bounds__(256) dff_top16_b(
 }
 
 // =========================================================================
-// 10. Single-Block Global Top-16 Merge + On-Device Conditional Selector (Card 0)
-//     Grid: 1 block of 256 threads (16 candidates x 16 threads/candidate).
-//     Waits for Card 1's top-16, merges 32 -> 16 per row, walks rows 0..6,
-//     writes 7 final token IDs to out_ids[7].
+// 10. Single-Block Global Top-32 Merge + On-Device Conditional Selector (Card 0)
+//     Grid: 1 block of 512 threads (32 candidates x 16 threads/candidate).
+//     Waits for Card 1's top-32, merges 64 -> 32 per row, walks rows 0..6,
+//     writes 7 final token IDs to out_ids[7] (+ normalized q to out_dist).
 // =========================================================================
-__global__ void __launch_bounds__(256) dff_merge_and_select(
+__global__ void __launch_bounds__(512) dff_merge_and_select(
         const float * __restrict__ v0, const int * __restrict__ i0,
         const float * __restrict__ v1, const int * __restrict__ i1,
         const unsigned * __restrict__ my_flag, const df_round_meta * __restrict__ meta, int * xerr,
@@ -885,7 +888,7 @@ __global__ void __launch_bounds__(256) dff_merge_and_select(
     __syncthreads();
     if (my_flag) __builtin_amdgcn_buffer_wbinvl1();
 
-    // Merge 32 sorted candidates -> top-16 for each of the 7 rows (7 threads do the merge in parallel!)
+    // Merge 64 sorted candidates -> top-32 for each of the 7 rows (7 threads do the merge in parallel!)
     if (tid < DFF_P) {
         const int r = tid;
         int a = 0, b = 0;
@@ -904,18 +907,20 @@ __global__ void __launch_bounds__(256) dff_merge_and_select(
     if (tid == 0) cur_prev = meta->anchor;
     __syncthreads();
 
-    const int cand = tid >> 4;   // 0..15 (one candidate per 16 threads)
+    const int cand = tid >> 4;   // 0..31 (one candidate per 16 threads)
     const int lane16 = tid & 15; // 0..15 (16 dims each -> 256 dims total)
 
     for (int row = 0; row < DFF_P; ++row) {
-        // Compute pg[256] = dequant(pred[cur_prev]) * gate[row] (256 threads = 1 elem/thread)
-        const int prev = cur_prev;
-        const signed char pc = reinterpret_cast<const signed char *>(pred_v)[(size_t)prev * DFF_RANK + tid];
-        const float ps = __half2float(pred_s[(size_t)prev * (DFF_RANK / 32) + (tid >> 5)]);
-        pg[tid] = (float)pc * ps * gate[row * DFF_RANK + tid];
+        // Compute pg[256] = dequant(pred[cur_prev]) * gate[row]
+        if (tid < DFF_RANK) {
+            const int prev = cur_prev;
+            const signed char pc = reinterpret_cast<const signed char *>(pred_v)[(size_t)prev * DFF_RANK + tid];
+            const float ps = __half2float(pred_s[(size_t)prev * (DFF_RANK / 32) + (tid >> 5)]);
+            pg[tid] = (float)pc * ps * gate[row * DFF_RANK + tid];
+        }
         __syncthreads();
 
-        // Evaluate all 16 candidates in parallel (16 threads per candidate, 16 dims per thread)
+        // Evaluate all 32 candidates in parallel (16 threads per candidate, 16 dims per thread)
         const int t = top_i[row][cand];
         const signed char * sv = reinterpret_cast<const signed char *>(succ_v) + (size_t)t * DFF_RANK;
         const __half * ss = succ_s + (size_t)t * (DFF_RANK / 32);
@@ -935,16 +940,16 @@ __global__ void __launch_bounds__(256) dff_merge_and_select(
 
         if (tid == 0) {
             if (!meta->sampled) {
+                // Keep exact top-16 greedy selector parity
                 int best_k = 0;
                 float best_s = cand_score[0];
-                for (int k = 1; k < DFF_TOP; ++k) {
+                for (int k = 1; k < 16; ++k) {
                     if (cand_score[k] > best_s) { best_s = cand_score[k]; best_k = k; }
                 }
                 const int best_id = top_i[row][best_k];
                 out_ids[row] = best_id;
                 cur_prev = best_id;
             } else {
-                // Exact sampler chain over the 16 conditional candidates (matching qz_sampler::row_chain).
                 float sc[DFF_TOP];
                 int cid[DFF_TOP];
                 for (int k = 0; k < DFF_TOP; ++k) { sc[k] = cand_score[k]; cid[k] = top_i[row][k]; }
@@ -959,40 +964,49 @@ __global__ void __launch_bounds__(256) dff_merge_and_select(
                 }
                 int n = DFF_TOP;
                 const df_samp_cfg & sp = meta->smp;
-                for (int oi = 0; oi < sp.n_order && n > 0; ++oi) {
-                    switch (sp.order[oi]) {
-                        case 2:   // top-k
-                            if (sp.top_k > 0 && sp.top_k < n) n = sp.top_k;
-                            break;
-                        case 3:   // top-p
-                            if (sp.top_p < 1.0f) {
-                                const float max_l = sc[0];
-                                float w[DFF_TOP], sum = 0.0f;
-                                for (int i = 0; i < n; ++i) { w[i] = expf(sc[i] - max_l); sum += w[i]; }
-                                float cum = 0.0f;
-                                int last = n;
-                                for (int i = 0; i < n; ++i) {
-                                    cum += w[i] / sum;
-                                    if (cum >= sp.top_p && i + 1 >= sp.min_keep) { last = i + 1; break; }
+                if (sp.temp <= 0.0f) {
+                    n = 1;
+                } else if (sp.q_unfiltered) {
+                    // Calibrated full softmax over top-32 (no top_p/min_p cutoff on draft -> zero support clipping)
+                    const float inv_tq = 1.0f / (sp.temp * (sp.q_temp_scale > 0.0f ? sp.q_temp_scale : 1.0f));
+                    for (int i = 0; i < n; ++i) sc[i] *= inv_tq;
+                } else {
+                    for (int oi = 0; oi < sp.n_order && n > 0; ++oi) {
+                        switch (sp.order[oi]) {
+                            case 2:
+                                if (sp.top_k > 0 && sp.top_k < n) n = sp.top_k;
+                                break;
+                            case 3:
+                                if (sp.top_p < 1.0f) {
+                                    const float max_l = sc[0];
+                                    float w[DFF_TOP], sum = 0.0f;
+                                    for (int i = 0; i < n; ++i) { w[i] = expf(sc[i] - max_l); sum += w[i]; }
+                                    float cum = 0.0f;
+                                    int last = n;
+                                    for (int i = 0; i < n; ++i) {
+                                        cum += w[i] / sum;
+                                        if (cum >= sp.top_p && i + 1 >= sp.min_keep) { last = i + 1; break; }
+                                    }
+                                    n = last;
                                 }
-                                n = last;
+                                break;
+                            case 4:
+                                if (sp.min_p > 0.0f) {
+                                    const float min_logit = sc[0] + logf(sp.min_p);
+                                    int i = 1;
+                                    for (; i < n; ++i)
+                                        if (sc[i] < min_logit && i >= sp.min_keep) break;
+                                    n = i;
+                                }
+                                break;
+                            case 7: {
+                                const float tq = sp.temp * (sp.q_temp_scale > 0.0f ? sp.q_temp_scale : 1.0f);
+                                for (int i = 0; i < n; ++i) sc[i] /= tq;
+                                break;
                             }
-                            break;
-                        case 4:   // min-p
-                            if (sp.min_p > 0.0f) {
-                                const float min_logit = sc[0] + logf(sp.min_p);
-                                int i = 1;
-                                for (; i < n; ++i)
-                                    if (sc[i] < min_logit && i >= sp.min_keep) break;
-                                n = i;
-                            }
-                            break;
-                        case 7:   // temperature
-                            if (sp.temp <= 0.0f) n = 1;
-                            else for (int i = 0; i < n; ++i) sc[i] /= sp.temp;
-                            break;
-                        default:
-                            break;
+                            default:
+                                break;
+                        }
                     }
                 }
                 if (n < 1) n = 1;
@@ -1001,6 +1015,7 @@ __global__ void __launch_bounds__(256) dff_merge_and_select(
                 if (n == 1) {
                     out_dist->ids[row * DFF_TOP] = cid[0];
                     out_dist->q[row * DFF_TOP] = 1.0f;
+                    out_dist->picked_q[row] = 1.0f;
                 } else {
                     const float max_l = sc[0];
                     double w[DFF_TOP], sum = 0.0;
@@ -1010,11 +1025,13 @@ __global__ void __launch_bounds__(256) dff_merge_and_select(
                     picked = n - 1;
                     bool found = false;
                     for (int i = 0; i < n; ++i) {
+                        const float qi = (float) (w[i] / sum);
                         out_dist->ids[row * DFF_TOP + i] = cid[i];
-                        out_dist->q[row * DFF_TOP + i] = (float) (w[i] / sum);
+                        out_dist->q[row * DFF_TOP + i] = qi;
                         run += w[i];
                         if (!found && run >= tgt) { picked = i; found = true; }
                     }
+                    out_dist->picked_q[row] = out_dist->q[row * DFF_TOP + picked];
                 }
                 const int best_id = cid[picked];
                 out_ids[row] = best_id;
@@ -1443,8 +1460,8 @@ struct q4_df_fast {
                 peer.xflags + site, b.meta_d, b.done_ctr + site);
         } else {
             dff_top16_b<<<DFF_P, 256, 0, st>>>(b.tk_pv, b.tk_pi, b.tk_v, b.tk_i);
-            // 17. Global Top-16 merge + conditional selector on card 0
-            dff_merge_and_select<<<1, 256, 0, st>>>(
+            // 17. Global Top-32 merge + conditional selector on card 0
+            dff_merge_and_select<<<1, 512, 0, st>>>(
                 b.tk_v, b.tk_i, b.peer_tk_v, b.peer_tk_i,
                 b.xflags + site, b.meta_d, b.xerr,
                 b.sel_gate,
