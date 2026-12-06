@@ -41,6 +41,23 @@ inline constexpr int DFF_NSPL  = 32;         // max attention K-splits (32 x 2 h
 inline constexpr int DFF_XSITES = 2 * DFF_L + 1; // 2 all-reduces/layer + 1 top-16 push
 inline constexpr long long DFF_XSPIN = 2000000000ll;
 
+struct df_samp_cfg {
+    float temp = 0.0f;
+    float top_p = 1.0f;
+    float min_p = 0.0f;
+    int top_k = 0;
+    int min_keep = 0;
+    int n_order = 0;
+    int order[8] = {};
+    float u[DFF_P] = {};
+};
+
+struct df_draft_dist {
+    int n[DFF_P] = {};
+    int ids[DFF_P * DFF_TOP] = {};
+    float q[DFF_P * DFF_TOP] = {};
+};
+
 // Per-round device metadata copied once per round (H2D) so graph replay needs no arg updates.
 struct df_round_meta {
     int anchor;
@@ -50,7 +67,8 @@ struct df_round_meta {
     int nspl;          // active split count (1..DFF_NSPL)
     int cks;           // keys per split
     unsigned tok;      // monotonic peer exchange token
-    int _pad;
+    int sampled;       // 0 = greedy argmax, 1 = sampled with chain below
+    df_samp_cfg smp;
 };
 
 // Monotonic peer flag helpers (safe inside captured HIP graphs, works for P2P and host mailboxes).
@@ -855,7 +873,7 @@ __global__ void __launch_bounds__(256) dff_merge_and_select(
         const float * __restrict__ gate,
         const char * __restrict__ pred_v, const __half * __restrict__ pred_s,
         const char * __restrict__ succ_v, const __half * __restrict__ succ_s,
-        int * __restrict__ out_ids) {
+        int * __restrict__ out_ids, df_draft_dist * __restrict__ out_dist) {
     __shared__ float top_v[DFF_P][DFF_TOP];
     __shared__ int   top_i[DFF_P][DFF_TOP];
     __shared__ float pg[DFF_RANK];
@@ -916,14 +934,92 @@ __global__ void __launch_bounds__(256) dff_merge_and_select(
         __syncthreads();
 
         if (tid == 0) {
-            int best_k = 0;
-            float best_s = cand_score[0];
-            for (int k = 1; k < DFF_TOP; ++k) {
-                if (cand_score[k] > best_s) { best_s = cand_score[k]; best_k = k; }
+            if (!meta->sampled) {
+                int best_k = 0;
+                float best_s = cand_score[0];
+                for (int k = 1; k < DFF_TOP; ++k) {
+                    if (cand_score[k] > best_s) { best_s = cand_score[k]; best_k = k; }
+                }
+                const int best_id = top_i[row][best_k];
+                out_ids[row] = best_id;
+                cur_prev = best_id;
+            } else {
+                // Exact sampler chain over the 16 conditional candidates (matching qz_sampler::row_chain).
+                float sc[DFF_TOP];
+                int cid[DFF_TOP];
+                for (int k = 0; k < DFF_TOP; ++k) { sc[k] = cand_score[k]; cid[k] = top_i[row][k]; }
+                for (int i = 1; i < DFF_TOP; ++i) {
+                    const float ks = sc[i];
+                    const int ki = cid[i];
+                    int j = i - 1;
+                    while (j >= 0 && (ks > sc[j] || (ks == sc[j] && ki < cid[j]))) {
+                        sc[j + 1] = sc[j]; cid[j + 1] = cid[j]; --j;
+                    }
+                    sc[j + 1] = ks; cid[j + 1] = ki;
+                }
+                int n = DFF_TOP;
+                const df_samp_cfg & sp = meta->smp;
+                for (int oi = 0; oi < sp.n_order && n > 0; ++oi) {
+                    switch (sp.order[oi]) {
+                        case 2:   // top-k
+                            if (sp.top_k > 0 && sp.top_k < n) n = sp.top_k;
+                            break;
+                        case 3:   // top-p
+                            if (sp.top_p < 1.0f) {
+                                const float max_l = sc[0];
+                                float w[DFF_TOP], sum = 0.0f;
+                                for (int i = 0; i < n; ++i) { w[i] = expf(sc[i] - max_l); sum += w[i]; }
+                                float cum = 0.0f;
+                                int last = n;
+                                for (int i = 0; i < n; ++i) {
+                                    cum += w[i] / sum;
+                                    if (cum >= sp.top_p && i + 1 >= sp.min_keep) { last = i + 1; break; }
+                                }
+                                n = last;
+                            }
+                            break;
+                        case 4:   // min-p
+                            if (sp.min_p > 0.0f) {
+                                const float min_logit = sc[0] + logf(sp.min_p);
+                                int i = 1;
+                                for (; i < n; ++i)
+                                    if (sc[i] < min_logit && i >= sp.min_keep) break;
+                                n = i;
+                            }
+                            break;
+                        case 7:   // temperature
+                            if (sp.temp <= 0.0f) n = 1;
+                            else for (int i = 0; i < n; ++i) sc[i] /= sp.temp;
+                            break;
+                        default:
+                            break;
+                    }
+                }
+                if (n < 1) n = 1;
+                int picked = 0;
+                out_dist->n[row] = n;
+                if (n == 1) {
+                    out_dist->ids[row * DFF_TOP] = cid[0];
+                    out_dist->q[row * DFF_TOP] = 1.0f;
+                } else {
+                    const float max_l = sc[0];
+                    double w[DFF_TOP], sum = 0.0;
+                    for (int i = 0; i < n; ++i) { w[i] = (double) expf(sc[i] - max_l); sum += w[i]; }
+                    const double tgt = (double) sp.u[row] * sum;
+                    double run = 0.0;
+                    picked = n - 1;
+                    bool found = false;
+                    for (int i = 0; i < n; ++i) {
+                        out_dist->ids[row * DFF_TOP + i] = cid[i];
+                        out_dist->q[row * DFF_TOP + i] = (float) (w[i] / sum);
+                        run += w[i];
+                        if (!found && run >= tgt) { picked = i; found = true; }
+                    }
+                }
+                const int best_id = cid[picked];
+                out_ids[row] = best_id;
+                cur_prev = best_id;
             }
-            const int best_id = top_i[row][best_k];
-            out_ids[row] = best_id;
-            cur_prev = best_id;
         }
         __syncthreads();
     }
@@ -940,6 +1036,8 @@ struct q4_df_fast {
         df_round_meta * meta_d = nullptr;
         int * out_ids_h = nullptr;
         int * out_ids_d = nullptr;
+        df_draft_dist * out_dist_h = nullptr;
+        df_draft_dist * out_dist_d = nullptr;
         int * xerr = nullptr;
         int * xerr_h = nullptr;
         unsigned * done_ctr = nullptr;
@@ -1003,8 +1101,9 @@ struct q4_df_fast {
             if (b.st) (void)hipStreamDestroy(b.st);
             if (b.meta_h) (void)hipHostFree(b.meta_h);
             if (b.out_ids_h) (void)hipHostFree(b.out_ids_h);
+            if (b.out_dist_h) (void)hipHostFree(b.out_dist_h);
             if (b.xerr_h) (void)hipHostFree(b.xerr_h);
-            void * devs[] = {b.meta_d, b.out_ids_d, b.xerr, b.done_ctr,
+            void * devs[] = {b.meta_d, b.out_ids_d, b.out_dist_d, b.xerr, b.done_ctr,
                              b.x, b.norm, b.coeff, b.q, b.k, b.v, b.attn_part,
                              b.part, b.gate, b.up, b.aq, b.as,
                              b.logits, b.sel_gate, b.tk_pv, b.tk_pi, b.tk_v, b.tk_i};
@@ -1107,6 +1206,7 @@ struct q4_df_fast {
             if (hipHostMalloc(&b.xerr_h, sizeof(int), hipHostMallocPortable) != hipSuccess) return false;
             *b.xerr_h = 0;
             if (c == 0 && hipHostMalloc(&b.out_ids_h, DFF_P * sizeof(int), hipHostMallocPortable) != hipSuccess) return false;
+            if (c == 0 && hipHostMalloc(&b.out_dist_h, sizeof(df_draft_dist), hipHostMallocPortable) != hipSuccess) return false;
 
             auto dalloc = [&](auto ** p, size_t n, const char * tag) -> bool {
                 return qz_dmalloc(p, n * sizeof(**p), tag) == hipSuccess;
@@ -1134,6 +1234,7 @@ struct q4_df_fast {
             if (hipMemset(b.done_ctr, 0, (2 * DFF_L + 2) * sizeof(unsigned)) != hipSuccess) return false;
             if (c == 0) {
                 if (!dalloc(&b.out_ids_d, DFF_P, "df_fast out") ||
+                    !dalloc(&b.out_dist_d, 1, "df_fast dist") ||
                     !dalloc(&b.sel_gate, (size_t)DFF_P * DFF_RANK, "df_fast sel") ||
                     !dalloc(&b.tk_v, (size_t)DFF_P * DFF_TOP, "df_fast topk") ||
                     !dalloc(&b.tk_i, (size_t)DFF_P * DFF_TOP, "df_fast topk"))
@@ -1349,8 +1450,10 @@ struct q4_df_fast {
                 b.sel_gate,
                 static_cast<const char *>(b.sel_pred->vals), static_cast<const __half *>(b.sel_pred->scal),
                 static_cast<const char *>(b.sel_succ->vals), static_cast<const __half *>(b.sel_succ->scal),
-                b.out_ids_d);
+                b.out_ids_d, b.out_dist_d);
             hipError_t err = hipMemcpyAsync(b.out_ids_h, b.out_ids_d, DFF_P * sizeof(int), hipMemcpyDeviceToHost, st);
+            if (err != hipSuccess) return err;
+            err = hipMemcpyAsync(b.out_dist_h, b.out_dist_d, sizeof(df_draft_dist), hipMemcpyDeviceToHost, st);
             if (err != hipSuccess) return err;
         }
         hipError_t err = hipMemcpyAsync(b.xerr_h, b.xerr, sizeof(int), hipMemcpyDeviceToHost, st);
@@ -1364,7 +1467,9 @@ struct q4_df_fast {
             const char * const out_v[2], const __half * const out_s[2],
             const double * const inv_freq[2],
             const __half * const ring_k[2], const __half * const ring_v[2],
-            std::array<int, DFF_P> & out) {
+            std::array<int, DFF_P> & out,
+            const df_samp_cfg * smp = nullptr,
+            df_draft_dist * out_dist = nullptr) {
         out.fill(-1);
         const int lo = std::max(0, abs_pos - (DFF_WIN - 1));
         const int n_scan = abs_pos - lo;
@@ -1415,7 +1520,11 @@ struct q4_df_fast {
         for (int c = 0; c < 2; ++c) {
             hipError_t err = hipSetDevice(qz_dev_of(c));
             auto & b = C[c];
-            *b.meta_h = {anchor, abs_pos, lo, n_scan, nspl, cks, tok, 0};
+            df_round_meta m{};
+            m.anchor = anchor; m.abs_pos = abs_pos; m.lo = lo; m.n_scan = n_scan;
+            m.nspl = nspl; m.cks = cks; m.tok = tok;
+            if (smp) { m.sampled = 1; m.smp = *smp; }
+            *b.meta_h = m;
             *b.xerr_h = 0;
             if (err == hipSuccess)
                 err = hipMemcpyAsync(b.meta_d, b.meta_h, sizeof(df_round_meta), hipMemcpyHostToDevice, b.st);
@@ -1461,6 +1570,7 @@ struct q4_df_fast {
         }
 
         for (int i = 0; i < DFF_P; ++i) out[i] = C[0].out_ids_h[i];
+        if (out_dist) *out_dist = *C[0].out_dist_h;
         return true;
     }
 

@@ -327,7 +327,7 @@ public:
         }
         for (int c = 0; c < 2; ++c) {
             engine.on(c);
-            topk[c] = engine.alloc<float2>(QZ_TOPK_NB * QZ_TOPK, false);
+            topk[c] = engine.alloc<float2>((size_t) Q4_TMAX * QZ_TOPK_NB * QZ_TOPK, false);
         }
         return true;
     }
@@ -413,7 +413,7 @@ public:
             int prev_n_acc = 0;
             q4c_mtp_cu prev_cu[2] = {};
             const float * draft_hid[2] = {engine.Y[0].h.R, engine.Y[1].h.R};
-            if (fast_draft && engine.use_verify && !smp && max_new > 1) {
+            if (fast_draft && engine.use_verify && max_new > 1) {
                 per_round = true;
                 df_ran = true;
                 st.dspine = 3;
@@ -429,6 +429,7 @@ public:
                 const double * inv_freq[2] = {engine.df_cache->cards[0].freq, engine.df_cache->cards[1].freq};
                 const __half * ring_k[2] = {engine.df_cache->cards[0].ring_k, engine.df_cache->cards[1].ring_k};
                 const __half * ring_v[2] = {engine.df_cache->cards[0].ring_v, engine.df_cache->cards[1].ring_v};
+                if (smp) next = sample(sampler);
                 int pending_rows = 0;
                 while (st.n_gen < max_new && !(why = emit(next)) && st.n_gen < max_new) {
                     if ((why = flush())) break;
@@ -443,22 +444,75 @@ public:
                     else break;
                     const int n_draft = T - 1;
                     std::array<int, DFF_P> draft{};
-                    if (!fast_draft->propose_checked(anchor, pos, emb_v, emb_s, out_v, out_s, inv_freq, ring_k, ring_v, draft))
-                        throw qr_error{};
+                    df_draft_dist dist{};
+                    if (smp) {
+                        df_samp_cfg scfg{};
+                        scfg.temp = sampling.temp;
+                        scfg.top_p = sampling.top_p;
+                        scfg.min_p = sampling.min_p;
+                        scfg.top_k = sampling.top_k;
+                        scfg.min_keep = sampling.min_keep;
+                        scfg.n_order = sampling.n_order;
+                        for (int oi = 0; oi < sampling.n_order; ++oi) scfg.order[oi] = sampling.order[oi];
+                        std::uniform_real_distribution<float> uf(0.0f, 1.0f);
+                        for (int r = 0; r < DFF_P; ++r) scfg.u[r] = uf(sampler.rng);
+                        if (!fast_draft->propose_checked(anchor, pos, emb_v, emb_s, out_v, out_s,
+                                                         inv_freq, ring_k, ring_v, draft, &scfg, &dist))
+                            throw qr_error{};
+                    } else {
+                        if (!fast_draft->propose_checked(anchor, pos, emb_v, emb_s, out_v, out_s,
+                                                         inv_freq, ring_k, ring_v, draft))
+                            throw qr_error{};
+                    }
                     if (aborted) { why = 2; break; }
                     int vtoks[Q4_TMAX] = {};
                     int vbest[Q4_TMAX] = {};
                     vtoks[0] = anchor;
                     for (int k = 0; k < n_draft; ++k) vtoks[1 + k] = draft[k];
-                    engine.verify(T, vtoks, pos, pending_rows, vbest);
+                    engine.verify(T, vtoks, pos, pending_rows, smp ? nullptr : vbest);
                     ++st.decode_cycles;
                     proposals += n_draft;
                     engine.toks.push_back(anchor);
                     int m = 0;
-                    int target = vbest[0];
-                    while (m < n_draft && target == draft[m]) {
-                        ++m;
-                        target = vbest[m];
+                    int target = 0;
+                    if (smp) {
+                        read_topk_rows(sampler, T);
+                        std::uniform_real_distribution<double> uniform(0.0, 1.0);
+                        std::vector<float> p;
+                        int ids[QZ_TOPK];
+                        double qv[QZ_TOPK];
+                        for (int r = 0; r < n_draft; ++r) {
+                            const int np = sampler.row_chain(r, p);
+                            if (np == 1) p.assign(1, 1.0f);
+                            const int nq = dist.n[r];
+                            const int * qids = dist.ids + r * DFF_TOP;
+                            const float * qprobs = dist.q + r * DFF_TOP;
+                            auto q_of = [&](int tok) -> double {
+                                for (int j = 0; j < nq; ++j)
+                                    if (qids[j] == tok) return (double) qprobs[j];
+                                return 0.0;
+                            };
+                            for (int i = 0; i < np; ++i) {
+                                ids[i] = sampler.cand[i].second;
+                                qv[i] = q_of(ids[i]);
+                            }
+                            const double u = uniform(sampler.rng);
+                            const double u2 = uniform(sampler.rng);
+                            const qz_spec_out out = qz_spec_row(ids, p.data(), np, draft[r], q_of(draft[r]), qv, u, u2);
+                            if (out.accepted) {
+                                ++m;
+                            } else {
+                                target = out.id;
+                                break;
+                            }
+                        }
+                        if (m == n_draft) target = sampler.sample_row(n_draft);
+                    } else {
+                        target = vbest[0];
+                        while (m < n_draft && target == draft[m]) {
+                            ++m;
+                            target = vbest[m];
+                        }
                     }
                     int retained_draft = 0;
                     for (int k = 0; k < m; ++k) {
@@ -1085,6 +1139,30 @@ private:
         const double u = uniform(sampler.rng);
         const double residual = uniform(sampler.rng);
         return qz_spec_row(ids, p.data(), np, draft, probability(draft), qv, u, residual);
+    }
+
+    void read_topk_rows(qz_sampler & sampler, int nrows) {
+        for (int c = 0; c < 2; ++c) {
+            engine.on(c);
+            for (int r = 0; r < nrows; ++r) {
+                const float * logits = r == 0 ? engine.C[c].logits : engine.Y[c].rows[r].logits;
+                qz_topk_rows<<<QZ_TOPK_NB, 256, 0, engine.P[c].st>>>(
+                        logits, engine.nvl, c * engine.nvl,
+                        topk[c] + (size_t) r * QZ_TOPK_NB * QZ_TOPK);
+                QR_CHECK(hipGetLastError());
+            }
+        }
+        for (int c = 0; c < 2; ++c) {
+            engine.on(c);
+            auto & candidates = sampler.tk[c];
+            candidates.resize((size_t) nrows * QZ_TOPK_NB * QZ_TOPK);
+            QR_CHECK(hipMemcpyAsync(candidates.data(), topk[c], candidates.size() * sizeof(float2),
+                                    hipMemcpyDeviceToHost, engine.P[c].st));
+        }
+        for (int c = 0; c < 2; ++c) {
+            engine.on(c);
+            QR_CHECK(hipStreamSynchronize(engine.P[c].st));
+        }
     }
 
     void read_topk(qz_sampler & sampler, int row) {
