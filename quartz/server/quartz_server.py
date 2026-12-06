@@ -62,6 +62,45 @@ def api_key():
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+# The web UI, served by this server. It sits next to the server file, so a container that
+# already mounts the tree needs no second mount; deployment puts the files here, the server
+# only ever reads them. No key, no model, no rebuild: the UI is Python-side work.
+WEB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
+
+CONTENT_TYPES = {
+    ".html": "text/html; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".json": "application/json",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".ico": "image/x-icon",
+    ".woff2": "font/woff2",
+    ".txt": "text/plain; charset=utf-8",
+}
+
+
+def web_file(url_path):
+    """The file inside WEB_DIR that a request path names, or None when it names none.
+
+    The path is unquoted first, so `%2e%2e` is judged as the `..` it means. `..` is refused
+    before the filesystem is asked, and the answer is judged on the *resolved* path: a join
+    that leaves the tree — through a symlink, through an absolute `/etc/passwd` after
+    `/static/` — is refused as well. A directory is not a file, so there is no listing.
+    """
+    path = urllib.parse.unquote(urllib.parse.urlsplit(url_path).path)
+    if path in ("/", ""):
+        path = "/index.html"                      # the root is the UI, nothing is listed
+    rel = path[len("/static/"):] if path.startswith("/static/") else path.lstrip("/")
+    if not rel or any(part == ".." for part in rel.split("/")):
+        return None
+    base = os.path.realpath(WEB_DIR)
+    found = os.path.realpath(os.path.join(base, rel))
+    if found != base and not found.startswith(base + os.sep):
+        return None
+    return found if os.path.isfile(found) else None
+
 
 class QzStats(ctypes.Structure):
     _fields_ = [("prefill_ms", ctypes.c_double), ("decode_ms", ctypes.c_double),
@@ -846,6 +885,39 @@ class Handler(BaseHTTPRequestHandler):
     def _err(self, code, msg, extra=()):
         self._json(code, {"error": {"message": msg, "type": "invalid_request_error", "code": code}}, extra)
 
+    def _file(self, code, body, ctype):
+        """A body that is not JSON: the UI and its files. `no-store` because a browser must
+        not hold an old UI against a server that has moved on; the UI is small enough to
+        come back on every load, and a stale page on a shared machine is the worse price."""
+        if self.sent_head:
+            self.close_connection = True
+            return
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.sent_head = True
+            self.wfile.write(body)
+        except OSError:                      # the client is gone: nothing left to tell it
+            self.close_connection = True
+
+    def _static(self, url_path):
+        """Serve one file of the UI. A path that names nothing is a 404 with the server's own
+        error shape, so the browser's console and our own fetch() read the same answer."""
+        found = web_file(url_path)
+        if found is None:
+            return self._err(404, "not found")
+        try:
+            with open(found, "rb") as f:
+                body = f.read()
+        except OSError:                      # unreadable is a server fault, not a missing file
+            log("static: %s: %s" % (found, traceback.format_exc()))
+            return self._err(500, "the file could not be read")
+        ctype = CONTENT_TYPES.get(os.path.splitext(found)[1].lower(), "application/octet-stream")
+        self._file(200, body, ctype)
+
     # The paths a key is not asked for: liveness, which answers a status and the card count
     # and nothing of a session. A watchdog should reach it without a secret.
     _OPEN_PATHS = ("/health", "/v1/health")
@@ -877,6 +949,11 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path == "/v1/models":
             self._json(200, {"object": "list", "data": [{"id": self.model_id, "object": "model",
                                                          "owned_by": "quartz", "max_ctx": self.eng.max_ctx}]})
+        elif urllib.parse.urlsplit(self.path).path in ("/", "/index.html") \
+                or urllib.parse.urlsplit(self.path).path.startswith("/static/"):
+            # The UI. Only these paths are new: the endpoints above keep matching the request
+            # path exactly, query string included, as they always did.
+            return self._static(self.path)
         else:
             self._err(404, "not found")
 
