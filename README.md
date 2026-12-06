@@ -96,19 +96,22 @@ The forward pass quartz implements is in [docs/inkling2.md](docs/inkling2.md).
 | Role | Model |
 |:---|:---|
 | **Target** | [Qwen4-35B-A3B Q8_0](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/Q8_0) (`qwen4exp`): the 2-file split GGUF, the model and its engram table. Pass the first file (`…-00001-of-00002.gguf`) |
+| **DFlash2 drafter** *(optional)* | A Qwen4-35B-A3B DFlash2 draft GGUF, passed with `--drafter` |
 | **Vision projector** *(optional)* | The Qwen4-35B-A3B `qwen3vl_merger` mmproj (F16, ~0.9 GB), passed with `--mmproj` |
 
 | Feature | Details |
 |:---|:---|
-| **Speculative decode** | On by default (`QZ_QWEN4_MTP=0` turns it off). The model's own MTP block drafts one token per round and the target verifies it with the anchor in one 2-row pass. Greedy output equals plain decoding; sampled output keeps the sampler's distribution |
+| **Speculative decode** | **MTP** is on by default (`QZ_QWEN4_MTP=0` turns it off): the model's own MTP block drafts one token per round and verifies it with the anchor in one 2-row pass. With a **DFlash2** `--drafter`, decode runs up to 8-row verify rounds (`QZ_QWEN4_DFLASH2_T`). Both keep greedy output bit-identical to plain decoding and preserve the sampler's distribution |
 | **Sparse attention** | Past the first 2,051 positions the model's indexer keeps the best 2,048 keys for each query (QSA). Prefill skips the key tiles no query sees, and decode reads only the kept positions |
 | **Engram table** | The 21.8 GB n-gram embedding table stays in pinned host RAM; each token reads its 16 rows from there |
 | **Persistent decode** | One kernel per card runs the whole model for each token, or each MTP round |
-| **Batched prefill** | 2048-token chunks, grouped expert GEMMs |
+| **Batched prefill** | 4096-token chunks, grouped expert GEMMs |
 | **Prefix cache** | Up to six recurrent-state checkpoints in host memory; a prompt that extends one reuses its KV rows on the cards |
-| **Context** | Up to 262,144 tokens |
+| **Context** | Default 262,144 tokens (engine supports up to 1M as VRAM allows) |
 | **Images** | With `--mmproj`: the qwen3vl_merger encoder, images in chat as on Qwen3.8 (8..4096 tokens each) |
-| **Not supported** | A separate drafter, four cards, concurrent batching: requests run one at a time |
+| **Not supported** | Four cards, concurrent batching (time slicing is behind `QZ_QWEN4_YIELD=1`) |
+
+<img src="docs/images/bench/qwen4-35b-a3b.jpg" alt="Qwen4-35B-A3B Q8_0 on 2x MI50: session prompt processing, token generation, and context up to 264K tokens" width="880">
 
 Measured on two MI50s with P2P:
 
@@ -155,7 +158,7 @@ python3 quartz/server/quartz_server.py --model Qwen4-35B-A3B-Q8_0-00001-of-00002
 ```
 
 ```bash
-# with drafter and vision (Qwen3.8, Inkling)
+# with drafter and vision
 python3 quartz/server/quartz_server.py \
   --model  <target.gguf> \
   --drafter <draft.gguf> \

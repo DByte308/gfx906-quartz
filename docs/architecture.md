@@ -173,14 +173,14 @@ against `qwen4_hparams.h` and prints what the file carries when they differ.
   list only. Both prefill switches are bit-identical to the dense paths; the
   decode gather is not, and can pick the other token at a near tie
   ([configuration](configuration.md)).
-- **Prefill** runs in chunks of up to 2048 rows, one operation at a time over
+- **Prefill** runs in chunks of up to 4096 rows, one operation at a time over
   all rows on both cards (`qwen4_prefill.h`): `pf_gemm` for the dense
   projections, Inkling's grouped expert GEMM for the MoE, and one block per row
   for the GatedResidual, GDN and attention prep. The last prompt token is left
   to decode, which gives its logits.
 - **Prefix cache.** Up to six checkpoints of the recurrent state (GDN states,
   conv windows, the engram conv ring) in pinned host memory, taken at message
-  starts and every 2048 positions. A prompt that extends one restores it and
+  starts and every 4096 positions. A prompt that extends one restores it and
   reuses the KV and indexer rows still on the cards, so it resumes from the
   last checkpoint before the prompts differ, not from the exact token.
 - **Decode** is one persistent kernel per card per token (`qwen4_cycle.h`): one
@@ -202,10 +202,11 @@ against `qwen4_hparams.h` and prints what the file carries when they differ.
   attention pass, the step's shared-expert gate and cross-card tie rule. A 1-ulp
   difference would not stay small: int8 activation rounding and MoE router
   near-ties turn it into a different token within tens of tokens.
-  `QZ_Q4_FAST=1` keeps the older, faster shared schedule without this guarantee.
 - **Sequence store and time slicing** behind `QZ_QWEN4_YIELD=1` (phase 1: the
   contiguous caches are saved and restored as 64-row pages, no page pool yet).
-  Without it requests run one at a time. There is no batched decode yet. Image
-  input is refused.
+  Without it requests run one at a time. There is no batched decode yet.
+- **Images** (`--mmproj`) use the `qwen3vl_merger` encoder split over both cards,
+  with M-RoPE positions in prefill and a per-request RoPE shift in decode. Image
+  requests never yield.
 - **Memory** is checked before the load by `qwen4_preflight.h`: VRAM per card,
   and the pinned host memory, which must be under 90 % of what is available.

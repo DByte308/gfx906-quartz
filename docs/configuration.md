@@ -18,7 +18,7 @@ Every flag and environment variable, with its default.
 | Flag | Default | Effect |
 |---|---|---|
 | `--model` | required | Target GGUF |
-| `--drafter` | unset | Draft GGUF: DSpine for Qwen3.8, DSpark for Inkling, DFlash2 for Qwen4 preflight and context probing (`--dspine` is an alias) |
+| `--drafter` | unset | Draft GGUF: DSpine for Qwen3.8, DSpark for Inkling, DFlash2 for Qwen4 (`--dspine` is an alias) |
 | `--check-drafter` | off | Validate the Qwen4 target and DFlash2 draft GGUF from `--model` and `--drafter`, then exit before GPU setup. Exit code 0 means the files passed preflight. |
 | `--mmproj` | unset | Vision projector (`qwen3vl_merger` for Qwen, `inkling2v` for Inkling); enables image input |
 | `--lib` | `build/bin/libquartz.so` | Engine library; with `--tp 4`, `build/tp4/libquartz.so` |

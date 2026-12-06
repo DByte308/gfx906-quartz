@@ -100,9 +100,10 @@ themselves, and from their templates in the GGUF:
   `enable_thinking: false` and `reasoning_effort: none` work on both.
 - The generated text: `<tool_call>` blocks for Qwen3.8 and Qwen4, `<|content_...|>`
   blocks for Inkling, each read by its own parser.
-- `--drafter` runs DSpine/MTP rounds for Qwen3.8 and DSpark rounds for Inkling; the log
-  line names them (`dspine` or `mtp`, `dspark` or `plain`). Qwen4 has no drafter
-  file: it runs its own MTP rounds unless `QZ_QWEN4_MTP=0` (`mtp`, else `plain`).
+- `--drafter` runs DSpine/MTP rounds for Qwen3.8, DSpark rounds for Inkling, and
+  DFlash2 rounds for Qwen4; the log line names them (`dspine` or `mtp`, `dspark` or
+  `plain`, `dflash2-fused` / `dflash2-serial`). Without `--drafter`, Qwen4 runs its
+  own MTP rounds unless `QZ_QWEN4_MTP=0` (`mtp`, else `plain`).
 
 ## Chat template
 

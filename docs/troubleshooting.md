@@ -19,7 +19,7 @@ The server checks these first and exits with code 2.
 | Message | Cause and fix |
 |---|---|
 | `error: engine load failed …` | The engine refused the setup; the lines above say why. Usually a Qwen3.8 target without the MTP block, an unsupported model, or not enough free memory. |
-| `RuntimeError: projector load failed: <path>` | `--mmproj` is not the model's projector (`qwen3vl_merger` for Qwen3.8, `inkling2v` for Inkling), or there is no memory left for it. Qwen4 takes no projector. |
+| `RuntimeError: projector load failed: <path>` | `--mmproj` is not the model's projector (`qwen3vl_merger` for Qwen3.8 and Qwen4, `inkling2v` for Inkling), or there is no memory left for it. |
 | `qwen4: … is not the Qwen4-35B-A3B Q8_0 GGUF quartz supports` | A different conversion or quantisation of Qwen4. The lines after it list what the file carries. Pass the first file of unsloth's Q8_0 split. |
 | `qwen4: the model and prefix checkpoints need X GB of pinned host memory, Y GB is available` | Qwen4 pins its engram table in host RAM (22.7 GB with the checkpoints) and wants it under 90 % of the available memory. Close other programs or add RAM. |
 | `qwen4: TP2 only: …` | `--tp 4` or a TP4 library with Qwen4. It runs on two cards only. |

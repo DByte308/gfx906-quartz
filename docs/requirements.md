@@ -11,7 +11,7 @@ commands are in the [README](../README.md), flags and environment variables in
 | GPU | 2× AMD MI50/MI60 (gfx906) 32 GB, PCIe peer access recommended; or 4× with peer access on every pair (experimental, `--tp 4`) | all |
 | Toolchain | ROCm (`hipcc`, HIP runtime, rocBLAS, rocPRIM headers), a C++17 compiler. Tested on TheRock HIP 7.14 | build, run |
 | Model (`--model`) | Qwen3.8-27B or a fine-tune as Q8_0 GGUF with the nextn (MTP) block, ~28 GB; Inkling-2-Mini as Q8_0 GGUF, ~28 GB; Qwen4-35B-A3B Q8_0 as a 2-file split GGUF (model 38.2 GB + engram table 21.8 GB), passed as its first file | all |
-| Drafter (`--drafter`) | Qwen3.8: DSpine draft GGUF, ~2.1 GB. Inkling: DSpark draft GGUF, ~0.4 GB. Qwen4: none (MTP is in the model) | speculative decode |
+| Drafter (`--drafter`) | Qwen3.8: DSpine draft GGUF, ~2.1 GB. Inkling: DSpark draft GGUF, ~0.4 GB. Qwen4: DFlash2 draft GGUF (or omit to use the built-in MTP block) | speculative decode |
 | Projector (`--mmproj`) | Qwen3.8: `qwen3vl_merger` GGUF, ~0.9 GB. Inkling: `inkling2v` GGUF, ~0.6 GB. Qwen4: the Qwen4-35B-A3B `qwen3vl_merger` GGUF, ~0.9 GB | images |
 | Host RAM | Qwen4: about 25 GB free, for the 22.7 GB it pins | Qwen4 |
 | Runtime | Python 3 with `jinja2` | server |
@@ -73,7 +73,7 @@ about 0.1 GB of pinned host RAM.
 
 **Qwen4-35B-A3B**, per card: 19.1 GB of weights, 1.9 GB of state and buffers,
 and the KV cache with the indexer keys: 0.35 GB at 16384, about 4.6 GB at 262144
-(25.6 GB per card in all, the default and the maximum). The token embedding and
+(25.6 GB per card in all, the default). The token embedding and
 the engram table are one copy in pinned host RAM, 22.3 GB, and the prefix
 checkpoints 0.4 GB more. The start refuses when the pinned total is over 90 % of
 the available host memory. With `--mmproj` the ledger adds the projector's file
@@ -111,8 +111,9 @@ each tensor's shape and type. Qwen3.8's loader rejects tensors it cannot slice.
   target's embeddings.
 - Qwen3.8: images are resized to 8..4096 tokens and decode on MTP.
 - Qwen4: pass the first file of the split GGUF; the loader opens the second
-  (the engram table) next to it. Decode drafts with MTP unless `QZ_QWEN4_MTP=0`. The
-  context is capped at 262,144 tokens. Images use the qwen3vl_merger mmproj
+  (the engram table) next to it. Decode drafts with MTP unless `QZ_QWEN4_MTP=0`,
+  or with DFlash2 when `--drafter` is passed. The default `--max-ctx` is 262,144
+  (the engine supports up to 1M as VRAM allows). Images use the qwen3vl_merger mmproj
   (the same encoder as Qwen3.8's), resized to 8..4096 tokens, and need the
   batched prefill (`QWEN4_PREFILL=0` refuses `--mmproj`).
 - Inkling: `general.architecture` must be `inkling2_loop` and the tensors must
