@@ -1160,13 +1160,15 @@ __device__ __forceinline__ int cy_gt() { return blockIdx.x * CY_T + threadIdx.x;
 
 __device__ __forceinline__ void cy_wait_flag(const q4c_args & A, unsigned int xs) {
     const long long t0 = clock64();
-    for (;;) {
+    for (unsigned int spin = 0;; ++spin) {
         const unsigned int v = __hip_atomic_load(A.xflag_mine, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
         if ((int) (v - xs) >= 0) return;
-        if (__hip_atomic_load(&A.xerr[1], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT)) return;
-        if (clock64() - t0 > QZ_XSPIN) {
-            if (atomicCAS(&A.xerr[1], 0, 1) == 0) { A.xerr[2] = 1; A.xerr[3] = (int) xs; A.xerr[4] = (int) v; }
-            return;
+        if ((spin & 63u) == 63u) {
+            if (__hip_atomic_load(&A.xerr[1], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT)) return;
+            if (clock64() - t0 > QZ_XSPIN) {
+                if (atomicCAS(&A.xerr[1], 0, 1) == 0) { A.xerr[2] = 1; A.xerr[3] = (int) xs; A.xerr[4] = (int) v; }
+                return;
+            }
         }
         __builtin_amdgcn_s_sleep(1);
     }
@@ -1483,9 +1485,7 @@ __global__ void __launch_bounds__(CY_T) q4_cycle(qz_barrier_state * bst, const q
                 const float inj_s = 2.f * qr_sigm(A.inj[s]);
                 const float4 own = ((const float4 *) A.part)[tid];
                 const float * px = A.xin_mine + (size_t) (xs & 1) * D + tid * 4;
-                const float4 peer = make_float4(
-                        __builtin_nontemporal_load(px + 0), __builtin_nontemporal_load(px + 1),
-                        __builtin_nontemporal_load(px + 2), __builtin_nontemporal_load(px + 3));
+                const float4 peer = __builtin_bit_cast(float4, __builtin_nontemporal_load((const qz_v4u *) px));
                 const float4 v = A.card == 0
                         ? make_float4(__fadd_rn(own.x, peer.x), __fadd_rn(own.y, peer.y), __fadd_rn(own.z, peer.z), __fadd_rn(own.w, peer.w))
                         : make_float4(__fadd_rn(peer.x, own.x), __fadd_rn(peer.y, own.y), __fadd_rn(peer.z, own.z), __fadd_rn(peer.w, own.w));
@@ -2404,9 +2404,7 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
             const float inj_s = 2.f * qr_sigm(A.inj[s]);
             const float4 own = ((const float4 *) A.part)[tid];
             const float * px = Ap[0].xin_mine + (size_t) ((xs & 1) * T + t) * D + tid * 4;
-            const float4 peer = make_float4(
-                    __builtin_nontemporal_load(px + 0), __builtin_nontemporal_load(px + 1),
-                    __builtin_nontemporal_load(px + 2), __builtin_nontemporal_load(px + 3));
+            const float4 peer = __builtin_bit_cast(float4, __builtin_nontemporal_load((const qz_v4u *) px));
             const float4 v = A.card == 0
                     ? make_float4(__fadd_rn(own.x, peer.x), __fadd_rn(own.y, peer.y), __fadd_rn(own.z, peer.z), __fadd_rn(own.w, peer.w))
                     : make_float4(__fadd_rn(peer.x, own.x), __fadd_rn(peer.y, own.y), __fadd_rn(peer.z, own.z), __fadd_rn(peer.w, own.w));
@@ -3820,9 +3818,7 @@ __global__ void __launch_bounds__(CY_T) q4_mtp_cycle(
             const float inj_s = 2.f * qr_sigm(A.inj[s]);
             const float4 own = ((const float4 *) A.part)[tid];
             const float * px = A.xin_mine + (size_t) (xs & 1) * D + tid * 4;
-            const float4 peer = make_float4(
-                    __builtin_nontemporal_load(px + 0), __builtin_nontemporal_load(px + 1),
-                    __builtin_nontemporal_load(px + 2), __builtin_nontemporal_load(px + 3));
+            const float4 peer = __builtin_bit_cast(float4, __builtin_nontemporal_load((const qz_v4u *) px));
             const float4 v = A.card == 0
                     ? make_float4(__fadd_rn(own.x, peer.x), __fadd_rn(own.y, peer.y), __fadd_rn(own.z, peer.z), __fadd_rn(own.w, peer.w))
                     : make_float4(__fadd_rn(peer.x, own.x), __fadd_rn(peer.y, own.y), __fadd_rn(peer.z, own.z), __fadd_rn(peer.w, own.w));
