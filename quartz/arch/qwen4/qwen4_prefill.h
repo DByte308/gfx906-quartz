@@ -1543,13 +1543,13 @@ struct q4p_engine : q4c_engine {
             if (sparse_attention) {
                 b.index_raw = alloc<float>(M * IDXD, false);
                 b.index_q = alloc<float>(M * NIDX * IDXD, false);
-                b.index_keep = alloc<uint8_t>(M * (capacity / CRATIO), false);
+                b.index_keep = alloc<uint8_t>((size_t) M * (capacity / CRATIO), false);
                 b.tile_list = alloc<int>((size_t) (M / P4_QB + 1) * (capacity / P4_KT + 1), false);
                 b.tile_count = alloc<int>(M / P4_QB + 1, false);
                 if (capacity / CRATIO > QSA_SHORT_POOLS)
-                    b.index_scores = alloc<float>(M * (capacity / CRATIO), false);
+                    b.index_scores = alloc<float>((size_t) M * (capacity / CRATIO), false);
                 if (capacity / CRATIO > QSA_SHORT_POOLS && qz_env_on("QZ_QWEN4_SCORECHK")) {
-                    b.index_chk = alloc<float>(M * (capacity / CRATIO), false);
+                    b.index_chk = alloc<float>((size_t) M * (capacity / CRATIO), false);
                     b.index_bad = alloc<unsigned int>(1, false);
                 }
                 index_blas_check(rocblas_create_handle(&b.index_blas));
