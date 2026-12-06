@@ -413,6 +413,7 @@ __device__ __forceinline__ void qsa_select_fast12(const float * scores, uint8_t 
         if (tid < nb) sm.h256[tid] = 0u;
         __syncthreads();
         const uint32_t prefix = sm.cutoff_u >> psh;
+        const int rk = sm.rank;
         for (int i = tid; i < in_bin; i += 512) {
             const uint32_t u = sm.u.c.cand_u[i];
             if ((u >> psh) == prefix) atomicAdd(&sm.h256[(u >> sh) & (nb - 1)], 1u);
@@ -433,11 +434,10 @@ __device__ __forceinline__ void qsa_select_fast12(const float * scores, uint8_t 
             #pragma unroll
             for (int w = 0; w < 4; ++w) if (w < wave) wo += (int) sm.wtot[w];
             const int ci = wo + cx, ce = ci - c;
-            const int rk = sm.rank;
             if (tid < nb && ce < rk && ci >= rk) {
                 sm.cutoff_u |= ((uint32_t) b) << sh;
                 sm.rank = rk - ce;
-                if (pass == 2) sm.all_ties = (sm.rank == c) ? 1 : 0;
+                if (pass == 2) sm.all_ties = (rk - ce == c) ? 1 : 0;
             }
         } else {
             __syncthreads();
