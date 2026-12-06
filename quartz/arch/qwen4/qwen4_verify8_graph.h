@@ -480,7 +480,8 @@ __global__ void __launch_bounds__(512) k_v8_gdn_quant(const q4c_args * Ap, q4_v8
     }
 }
 
-// ---- 6. Attention layer kernels (dense) ----
+// ---- 6. Attention layer kernels (dense + sparse QSA) ----
+template <bool SPARSE>
 __global__ void __launch_bounds__(256) k_v8_wkv_idx(const q4c_args * Ap, const q4_v8_ws * ws, int il) {
     const q4c_layer & L = Ap[0].L[il];
     const int gw = blockIdx.x * 4 + (threadIdx.x >> 6);
@@ -497,22 +498,30 @@ __global__ void __launch_bounds__(256) k_v8_wkv_idx(const q4c_args * Ap, const q
                 if (is_k) Ap[t].kr[gw] = v[t]; else Ap[t].vr[gw - HD] = v[t];
             }
         }
-    } else if (L.index.raw && gw < 2 * HD + IDXD) {
+    } else if (L.index.raw) {
+        constexpr int IDX_ROWS = SPARSE ? (NIDX + 1) * IDXD : IDXD;
         const int r = gw - 2 * HD;
-        const float * weight = L.index.wk + (size_t) r * D;
-        const int pos0 = ws->meta.pos0;
-        float acc[V8_T];
-        #pragma unroll
-        for (int t = 0; t < V8_T; ++t) acc[t] = 0.f;
-        for (int i = lane; i < D; i += 64) {
-            const float w = weight[i];
+        if (r < IDX_ROWS) {
+            const bool is_key = r < IDXD;
+            const float * weight = is_key ? (L.index.wk + (size_t) r * D)
+                                          : (L.index.wq + (size_t) (r - IDXD) * D);
+            const int pos0 = ws->meta.pos0;
+            float acc[V8_T];
             #pragma unroll
-            for (int t = 0; t < V8_T; ++t) acc[t] = fmaf(w, Ap[t].mixed[i], acc[t]);
-        }
-        #pragma unroll
-        for (int t = 0; t < V8_T; ++t) {
-            acc[t] = qz_wsum_dpp(acc[t]);
-            if (lane == 0) L.index.raw[(size_t) (pos0 + t) * IDXD + r] = __float2half(acc[t]);
+            for (int t = 0; t < V8_T; ++t) acc[t] = 0.f;
+            for (int i = lane; i < D; i += 64) {
+                const float w = weight[i];
+                #pragma unroll
+                for (int t = 0; t < V8_T; ++t) acc[t] = fmaf(w, Ap[t].mixed[i], acc[t]);
+            }
+            #pragma unroll
+            for (int t = 0; t < V8_T; ++t) {
+                acc[t] = qz_wsum_dpp(acc[t]);
+                if (lane == 0) {
+                    if (is_key) L.index.raw[(size_t) (pos0 + t) * IDXD + r] = __float2half(acc[t]);
+                    else        Ap[t].index_q[r - IDXD] = acc[t];
+                }
+            }
         }
     }
 }
@@ -545,16 +554,90 @@ __global__ void __launch_bounds__(512) k_v8_qknorm_rope(const q4c_args * Ap, con
     }
 }
 
-__global__ void __launch_bounds__(64) k_v8_qsa_pool(const q4c_args * Ap, const q4_v8_ws * ws, int il) {
+template <bool SPARSE>
+__global__ void __launch_bounds__(512) k_v8_qsa_pool_query(const q4c_args * Ap, const q4_v8_ws * ws, int il) {
+    const q4c_layer & L = Ap[0].L[il];
+    if (!L.index.raw) return;
+    const int t = blockIdx.x;
+    const int wave = threadIdx.x >> 6;
+    const int pos = ws->meta.pos0 + t;
+    if constexpr (SPARSE) {
+        if (wave < NIDX && pos >= QSA_FIRST)
+            qsa_query(Ap[t].index_q + wave * IDXD, L.index.qnorm, pos, Ap[0].rope_base, Ap[0].eps);
+    }
+    if (wave == NIDX && (pos + 1) % CRATIO == 0)
+        qsa_pool(L.index, (pos + 1) / CRATIO - 1, Ap[0].rope_base, Ap[0].eps);
+}
+
+__global__ void __launch_bounds__(512) k_v8_qsa_score(const q4c_args * Ap, const q4_v8_ws * ws, int il) {
+    const q4c_layer & L = Ap[0].L[il];
+    if (!L.index.raw) return;
+    const int pos0 = ws->meta.pos0;
+    const int first = max(0, QSA_FIRST - pos0);
+    if (first >= V8_T) return;
+    const int tid = threadIdx.x, wave = tid >> 6, lane = tid & 63;
+    const int nb = gridDim.x;
+    constexpr int QS_V = 4;
+    #pragma unroll 1
+    for (int t0 = 0; t0 < V8_T; t0 += QS_V) {
+        if (t0 + QS_V <= first) continue;
+        float lo[QS_V][NIDX], hi[QS_V][NIDX];
+        #pragma unroll
+        for (int dt = 0; dt < QS_V; ++dt) {
+            const int t = t0 + dt;
+            if (t < first) continue;
+            const float * q = Ap[t].index_q;
+            #pragma unroll
+            for (int h = 0; h < NIDX; ++h) {
+                lo[dt][h] = q[h * IDXD + lane];
+                hi[dt][h] = q[h * IDXD + lane + 64];
+            }
+        }
+        const int last_complete = (pos0 + t0 + QS_V) / CRATIO;
+        for (int p = wave * nb + blockIdx.x; p < last_complete; p += nb * CY_W) {
+            const __half * key = L.index.pooled + (size_t) p * IDXD;
+            const float k0 = __half2float(key[lane]), k1 = __half2float(key[lane + 64]);
+            #pragma unroll
+            for (int dt = 0; dt < QS_V; ++dt) {
+                const int t = t0 + dt;
+                if (t < first || p >= (pos0 + t + 1) / CRATIO) continue;
+                float term[NIDX];
+                #pragma unroll
+                for (int h = 0; h < NIDX; ++h)
+                    term[h] = k0 * lo[dt][h] + k1 * hi[dt][h];
+                cy_wsum_even32_batch(term);
+                float score = 0.f;
+                #pragma unroll
+                for (int h = 0; h < NIDX; ++h)
+                    score += fmaxf(0.f, term[h] + qz_dpp<0xB1>(term[h]));
+                if (lane == 0) Ap[t].index_scores[p] = score;
+            }
+        }
+    }
+}
+
+__global__ void __launch_bounds__(512) k_v8_qsa_select_compact(const q4c_args * Ap, const q4_v8_ws * ws, int il) {
+    __shared__ union {
+        qsa_sort<CY_T>::storage_type index_sort;
+        qsa_radix_storage<CY_T> index_radix;
+    } sm;
     const q4c_layer & L = Ap[0].L[il];
     if (!L.index.raw) return;
     const int t = blockIdx.x;
     const int pos = ws->meta.pos0 + t;
-    if ((pos + 1) % CRATIO == 0)
-        qsa_pool(L.index, (pos + 1) / CRATIO - 1, Ap[0].rope_base, Ap[0].eps);
+    if (pos < QSA_FIRST) return;
+    const int complete = (pos + 1) / CRATIO;
+    if (complete <= QSA_SHORT_POOLS)
+        qsa_select<CY_T>(Ap[t].index_scores, Ap[t].index_keep, complete, sm.index_sort);
+    else
+        qsa_select_large<CY_T>(Ap[t].index_scores, Ap[t].index_keep, complete, sm.index_radix);
+    if (Ap[0].index_gather) {
+        __syncthreads();
+        qsa_compact<CY_T>(Ap[t].index_keep, complete, Ap[t].index_list);
+    }
 }
 
-// 2x4-row parallel split-K flash-decoding (blockIdx.y = 0 -> rows 0..3, blockIdx.y = 1 -> rows 4..7)
+// 2x4-row parallel split-K flash-decoding for dense rounds
 __global__ void __launch_bounds__(512) k_v8_flash_dense(const q4c_args * Ap, const q4_v8_ws * ws, int il, int ns) {
     __shared__ __half s_buf[Q4_FL_TP * HD];
     __shared__ __half s_pw[4 * QR_HQL * Q4_FL_TP];
@@ -565,13 +648,35 @@ __global__ void __launch_bounds__(512) k_v8_flash_dense(const q4c_args * Ap, con
                      s_buf, s_pw, threadIdx.x, ns, keep, nullptr);
 }
 
+// Per-row parallel split-K flash-decoding for sparse rounds (all 8 rows x ns splits in one launch, bit-exact!)
+__global__ void __launch_bounds__(512) k_v8_flash_sparse(const q4c_args * Ap, const q4_v8_ws * ws, int il, int ns) {
+    __shared__ __half s_buf[Q4_FL_TP * HD];
+    __shared__ __half s_pw[QR_HQL * Q4_FL_TP];
+    const q4c_layer & L = Ap[0].L[il];
+    const int t = blockIdx.y;
+    const int pos = ws->meta.pos0 + t;
+    const bool use_sp = L.index.raw && pos >= QSA_FIRST;
+    const uint8_t * keep_t = use_sp ? Ap[t].index_keep : nullptr;
+    const int * list_t = (use_sp && Ap[0].index_gather) ? Ap[t].index_list : nullptr;
+    cy_fl_flash(L.kc, L.vc, Ap[t].q16, Ap[t].fl_pm, Ap[t].fl_pl, Ap[t].fl_pacc, pos,
+                s_buf, s_pw, threadIdx.x, ns, keep_t, list_t);
+}
+
 // All 64 (t, h) blocks in parallel -> ZERO tail!
-__global__ void __launch_bounds__(256) k_v8_flash_reduce(const q4c_args * Ap, const q4_v8_ws * ws, int ns) {
+template <bool SPARSE>
+__global__ void __launch_bounds__(256) k_v8_flash_reduce(const q4c_args * Ap, const q4_v8_ws * ws, int il, int ns) {
     __shared__ float s_ws[65];
     const int tid = threadIdx.x;
     const int u = blockIdx.x;
     const int t = u / QR_HQL, h = u % QR_HQL;
-    const int npv = ws->meta.pos0 + V8_T;
+    int npv;
+    if constexpr (SPARSE) {
+        const int pos = ws->meta.pos0 + t;
+        const bool row_g = Ap[0].L[il].index.raw && Ap[0].index_gather && pos >= QSA_FIRST;
+        npv = row_g ? Ap[t].index_list[0] * CRATIO + (pos + 1) % CRATIO : (pos + 1);
+    } else {
+        npv = ws->meta.pos0 + V8_T;
+    }
     const int ntile = (npv + Q4_FL_TP - 1) / Q4_FL_TP;
     const int ns_act = ntile < ns ? ntile : ns;
     const size_t base = (size_t) h * ns;
@@ -1146,7 +1251,8 @@ __global__ void __launch_bounds__(512) k_v8_argmax(const q4c_args * Ap, const q4
     }
 }
 
-// Enqueue the entire 40-layer + lm_head T=8 dense verifier onto stream `st` (capturable as a HIP graph).
+// Enqueue the entire 40-layer + lm_head T=8 verifier onto stream `st` (capturable as a HIP graph).
+template <bool SPARSE>
 static inline void q4_v8_enqueue(const q4c_args & Ah, const q4c_args * verify_d, q4_v8_ws * ws_d,
                                  int * out_best_d, int ncu, hipStream_t st) {
     const int ns = ncu < Q4_FL_NS ? ncu : Q4_FL_NS;
@@ -1199,13 +1305,23 @@ static inline void q4_v8_enqueue(const q4c_args & Ah, const q4c_args * verify_d,
                 constexpr int NQ_A = QR_HQL * 2 * HD;
                 hipLaunchKernelGGL((k_v8_gemv_2k<2>), dim3(180), dim3(256), 0, st, verify_d, ws_d,
                                    (const char *) L.wq.v, L.wq.s, NQ_A);
-                const int wkv_rows = L.index.raw ? (2 * HD + IDXD) : (2 * HD);
-                hipLaunchKernelGGL(k_v8_wkv_idx, dim3((wkv_rows + 3) / 4), dim3(256), 0, st, verify_d, ws_d, il);
+                const int idx_rows = L.index.raw ? (SPARSE ? (NIDX + 1) * IDXD : IDXD) : 0;
+                const int wkv_rows = 2 * HD + idx_rows;
+                hipLaunchKernelGGL((k_v8_wkv_idx<SPARSE>), dim3((wkv_rows + 3) / 4), dim3(256), 0, st, verify_d, ws_d, il);
                 hipLaunchKernelGGL(k_v8_qknorm_rope, dim3(V8_T * (QR_HQL + 1)), dim3(512), 0, st, verify_d, ws_d, il);
-                if (L.index.raw)
-                    hipLaunchKernelGGL(k_v8_qsa_pool, dim3(V8_T), dim3(64), 0, st, verify_d, ws_d, il);
-                hipLaunchKernelGGL(k_v8_flash_dense, dim3(ns, 2), dim3(512), 0, st, verify_d, ws_d, il, ns);
-                hipLaunchKernelGGL(k_v8_flash_reduce, dim3(V8_T * QR_HQL), dim3(256), 0, st, verify_d, ws_d, ns);
+                if (L.index.raw) {
+                    hipLaunchKernelGGL((k_v8_qsa_pool_query<SPARSE>), dim3(V8_T), dim3(512), 0, st, verify_d, ws_d, il);
+                    if constexpr (SPARSE) {
+                        hipLaunchKernelGGL(k_v8_qsa_score, dim3(ncu), dim3(512), 0, st, verify_d, ws_d, il);
+                        hipLaunchKernelGGL(k_v8_qsa_select_compact, dim3(V8_T), dim3(512), 0, st, verify_d, ws_d, il);
+                    }
+                }
+                if constexpr (SPARSE) {
+                    hipLaunchKernelGGL(k_v8_flash_sparse, dim3(ns, V8_T), dim3(512), 0, st, verify_d, ws_d, il, ns);
+                } else {
+                    hipLaunchKernelGGL(k_v8_flash_dense, dim3(ns, 2), dim3(512), 0, st, verify_d, ws_d, il, ns);
+                }
+                hipLaunchKernelGGL((k_v8_flash_reduce<SPARSE>), dim3(V8_T * QR_HQL), dim3(256), 0, st, verify_d, ws_d, il, ns);
                 hipLaunchKernelGGL((k_v8_quant_d<2>), dim3(V8_T), dim3(512), 0, st, verify_d, ws_d, -1);
                 hipLaunchKernelGGL((k_v8_gemv_2k<1>), dim3(180), dim3(256), 0, st, verify_d, ws_d,
                                    (const char *) L.wo.v, L.wo.s, D);
