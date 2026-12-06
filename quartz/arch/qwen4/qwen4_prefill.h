@@ -1305,28 +1305,216 @@ __device__ __forceinline__ void p4_moe_body(const int4 tl, int bx,
             *(float4 *) (C + (size_t) (tl.y + slot) * ldc + row0 + c4) = *(const float4 *) &sm.e[slot][c4];
     }
 }
+// 128-row x 64-token MoE GEMM body (RR=16, NH=2 -> 32 accumulators/thread, matching p4_gemm's ALU-to-LDS ratio,
+// 27 KB LDS -> 2 blocks/CU). For SWI=1, rows 0..63 are gate (W) and rows 64..127 are up (W2).
+template <int GATHER, int SWI>
+__device__ __forceinline__ void p4_moe_body_128(const int4 tl, int bx,
+        const char * __restrict__ W, const __half * __restrict__ sw, const char * __restrict__ W2, const __half * __restrict__ sw2,
+        int64_t ldw, const int * __restrict__ perm, const int8_t * __restrict__ Ag, const float * __restrict__ sag, int Mp, int K,
+        float * __restrict__ C, int ldc, int N, const p4_swo so) {
+    constexpr int BN = 64, NT = 32, RG = 8, RR = 16, NH = 2;
+    __shared__ union {
+        struct { pf_u32x4 wlo[128][4], whi[128][4]; unsigned short wd[4][128]; pf_xrow x[BN]; float xd[BN][4]; } g;
+        struct { float a[32][BN + 1]; float u[BN * 32]; } f;
+        float e[BN][68];
+    } sm;
+    const int t = threadIdx.x, tx = t & 31, ty = t >> 5;
+    const int nkb = K / 32, row0 = bx * 128, cnt = tl.z;
+    const int64_t eoff = (int64_t) tl.x * N;
+    const unsigned wrow0 = SWI ? (unsigned) (bx * 64 + (t >> 2)) : (unsigned) min(row0 + (t >> 2), N - 1);
+    const unsigned wrow1 = SWI ? (unsigned) (bx * 64 + (t >> 2)) : (unsigned) min(row0 + 64 + (t >> 2), N - 1);
+    const char * wp0 = W + (eoff + wrow0) * ldw + (t & 3) * 32;
+    const __half * wsp0 = sw + (eoff + wrow0) * nkb + (t & 3);
+    const char * wp1 = (SWI ? W2 : W) + (eoff + wrow1) * ldw + (t & 3) * 32;
+    const __half * wsp1 = (SWI ? sw2 : sw) + (eoff + wrow1) * nkb + (t & 3);
+    const int slot = t >> 2, sl = min(slot, cnt - 1);
+    const int arow = GATHER ? (perm[tl.y + sl] / NE_USED) : (tl.y + sl);
+    const unsigned xo = (unsigned) (arow * 128 + (t & 3) * 32);
+    const unsigned xsc = (unsigned) (arow * 4 + (t & 3));
+    float acc[RR][NH] = {};
+    pf_u32x4 pwlo0, pwhi0, pwlo1, pwhi1, pxlo, pxhi;
+    unsigned short pwd0, pwd1;
+    float pxd;
+    auto prefetch = [&](int sb0) {
+        const pf_u32x4 * ws0 = (const pf_u32x4 *) (wp0 + (size_t) sb0 * 32);
+        const pf_u32x4 * ws1 = (const pf_u32x4 *) (wp1 + (size_t) sb0 * 32);
+        pwlo0 = ws0[0]; pwhi0 = ws0[1]; pwd0 = ((const unsigned short *) wsp0)[sb0];
+        pwlo1 = ws1[0]; pwhi1 = ws1[1]; pwd1 = ((const unsigned short *) wsp1)[sb0];
+        const unsigned grp = (unsigned) (sb0 / 4) * (unsigned) Mp;
+        const pf_u32x4 * xp = (const pf_u32x4 *) (Ag + grp * 128u + xo);
+        pxlo = xp[0]; pxhi = xp[1];
+        pxd = sag[grp * 4u + xsc];
+    };
+    auto store = [&]() {
+        const int r0 = t >> 2, k0 = t & 3;
+        const int ks0 = k0 ^ ((r0 >> 4) & 3);
+        const int ks1 = k0 ^ (((r0 + 64) >> 4) & 3);
+        sm.g.wlo[r0][ks0] = pwlo0; sm.g.whi[r0][ks0] = pwhi0; sm.g.wd[k0][r0] = pwd0;
+        sm.g.wlo[r0 + 64][ks1] = pwlo1; sm.g.whi[r0 + 64][ks1] = pwhi1; sm.g.wd[k0][r0 + 64] = pwd1;
+        sm.g.x[slot].q[k0][0] = pxlo; sm.g.x[slot].q[k0][1] = pxhi;
+        sm.g.xd[slot][k0] = pxd;
+    };
+    prefetch(0);
+    const int rb = ty * RR;
+    for (int sb0 = 0; sb0 < nkb; sb0 += 4) {
+        store();
+        __syncthreads();
+        if (sb0 + 4 < nkb) prefetch(sb0 + 4);
+        #pragma unroll 1
+        for (int kk = 0; kk < 4; kk++) {
+            int xq[NH][8];
+            float dx[NH];
+            #pragma unroll
+            for (int n = 0; n < NH; n++) {
+                const pf_u32x4 q0 = sm.g.x[tx + NT * n].q[kk][0], q1 = sm.g.x[tx + NT * n].q[kk][1];
+                xq[n][0] = q0.x; xq[n][1] = q0.y; xq[n][2] = q0.z; xq[n][3] = q0.w;
+                xq[n][4] = q1.x; xq[n][5] = q1.y; xq[n][6] = q1.z; xq[n][7] = q1.w;
+                dx[n] = sm.g.xd[tx + NT * n][kk];
+            }
+            const int kw = kk ^ (ty & 3);
+            pf_u32x4 wlo = sm.g.wlo[rb][kw], whi = sm.g.whi[rb][kw];
+            #pragma unroll
+            for (int g = 0; g < 16; g += 8) {
+                const pf_u32x4 dh4 = *(const pf_u32x4 *) &sm.g.wd[kk][rb + g];
+                #pragma unroll
+                for (int rr = 0; rr < 8; rr++) {
+                    const int r = g + rr;
+                    const pf_u32x4 lo = wlo, hi = whi;
+                    if (r + 1 < 16) { wlo = sm.g.wlo[rb + r + 1][kw]; whi = sm.g.whi[rb + r + 1][kw]; }
+                    const unsigned dw32 = rr < 2 ? dh4.x : rr < 4 ? dh4.y : rr < 6 ? dh4.z : dh4.w;
+                    const float d = __half2float(__ushort_as_half((unsigned short) ((rr & 1) ? dw32 >> 16 : dw32 & 0xffffu)));
+                    #pragma unroll
+                    for (int n = 0; n < NH; n++) {
+                        int isum = 0;
+                        isum = __builtin_amdgcn_sdot4(xq[n][0], (int) lo.x, isum, false);
+                        isum = __builtin_amdgcn_sdot4(xq[n][1], (int) lo.y, isum, false);
+                        isum = __builtin_amdgcn_sdot4(xq[n][2], (int) lo.z, isum, false);
+                        isum = __builtin_amdgcn_sdot4(xq[n][3], (int) lo.w, isum, false);
+                        isum = __builtin_amdgcn_sdot4(xq[n][4], (int) hi.x, isum, false);
+                        isum = __builtin_amdgcn_sdot4(xq[n][5], (int) hi.y, isum, false);
+                        isum = __builtin_amdgcn_sdot4(xq[n][6], (int) hi.z, isum, false);
+                        isum = __builtin_amdgcn_sdot4(xq[n][7], (int) hi.w, isum, false);
+                        acc[r][n] = __builtin_fmaf((float) isum, dx[n] * d, acc[r][n]);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+    if constexpr (SWI) {
+        #pragma unroll
+        for (int p = 0; p < 2; p++) {
+            const int g_lo = p * 2, u_lo = 4 + p * 2;
+            if (ty == g_lo || ty == g_lo + 1) {
+                const int grb = (ty - g_lo) * 16;
+                #pragma unroll
+                for (int n = 0; n < NH; n++) {
+                    const int s = tx + NT * n;
+                    #pragma unroll
+                    for (int r = 0; r < 16; r++) sm.f.a[grb + r][s] = acc[r][n];
+                }
+            } else if (ty == u_lo || ty == u_lo + 1) {
+                const int urb = (ty - u_lo) * 16;
+                #pragma unroll
+                for (int n = 0; n < NH; n++) {
+                    const int s = tx + NT * n;
+                    #pragma unroll
+                    for (int r = 0; r < 16; r++) sm.f.u[s * 32 + ((urb + r) ^ (s & 31))] = acc[r][n];
+                }
+            }
+            __syncthreads();
+            const int j0 = bx * 64 + p * 32;
+            for (int i = t; i < BN * 32; i += 256) {
+                const int s = i / 32, jj = i % 32;
+                const float g = sm.f.a[jj][s], u = sm.f.u[s * 32 + (jj ^ (s & 31))];
+                const float x = qr_silu(g) * u;
+                const float amax = qz_amax32(fabsf(x));
+                if (s < cnt) {
+                    const float d = amax / 127.f;
+                    const int j = j0 + jj;
+                    const size_t dd = (size_t) (j / 128) * so.np + tl.y + s;
+                    so.q[dd * 128 + j % 128] = (int8_t) qz_q8_code_div(x, amax, d);
+                    if (jj == 0) so.qs[dd * 4 + (j % 128) / 32] = qz_q8_scale(d);
+                }
+            }
+            if (p == 0) __syncthreads();
+        }
+        return;
+    }
+    const int n4 = cnt * 16;
+    #pragma unroll
+    for (int p = 0; p < 2; p++) {
+        if ((ty >> 2) == p) {
+            const int crb = (ty & 3) * 16;
+            #pragma unroll
+            for (int n = 0; n < NH; n++) {
+                const int s = tx + NT * n;
+                #pragma unroll
+                for (int r = 0; r < 16; r++) sm.e[s][crb + r] = acc[r][n];
+            }
+        }
+        __syncthreads();
+        const int cbase = row0 + p * 64;
+        for (int i = t; i < n4; i += 256) {
+            const int s = i >> 4, c4 = (i & 15) << 2;
+            if (cbase + c4 < N)
+                *(float4 *) (C + (size_t) (tl.y + s) * ldc + cbase + c4) = *(const float4 *) &sm.e[s][c4];
+        }
+        if (p == 0) __syncthreads();
+    }
+}
 template <int BN, int GATHER, int SWI>
 __global__ void __launch_bounds__(256, BN == 16 ? 3 : 2) k4_moe_gemm(const int4 * tm, const int * ntl,
         const char * W, const __half * sw, const char * W2, const __half * sw2, int64_t ldw, const int * perm,
         const int8_t * Ag, const float * sag, int Mp, int K, float * C, int ldc, int N, const p4_swo so) {
     if ((int) blockIdx.y >= *ntl) return;
-    // NH = 2 for BN >= 32 (NTT = BN/2): halves LDS weight reads (2x ALU-to-LDS ratio!)
-    p4_moe_body<BN, GATHER, (BN >= 32 ? BN / 2 : 16), SWI>(tm[blockIdx.y], blockIdx.x, W, sw, W2, sw2, ldw, perm, Ag, sag, Mp, K, C, ldc, N, so);
+    if constexpr (BN == 64) {
+        p4_moe_body_128<GATHER, SWI>(tm[blockIdx.y], blockIdx.x, W, sw, W2, sw2, ldw, perm, Ag, sag, Mp, K, C, ldc, N, so);
+    } else {
+        // NH = 2 for BN >= 32 (NTT = BN/2): halves LDS weight reads (2x ALU-to-LDS ratio!)
+        p4_moe_body<BN, GATHER, (BN >= 32 ? BN / 2 : 16), SWI>(tm[blockIdx.y], blockIdx.x, W, sw, W2, sw2, ldw, perm, Ag, sag, Mp, K, C, ldc, N, so);
+    }
 }
 // per row: the experts' outputs weighted in the router's order, then the gated shared expert,
-// written as bf16 into own PART (and directly into peer's PEER under P2P, zero copy!)
-__global__ void __launch_bounds__(256) k4_moe_reduce(const float * yd, const int * inv, const float * wts, const float * ys,
-                                                     const float * sg, unsigned short * out, unsigned short * peer) {
-    const int r = blockIdx.x;
-    for (int d = threadIdx.x; d < D; d += 256) {
-        float s = 0.f;
-        #pragma unroll
-        for (int k = 0; k < NE_USED; k++) s += wts[r * NE_USED + k] * yd[(size_t) inv[r * NE_USED + k] * D + d];
-        s += sg[r] * ys[(size_t) r * D + d];
-        const unsigned short bf = p4_bf16_st(s);
-        out[(size_t) r * D + d] = bf;
-        if (peer) peer[(size_t) r * D + d] = bf;
+// written as coalesced 128-bit (8x bf16) stores into own PART and peer's PEER under P2P!
+__global__ void __launch_bounds__(256) k4_moe_reduce(const float * __restrict__ yd, const int * __restrict__ inv,
+                                                     const float * __restrict__ wts, const float * __restrict__ ys,
+                                                     const float * __restrict__ sg, unsigned short * __restrict__ out,
+                                                     unsigned short * __restrict__ peer) {
+    __shared__ int s_inv[NE_USED];
+    __shared__ float s_wts[NE_USED];
+    const int r = blockIdx.x, t = threadIdx.x;
+    if (t < NE_USED) {
+        s_inv[t] = inv[r * NE_USED + t];
+        s_wts[t] = wts[r * NE_USED + t];
     }
+    const float sgr = sg[r];
+    __syncthreads();
+    const int d0 = t * 8;
+    float4 a = make_float4(0.f, 0.f, 0.f, 0.f), b = make_float4(0.f, 0.f, 0.f, 0.f);
+    #pragma unroll
+    for (int k = 0; k < NE_USED; k++) {
+        const float w = s_wts[k];
+        const float * yp = yd + (size_t) s_inv[k] * D + d0;
+        const float4 y0 = *(const float4 *) yp, y1 = *(const float4 *) (yp + 4);
+        a.x = __builtin_fmaf(w, y0.x, a.x); a.y = __builtin_fmaf(w, y0.y, a.y);
+        a.z = __builtin_fmaf(w, y0.z, a.z); a.w = __builtin_fmaf(w, y0.w, a.w);
+        b.x = __builtin_fmaf(w, y1.x, b.x); b.y = __builtin_fmaf(w, y1.y, b.y);
+        b.z = __builtin_fmaf(w, y1.z, b.z); b.w = __builtin_fmaf(w, y1.w, b.w);
+    }
+    const float * sp = ys + (size_t) r * D + d0;
+    const float4 s0 = *(const float4 *) sp, s1 = *(const float4 *) (sp + 4);
+    a.x = __builtin_fmaf(sgr, s0.x, a.x); a.y = __builtin_fmaf(sgr, s0.y, a.y);
+    a.z = __builtin_fmaf(sgr, s0.z, a.z); a.w = __builtin_fmaf(sgr, s0.w, a.w);
+    b.x = __builtin_fmaf(sgr, s1.x, b.x); b.y = __builtin_fmaf(sgr, s1.y, b.y);
+    b.z = __builtin_fmaf(sgr, s1.z, b.z); b.w = __builtin_fmaf(sgr, s1.w, b.w);
+    auto pack2 = [](float x, float y) -> unsigned int {
+        return (unsigned int) p4_bf16_st(x) | ((unsigned int) p4_bf16_st(y) << 16);
+    };
+    const pf_u32x4 v = { pack2(a.x, a.y), pack2(a.z, a.w), pack2(b.x, b.y), pack2(b.z, b.w) };
+    const size_t off = (size_t) r * D + d0;
+    *(pf_u32x4 *) (out + off) = v;
+    if (peer) *(pf_u32x4 *) (peer + off) = v;
 }
 
 // ------------------------------------------------------------------ PLE ----
@@ -1654,7 +1842,7 @@ struct q4p_engine : q4c_engine {
     template <int BN, int G, int S>
     void moe_l(int c, const int4 * tm, const int * ntl, int ny, const qw & W, const qw * W2, const p4_plane & A, int Mp,
                float * C, int N, const p4_swo & so) {
-        const int nx = S ? P4_FL / 32 : N / 64;
+        const int nx = (BN == 64) ? (S ? P4_FL / 64 : N / 128) : (S ? P4_FL / 32 : N / 64);
         k4_moe_gemm<BN, G, S><<<dim3(nx, ny), 256, 0, P[c].st>>>(tm, ntl, (const char *) W.v, W.s,
             W2 ? (const char *) W2->v : nullptr, W2 ? W2->s : nullptr, W.ldv, P[c].PERM, A.q, A.s, Mp, W.K, C, D, N, so);
     }
