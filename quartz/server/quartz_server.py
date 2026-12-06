@@ -622,6 +622,42 @@ def host_numbers():
             "rss_gb": rss, "locked_gb": locked, "pinned_gb": pinned}
 
 
+CPU = {"mu": threading.Lock(), "prev": None}
+
+
+def cpu_numbers():
+    """Core count, load average, and the share of CPU time spent on work.
+
+    `pct` is a **delta** between two reads of `/proc/stat`: the counter is cumulative since
+    boot, so one read answers nothing and the first read returns null. A monitor polls, so from
+    the second poll on it has a number; a one-shot `curl` does not, and null is the honest
+    answer there. `idle + iowait` is the idle side. The guest fields are counted inside user
+    time by the kernel's own accounting, so they are not added a second time — adding them
+    pushes the share above 100 % on a virtualised host.
+
+    The load average is reported next to it because they answer different questions: `pct` is
+    this host's CPU time over the poll interval, `load1` counts runnable tasks (a queue,
+    including tasks waiting on CPU), and on a box with a 100 W GPU cap the two diverge widely.
+    """
+    out = {"count": os.cpu_count(), "load1": None, "load5": None, "load15": None, "pct": None}
+    try:
+        out["load1"], out["load5"], out["load15"] = [round(v, 2) for v in os.getloadavg()]
+    except (OSError, AttributeError, ValueError):
+        pass                                   # no getloadavg here: null, not 0
+    fields = (read_file(os.path.join(PROC_ROOT, "stat")) or "").split("\n", 1)[0].split()
+    if fields and fields[0] == "cpu":
+        nums = [v for v in (num(f) for f in fields[1:9]) if v is not None]
+        if len(nums) >= 5:
+            idle = nums[3] + nums[4]
+            total = sum(nums)
+            with CPU["mu"]:
+                prev, CPU["prev"] = CPU["prev"], (total, idle)
+            if prev is not None and total > prev[0] and idle >= prev[1]:
+                span = total - prev[0]
+                out["pct"] = round(100.0 * (span - (idle - prev[1])) / span, 1)
+    return out
+
+
 def uptime_s():
     """Seconds since this process started: /proc/self/stat's start field against /proc/uptime.
     A model load takes minutes, so 'since the server started' is what a monitor reader wants."""
@@ -755,7 +791,7 @@ def stats_json():
             "trace_dir": TRACE, "trace_files": trace_files(),
             "in_flight": in_flight, "queued": None,
             "live": live, "last": last, "totals": totals,
-            "gpu": gpu_cards(), "host": host_numbers(),
+            "gpu": gpu_cards(), "host": host_numbers(), "cpu": cpu_numbers(),
             "uptime_s": uptime_s(), "pid": os.getpid(),
             "lib": os.path.basename(Handler.args.lib) if getattr(Handler, "args", None) else None,
             "key": {"set": Handler.key is not None}}

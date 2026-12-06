@@ -16,3 +16,5 @@ exit 1 = at least one failed, with the case named. Requirements: python3 with
 nothing beyond the standard library.
 
     python3 tests/python/smoke_stats.py     # GET /stats: the card and host readers, on a fake sysfs and a fake /proc
+
+    python3 tests/python/smoke_cpu.py       # the cpu block: a delta over two /proc/stat reads
