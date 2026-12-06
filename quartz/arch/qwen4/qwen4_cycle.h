@@ -1155,6 +1155,41 @@ __device__ __forceinline__ void cy_gdn_step_t(
     }
 }
 
+// Wave-wide BF16 dot against NR rows of s_mix[D] using 128-bit streaming buffer loads (aux=3).
+// Reads native GGUF BF16 indexer weights (2x less HBM traffic than FP32, exact same float bits).
+template <int NR>
+__device__ __forceinline__ void cy_bf16_dot_2k(
+        const uint16_t * __restrict__ base, int row, const float * __restrict__ s_mix,
+        int nr, int lane, float (&acc)[NR]) {
+    const int64_t rb = (int64_t) __builtin_amdgcn_readfirstlane((unsigned int) row);
+    const __amdgpu_buffer_rsrc_t rbuf = __builtin_amdgcn_make_buffer_rsrc(
+            (void *) (qz_sptr((const char *) base) + rb * (D * 2)), (short) 0, D * 2, 0x00027000);
+    #pragma unroll
+    for (int k = 0; k < NR; ++k) acc[k] = 0.f;
+    #pragma unroll
+    for (int i = 0; i < D / 8; i += 64) {
+        const int idx = i + lane;
+        const uint4 w = __builtin_bit_cast(uint4, __builtin_amdgcn_raw_buffer_load_b128(rbuf, (unsigned int) (idx * 16), 0, 3));
+        const float f0 = __uint_as_float(w.x << 16), f1 = __uint_as_float(w.x & 0xffff0000u);
+        const float f2 = __uint_as_float(w.y << 16), f3 = __uint_as_float(w.y & 0xffff0000u);
+        const float f4 = __uint_as_float(w.z << 16), f5 = __uint_as_float(w.z & 0xffff0000u);
+        const float f6 = __uint_as_float(w.w << 16), f7 = __uint_as_float(w.w & 0xffff0000u);
+        #pragma unroll
+        for (int k = 0; k < NR; ++k) {
+            if (k < nr) {
+                const float4 * xm = (const float4 *) (s_mix + k * D);
+                const float4 x0 = xm[idx * 2 + 0], x1 = xm[idx * 2 + 1];
+                acc[k] = __builtin_fmaf(f0, x0.x, acc[k]); acc[k] = __builtin_fmaf(f1, x0.y, acc[k]);
+                acc[k] = __builtin_fmaf(f2, x0.z, acc[k]); acc[k] = __builtin_fmaf(f3, x0.w, acc[k]);
+                acc[k] = __builtin_fmaf(f4, x1.x, acc[k]); acc[k] = __builtin_fmaf(f5, x1.y, acc[k]);
+                acc[k] = __builtin_fmaf(f6, x1.z, acc[k]); acc[k] = __builtin_fmaf(f7, x1.w, acc[k]);
+            }
+        }
+    }
+    #pragma unroll
+    for (int k = 0; k < NR; ++k) if (k < nr) acc[k] = qr_wsum(acc[k]);
+}
+
 // one thread's slice of a D-wide vector: global thread index
 __device__ __forceinline__ int cy_gt() { return blockIdx.x * CY_T + threadIdx.x; }
 
@@ -1680,14 +1715,11 @@ __global__ void __launch_bounds__(CY_T) q4_cycle(qz_barrier_state * bst, const q
                     const int rows = sparse ? (NIDX + 1) * IDXD : IDXD;
                     for (int r = gw; r < rows; r += nw) {
                         const bool key = r < IDXD;
-                        const float * weight = key ? L.index.wk + (size_t) r * D :
-                                                    L.index.wq + (size_t) (r - IDXD) * D;
-                        float acc = 0.f;
-                        for (int i = lane; i < D; i += 64) acc = fmaf(weight[i], s_mix[i], acc);
-                        acc = qr_wsum(acc);
+                        float acc[1];
+                        cy_bf16_dot_2k<1>(key ? L.index.wk_bf16 : L.index.wq_bf16, key ? r : (r - IDXD), s_mix, 1, lane, acc);
                         if (lane == 0) {
-                            if (key) L.index.raw[(size_t) pos * IDXD + r] = __float2half(acc);
-                            else A.index_q[r - IDXD] = acc;
+                            if (key) L.index.raw[(size_t) pos * IDXD + r] = __float2half(acc[0]);
+                            else A.index_q[r - IDXD] = acc[0];
                         }
                     }
                 }
@@ -2649,22 +2681,24 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
                         const int rows = sparse_any ? (NIDX + 1) * IDXD : IDXD;
                         for (int r = gw; r < rows; r += nw) {
                             const bool key = r < IDXD;
-                            const float * weight = key ? L.index.wk + (size_t) r * D :
-                                                         L.index.wq + (size_t) (r - IDXD) * D;
                             float acc[T];
-                            #pragma unroll
-                            for (int t = 0; t < T; ++t) acc[t] = 0.f;
-                            for (int i = lane; i < D; i += 64) {
-                                const float w = weight[i];
+                            if constexpr (T <= 3) {
+                                cy_bf16_dot_2k<T>(key ? L.index.wk_bf16 : L.index.wq_bf16, key ? r : (r - IDXD), s_mix, T, lane, acc);
+                            } else {
+                                const float * weight = key ? L.index.wk + (size_t) r * D :
+                                                             L.index.wq + (size_t) (r - IDXD) * D;
                                 #pragma unroll
-                                for (int t = 0; t < T; ++t) {
-                                    const float mx = (T <= 3) ? s_mix[t * D + i] : Ap[t].mixed[i];
-                                    acc[t] = fmaf(w, mx, acc[t]);
+                                for (int t = 0; t < T; ++t) acc[t] = 0.f;
+                                for (int i = lane; i < D; i += 64) {
+                                    const float w = weight[i];
+                                    #pragma unroll
+                                    for (int t = 0; t < T; ++t) acc[t] = fmaf(w, Ap[t].mixed[i], acc[t]);
                                 }
+                                #pragma unroll
+                                for (int t = 0; t < T; ++t) acc[t] = qz_wsum_dpp(acc[t]);
                             }
                             #pragma unroll
                             for (int t = 0; t < T; ++t) {
-                                acc[t] = qz_wsum_dpp(acc[t]);
                                 if (lane == 0) {
                                     if (key) L.index.raw[(size_t) (pos0 + t) * IDXD + r] = __float2half(acc[t]);
                                     else     Ap[t].index_q[r - IDXD] = acc[t];
@@ -3689,17 +3723,10 @@ __global__ void __launch_bounds__(CY_T) q4_mtp_cycle(
             const int rows = sparse ? (NIDX + 1) * IDXD : IDXD;
             for (int r = gw; r < rows; r += nw) {
                 const bool key = r < IDXD;
-                const float * weight = key ? L.index.wk + (size_t) r * D : L.index.wq + (size_t) (r - IDXD) * D;
                 const int nr = key ? nrows : 1;
                 float acc[MT];
-                #pragma unroll
-                for (int k = 0; k < MT; ++k) acc[k] = 0.f;
-                for (int i = lane; i < D; i += 64) {
-                    const float w = weight[i];
-                    for (int k = 0; k < nr; ++k) acc[k] = fmaf(w, s_mix[k * D + i], acc[k]);
-                }
+                cy_bf16_dot_2k<MT>(key ? L.index.wk_bf16 : L.index.wq_bf16, key ? r : (r - IDXD), s_mix, nr, lane, acc);
                 for (int k = 0; k < nr; ++k) {
-                    acc[k] = qr_wsum(acc[k]);
                     if (lane == 0) {
                         if (key) {
                             const int p = (k == 0) ? cur_pos : cu.pos[k - 1];

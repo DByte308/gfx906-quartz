@@ -259,16 +259,17 @@ struct qr_engine {
                     K.kc[il] = alloc<__half>((size_t) capacity * HD);
                     K.vc[il] = alloc<__half>((size_t) capacity * HD);
                     if (sparse_attention) {
-                        auto weight = [&](const char * name, int rows) {
+                        auto weight = [&](const char * name, int rows, const uint16_t *& raw_out) {
                             const int n = rows * D;
                             const auto * src = static_cast<const uint16_t *>(qr_raw(L, bn(il, name), GGML_TYPE_BF16));
+                            raw_out = src;
                             float * dst = alloc<float>(n, false);
                             qsa_bf16_to_float<<<nb(n), QR_TPB>>>(src, dst, n);
                             QR_CHECK(hipGetLastError());
                             return dst;
                         };
-                        l.index.wq = weight("indexer.q_proj.weight", NIDX * IDXD);
-                        l.index.wk = weight("indexer.k_proj.weight", IDXD);
+                        l.index.wq = weight("indexer.q_proj.weight", NIDX * IDXD, l.index.wq_bf16);
+                        l.index.wk = weight("indexer.k_proj.weight", IDXD, l.index.wk_bf16);
                         l.index.qnorm = qr_f32(L, bn(il, "indexer.q_norm.weight"));
                         l.index.knorm = qr_f32(L, bn(il, "indexer.k_norm.weight"));
                         l.index.raw = alloc<__half>((size_t) capacity * IDXD, false);
