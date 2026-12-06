@@ -62,6 +62,23 @@ def api_key():
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+
+# The password of a Basic credential, "" when the blob is not one.
+#
+# A browser cannot put a bearer token on a page load, so the key is also taken as the
+# password of HTTP Basic: the browser asks for it once and then sends the credential with
+# every request the page makes — the document, its scripts, its fetches. The user name is
+# nobody's to use, so it is not compared; the password is the key, compared in constant
+# time like everywhere else here. A blob that is not base64, or without the separating
+# colon, yields "" — that is a 401, never a traceback.
+def basic_password(blob):
+    try:
+        text = base64.b64decode(blob, validate=True).decode("utf-8", "replace")
+    except ValueError:                       # binascii.Error is a ValueError
+        return ""
+    return text.partition(":")[2]            # the first colon splits; a password may hold more
+
+
 # The web UI, served by this server. It sits next to the server file, so a container that
 # already mounts the tree needs no second mount; deployment puts the files here, the server
 # only ever reads them. No key, no model, no rebuild: the UI is Python-side work.
@@ -930,13 +947,21 @@ class Handler(BaseHTTPRequestHandler):
             return True
         if urllib.parse.urlsplit(self.path).path in Handler._OPEN_PATHS:
             return True
-        got = self.headers.get("Authorization") or ""
-        got = got[7:] if got[:7].lower() == "bearer " else (self.headers.get("X-API-Key") or "")
+        head = self.headers.get("Authorization") or ""
+        name, _, rest = head.partition(" ")   # the scheme names the shape of the rest
+        if name.lower() == "bearer":
+            got = rest.strip()
+        elif name.lower() == "basic":
+            got = basic_password(rest.strip())
+        else:
+            got = self.headers.get("X-API-Key") or ""
         return hmac.compare_digest(got.strip(), Handler.key)
 
     def _unauthorized(self, body_unread):
-        self._err(401, "a key is required: `Authorization: Bearer <key>` (or `X-API-Key`)",
-                  [("WWW-Authenticate", 'Bearer realm="quartz"')])
+        self._err(401, "a key is required: `Authorization: Bearer <key>`, `X-API-Key`, "
+                      "or HTTP Basic with the key as the password",
+                  [("WWW-Authenticate", 'Bearer realm="quartz"'),
+                   ("WWW-Authenticate", 'Basic realm="quartz"')])
         if body_unread:                      # the body is still on the wire: no keep-alive
             self.close_connection = True
 

@@ -22,6 +22,16 @@ request without it is a 401 that never reaches the engine, and a POST is denied 
 its body is read, so that connection closes. With no key set the server answers every
 request, as it always did.
 
+A 401 answers with both `WWW-Authenticate: Bearer realm="quartz"` and
+`WWW-Authenticate: Basic realm="quartz"`. **HTTP Basic is accepted as a third form** — the
+key as the password, the user name not compared — because a browser cannot put a bearer
+header on a page load: it asks once and then sends the credential with every request the
+page makes, its document, its scripts, its `fetch` calls. A credential that is not base64,
+or carries no separating colon, is a 401. The password is compared in constant time, like
+the bearer token, and never appears in a log line. Over plain http the credential crosses
+the network in base64, exactly as a bearer token does: both want a tunnel or TLS beyond a
+trusted network.
+
 ## Web UI
 
 `GET /` answers `quartz/server/web/index.html`, `GET /static/<file>` a file from that same
