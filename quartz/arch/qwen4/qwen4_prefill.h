@@ -1486,8 +1486,8 @@ struct q4p_engine : q4c_engine {
 
     void fill_df(int pos, int rows) {
         if (!df_cache) return;
-        if (pos != df_end) {
-            fprintf(stderr, "qwen4 dflash2: context append at %d, expected %d\n", pos, df_end);
+        if (pos < df_end) {
+            fprintf(stderr, "qwen4 dflash2: context append at %d, expected >= %d\n", pos, df_end);
             throw qr_error{};
         }
         for (int c = 0; c < 2; ++c) {
@@ -1496,8 +1496,9 @@ struct q4p_engine : q4c_engine {
         }
     }
 
-    void commit_df(int end) {
+    void commit_df(int end, int filled_from = -1) {
         if (!df_cache) return;
+        if (filled_from > df_end) df_begin = std::max(df_begin, filled_from);
         df_end = end;
         df_begin = std::max(df_begin, end - DF_KV_WINDOW);
     }
@@ -1751,8 +1752,11 @@ struct q4p_engine : q4c_engine {
     }
 
     // rows p0 .. p0 + m - 1 of the prompt
-    void chunk(const int32_t * tok, int p0, int m) {
+    void chunk(const int32_t * tok, int p0, int m, int df_floor = 0) {
         const int Mp = (m + PF_MT - 1) / PF_MT * PF_MT;
+        const int df_start = std::max(p0, std::max(df_floor, p0 + m - DF_KV_WINDOW));
+        const int df_skip = df_start - p0;
+        const int df_rows = std::max(0, m - df_skip);
         std::vector<int> rw((size_t) m * PLE_HEADS);
         for (int r = 0; r < m; r++) {
             toks.push_back(tok[r]);
@@ -1793,7 +1797,8 @@ struct q4p_engine : q4c_engine {
                 qr_card & K = C[c];
                 const qr_layer & l = K.ly[il];
                 mix(c, l.hc_norm[0], l.hc_di[0], l.hc_up[0], m, Mp, nullptr, pre_normed);
-                if (df_cache && tap >= 0) df_cache->capture(c, tap, b.MIX, m, b.st);
+                if (df_cache && tap >= 0 && df_rows > 0)
+                    df_cache->capture(c, tap, b.MIX + (size_t) df_skip * D, df_rows, b.st);
                 if (recr) {
                     gemm(c, b.P2K, l.qkvz, b.Y, P4_NQ, P4_NQ, m, Mp);
                     gemm(c, b.P2K, l.ba, b.BA, 2 * QR_HVL, 2 * QR_HVL, m, Mp);
@@ -1871,9 +1876,9 @@ struct q4p_engine : q4c_engine {
             }
         }
         if (use_mtp) mtp_fill(tok, p0, m);
-        fill_df(p0, m);
+        if (df_rows > 0) fill_df(p0 + df_skip, df_rows);
         for (int c = 0; c < 2; c++) { on(c); QR_CHECK(hipStreamSynchronize(P[c].st)); QR_CHECK(hipGetLastError()); }
-        commit_df(p0 + m);
+        commit_df(p0 + m, df_rows > 0 ? p0 + df_skip : p0 + m);
     }
 
     // the prompt: all but its last token prefilled in chunks, the last one stepped (its logits)
@@ -1882,9 +1887,10 @@ struct q4p_engine : q4c_engine {
         if ((e && !strcmp(e, "0")) || n < 2) return run_prompt_as<q4p_engine>(prompt, n);
         if (!pf_ready && !pf_alloc()) return -1;
         const auto t0 = std::chrono::steady_clock::now();
+        const int df_floor = std::max(0, n - DF_KV_WINDOW);
         for (int p0 = 0; p0 < n - 1; p0 += P4_M) {
             const int m = std::min(P4_M, n - 1 - p0);
-            chunk(prompt + p0, p0, m);
+            chunk(prompt + p0, p0, m, df_floor);
         }
         const double tp = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         fprintf(stderr, "qwen4 m3: prefilled %d rows in %.3f s (%.0f tok/s)\n", n - 1, tp, (n - 1) / tp);

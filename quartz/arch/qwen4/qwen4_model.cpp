@@ -1014,7 +1014,7 @@ private:
             for (int a = start; a < end && !aborted;) {
                 const int limit = std::min(end, (a / P4_M + 1) * P4_M);
                 const int b = (int) (std::find(prompt + a + 1, prompt + limit, message_start) - prompt);
-                engine.chunk(prompt + a, a, b - a);
+                engine.chunk(prompt + a, a, b - a, draft_floor);
                 ++st.prefill_cycles;
                 if (!prefix.slots.empty()) prefix.take(b);
                 a = b;
