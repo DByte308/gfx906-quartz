@@ -14,3 +14,11 @@ Each gate takes the server file as its first argument and defaults to
 `quartz/server/quartz_server.py` in this repository. Exit 0 = every case passed;
 exit 1 = at least one failed, with the case named. Requirements: python3 with
 nothing beyond the standard library.
+
+    node    tests/node/sse_node_test.mjs      # the page's stream parser, on byte streams cut at hostile boundaries
+    node    tests/node/monitor_node_test.mjs  # the monitor's shaping functions, on recorded and synthetic answers
+
+Node 18+ is the only extra requirement. `tests/recorded/` carries real answers —
+`/stats` from a 2× MI50 gfx906 box and two recorded SSE streams — so the readers
+and parsers are judged on bytes a real engine produced and not only on shapes we
+invented. The recordings carry no credential; the gates assert that.

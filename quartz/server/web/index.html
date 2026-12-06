@@ -1,0 +1,918 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>quartz — chat + monitor</title>
+<!-- The chat front end and the monitor view. One file, inline JS/CSS, no build, no CDN, no
+     external asset: the server is a LAN box and the UI has to work with the network
+     unplugged. The charts are drawn by hand for the same reason — no chart library.
+
+     Shapes are taken from quartz/server/quartz_server.py and from a recorded
+     GET /stats answer, not guessed. The key is not held here: the browser sends its own
+     Basic credential on every same-origin request (patch 0003), so this page never sees a
+     secret, and /stats reports the key's presence, never its value.
+
+     Nothing in this file carries a machine-specific number: no temperature mark, no memory
+     target. The host's watchdog is the actor for heat, and a contribution that hard-codes
+     one box's limits is a trap for every other box. -->
+<style>
+  :root { --bg:#0f1317; --panel:#161c22; --line:#222b34; --fg:#dfe6ee; --dim:#8c9aa8;
+          --accent:#4aa3ff; --warn:#e0a15a; --bad:#e06a6a; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg);
+         font:15px/1.55 ui-sans-serif, system-ui, "Segoe UI", sans-serif; }
+  header { display:flex; gap:.6rem; align-items:baseline; flex-wrap:wrap;
+           padding:.7rem 1rem; border-bottom:1px solid var(--line); background:var(--panel); }
+  header h1 { font-size:1rem; font-weight:600; margin:0; }
+  .tag { font-size:.78rem; color:var(--dim); font-family:ui-monospace, monospace; }
+  main { padding:.9rem 1rem; }
+  /* The monitor uses the whole width; the chat column does not, because a 240-character
+     line is unreadable. Two widths, on purpose. */
+  #mon { padding:.6rem .7rem; border:1px solid var(--line); border-radius:7px;
+         background:var(--panel); }
+  #monhead { display:flex; gap:.6rem; align-items:center; flex-wrap:wrap;
+             font:.75rem ui-monospace, monospace; color:var(--dim); }
+  #monmess { color:var(--warn); }
+  #montiles { display:grid; grid-template-columns:repeat(auto-fill, minmax(10rem, 1fr));
+              gap:.45rem .6rem; margin-top:.55rem; }
+  .tile { border-left:2px solid var(--line); padding:.1rem .45rem; min-width:0; }
+  .tile .k { font-size:.68rem; letter-spacing:.05em; text-transform:uppercase; color:var(--dim); }
+  .tile .v { font:.95rem ui-monospace, monospace; white-space:nowrap; }
+  .tile .s { font-size:.7rem; color:var(--dim); font-family:ui-monospace, monospace;
+             white-space:normal; }
+  #moncards { display:grid; grid-template-columns:repeat(auto-fill, minmax(20rem, 1fr));
+              gap:.4rem .8rem; margin-top:.6rem; }
+  .card .row { display:flex; gap:.7rem; flex-wrap:wrap; align-items:baseline;
+               font:.78rem ui-monospace, monospace; }
+  .bar { position:relative; height:.55rem; margin:.25rem 0 .1rem; background:#10161c;
+         border:1px solid var(--line); border-radius:3px; overflow:hidden; }
+  .bar > i { position:absolute; inset:0 auto 0 0; background:#2d5f86; }
+  #charts { display:grid; grid-template-columns:repeat(auto-fit, minmax(23rem, 1fr));
+            gap:.6rem .7rem; margin-top:.7rem; }
+  .chart { border:1px solid var(--line); border-radius:5px; background:#0c1014; padding:.35rem .45rem; }
+  .chart .ct { font:.72rem ui-monospace, monospace; color:var(--fg); }
+  .chart canvas { display:block; width:100%; height:132px; }
+  .chart .cs { font:.66rem ui-monospace, monospace; color:var(--dim); min-height:1.1em; }
+  #monlegend { display:block; margin-top:.45rem; font-size:.68rem; }
+  #monstamp.crit { color:var(--bad); }
+  #mon.off #montiles, #mon.off #moncards, #mon.off #charts, #mon.off #monlegend { display:none; }
+  #chatwrap { max-width:60rem; margin:1rem auto 0; }
+  #log { display:flex; flex-direction:column; gap:.85rem; }
+  .msg { border:1px solid var(--line); border-radius:7px; background:var(--panel); }
+  .msg .who { font-size:.72rem; letter-spacing:.06em; text-transform:uppercase; color:var(--dim);
+              padding:.35rem .7rem; border-bottom:1px solid var(--line); }
+  .msg .body { padding:.6rem .75rem; white-space:pre-wrap; word-break:break-word; }
+  .msg.user .body { color:#eef3f8; }
+  .think { border-left:3px solid #2c3742; margin:0 0 .5rem; padding:.1rem .6rem; color:var(--dim);
+           font-size:.86rem; white-space:pre-wrap; }
+  .think summary { cursor:pointer; font-size:.72rem; text-transform:uppercase; letter-spacing:.05em; }
+  .calls { border-left:3px solid var(--accent); margin:.4rem 0; padding:.2rem .6rem;
+           font-family:ui-monospace, monospace; font-size:.82rem; white-space:pre-wrap; }
+  .meta { border-top:1px solid var(--line); padding:.3rem .7rem; color:var(--dim);
+          font-size:.75rem; font-family:ui-monospace, monospace; display:flex; gap:1rem; flex-wrap:wrap; }
+  .note { color:var(--warn); }
+  .err  { color:var(--bad); }
+  #bar { display:flex; gap:.5rem; align-items:flex-end; flex-wrap:wrap; margin-top:1rem;
+         padding:.7rem; border:1px solid var(--line); border-radius:7px; background:var(--panel); }
+  #prompt { flex:1 1 22rem; min-height:4.2rem; background:#10161c; color:var(--fg);
+            border:1px solid var(--line); border-radius:5px; padding:.5rem; font:inherit; }
+  #params { display:flex; gap:.45rem; flex-wrap:wrap; margin-top:.7rem;
+            font-size:.78rem; color:var(--dim); align-items:center; }
+  #params label { display:flex; gap:.25rem; align-items:center; }
+  input, select, textarea { background:#10161c; color:var(--fg); border:1px solid var(--line);
+                            border-radius:4px; padding:.2rem .35rem; font:.85rem ui-monospace, monospace; }
+  input.num { width:4.6rem; }
+  button { background:#1c2530; color:var(--fg); border:1px solid var(--line); border-radius:5px;
+           padding:.42rem .8rem; cursor:pointer; font:inherit; }
+  button:hover { border-color:var(--accent); }
+  button:disabled { opacity:.45; cursor:default; }
+  #status { margin-top:.5rem; font-size:.78rem; color:var(--dim);
+            font-family:ui-monospace, monospace; min-height:1.2em; }
+  .sess { display:flex; gap:.4rem; align-items:center; }
+  #sid { width:14rem; }
+  .imgs { display:flex; gap:.4rem; flex-wrap:wrap; margin-top:.4rem; }
+  .imgs img { height:3.4rem; border:1px solid var(--line); border-radius:4px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>quartz</h1>
+  <span class="tag" id="model">reading /v1/models …</span>
+  <span class="tag sess" title="names the conversation for the prefix cache; one per browser tab">
+    session <input id="sid" spellcheck="false">
+    <button id="sidnew" title="new id (parallel / subagent tests)">↻</button>
+  </span>
+  <span class="tag" id="health"></span>
+</header>
+
+<main>
+  <section id="mon">
+    <div id="monhead">
+      <b class="tag" style="color:var(--fg)">Monitor</b>
+      <span id="monstamp">waiting for /stats …</span>
+      <span id="monmess"></span>
+      <span style="flex:1"></span>
+      <button id="monbtn">on</button>
+    </div>
+    <div id="montiles"></div>
+    <div id="moncards"></div>
+    <div id="charts">
+      <div class="chart"><div class="ct">GPU utilisation (%)</div>
+        <canvas id="cv_busy"></canvas><div class="cs" id="cs_busy"></div></div>
+      <div class="chart"><div class="ct">GPU VRAM (GB)</div>
+        <canvas id="cv_vram"></canvas><div class="cs" id="cs_vram"></div></div>
+      <div class="chart"><div class="ct">GPU temperature (°C)</div>
+        <canvas id="cv_temp"></canvas><div class="cs" id="cs_temp"></div></div>
+      <div class="chart"><div class="ct">Decode rate (tok/s)</div>
+        <canvas id="cv_rate"></canvas><div class="cs" id="cs_rate"></div></div>
+      <div class="chart"><div class="ct">Host RAM (GB)</div>
+        <canvas id="cv_ram"></canvas><div class="cs" id="cs_ram"></div></div>
+      <div class="chart"><div class="ct">CPU load (percent of all cores)</div>
+        <canvas id="cv_cpu"></canvas><div class="cs" id="cs_cpu"></div></div>
+    </div>
+    <span id="monlegend" class="tag">one chart per metric, one line per GPU · window 15 min ·
+      a point on the rate chart marks a sample that carried chat traffic · a value the server
+      answers null is never drawn and never guessed</span>
+  </section>
+
+  <div id="chatwrap">
+    <div id="log"></div>
+
+    <div id="bar">
+      <textarea id="prompt" placeholder="A prompt. Enter sends, Shift+Enter starts a new line."></textarea>
+      <div style="display:flex; flex-direction:column; gap:.4rem">
+        <button id="send">Send</button>
+        <button id="stop" disabled>Stop</button>
+      </div>
+    </div>
+
+    <div id="params">
+      <label>max_tokens <input class="num" id="maxtok" value="2048"></label>
+      <label>temperature <input class="num" id="temp" value="1.0"></label>
+      <label>top_k <input class="num" id="topk" value="20"></label>
+      <label>top_p <input class="num" id="topp" value="0.95"></label>
+      <label>min_p <input class="num" id="minp" value="0"></label>
+      <label>reasoning <select id="effort">
+        <option>none</option><option>minimal</option><option>low</option>
+        <option selected>medium</option><option>high</option><option>xhigh</option>
+      </select></label>
+      <label>stream <select id="stream"><option value="1" selected>yes</option><option value="0">no</option></select></label>
+      <label>image <input type="file" id="img" accept="image/*" multiple></label>
+      <button id="clear">New chat</button>
+    </div>
+
+    <div class="imgs" id="thumbs"></div>
+    <div id="status"></div>
+  </div>
+</main>
+
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const el = (tag, cls, text) => {
+  const n = document.createElement(tag);
+  if (cls) n.className = cls;
+  if (text !== undefined) n.textContent = text;
+  return n;
+};
+
+// The conversation, as the API wants it. System rows are not preset: the engine's chat
+// template is the model's own, and a UI that inserts a voice changes what is measured.
+const chat = [];
+let busy = null;          // the AbortController of the running request, or null
+let images = [];          // data: URLs, sent as content parts
+
+// A stable id per tab: the prefix cache and the stored sequences key on x-session-id, so
+// two tabs on purpose (an agent and a subagent) must not evict each other. sessionStorage
+// is per tab, which is exactly the shape the decision asked for.
+//
+// crypto.randomUUID is a secure-context API: over the plain http LAN address it is
+// undefined, and calling it at load time unbinds every button on the page (measured in a
+// browser, 2026-12-06). So the id comes from a fallback, and the test suite loads the page
+// twice - once with randomUUID and once without.
+const rnd = () => (typeof crypto !== "undefined" && crypto.randomUUID
+  ? crypto.randomUUID().slice(0, 8)
+  : Math.random().toString(16).slice(2, 10) + Date.now().toString(16).slice(-4));
+const sidKey = "quartz.session";
+if (!sessionStorage.getItem(sidKey)) {
+  sessionStorage.setItem(sidKey, "ui-" + rnd());
+}
+$("sid").value = sessionStorage.getItem(sidKey);
+$("sidnew").onclick = () => {
+  const v = "ui-" + rnd();
+  sessionStorage.setItem(sidKey, v);
+  $("sid").value = v;
+  status("new session id: " + v);
+};
+$("sid").onchange = () => sessionStorage.setItem(sidKey, $("sid").value.trim());
+
+$("img").onchange = async (e) => {
+  for (const f of e.target.files) {
+    images.push(await new Promise((res) => {
+      const r = new FileReader();
+      r.onload = () => res(r.result);
+      r.readAsDataURL(f);
+    }));
+  }
+  $("thumbs").replaceChildren(...images.map((u) => {
+    const i = el("img"); i.src = u; return i;
+  }));
+};
+
+function status(text, cls) {
+  const n = $("status");
+  n.textContent = text;
+  n.className = cls || "";
+}
+
+// The banner: what the engine answers on /v1/models. No fields invented — id and max_ctx
+// are the two the endpoint carries.
+async function banner() {
+  try {
+    const r = await fetch("/v1/models");
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    const m = (await r.json()).data[0];
+    $("model").textContent = m.id + " · ctx " + number(m.max_ctx);
+    $("health").textContent = "";
+    // Qwen4 has no vision path (docs/requirements.md): say so before a picture is refused.
+    if (/qwen4/i.test(m.id)) {
+      $("img").title = "Qwen4 has no vision path — the server answers 400";
+    }
+  } catch (e) {
+    $("model").textContent = "/v1/models unreachable: " + e.message;
+  }
+}
+banner();
+fetch("/health").then((r) => { $("health").textContent = r.ok ? "engine ok" : "HTTP " + r.status; });
+
+function bubble(who) {
+  const box = el("div", "msg " + who.toLowerCase());
+  box.append(el("div", "who", who));
+  const body = el("div", "body");
+  box.append(body);
+  $("log").append(box);
+  const meta = el("div", "meta");
+  box.append(meta);
+  box.scrollIntoView({ block: "end", behavior: "smooth" });
+  return { box, body, meta };
+}
+
+function number(n) { return (n === 0 || n) ? n.toLocaleString("en-US") : "–"; }
+
+function renderMeta(meta, finish, usage, timings, note, secs) {
+  meta.replaceChildren();
+  const t = timings || {};
+  const parts = [
+    ["stop", finish || "?"],
+    ["tok", number(usage ? usage.completion_tokens : null)],
+    ["tok/s", t.predicted_per_second ? t.predicted_per_second.toFixed(1) : "–"],
+    ["tok/round", number(t.tokens_per_cycle)],
+    ["prefill", t.prompt_ms ? (t.prompt_ms / 1000).toFixed(2) + " s" : "–"],
+    ["cached", number(t.cache_n)],
+    ["prompt", number(usage ? usage.prompt_tokens : null)],
+    ["wall", secs ? secs.toFixed(1) + " s" : "–"],
+  ];
+  for (const [k, v] of parts) {
+    const s = el("span");
+    s.append(el("span", null, k + " "), el("b", null, String(v)));
+    meta.append(s);
+  }
+  if (note) meta.append(el("span", "note", "quartz: " + note));
+}
+
+// The SSE reader, kept apart from the DOM on purpose: tests/node/sse_node_test.mjs drives
+// this function with a recorded byte stream and no browser, because a parser that silently
+// drops a field is the worst failure a chat UI can have.
+//
+// The body arrives as "data: {...}\n\n" events, cut at arbitrary byte boundaries; "[DONE]"
+// closes the stream; an engine failure comes as an SSE event, not as a status code. delta
+// carries role, content, reasoning_content or tool_calls; the last chunk adds usage,
+// timings and (sometimes) quartz_note.
+async function readSSE(response, H) {
+  const reader = response.body.getReader();
+  const dec = new TextDecoder();
+  let buf = "", content = "", think = "", done = false;
+  const calls = [];
+
+  const take = (d) => {
+    if (d.error) { H.error(d.error.message || "engine error"); return; }
+    const c = (d.choices || [])[0] || {};
+    const dl = c.delta || {};
+    if (dl.reasoning_content) { think += dl.reasoning_content; H.reasoning(dl.reasoning_content); }
+    if (dl.content) { content += dl.content; H.content(dl.content); }
+    if (dl.tool_calls) {
+      for (const call of dl.tool_calls) {
+        const at = calls[call.index] || (calls[call.index] = { name: "", args: "" });
+        if (call.function) {
+          if (call.function.name) at.name += call.function.name;
+          at.args += call.function.arguments || "";
+        }
+      }
+      H.calls(calls.filter(Boolean));
+    }
+    if (d.usage || c.finish_reason) H.meta(c.finish_reason, d.usage, d.timings, d.quartz_note);
+  };
+
+  while (!done) {
+    const chunk = await reader.read();
+    if (chunk.done) break;
+    buf += dec.decode(chunk.value, { stream: true });
+    const events = buf.split("\n\n");
+    buf = events.pop();                       // an unfinished tail stays in the buffer
+    for (const ev of events) {
+      const line = ev.split("\n").find((l) => l.startsWith("data: "));
+      if (!line) continue;
+      const payload = line.slice(6);
+      if (payload === "[DONE]") { done = true; break; }
+      let d;
+      try { d = JSON.parse(payload); } catch (e) { continue; }   // a half line is not an event
+      take(d);
+    }
+  }
+  return { content, think, calls: calls.filter(Boolean), done };
+}
+
+// One streamed answer: the DOM side of readSSE.
+async function streamChat(body, view, t0) {
+  const r = await fetch("/v1/chat/completions", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "x-session-id": $("sid").value.trim() },
+    body: JSON.stringify(body),
+    signal: busy.signal,
+  });
+  if (!r.ok) {
+    const t = await r.text();
+    throw new Error("HTTP " + r.status + (t ? ": " + t.slice(0, 240) : ""));
+  }
+  let shown = null, finish = null;
+  const out = await readSSE(r, {
+    reasoning: (s) => {
+      if (!shown) {
+        shown = el("details", "think");
+        shown.append(el("summary", null, "thinking"));
+        shown._pre = el("div");
+        shown.append(shown._pre);
+        view.body.prepend(shown);
+      }
+      shown._pre.textContent += s;
+    },
+    content: (s) => { view.body.append(document.createTextNode(s)); },
+    calls: (list) => { view.calls.replaceChildren(...list.map((c) => el("div", null, c.name + " " + c.args))); },
+    meta: (f, usage, timings, note) => {
+      finish = f || finish;
+      view.render(f, usage, timings, note, (performance.now() - t0) / 1000);
+    },
+    error: (m) => status("engine error: " + m, "err"),
+  });
+  // An answer with no content is two different findings, and the recorded streams in
+  // tests/recorded/ prove both shapes: a tool call answers with empty content by design,
+  // while a model that thinks past max_tokens closes with "length" and leaves nothing to read.
+  // Only the second is a budget problem, so only that one is called one.
+  if (!out.content && !out.calls.length) {
+    if (out.think && finish === "length") {
+      status("no content: the reasoning used the whole budget (raise max_tokens) — evidence: " +
+             "tests/recorded/stream-text.sse", "note");
+    } else if (!out.think) {
+      status("answer with no content and no reasoning", "note");
+    }
+  }
+  return out;
+}
+
+async function unstreamChat(body, view, t0) {
+  const r = await fetch("/v1/chat/completions", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "x-session-id": $("sid").value.trim() },
+    body: JSON.stringify(body),
+    signal: busy.signal,
+  });
+  if (!r.ok) {
+    const t = await r.text();
+    throw new Error("HTTP " + r.status + (t ? ": " + t.slice(0, 240) : ""));
+  }
+  const d = await r.json();
+  const c = d.choices[0];
+  if (c.message.reasoning_content) {
+    const box = el("details", "think");
+    box.append(el("summary", null, "thinking"));
+    box.append(el("div", null, c.message.reasoning_content));
+    view.body.prepend(box);
+  }
+  view.body.append(document.createTextNode(c.message.content || ""));
+  if (c.message.tool_calls) {
+    view.calls.replaceChildren(...c.message.tool_calls.map((call) =>
+      el("div", null, call.function.name + " " + call.function.arguments)));
+  }
+  view.render(c.finish_reason, d.usage, d.timings, d.quartz_note,
+              (performance.now() - t0) / 1000);
+  return { content: c.message.content || "", think: c.message.reasoning_content || "",
+           calls: c.message.tool_calls || [] };
+}
+
+function params() {
+  const num = (id) => {
+    const v = $(id).value.trim();
+    return v === "" ? undefined : Number(v);
+  };
+  const out = {
+    model: "quartz",
+    messages: chat,
+    max_tokens: num("maxtok"),
+    temperature: num("temp"),
+    top_k: num("topk"),
+    top_p: num("topp"),
+    min_p: num("minp"),
+    stream: $("stream").value === "1",
+  };
+  const effort = $("effort").value;
+  if (effort) out.reasoning_effort = effort;
+  for (const k of Object.keys(out)) if (out[k] === undefined) delete out[k];
+  return out;
+}
+
+async function send() {
+  if (busy) return;
+  const text = $("prompt").value;
+  if (!text.trim() && !images.length) return;
+
+  const content = images.length
+    ? [{ type: "text", text }, ...images.map((u) => ({ type: "image_url", image_url: { url: u } }))]
+    : text;
+  chat.push({ role: "user", content });
+  bubble("user").body.textContent = text || "(" + images.length + " image(s))";
+  $("prompt").value = "";
+  images = [];
+  $("thumbs").replaceChildren();
+
+  const view = bubble("assistant");
+  view.calls = el("div", "calls");
+  view.body.after(view.calls);
+  view.render = (finish, usage, timings, note, secs) =>
+    renderMeta(view.meta, finish, usage, timings, note, secs);
+
+  busy = new AbortController();
+  $("send").disabled = true;
+  $("stop").disabled = false;
+  const t0 = performance.now();
+  const tick = setInterval(() => status("running … " + ((performance.now() - t0) / 1000).toFixed(0) + " s"), 1000);
+
+  try {
+    const body = params();
+    body.messages = chat;
+    const ans = body.stream ? await streamChat(body, view, t0) : await unstreamChat(body, view, t0);
+    chat.push({
+      role: "assistant",
+      content: ans.content,
+      ...(ans.think ? { reasoning_content: ans.think } : {}),
+      ...(ans.calls.length ? { tool_calls: ans.calls.map((c) =>
+        ({ id: "ui-" + Math.random().toString(16).slice(2), type: "function",
+           function: { name: c.name, arguments: c.args } })) } : {}),
+    });
+    status("done in " + ((performance.now() - t0) / 1000).toFixed(1) + " s");
+  } catch (e) {
+    if (e.name === "AbortError") {
+      // Closing the socket is the only way to stop a long answer: the server's ClientWatch
+      // sees the gone socket and stops the engine (measured: a stop-2 row in the journal).
+      view.meta.append(el("span", "note", "aborted — the engine is stopping, see the server log"));
+      status("aborted", "note");
+    } else {
+      view.meta.append(el("span", "err", String(e.message || e)));
+      status("error: " + (e.message || e), "err");
+    }
+  } finally {
+    clearInterval(tick);
+    busy = null;
+    $("send").disabled = false;
+    $("stop").disabled = true;
+    $("prompt").focus();
+  }
+}
+
+/* ============================================================ the monitor
+
+   Everything below is shaped by what GET /stats answers; the recording sits in
+   tests/recorded/stats-box.json. A field the server answers null prints as "–" and is
+   never drawn on a chart: /stats says so in its own docs, and a monitor that fills a hole
+   with a number is worse than a monitor that shows a hole.
+
+   Three rules bind this code:
+   - the poll is 2 s and is allowed inside a measurement window, so it stays cheap: no
+     assets, no engine call, and it stops when the tab is hidden;
+   - a run that carried chat traffic is not leadable, so the panel says so while in_flight is
+     above zero and marks every affected sample on the rate chart;
+   - no machine-specific constant: no temperature mark, no memory target. Those numbers
+     belong to one box's watchdog, and a contribution that carries them misleads every other.
+*/
+const MON = { on: false, timer: null, samples: [], err: null, cards: [] };
+const POLL_MS = 2000;
+const WINDOW_S = 900;                                 // 15 minutes of curve
+const PALETTE = ["#4aa3ff", "#e0a15a", "#7fce7f", "#c586c0", "#5bb6d6", "#d0d5db"];
+
+const gbn = (n) => (typeof n === "number" && isFinite(n)) ? n : null;   // null, not 0
+
+function fmt(n, digits) {
+  const v = gbn(n);
+  return v === null ? "–" : v.toLocaleString("en-US", { maximumFractionDigits: digits === undefined ? 1 : digits });
+}
+const gb = (mib) => { const v = gbn(mib); return v === null ? null : v * 1048576 / 1e9; };
+const clock = (ms) => new Date(ms).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
+
+/* ------------------------------------------------------------------ sampling
+
+   One sample per poll, holding every series the charts draw. A metric whose value is not a
+   number stores null: the chart skips a null, so the line has a gap. A gap is the truth; a 0
+   drawn into a flat line would claim an idling engine. */
+function sampleOf(s, nowMs) {
+  const live = (s && s.live) || {}, host = (s && s.host) || {};
+  return {
+    t: nowMs,
+    rate: gbn(live.decode_tps),
+    traffic: (gbn(s && s.in_flight) || 0) > 0,
+    gpu: ((s && s.gpu) || []).map((c) => ({
+      card: c.card || "?",
+      busy: gbn(c.busy_pct),
+      vram: gb(c.vram_used_mib),
+      vram_total: gb(c.vram_total_mib),
+      temp: gbn(c.temp_c),
+      temp_label: c.temp_label || null,
+      cap: gbn(c.power_cap_w),
+      input: gbn(c.power_input_w),
+    })),
+    ram: { avail: gbn(host.mem_available_gb), rss: gbn(host.rss_gb) },
+    cpu: { present: !!(s && s.cpu),
+           pct: gbn(s && s.cpu && s.cpu.pct),
+           load1: gbn(s && s.cpu && s.cpu.load1),
+           cores: gbn(s && s.cpu && s.cpu.count) },
+  };
+}
+
+function pushSample(samples, s, nowMs) {
+  samples.push(sampleOf(s, nowMs));
+  const cut = nowMs - WINDOW_S * 1000;
+  while (samples.length && samples[0].t < cut) samples.shift();
+  return samples;
+}
+
+const cardNames = (samples) => {
+  const seen = [];
+  for (const sm of samples) for (const c of sm.gpu) if (!seen.includes(c.card)) seen.push(c.card);
+  return seen;
+};
+
+// One chart = one metric. lines[] carries {label, pts:[[x,y]]}; a null value adds no point,
+// which is what leaves the visible gap when a card answers null.
+function chartData(samples, kind) {
+  const out = { lines: [], unit: "", note: "", traffic: [] };
+  const at = (sm) => sm.t;
+  if (kind === "busy" || kind === "vram" || kind === "temp") {
+    out.unit = kind === "busy" ? "%" : (kind === "vram" ? "GB" : "°C");
+    for (const name of cardNames(samples)) {
+      const pts = [], traffic = [];
+      for (const sm of samples) {
+        const c = sm.gpu.find((x) => x.card === name);
+        if (!c) continue;
+        const v = kind === "busy" ? c.busy : (kind === "vram" ? c.vram : c.temp);
+        if (v !== null) pts.push([at(sm), v]);
+        if (sm.traffic) traffic.push([at(sm), v]);
+      }
+      out.lines.push({ label: name, pts });
+      out.traffic.push(...traffic.filter((p) => p[1] !== null));
+    }
+    if (kind === "vram") {
+      const caps = cardNames(samples).map((name) => {
+        for (let i = samples.length - 1; i >= 0; i--) {
+          const c = samples[i].gpu.find((x) => x.card === name);
+          if (c && c.vram_total !== null) return name + " " + fmt(c.vram_total, 1) + " GB";
+        }
+        return null;
+      }).filter(Boolean);
+      if (caps.length) out.note = "capacity: " + caps.join(" · ");
+    }
+    if (kind === "temp") {
+      const labels = [];
+      for (let i = samples.length - 1; i >= 0; i--) for (const c of samples[i].gpu) {
+        if (c.temp_label && !labels.includes(c.temp_label)) labels.push(c.temp_label);
+      }
+      out.note = "one value per card, chosen by the server by sensor label: "
+        + (labels.join(", ") || "no label in the answer");
+    }
+    return out;
+  }
+  if (kind === "rate") {
+    out.unit = "tok/s";
+    const pts = [], traffic = [];
+    for (const sm of samples) {
+      if (sm.rate !== null) pts.push([at(sm), sm.rate]);
+      if (sm.traffic) traffic.push([at(sm), sm.rate]);
+    }
+    out.lines.push({ label: "decode (summed over streams)", pts });
+    out.traffic = traffic.filter((p) => p[1] !== null);
+    out.note = "dots: samples that carried chat traffic — a run with traffic is not leadable";
+    return out;
+  }
+  if (kind === "ram") {
+    out.unit = "GB";
+    for (const [key, label] of [["avail", "mem available"], ["rss", "engine RSS (VmRSS)"]]) {
+      const pts = [];
+      for (const sm of samples) if (sm.ram[key] !== null) pts.push([at(sm), sm.ram[key]]);
+      out.lines.push({ label, pts });
+    }
+    out.note = "VmLck / VmPin stay out of the chart: quartz maps weights as file-backed pages";
+    return out;
+  }
+  // CPU: /stats answers no cpu_pct / load1 / cpu_count until patch 0005, so this chart is
+  // empty and says why. An empty chart with a reason beats a chart full of invented zeros.
+  out.unit = "%";
+  const pts = [], load = [];
+  const hasCpu = samples.some((sm) => sm.cpu.present);
+  for (const sm of samples) {
+    if (sm.cpu.pct !== null) pts.push([at(sm), sm.cpu.pct]);
+    if (sm.cpu.load1 !== null && sm.cpu.cores) load.push([at(sm), 100 * sm.cpu.load1 / sm.cpu.cores]);
+  }
+  if (pts.length) out.lines.push({ label: "cpu busy", pts });
+  if (load.length) out.lines.push({ label: "load1 per core", pts: load });
+  if (!pts.length) {
+    // Two honest cases, told apart: the endpoint answers no cpu block at all, and the block is
+    // there but its share is a delta that needs a second poll.
+    out.note = hasCpu
+      ? "cpu share: a delta between two reads — the first poll answers null, the second has the number"
+      : "no cpu block in /stats — patch 0005 (getloadavg, /proc/stat) is the engine side";
+    if (load.length) out.note += " · load1 shown as a percentage of the core count";
+  } else if (load.length) {
+    out.note = "load1 shown as a percentage of the core count";
+  }
+  return out;
+}
+
+/* ------------------------------------------------------------------ the drawing
+   Axes from the data, no machine constant. Labels are minutes on the x axis and the unit on
+   the gridlines; the legend is the line list. Everything is pure maths in scaleFor/xTicks so
+   the test suite can gate it without a canvas. */
+function scaleFor(lines) {
+  let min = null, max = null;
+  for (const l of lines) for (const [, v] of l.pts) {
+    if (min === null || v < min) min = v;
+    if (max === null || v > max) max = v;
+  }
+  if (min === null) return { min: 0, max: 1, step: 0.25 };
+  if (min === max) {                                   // a flat series is a real finding
+    if (min === 0) return { min: 0, max: 1, step: 0.25 };
+    min = min * 0.98; max = max * 1.02;
+  }
+  const pad = (max - min) * 0.06;
+  min -= pad; max += pad;
+  if (min < 0 && min > -pad * 2) min = 0;
+  const raw = (max - min) / 4;
+  const mag = Math.pow(10, Math.floor(Math.log10(raw || 1)));
+  const step = [1, 2, 2.5, 5, 10].map((m) => m * mag).find((s) => s >= raw) || (10 * mag);
+  return { min, max, step };
+}
+
+function xTicks(t1) {
+  const t0 = t1 - WINDOW_S * 1000;
+  const out = [];
+  for (let i = 0; i <= 3; i++) out.push(t0 + (t1 - t0) * i / 3);
+  return out;
+}
+
+function drawChart(ctx, data, w, h, t1) {
+  ctx.clearRect(0, 0, w, h);
+  const dpr = (typeof devicePixelRatio === "number") ? devicePixelRatio : 1;
+  const fs = Math.round(10 * dpr);
+  ctx.font = fs + "px ui-monospace, monospace";
+  const has = data.lines.some((l) => l.pts.length);
+  if (!has) {
+    ctx.fillStyle = "#8c9aa8";
+    ctx.fillText(data.note || "no data in the window", 6 * dpr, h / 2);
+    return;
+  }
+  const sc = scaleFor(data.lines);
+  const padL = 34 * dpr, padR = 4 * dpr, padT = 12 * dpr, padB = 13 * dpr;
+  const xs = (t) => padL + (w - padL - padR) * (t - (t1 - WINDOW_S * 1000)) / (WINDOW_S * 1000);
+  const ys = (v) => padT + (h - padT - padB) * (1 - (v - sc.min) / (sc.max - sc.min));
+
+  // gridlines and y labels
+  ctx.strokeStyle = "#222b34"; ctx.fillStyle = "#8c9aa8";
+  const dec = sc.step < 1 ? 1 : (sc.step < 10 ? 0 : 0);
+  for (let v = Math.ceil(sc.min / sc.step) * sc.step; v <= sc.max + 1e-9; v += sc.step) {
+    const y = ys(v);
+    ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(w - padR, y); ctx.stroke();
+    ctx.fillText(v.toFixed(dec), 2 * dpr, y + fs * 0.35);
+  }
+  // x labels
+  for (const t of xTicks(t1)) {
+    const x = xs(t);
+    ctx.strokeStyle = "#1a222a";
+    ctx.beginPath(); ctx.moveTo(x, padT); ctx.lineTo(x, h - padB); ctx.stroke();
+    ctx.fillText(clock(t), x - 12 * dpr, h - 3 * dpr);
+  }
+  // lines
+  data.lines.forEach((l, i) => {
+    ctx.strokeStyle = PALETTE[i % PALETTE.length]; ctx.lineWidth = 1.4 * dpr;
+    ctx.beginPath();
+    let open = false;
+    for (const [t, v] of l.pts) {
+      const x = xs(t), y = ys(v);
+      if (!open) { ctx.moveTo(x, y); open = true; } else ctx.lineTo(x, y);
+    }
+    ctx.stroke();
+  });
+  // traffic dots (the measurement rule, not a machine mark)
+  ctx.fillStyle = "#e06a6a";
+  for (const [t, v] of data.traffic) {
+    ctx.beginPath(); ctx.arc(xs(t), ys(v), 1.8 * dpr, 0, 6.2832); ctx.fill();
+  }
+  // legend
+  ctx.fillStyle = "#8c9aa8";
+  const legend = data.lines.map((l) => l.label).join("  ");
+  ctx.fillText(legend.slice(0, 60), padL, fs);
+}
+
+/* ------------------------------------------------------------------ the panel */
+
+function tiles(s) {
+  const live = s.live || {}, last = s.last || {}, tot = s.totals || {}, host = s.host || {};
+  const out = [];
+  const add = (k, v, sub) => out.push({ k, v: String(v), sub: sub || "" });
+
+  add("In flight", fmt(s.in_flight, 0),
+      "queue " + (gbn(s.queued) === null ? "– (not exposed)" : fmt(s.queued, 0)));
+  add("Decode tok/s", fmt(live.decode_tps, 1),
+      live.decoding ? live.decoding + " stream(s) decoding" : "engine idle");
+  add("tok / round", fmt(live.tokens_per_round, 2), "last request");
+  add("Prefill tok/s", fmt(live.prefill_tps, 1), "last request");
+  add("Streams", fmt(live.streams, 0), "--progress counter: " + fmt(live.progress_streams, 0));
+  add("Last answer",
+      gbn(last.predicted_per_second) === null ? "–"
+        : fmt(last.predicted_per_second, 1) + " tok/s · " + fmt(last.predicted_n, 0) + " tok",
+      (last.stop || "–")
+        + (gbn(last.cache_n) ? " · " + fmt(last.cache_n, 0) + " cached" : "")
+        + (gbn(last.prompt_ms) ? " · prefill " + fmt(last.prompt_ms / 1000, 2) + " s" : ""));
+  add("Totals", fmt(tot.requests, 0) + " requests", fmt(tot.gen_tokens, 0) + " tok · decode "
+      + fmt(tot.decode_s, 1) + " s · prefill " + fmt(tot.prefill_s, 1) + " s · aborted "
+      + fmt(tot.aborted, 0) + " · errors " + fmt(tot.errors, 0));
+  add("Engine RSS", fmt(host.rss_gb, 1) + " GB", "VmRSS, the model's host footprint · mem available "
+      + fmt(host.mem_available_gb, 1) + " of " + fmt(host.mem_total_gb, 1) + " GB · locked "
+      + fmt(host.locked_gb, 1) + " / pinned " + fmt(host.pinned_gb, 1) + " GB");
+  add("CPU", !s.cpu ? "not in /stats (patch 0005)"
+      : (gbn(s.cpu.pct) === null ? "– (needs a second poll)" : fmt(s.cpu.pct, 0) + " %"),
+      "1-min load " + fmt(s.cpu && s.cpu.load1, 2) + " · cores " + fmt(s.cpu && s.cpu.count, 0));
+  const up = gbn(s.uptime_s);
+  add("Engine up", up === null ? "–" : Math.floor(up / 60) + " min " + Math.round(up % 60) + " s",
+      "pid " + (s.pid === undefined ? "–" : s.pid) + " · " + (s.lib || "–"));
+  return out;
+}
+
+function renderTiles(list) {
+  $("montiles").replaceChildren(...list.map((t) => {
+    const box = el("div", "tile");
+    box.append(el("div", "k", t.k));
+    box.append(el("div", "v", t.v));
+    if (t.sub) box.append(el("div", "s", t.sub));
+    return box;
+  }));
+}
+
+// One row per card: one temperature (the server picks the junction reading by label),
+// utilisation, VRAM, power. No threshold colour: heat is the host watchdog's decision.
+function renderCards(s) {
+  const cards = Array.isArray(s.gpu) ? s.gpu : [];
+  const boxes = cards.map((c) => {
+    const box = el("div", "card");
+    const row = el("div", "row");
+    row.append(
+      el("b", null, c.card || "?"),
+      el("span", null, fmt(c.temp_c, 0) + " °C" + (c.temp_label ? " " + c.temp_label : "")),
+      el("span", null, fmt(c.busy_pct, 0) + " % busy"),
+      el("span", null, fmt(gb(c.vram_used_mib), 1) + " / " + fmt(gb(c.vram_total_mib), 1) + " GB"),
+      el("span", null, fmt(c.power_input_w, 0) + " W at cap " + fmt(c.power_cap_w, 0) + " W"),
+    );
+    box.append(row);
+    const used = gb(c.vram_used_mib), total = gb(c.vram_total_mib);
+    if (used !== null && total !== null && total > 0) {
+      const b = el("div", "bar");
+      const fill = el("i"); fill.style.width = Math.min(100, 100 * used / total).toFixed(1) + "%";
+      b.append(fill);
+      box.append(b);
+    }
+    return box;
+  });
+  if (!boxes.length) boxes.push(el("div", "card", "no card in the /stats answer"));
+  $("moncards").replaceChildren(...boxes);
+}
+
+function drawAll(t1) {
+  for (const [kind, cvId, noteId] of [["busy", "cv_busy", "cs_busy"], ["vram", "cv_vram", "cs_vram"],
+                                       ["temp", "cv_temp", "cs_temp"], ["rate", "cv_rate", "cs_rate"],
+                                       ["ram", "cv_ram", "cs_ram"], ["cpu", "cv_cpu", "cs_cpu"]]) {
+    const cv = $(cvId);
+    const data = chartData(MON.samples, kind);
+    const note = $(noteId);
+    if (note) note.textContent = data.note || " ";
+    if (!cv || !cv.getContext) continue;         // a headless harness has no canvas
+    const dpr = (typeof devicePixelRatio === "number") ? devicePixelRatio : 1;
+    const w = Math.max(1, Math.floor((cv.clientWidth || 320) * dpr));
+    const h = Math.max(1, Math.floor((cv.clientHeight || 132) * dpr));
+    if (cv.width !== w) cv.width = w;
+    if (cv.height !== h) cv.height = h;
+    const ctx = cv.getContext("2d");
+    if (ctx) drawChart(ctx, data, w, h, t1);
+  }
+}
+
+function paint(s, nowMs) {
+  renderTiles(tiles(s));
+  renderCards(s);
+  pushSample(MON.samples, s, nowMs);
+  drawAll(nowMs);
+  const inflight = gbn(s.in_flight) || 0;
+  $("monmess").textContent = inflight > 0
+    ? "chat traffic running (" + inflight + "): a measurement run from here is not leadable"
+    : "";
+  $("monstamp").textContent = " /stats " + new Date(nowMs).toLocaleTimeString("en-GB")
+    + " · poll " + (POLL_MS / 1000) + " s · window " + (WINDOW_S / 60) + " min · model "
+    + ((s.model && s.model.id) || "–") + " · ctx " + fmt(s.model && s.model.max_ctx, 0);
+}
+
+async function pollMonitor() {
+  if (!MON.on) return { skip: "off" };
+  if (typeof document !== "undefined" && document.hidden) return { skip: "hidden" };
+  try {
+    const r = await fetch("/stats");
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    const s = await r.json();
+    MON.err = null;
+    paint(s, Date.now());
+    return { ok: true };
+  } catch (e) {
+    // Numbers stay on the screen and go stale: an empty panel during a run reads like a crash.
+    MON.err = String(e.message || e);
+    $("monstamp").textContent = "/stats unreachable: " + MON.err;
+    $("monstamp").className = "crit";
+    return { ok: false, err: MON.err };
+  }
+}
+
+function setMonitor(on) {
+  MON.on = !!on;
+  $("mon").className = MON.on ? "" : "off";
+  $("monbtn").textContent = MON.on ? "on" : "off";
+  if (MON.timer) { clearInterval(MON.timer); MON.timer = null; }
+  if (MON.on) {
+    MON.samples.length = 0;
+    if (typeof setInterval === "function") {
+      MON.timer = setInterval(pollMonitor, POLL_MS);
+      pollMonitor();
+    }
+  } else {
+    $("monstamp").textContent = "monitor off — the page asks /stats no more";
+  }
+}
+
+// The monitor is on from the first paint: the page's point is to see the box. The button is
+// the escape hatch, and the poll stops by itself when the tab is hidden.
+$("monbtn").onclick = () => setMonitor(!MON.on);
+$("monbtn").title = "monitor on/off — off means the page stops asking /stats";
+setMonitor(true);
+
+if (typeof window !== "undefined") {
+  window.addEventListener("resize", () => { if (MON.on) drawAll(Date.now()); });
+}
+if (typeof document !== "undefined") {
+  document.addEventListener("visibilitychange", () => {
+    // Hidden tab: no poll. The UI must not be a heat source and must not be the reason a
+    // measuring engine answers a request every two seconds for a page nobody is watching.
+    if (document.hidden && MON.timer) { clearInterval(MON.timer); MON.timer = null; }
+    else if (!document.hidden && MON.on && !MON.timer && typeof setInterval === "function") {
+      MON.timer = setInterval(pollMonitor, POLL_MS);
+      pollMonitor();
+    }
+  });
+}
+
+// A single-file LAN UI has no console open in front of it: a load-time error shows itself in
+// the status line, because "nothing happens" is the worst possible feedback.
+window.addEventListener("error", (e) => {
+  status("frontend error: " + (e.message || e), "err");
+});
+
+$("send").onclick = send;
+$("stop").onclick = () => { if (busy) busy.abort(); };
+$("clear").onclick = () => { chat.length = 0; $("log").replaceChildren(); status("new chat"); };
+$("prompt").addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); }
+});
+$("prompt").focus();
+
+// Test hook, not a feature: tests/node/sse_node_test.mjs drives readSSE and
+// tests/node/monitor_node_test.mjs drives the monitor's shaping functions in node, with no
+// browser and no engine. It exposes no secret — the key never reaches this page, the browser
+// sends its own credential, and /stats answers the key's presence, never its value.
+window.__quartz = { readSSE, params, chat,
+  monitor: { tiles, sampleOf, pushSample, chartData, cardNames, scaleFor, xTicks, drawChart,
+             paint, pollMonitor, setMonitor, drawAll, MON, fmt, gbn, gb, clock,
+             POLL_MS, WINDOW_S, PALETTE } };
+</script>
+</body>
+</html>
