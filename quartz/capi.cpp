@@ -28,14 +28,8 @@ qz_ctx * qz_create(const char * model, int max_ctx, int slot_t, int adapt_slack)
         if (!g.open(model)) { fprintf(stderr, "quartz: cannot open %s\n", model); return nullptr; }
         arch = g.str("general.architecture");
         const char * drafter = qz_env_str("QZ_DRAFTER");
-        if (arch == "qwen4exp" && drafter) {
+        if (arch == "qwen4exp" && drafter && !qz_env_on("QZ_PLAIN")) {
             if (!qz_qwen4_check_drafter(g, drafter)) return nullptr;
-            const bool fused = !qz_env_on("QZ_PLAIN") &&
-                (qz_env_on("QZ_QWEN4_DFLASH2_FUSED") || qz_env_str("QZ_QWEN4_DFLASH2_T"));
-            if (!qz_env_on("QZ_QWEN4_DFLASH2_CONTEXT") && !qz_env_on("QZ_QWEN4_DFLASH2_SERIAL") && !fused) {
-                fprintf(stderr, "qwen4 dflash2: set QZ_QWEN4_DFLASH2_SERIAL=1 or QZ_QWEN4_DFLASH2_FUSED=1 for experimental greedy decode.\n");
-                return nullptr;
-            }
         }
     }
     if (qz_dev_select()) return nullptr;

@@ -496,11 +496,6 @@ struct qr_engine {
 // dump_dir when given), then n_gen greedy tokens. Returns the number generated, -1 on
 // failure. Stops at an EOS / EOG id of the GGUF.
 template <class E> static int qr_drive(const char * model, const int32_t * prompt, int n, int n_gen, int32_t * gen, const char * dump_dir, const char * tag) try {
-    const bool taps = qz_env_on("QWEN4_DFLASH2_TAPS");
-    if (taps && (!dump_dir || getenv("QWEN4_NODUMP") || std::is_same_v<E, qr_engine>)) {
-        fprintf(stderr, "qwen4 %s: DFlash2 taps require the cycle or prefill runner with dumps enabled\n", tag);
-        return -1;
-    }
     if (qz_dev_select()) return -1;
     qz_gguf g;
     if (!g.open(model)) { fprintf(stderr, "qwen4 %s: cannot open %s\n", tag, model); return -1; }
@@ -514,19 +509,15 @@ template <class E> static int qr_drive(const char * model, const int32_t * promp
     E_->capacity = n + n_gen;
     if (!E_->load(model, g)) return -1;
     E_->dump.on = dump_dir != nullptr && !getenv("QWEN4_NODUMP");
-    E_->dump.dflash2_taps = taps;
     const auto t0 = std::chrono::steady_clock::now();
     int next = E_->run_prompt(prompt, n);
     if (next < 0) return -1;
-    if (dump_dir && !taps) E_->fetch_logits();
+    if (dump_dir) E_->fetch_logits();
     const auto t1 = std::chrono::steady_clock::now();
     const double tp = std::chrono::duration<double>(t1 - t0).count();
     if (dump_dir) {
         if (E_->dump.on) E_->dump.write(dump_dir);
-        if (taps)
-            qr_dump::npy(std::string(dump_dir) + "/tokens.npy", "<i4", {n}, prompt, (size_t) n * sizeof(*prompt));
-        else
-            qr_dump::npy(std::string(dump_dir) + "/logits_last.npy", "<f4", {(int64_t) E_->last_logits.size()}, E_->last_logits.data(), E_->last_logits.size() * 4);
+        qr_dump::npy(std::string(dump_dir) + "/logits_last.npy", "<f4", {(int64_t) E_->last_logits.size()}, E_->last_logits.data(), E_->last_logits.size() * 4);
         E_->dump.on = false;
     }
     const auto t2 = std::chrono::steady_clock::now();

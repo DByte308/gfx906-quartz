@@ -30,12 +30,9 @@ def run_mode(mode, library, target, draft, max_new):
         os.environ["QZ_QWEN4_MTP"] = "2"
     elif mode == "dflash2_t4":
         os.environ["QZ_DRAFTER"] = os.fspath(draft)
-        os.environ["QZ_QWEN4_DFLASH2_FUSED"] = "1"
         os.environ["QZ_QWEN4_DFLASH2_T"] = "4"
     elif mode == "dflash2_t8":
         os.environ["QZ_DRAFTER"] = os.fspath(draft)
-        os.environ["QZ_QWEN4_DFLASH2_FUSED"] = "1"
-        os.environ["QZ_QWEN4_DFLASH2_T"] = "8"
     else:
         raise ValueError(mode)
 

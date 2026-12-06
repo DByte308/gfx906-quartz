@@ -2,11 +2,9 @@
 #include "qwen4_prelude.h"
 
 #include "core/spec_accept.h"
-#include "qwen4_dflash2_block.h"
 #include "qwen4_dflash2_context_kernels.h"
 #include "qwen4_dflash2_fast.h"
 #include "qwen4_dflash2_kv_ring.h"
-#include "qwen4_dflash2_selector.h"
 #include "qwen4_dflash2_taps.h"
 
 #include <array>
@@ -31,7 +29,6 @@ namespace q40 {
 #include "qwen4_dflash2_cache.h"
 #include "qwen4_cycle.h"
 #include "qwen4_prefill.h"
-#include "qwen4_dflash2_serial.h"
 #include "qwen4_verify_probe.h"
 
 // The tensor families of the qwen4exp GGUF, as pinned by llama.cpp's MODEL_TENSORS
@@ -255,7 +252,7 @@ public:
         snprintf(out->name, sizeof out->name, "%s", name.c_str());
         out->n_vocab = VOCAB;
         out->max_ctx = max_ctx();
-        out->dspine = engine.use_verify ? 3 : (fast_draft || serial_draft) ? 2 : (int) engine.use_mtp;
+        out->dspine = engine.use_verify ? 3 : (int) engine.use_mtp;
     }
     void abort() override { aborted = true; }
     void clear_abort() override { aborted = false; }
@@ -277,35 +274,26 @@ public:
 
     bool load(const char * model, const qz_gguf & gguf, const char * draft, const qz_gguf & dg) {
         engine.use_mtp = q40_mtp_enabled();
-        engine.use_verify = q40_dflash2_fused();
+        engine.use_verify = draft != nullptr;
         if (!engine.load(model, gguf) || !engine.pf_alloc()) return false;
         if (draft) {
             engine.df_cache = std::make_unique<q4_df_cache>();
             if (!engine.df_cache->load(draft, dg)) return false;
-            fprintf(stderr, "qwen4 dflash2: prefilling draft context on both cards\n");
-            if (q40_dflash2_decode()) {
-                if (q40_dflash2_serial() && qz_env_on("QZ_QWEN4_DFLASH2_REF")) {
-                    serial_draft = std::make_unique<q4_df_serial>();
-                    if (!serial_draft->load(engine, draft, dg)) return false;
-                } else {
-                    const qz_dev_tensor * ext_k[2][DFF_L];
-                    const qz_dev_tensor * ext_v[2][DFF_L];
-                    const float * ext_kn[2][DFF_L];
-                    for (int c = 0; c < 2; ++c)
-                        for (int il = 0; il < DFF_L; ++il) {
-                            ext_k[c][il]  = engine.df_cache->cards[c].key[il];
-                            ext_v[c][il]  = engine.df_cache->cards[c].value[il];
-                            ext_kn[c][il] = engine.df_cache->cards[c].key_norm[il];
-                        }
-                    fast_draft = std::make_unique<q4_df_fast>();
-                    if (!fast_draft->load(draft, dg, false, ext_k, ext_v, ext_kn)) return false;
-                    fast_draft->use_graphs = (qz_link == QZ_LINK_P2P && !qz_env_on("QZ_NO_GRAPHS"));
-                    if (engine.use_verify)
-                        engine.bind_df_taps(engine.df_cache->cards[0].taps, engine.df_cache->cards[1].taps);
-                    fprintf(stderr, "qwen4 dflash2: fast TP2 drafter ready (graphs=%d, fused_verify=%d)\n",
-                            (int)fast_draft->use_graphs, (int)engine.use_verify);
+            const qz_dev_tensor * ext_k[2][DFF_L];
+            const qz_dev_tensor * ext_v[2][DFF_L];
+            const float * ext_kn[2][DFF_L];
+            for (int c = 0; c < 2; ++c)
+                for (int il = 0; il < DFF_L; ++il) {
+                    ext_k[c][il]  = engine.df_cache->cards[c].key[il];
+                    ext_v[c][il]  = engine.df_cache->cards[c].value[il];
+                    ext_kn[c][il] = engine.df_cache->cards[c].key_norm[il];
                 }
-            }
+            fast_draft = std::make_unique<q4_df_fast>();
+            if (!fast_draft->load(draft, dg, false, ext_k, ext_v, ext_kn)) return false;
+            fast_draft->use_graphs = (qz_link == QZ_LINK_P2P && !qz_env_on("QZ_NO_GRAPHS"));
+            engine.bind_df_taps(engine.df_cache->cards[0].taps, engine.df_cache->cards[1].taps);
+            fprintf(stderr, "qwen4 dflash2: ready (T<=%d, graphs=%d)\n",
+                    qz_env_int("QZ_QWEN4_DFLASH2_T", 8), (int) fast_draft->use_graphs);
         }
         if (const int64_t key = gguf.key("tokenizer.ggml.tokens"); key >= 0) {
             const size_t count = gguf_get_arr_n(gguf.ctx, key);
@@ -430,7 +418,7 @@ public:
                 df_ran = true;
                 st.dspine = 3;
                 const bool log = qz_env_on("QZ_RLOG");
-                const int max_t = qz_env_int("QZ_QWEN4_DFLASH2_T", 4);
+                const int max_t = qz_env_int("QZ_QWEN4_DFLASH2_T", 8);
                 int proposals = 0, accepted = 0;
                 const char * emb_v[2] = {reinterpret_cast<const char *>(engine.C[0].emb_v),
                                          reinterpret_cast<const char *>(engine.C[1].emb_v)};
@@ -499,54 +487,9 @@ public:
                     if (!why) why = callback_stop;
                 }
                 if (log)
-                    fprintf(stderr, "qwen4 dflash2: fused T<=%d accepted %d/%d proposals (%d cycles, %.2f tok/cycle)\n",
+                    fprintf(stderr, "qwen4 dflash2: T<=%d accepted %d/%d proposals (%d cycles, %.2f tok/cycle)\n",
                             max_t, accepted, proposals, st.decode_cycles,
                             st.decode_cycles ? (double) st.n_gen / st.decode_cycles : 0.0);
-            } else if ((fast_draft || serial_draft) && !smp && max_new > 1) {
-                st.dspine = 2;
-                const bool log = qz_env_on("QZ_RLOG");
-                int proposals = 0, accepted = 0;
-                const char * emb_v[2] = {reinterpret_cast<const char *>(engine.C[0].emb_v),
-                                         reinterpret_cast<const char *>(engine.C[1].emb_v)};
-                const __half * emb_s[2] = {engine.C[0].emb_s, engine.C[1].emb_s};
-                const char * out_v[2] = {reinterpret_cast<const char *>(engine.C[0].out_w.v),
-                                         reinterpret_cast<const char *>(engine.C[1].out_w.v)};
-                const __half * out_s[2] = {engine.C[0].out_w.s, engine.C[1].out_w.s};
-                const double * inv_freq[2] = {engine.df_cache->cards[0].freq, engine.df_cache->cards[1].freq};
-                const __half * ring_k[2] = {engine.df_cache->cards[0].ring_k, engine.df_cache->cards[1].ring_k};
-                const __half * ring_v[2] = {engine.df_cache->cards[0].ring_v, engine.df_cache->cards[1].ring_v};
-                while (st.n_gen < max_new) {
-                    ++st.decode_cycles;
-                    if ((why = emit(next)) || st.n_gen == max_new) break;
-                    if (aborted) { why = 2; break; }
-                    const int anchor = next;
-                    const int pos = (int) engine.toks.size();
-                    const int count = std::min(q4_df_serial::rows, max_new - st.n_gen);
-                    std::array<int, DFF_P> draft{};
-                    if (fast_draft) {
-                        if (!fast_draft->propose_checked(anchor, pos, emb_v, emb_s, out_v, out_s, inv_freq, ring_k, ring_v, draft))
-                            throw qr_error{};
-                    } else {
-                        draft = serial_draft->propose(engine, anchor);
-                    }
-                    proposals += count;
-                    if (log) {
-                        fprintf(stderr, "qwen4 dflash2: pos %d anchor %d proposals", pos, anchor);
-                        for (int id : draft) fprintf(stderr, " %d", id);
-                        fprintf(stderr, "\n");
-                    }
-                    if (aborted) { why = 2; break; }
-                    next = engine.prefill_last(anchor, pos);
-                    for (int i = 0; i < count && next == draft[i]; ++i) {
-                        ++accepted;
-                        if ((why = emit(next)) || st.n_gen == max_new) break;
-                        if (aborted) { why = 2; break; }
-                        next = engine.prefill_last(next, pos + i + 1);
-                    }
-                    if (why) break;
-                }
-                if (log)
-                    fprintf(stderr, "qwen4 dflash2: serial accepted %d/%d proposals\n", accepted, proposals);
             } else if (engine.use_mtp && (max_new > 1 || rr_live)) {
                 per_round = true;
                 mtp_ran = true;
@@ -752,7 +695,6 @@ public:
     }
 
 private:
-    std::unique_ptr<q4_df_serial> serial_draft;
     std::unique_ptr<q4_df_fast> fast_draft;
     std::atomic<bool> aborted{false};
     bool failed = false;
@@ -1104,7 +1046,6 @@ private:
         if (aborted) return -1;
         ++st.prefill_cycles;
         const int next = engine.prefill_last(prompt[end], end);
-        if (const char * dir = qz_env_str("QZ_QWEN4_DFLASH2_CONTEXT_DUMP")) engine.dump_df(dir);
         if (engine.use_mtp) {
             for (int c = 0; c < 2; ++c) {
                 engine.on(c);
@@ -1191,26 +1132,16 @@ static qz_ctx * create(const char * model, const qz_create_opts & o) try {
     double draft_bytes[2] = {};
     double draft_host = 0;
     const char * draft = nullptr;
-    if (q40_dflash2_fused()) {
-        const int width = qz_env_int("QZ_QWEN4_DFLASH2_T", 4);
+    if (q40_dflash2_enabled()) {
+        const int width = qz_env_int("QZ_QWEN4_DFLASH2_T", 8);
         if (width != 2 && width != 4 && width != 8) {
             fprintf(stderr, "qwen4 dflash2: verifier width must be 2, 4, or 8\n");
             return nullptr;
         }
-    }
-    if (qz_env_on("QZ_QWEN4_DFLASH2_CONTEXT") || q40_dflash2_decode()) {
         draft = qz_env_str("QZ_DRAFTER");
-        if (!draft || !q40_batched_prefill()) {
-            fprintf(stderr, "qwen4 dflash2: context mode requires --drafter and batched prefill\n");
+        if (!dg.open(draft) || !q4_df_cache::estimate(dg, draft_bytes) ||
+            !q4_df_fast::estimate(dg, draft_bytes, false))
             return nullptr;
-        }
-        if (!dg.open(draft) || !q4_df_cache::estimate(dg, draft_bytes)) return nullptr;
-        if (q40_dflash2_decode()) {
-            const bool ok = (q40_dflash2_serial() && qz_env_on("QZ_QWEN4_DFLASH2_REF"))
-                ? q4_df_serial::estimate(dg, draft_bytes, draft_host)
-                : q4_df_fast::estimate(dg, draft_bytes, false);
-            if (!ok) return nullptr;
-        }
     }
     if (!q40_ledger(g, ctx, p, draft_bytes, draft_host)) return nullptr;
     if (qz_env_on("QZ_QWEN4_PLAN")) {

@@ -1521,32 +1521,6 @@ struct q4p_engine : q4c_engine {
         return next;
     }
 
-    void dump_df(const char * dir) {
-        if (!df_cache) return;
-        const int rows = df_end - df_begin;
-        const std::string root = std::string(dir) + "/";
-        std::vector<int32_t> positions(rows);
-        std::iota(positions.begin(), positions.end(), df_begin);
-        qr_dump::npy(root + "positions.npy", "<i4", {rows}, positions.data(), positions.size() * sizeof(int32_t));
-        std::vector<uint16_t> ring((size_t) DF_KV_WINDOW * DF_KV_HEAD_DIM), data((size_t) rows * DF_KV_HEAD_DIM);
-        for (int c = 0; c < 2; ++c) {
-            on(c);
-            for (int il = 0; il < (int) std::size(DF_TAP_LAYERS); ++il) {
-                for (bool value : {false, true}) {
-                    QR_CHECK(hipMemcpy(ring.data(), df_cache->ring(c, il, value),
-                                       ring.size() * sizeof(uint16_t), hipMemcpyDeviceToHost));
-                    for (int r = 0; r < rows; ++r) {
-                        const int slot = (df_begin + r) % DF_KV_WINDOW;
-                        std::copy_n(ring.data() + (size_t) slot * DF_KV_HEAD_DIM, DF_KV_HEAD_DIM,
-                                    data.data() + (size_t) r * DF_KV_HEAD_DIM);
-                    }
-                    const std::string file = root + (value ? "V-" : "K-") + std::to_string(il) + "-card" + std::to_string(c) + ".npy";
-                    qr_dump::npy(file, "<f2", {rows, DF_KV_HEAD_DIM}, data.data(), data.size() * sizeof(uint16_t));
-                }
-            }
-        }
-    }
-
     bool pf_alloc() {
         for (int c = 0; c < 2; c++) {
             on(c);
