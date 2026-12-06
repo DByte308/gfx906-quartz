@@ -999,6 +999,141 @@ __global__ void __launch_bounds__(512, 1) p4_flash2(
     }
 }
 
+// Compact each sparse query row's keep mask into its ascending list of kept pools (<= QSA_KEEP).
+__global__ void __launch_bounds__(256) k4_qsa_compact_rows(
+        const uint8_t * __restrict__ keep, int first_sparse, int index_stride, int * __restrict__ glist) {
+    const int r = blockIdx.x;
+    const int complete = (first_sparse + r + 1) / CRATIO;
+    qsa_compact<256>(keep + (size_t) r * index_stride, complete, glist + (size_t) r * (QSA_KEEP + 1));
+}
+
+// O(1)-in-context gather-based sparse prefill flash attention: 1 block per query row,
+// 8 waves = all 8 Q heads sharing each 64-pos K/V tile in LDS, visiting ONLY the <= 512 kept pools (<= 33 tiles).
+__global__ void __launch_bounds__(512, 1) p4_flash_gather(
+        const __half * __restrict__ q16, const __half * __restrict__ kv_k, const __half * __restrict__ kv_v,
+        const float * __restrict__ qg, int p0, int first_sparse, const int * __restrict__ glist_all,
+        float * __restrict__ out) {
+    __shared__ __attribute__((aligned(16))) __half buf[Q4_FL_TP * HD];
+    __shared__ __attribute__((aligned(16))) __half pw[QR_HQL * Q4_FL_TP];
+    __builtin_amdgcn_s_dcache_inv();
+    const int r = blockIdx.x;
+    const int pos = first_sparse + r;
+    const int m = pos - p0;
+    const int tid = threadIdx.x, w = tid >> 6, lane = tid & 63;
+    const int * glist = glist_all + (size_t) r * (QSA_KEEP + 1);
+    const int nkp = glist[0], plim = pos + 1, c4 = (plim / CRATIO) * CRATIO;
+    const int npv = nkp * CRATIO + (plim - c4);
+#define PF_GPOS(i_) ((i_) < nkp * CRATIO ? glist[1 + ((i_) >> 2)] * CRATIO + ((i_) & 3) : c4 + (i_) - nkp * CRATIO)
+    const int ntile = (npv + Q4_FL_TP - 1) / Q4_FL_TP;
+    const int d0 = lane * 4;
+    constexpr float SC = 0.0625f * 1.4426950408889634f;
+    const __half * qrow = q16 + ((size_t) m * QR_HQL + __builtin_amdgcn_readfirstlane(w)) * HD;
+    __half * prow = pw + (size_t) w * Q4_FL_TP;
+    float m_run = Q4_FBIG, l_ln = 0.f, ac0 = 0.f, ac1 = 0.f, ac2 = 0.f, ac3 = 0.f;
+    if (ntile > 0) {
+        const int kp = tid >> 3, kc = tid & 7;
+        const int vk = tid >> 4, vc = tid & 15;
+        cy_v4 rk0, rk1, rk2, rk3, rv0, rv1, rv2, rv3;
+#define PF_LOAD_K(tl_) do { \
+            const __half * src_ = kv_k + (size_t) PF_GPOS(min((tl_) * Q4_FL_TP + kp, npv - 1)) * HD + kc * 8; \
+            rk0 = *(const cy_v4 *) (src_); rk1 = *(const cy_v4 *) (src_ + 64); \
+            rk2 = *(const cy_v4 *) (src_ + 128); rk3 = *(const cy_v4 *) (src_ + 192); } while (0)
+#define PF_STORE_K() do { \
+            __half * dst_ = buf + kp * HD; const int x_ = kp & 7; \
+            *(cy_v4 *) (dst_ + (((kc +  0) ^ x_) * 8)) = rk0; *(cy_v4 *) (dst_ + (((kc +  8) ^ x_) * 8)) = rk1; \
+            *(cy_v4 *) (dst_ + (((kc + 16) ^ x_) * 8)) = rk2; *(cy_v4 *) (dst_ + (((kc + 24) ^ x_) * 8)) = rk3; } while (0)
+#define PF_LOAD_V(tl_) do { \
+            const int p_ = (tl_) * Q4_FL_TP + 2 * vk; \
+            const __half * s0_ = kv_v + (size_t) PF_GPOS(min(p_, npv - 1)) * HD + vc * 8; \
+            const __half * s1_ = kv_v + (size_t) PF_GPOS(min(p_ + 1, npv - 1)) * HD + vc * 8; \
+            rv0 = *(const cy_v4 *) (s0_); rv1 = *(const cy_v4 *) (s1_); \
+            rv2 = *(const cy_v4 *) (s0_ + 128); rv3 = *(const cy_v4 *) (s1_ + 128); } while (0)
+#define PF_STORE_V(tl_) do { \
+            const int p_ = (tl_) * Q4_FL_TP + 2 * vk; \
+            const unsigned int m0_ = p_ < npv ? ~0u : 0u, m1_ = p_ + 1 < npv ? ~0u : 0u; \
+            __half * dst_ = buf + ((size_t) vk * HD + vc * 8) * 2; \
+            cy_fl_pair(rv0 & m0_, rv1 & m1_, dst_); cy_fl_pair(rv2 & m0_, rv3 & m1_, dst_ + 16 * 8 * 2); } while (0)
+        PF_LOAD_K(0);
+        PF_LOAD_V(0);
+        for (int tl = 0; tl < ntile; tl++) {
+            __syncthreads();
+            PF_STORE_K();
+            __syncthreads();
+            if (tl + 1 < ntile) PF_LOAD_K(tl + 1);
+            const int p = tl * Q4_FL_TP + lane;
+            float s0 = 0.f, s1 = 0.f;
+            const __half * kr = buf + lane * HD;
+            const int sw = lane & 7;
+            #pragma unroll 1
+            for (int c = 0; c < 32; c += 4) {
+                const cy_v4 k0 = *(const cy_v4 *) (kr + ((c ^ sw) * 8));
+                const cy_v4 k1 = *(const cy_v4 *) (kr + (((c + 1) ^ sw) * 8));
+                const cy_v4 k2 = *(const cy_v4 *) (kr + (((c + 2) ^ sw) * 8));
+                const cy_v4 k3 = *(const cy_v4 *) (kr + (((c + 3) ^ sw) * 8));
+                const cy_v16 q = cy_sload16(qrow + c * 8);
+                s0 = __builtin_amdgcn_fdot2(cy_h2(q.s0), cy_h2(k0.x), s0, false);
+                s1 = __builtin_amdgcn_fdot2(cy_h2(q.s1), cy_h2(k0.y), s1, false);
+                s0 = __builtin_amdgcn_fdot2(cy_h2(q.s2), cy_h2(k0.z), s0, false);
+                s1 = __builtin_amdgcn_fdot2(cy_h2(q.s3), cy_h2(k0.w), s1, false);
+                s0 = __builtin_amdgcn_fdot2(cy_h2(q.s4), cy_h2(k1.x), s0, false);
+                s1 = __builtin_amdgcn_fdot2(cy_h2(q.s5), cy_h2(k1.y), s1, false);
+                s0 = __builtin_amdgcn_fdot2(cy_h2(q.s6), cy_h2(k1.z), s0, false);
+                s1 = __builtin_amdgcn_fdot2(cy_h2(q.s7), cy_h2(k1.w), s1, false);
+                s0 = __builtin_amdgcn_fdot2(cy_h2(q.s8), cy_h2(k2.x), s0, false);
+                s1 = __builtin_amdgcn_fdot2(cy_h2(q.s9), cy_h2(k2.y), s1, false);
+                s0 = __builtin_amdgcn_fdot2(cy_h2(q.sa), cy_h2(k2.z), s0, false);
+                s1 = __builtin_amdgcn_fdot2(cy_h2(q.sb), cy_h2(k2.w), s1, false);
+                s0 = __builtin_amdgcn_fdot2(cy_h2(q.sc), cy_h2(k3.x), s0, false);
+                s1 = __builtin_amdgcn_fdot2(cy_h2(q.sd), cy_h2(k3.y), s1, false);
+                s0 = __builtin_amdgcn_fdot2(cy_h2(q.se), cy_h2(k3.z), s0, false);
+                s1 = __builtin_amdgcn_fdot2(cy_h2(q.sf), cy_h2(k3.w), s1, false);
+            }
+            const float s = p < npv ? (s0 + s1) * SC : Q4_FBIG;
+            const float mt = cy_fl_wmax(s);
+            const float mn = fmaxf(m_run, mt);
+            if (mn > Q4_FBIG) {
+                const float al = __builtin_amdgcn_exp2f(m_run - mn);
+                const __half ph = __float2half(s > Q4_FBIG ? __builtin_amdgcn_exp2f(s - mn) : 0.f);
+                l_ln = l_ln * al + __half2float(ph);
+                prow[lane] = ph;
+                if (al != 1.f) { ac0 *= al; ac1 *= al; ac2 *= al; ac3 *= al; }
+                m_run = mn;
+            } else {
+                prow[lane] = __float2half(0.f);
+            }
+            __syncthreads();
+            PF_STORE_V(tl);
+            __syncthreads();
+            if (tl + 1 < ntile) PF_LOAD_V(tl + 1);
+            #pragma unroll 1
+            for (int k8 = 0; k8 < Q4_FL_TP / 8; k8++) {
+                const uint4 pp = *(const uint4 *) (prow + k8 * 8);
+                #pragma unroll
+                for (int jj = 0; jj < 4; jj++) {
+                    const uint4 vv = *(const uint4 *) (buf + ((size_t) (k8 * 4 + jj) * HD + d0) * 2);
+                    const unsigned int pj = jj == 0 ? pp.x : jj == 1 ? pp.y : jj == 2 ? pp.z : pp.w;
+                    const cy_h2_t p2 = cy_h2(pj);
+                    ac0 = __builtin_amdgcn_fdot2(p2, cy_h2(vv.x), ac0, false);
+                    ac1 = __builtin_amdgcn_fdot2(p2, cy_h2(vv.y), ac1, false);
+                    ac2 = __builtin_amdgcn_fdot2(p2, cy_h2(vv.z), ac2, false);
+                    ac3 = __builtin_amdgcn_fdot2(p2, cy_h2(vv.w), ac3, false);
+                }
+            }
+        }
+#undef PF_LOAD_K
+#undef PF_STORE_K
+#undef PF_LOAD_V
+#undef PF_STORE_V
+    }
+#undef PF_GPOS
+    const float lsum = qr_wsum(l_ln);
+    const float il = lsum > 0.f ? 1.f / lsum : 0.f;
+    const float4 g4 = *(const float4 *) (qg + ((size_t) m * QR_HQL * 2 + w * 2 + 1) * HD + d0);
+    *(float4 *) (out + ((size_t) m * QR_HQL + w) * HD + d0) = make_float4(
+        ac0 * il * qr_sigm(g4.x), ac1 * il * qr_sigm(g4.y),
+        ac2 * il * qr_sigm(g4.z), ac3 * il * qr_sigm(g4.w));
+}
+
 // ------------------------------------------------------------------ MoE ----
 // router logits [m][NE] as a double-buffered ds_write_b128 tiled f32 GEMM: 32 rows x 64 experts,
 // K_TILE = 32 (64 syncs), 256 blocks x 4 waves, zero spills!
@@ -1426,7 +1561,7 @@ struct p4_card {
     float * index_raw = nullptr, * index_q = nullptr, * index_scores = nullptr, * index_chk = nullptr;
     unsigned int * index_bad = nullptr;   // QZ_QWEN4_SCORECHK
     uint8_t * index_keep = nullptr;
-    int * tile_list = nullptr, * tile_count = nullptr;   // p4_tile_list's output
+    int * tile_list = nullptr, * tile_count = nullptr, * glist = nullptr;   // p4_tile_list / p4_flash_gather output
     float * R, * INV, * LI, * INJ, * GATE, * MIX, * SG;
     p4_plane P8K, P256, P2K, PA, PS, PE;
     float * Y, * BA, * CONV, * QN, * KN, * BETA, * DEC, * O;
@@ -1546,6 +1681,7 @@ struct q4p_engine : q4c_engine {
                 b.index_keep = alloc<uint8_t>(M * (capacity / CRATIO), false);
                 b.tile_list = alloc<int>((size_t) (M / P4_QB + 1) * (capacity / P4_KT + 1), false);
                 b.tile_count = alloc<int>(M / P4_QB + 1, false);
+                b.glist = alloc<int>((size_t) M * (QSA_KEEP + 1), false);
                 if (capacity / CRATIO > QSA_SHORT_POOLS)
                     b.index_scores = alloc<float>(M * (capacity / CRATIO), false);
                 if (capacity / CRATIO > QSA_SHORT_POOLS && qz_env_on("QZ_QWEN4_SCORECHK")) {
@@ -1812,13 +1948,21 @@ struct q4p_engine : q4c_engine {
                     const bool masked = sparse_attention && p0 + m > first_sparse;
                     static const bool tile_skip = qz_env_int("QZ_QWEN4_TILESKIP", 1) != 0;
                     const bool skip = masked && tile_skip;
-                    if (skip)
-                        p4_tile_list<<<(m + P4_QB - 1) / P4_QB, 256, 0, b.st>>>(
-                            b.index_keep, p0, m, first_sparse, capacity / CRATIO, b.tile_list, b.tile_count, capacity / P4_KT + 1);
-                    p4_flash2<<<dim3((m + 63) / 64, QR_HQL), 512, 0, b.st>>>(
-                        b.Q16, K.kc[il], K.vc[il], b.QG, p0, m, b.AO,
-                        masked ? b.index_keep : nullptr, first_sparse, capacity / CRATIO,
-                        skip ? b.tile_list : nullptr, b.tile_count, capacity / P4_KT + 1);
+                    if (masked && p0 >= 8192) {
+                        const int sparse_rows = p0 + m - first_sparse;
+                        k4_qsa_compact_rows<<<sparse_rows, 256, 0, b.st>>>(
+                            b.index_keep, first_sparse, capacity / CRATIO, b.glist);
+                        p4_flash_gather<<<sparse_rows, 512, 0, b.st>>>(
+                            b.Q16, K.kc[il], K.vc[il], b.QG, p0, first_sparse, b.glist, b.AO);
+                    } else {
+                        if (skip)
+                            p4_tile_list<<<(m + P4_QB - 1) / P4_QB, 256, 0, b.st>>>(
+                                b.index_keep, p0, m, first_sparse, capacity / CRATIO, b.tile_list, b.tile_count, capacity / P4_KT + 1);
+                        p4_flash2<<<dim3((m + 63) / 64, QR_HQL), 512, 0, b.st>>>(
+                            b.Q16, K.kc[il], K.vc[il], b.QG, p0, m, b.AO,
+                            masked ? b.index_keep : nullptr, first_sparse, capacity / CRATIO,
+                            skip ? b.tile_list : nullptr, b.tile_count, capacity / P4_KT + 1);
+                    }
                     pf_quant<<<m, 256, 0, b.st>>>(b.AO, QR_HQL * HD, QR_HQL * HD, b.PA.q, b.PA.s, Mp, 0);
                     gemm_part(c, b.PA, l.wo, m, Mp);
                 }
