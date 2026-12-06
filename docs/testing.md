@@ -3,6 +3,14 @@
 quartz has no test suite. A change is checked by comparing the new build with
 the previous one on the same prompts.
 
+## The server's HTTP surface
+
+The server's own paths — the access key, the static UI route, `/stats`, the stream
+format, the monitor's shaping — are checked by the engine-free gates in
+[`tests/`](../tests/README.md): a stub engine, a fake sysfs, a fake `/proc`, recorded
+answers. They run on a laptop and they fail on shapes a greedy A/B cannot see.
+Anything that computes still goes through the comparison below.
+
 ## Greedy A/B
 
 Greedy decoding is deterministic: two builds that compute the same thing

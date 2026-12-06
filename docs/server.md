@@ -14,6 +14,13 @@ the ones that are decoding share their rounds, 2-3 on Qwen3.8 and up to 8 on Ink
 | `GET` | `/v1/models` | The loaded model, id `quartz-<general.name>` (slugged), the same rule for every architecture |
 | `GET` | `/health`, `/v1/health` | Liveness |
 
+With a key set (`QZ_API_KEY_FILE` / `QZ_API_KEY`, see
+[configuration](configuration.md)), every endpoint above but the two liveness paths asks
+for it: `Authorization: Bearer <key>`, with `X-API-Key` accepted as the plain form. A
+request without it is a 401 that never reaches the engine, and a POST is denied before
+its body is read, so that connection closes. With no key set the server answers every
+request, as it always did.
+
 ## Request fields
 
 | Field | Notes |
