@@ -9,6 +9,8 @@ constexpr int QSA_PF_THREADS = 256;
 struct qsa_layer {
     const float * wq = nullptr;
     const float * wk = nullptr;
+    const uint16_t * wq_bf16 = nullptr;
+    const uint16_t * wk_bf16 = nullptr;
     const float * qnorm = nullptr;
     const float * knorm = nullptr;
     __half * raw = nullptr;      // [context][IDXD], before normalization and RoPE
