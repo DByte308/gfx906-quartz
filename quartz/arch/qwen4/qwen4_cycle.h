@@ -4535,7 +4535,55 @@ struct q4c_engine : qr_engine {
     bool use_verify = false;
     bool v8_use_graphs = false;
 
+    std::mutex v8_mu;
+    std::condition_variable v8_cv;
+    std::thread v8_c1_thr;
+    bool v8_c1_stop = false;
+    bool v8_c1_work = false;
+    bool v8_c1_use_gr = false;
+    hipError_t v8_c1_err = hipSuccess;
+
+    void v8_start_c1_worker() {
+        if (v8_c1_thr.joinable()) return;
+        v8_c1_thr = std::thread([this]() {
+            (void) hipSetDevice(1);
+            std::unique_lock<std::mutex> lk(v8_mu);
+            while (true) {
+                v8_cv.wait(lk, [this]() { return v8_c1_work || v8_c1_stop; });
+                if (v8_c1_stop) break;
+                const bool use_gr = v8_c1_use_gr;
+                lk.unlock();
+                auto & Q = Y[1];
+                hipError_t err = hipSetDevice(1);
+                if (err == hipSuccess)
+                    err = hipMemcpyAsync(&Q.v8_ws->meta, Q.v8_meta_h, sizeof(q4_v8_meta), hipMemcpyHostToDevice, Q.v8_st);
+                if (err == hipSuccess) {
+                    if (use_gr) {
+                        err = hipGraphLaunch(Q.v8_graph, Q.v8_st);
+                    } else {
+                        q4_v8_enqueue(Q.h, Q.verify, Q.v8_ws, Q.out_drafts, Q.ncu, Q.v8_st);
+                        err = hipGetLastError();
+                    }
+                }
+                if (err == hipSuccess)
+                    err = hipStreamSynchronize(Q.v8_st);
+                lk.lock();
+                v8_c1_err = err;
+                v8_c1_work = false;
+                v8_cv.notify_one();
+            }
+        });
+    }
+
     ~q4c_engine() {
+        if (v8_c1_thr.joinable()) {
+            {
+                std::lock_guard<std::mutex> lk(v8_mu);
+                v8_c1_stop = true;
+            }
+            v8_cv.notify_all();
+            v8_c1_thr.join();
+        }
         for (int c = 0; c < 2; ++c) {
             if (Y[c].v8_graph || Y[c].v8_st || Y[c].v8_meta_h || Y[c].v8_best_h) {
                 on(c);
@@ -4840,16 +4888,10 @@ struct q4c_engine : qr_engine {
             meta.write_best = best_out ? 1 : 0;
             meta.batch = batch;
             const bool use_gr = !no_graphs && (qz_link == QZ_LINK_P2P);
-            for (int c = 0; c < 2; ++c) {
-                on(c);
-                auto & Q = Y[c];
-                *Q.v8_meta_h = meta;
-                QR_CHECK(hipMemcpyAsync(&Q.v8_ws->meta, Q.v8_meta_h, sizeof(q4_v8_meta), hipMemcpyHostToDevice, Q.v8_st));
-            }
-            for (int c = 0; c < 2; ++c) {
-                on(c);
-                auto & Q = Y[c];
-                if (use_gr) {
+            if (use_gr && (!Y[0].v8_graph || !Y[1].v8_graph)) {
+                for (int c = 0; c < 2; ++c) {
+                    on(c);
+                    auto & Q = Y[c];
                     if (!Q.v8_graph) {
                         hipGraph_t gr = nullptr;
                         QR_CHECK(hipStreamBeginCapture(Q.v8_st, hipStreamCaptureModeThreadLocal));
@@ -4858,19 +4900,39 @@ struct q4c_engine : qr_engine {
                         QR_CHECK(hipGraphInstantiate(&Q.v8_graph, gr, nullptr, nullptr, 0));
                         QR_CHECK(hipGraphDestroy(gr));
                     }
+                }
+            }
+            v8_start_c1_worker();
+            *Y[0].v8_meta_h = meta;
+            *Y[1].v8_meta_h = meta;
+            {
+                std::lock_guard<std::mutex> lk(v8_mu);
+                v8_c1_use_gr = use_gr;
+                v8_c1_err = hipSuccess;
+                v8_c1_work = true;
+            }
+            v8_cv.notify_one();
+            {
+                on(0);
+                auto & Q = Y[0];
+                QR_CHECK(hipMemcpyAsync(&Q.v8_ws->meta, Q.v8_meta_h, sizeof(q4_v8_meta), hipMemcpyHostToDevice, Q.v8_st));
+                if (use_gr) {
                     QR_CHECK(hipGraphLaunch(Q.v8_graph, Q.v8_st));
                 } else {
                     q4_v8_enqueue(Q.h, Q.verify, Q.v8_ws, Q.out_drafts, Q.ncu, Q.v8_st);
                     QR_CHECK(hipGetLastError());
                 }
+                if (best_out)
+                    QR_CHECK(hipMemcpyAsync(Q.v8_best_h, Q.out_drafts, (size_t) T * sizeof(int), hipMemcpyDeviceToHost, Q.v8_st));
+                QR_CHECK(hipStreamSynchronize(Q.v8_st));
             }
-            if (best_out) {
-                on(0);
-                QR_CHECK(hipMemcpyAsync(Y[0].v8_best_h, Y[0].out_drafts, (size_t) T * sizeof(int), hipMemcpyDeviceToHost, Y[0].v8_st));
+            {
+                std::unique_lock<std::mutex> lk(v8_mu);
+                v8_cv.wait(lk, [this]() { return !v8_c1_work; });
+                QR_CHECK(v8_c1_err);
             }
             for (int c = 0; c < 2; ++c) {
                 on(c);
-                QR_CHECK(hipStreamSynchronize(Y[c].v8_st));
                 qz_xerr_check(c, Y[c].h.xerr, (long long) pos);
             }
             if (best_out)

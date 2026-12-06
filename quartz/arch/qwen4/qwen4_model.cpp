@@ -10,10 +10,14 @@
 #include "qwen4_dflash2_taps.h"
 
 #include <array>
+#include <atomic>
+#include <condition_variable>
 #include <iterator>
 #include <memory>
+#include <mutex>
 #include <numeric>
 #include <string_view>
+#include <thread>
 
 namespace q40 {
 
