@@ -799,25 +799,32 @@ __device__ __forceinline__ void cy_fl_flash(
 }
 
 // Inline coalesced 32-block 8-wave GDN step (256 active waves, only 16 state VGPRs!)
-struct cy_gdn_sm { float q[SS], k[SS], part[CY_W][64], dl[64], beta, dec; };
+// Fuses depthwise conv1d + SiLU (read-only on gdn_hist) so q4_cycle skips the intermediate
+// A.conv global round-trip and its grid barrier.
+struct cy_gdn_sm { float q[SS], k[SS], v[64], part[CY_W][64], dl[64], beta, dec; };
 __device__ __forceinline__ void cy_gdn_step(
-        const q4c_layer & L, const float * __restrict__ conv, const float * __restrict__ y,
+        const q4c_layer & L, const float * __restrict__ y,
         float * __restrict__ fo, float eps, cy_gdn_sm * g, int tid) {
     constexpr int NQ = QR_CCHL + QR_HVL * SS;
     if (blockIdx.x >= 2 * QR_HVL) return;
     const int wave = tid >> 6, lane = tid & 63;
     const int j = blockIdx.x >> 1, half = blockIdx.x & 1, kh = j % QR_HKL;
     const int col = half * 64 + lane;
+    auto conv_ch = [&](int c) -> float {
+        const float * h = L.gdn_hist;
+        const float * wc = L.conv + (size_t) c * 4;
+        return qr_silu(wc[0] * h[c] + wc[1] * h[QR_CCHL + c] + wc[2] * h[2 * QR_CCHL + c] + wc[3] * y[c]);
+    };
     float s[16];
     float * st = L.gdn_state + (size_t) j * SS * SS + (size_t) wave * 16 * SS + col;
     #pragma unroll
     for (int i = 0; i < 16; i++) s[i] = __builtin_nontemporal_load(st + i * SS);
     if (wave == 0) {
-        const float q0 = conv[kh * SS + lane], q1 = conv[kh * SS + 64 + lane];
+        const float q0 = conv_ch(kh * SS + lane), q1 = conv_ch(kh * SS + 64 + lane);
         const float qi = 1.f / sqrtf(qr_wsum(q0 * q0 + q1 * q1) + eps);
         g->q[lane] = q0 * qi; g->q[64 + lane] = q1 * qi;
     } else if (wave == 1) {
-        const float k0 = conv[QR_HKL * SS + kh * SS + lane], k1 = conv[QR_HKL * SS + kh * SS + 64 + lane];
+        const float k0 = conv_ch(QR_HKL * SS + kh * SS + lane), k1 = conv_ch(QR_HKL * SS + kh * SS + 64 + lane);
         const float ki = 1.f / sqrtf(qr_wsum(k0 * k0 + k1 * k1) + eps);
         g->k[lane] = k0 * ki; g->k[64 + lane] = k1 * ki;
     } else if (wave == 2 && lane == 0) {
@@ -825,6 +832,8 @@ __device__ __forceinline__ void cy_gdn_step(
         const float a = y[NQ + QR_HVL + j] + L.dt[j];
         const float sp = a > 20.f ? a : log1pf(expf(a));
         g->dec = expf(sp * L.a[j]);
+    } else if (wave == 3) {
+        g->v[lane] = conv_ch(2 * QR_HKL * SS + j * SS + col);
     }
     __syncthreads();
     {
@@ -842,8 +851,7 @@ __device__ __forceinline__ void cy_gdn_step(
         float sk = 0.f;
         #pragma unroll
         for (int w = 0; w < CY_W; w++) sk += g->part[w][lane];
-        const float v = conv[2 * QR_HKL * SS + j * SS + col];
-        g->dl[lane] = (v - sk) * g->beta;
+        g->dl[lane] = (g->v[lane] - sk) * g->beta;
     }
     __syncthreads();
     {
@@ -1621,17 +1629,15 @@ __global__ void __launch_bounds__(CY_T) q4_cycle(qz_barrier_state * bst, const q
                 }
             }
             bar();
+            cy_gdn_step(L, A.y, A.fo, eps, &sm.w.gdn, tid);
+            bar();
+            // Shift GDN conv history after all GDN blocks have read it (zero extra barrier).
             for (int c = cy_gt(); c < QR_CCHL; c += nb * CY_T) {
                 float * h = L.gdn_hist;
-                const float x = A.y[c], h0 = h[c], h1 = h[QR_CCHL + c], h2 = h[2 * QR_CCHL + c];
-                const float * wc = L.conv + (size_t) c * 4;
-                const float o = wc[0] * h0 + wc[1] * h1 + wc[2] * h2 + wc[3] * x;
-                h[c] = h1; h[QR_CCHL + c] = h2; h[2 * QR_CCHL + c] = x;
-                A.conv[c] = qr_silu(o);
+                h[c] = h[QR_CCHL + c];
+                h[QR_CCHL + c] = h[2 * QR_CCHL + c];
+                h[2 * QR_CCHL + c] = A.y[c];
             }
-            bar();
-            cy_gdn_step(L, A.conv, A.y, A.fo, eps, &sm.w.gdn, tid);
-            bar();
             // Single-pass 16-head parallel float4 RMS norm + ssm_norm * sigmoid(z) + DPP Q8 quant (1 sync total!)
             {
                 const int l32 = tid & 31;
