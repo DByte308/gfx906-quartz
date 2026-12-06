@@ -244,13 +244,15 @@ __device__ __forceinline__ void qsa_select_large(const float * scores, uint8_t *
             int bin = 255, rank = work.rank;
             while (bin > 0 && rank > (int) work.hist[0][bin])
                 rank -= work.hist[0][bin--];
-            work.rank = rank;
             work.cutoff |= uint64_t(bin) << shift;
+            const bool exact = (rank == (int) work.hist[0][bin]);
+            work.rank = exact ? 0 : rank;
             if constexpr (SCORE_ONLY) {
-                if (shift == 0) work.hist[1][0] = (rank == (int) work.hist[0][bin]) ? 1u : 0u;
+                if (exact || shift == 0) work.hist[1][0] = exact ? 1u : 0u;
             }
         }
         __syncthreads();
+        if (work.rank == 0) break;
     }
     if constexpr (SCORE_ONLY) {
         const bool all_ties = work.hist[1][0] != 0;
