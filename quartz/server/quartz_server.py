@@ -403,6 +403,8 @@ class Engine:
         # its tokens per round (PROGRESS: one line for all streams decoding at once)
         every = getattr(Handler.args, "progress", 0) or 0
         lg = PROGRESS.join(rid_box := [])
+        live_key = "r%d" % id(lg)
+        live = live_slot(live_key)
 
         def flush(final):
             text = state["text"]
@@ -417,6 +419,7 @@ class Engine:
                 PROGRESS.add(lg, n, every)
             else:
                 lg["n"] += n
+            live_note(live_key, n)
             for i in range(n):
                 t = toks[i]
                 if want_ids:
@@ -443,7 +446,7 @@ class Engine:
         rid = rid_box
         w = watch or ClientWatch(None, None)
         w.abort = lambda: rid and self.L.qz_abort_id(self.ctx, rid[0])
-        with w, PROGRESS.held(lg):   # stopped and joined before this returns
+        with w, PROGRESS.held(lg), live:   # stopped and joined before this returns
             req = QzReqC()
             req.prompt, req.n_prompt = arr, len(prompt)
             req.images, req.n_images = ids, len(images)
@@ -480,6 +483,282 @@ TRACE = env_str("QZ_TRACE")
 ENGINE_STOP = {0: "max_new/arena", 1: "eog", 2: "abort", 3: "client gone", -1: "error"}
 ENGINE_ERROR = {"error": {"message": "the engine failed during generation (see the server log)",
                           "type": "server_error", "code": 500}}
+
+
+# The monitor's numbers: one JSON answer on GET /stats, from sysfs, /proc
+# and the server's own counters. Nothing here asks the engine — reading a monitor must never
+# touch a generating model, so it can never be the reason a measurement run pauses. The two
+# roots are module globals because the smoke test points them at a fake tree: the reader is
+# judged on its shape, not on one machine's hardware.
+DRM_ROOT = "/sys/class/drm"
+PROC_ROOT = "/proc"
+
+STATS = {"mu": threading.Lock(), "in_flight": 0, "last": None,
+         "totals": {"requests": 0, "prompt_tokens": 0, "gen_tokens": 0, "prefill_s": 0.0,
+                    "decode_s": 0.0, "cache_hit_tokens": 0, "aborted": 0, "errors": 0}}
+
+
+def num(text, scale=1.0, cast=float):
+    """A sysfs number as a number, or None. Absent, unreadable and a kernel's 'auto' all
+    become None: a monitor that prints a guess is worse than one that prints nothing."""
+    if text is None:
+        return None
+    try:
+        return cast(round(int(text) * scale, 2))
+    except ValueError:
+        return None
+
+
+def read_file(path):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+
+def power_numbers(dev, hwmon_dir, units):
+    """The power cap and the draw, from the path this kernel offers.
+
+    Measured on a gfx906 box with two MI50: only `…/device/hwmon/hwmonN/power1_cap` exists — no
+    `device/power_cap`, no rocm-smi, no amd-smi — and the machine's watchdog script names the
+    same precedence. The cap is a soft target: at a 100 W cap, `power1_input` measures 158 W
+    in a spike, so both numbers are reported and neither stands for the other."""
+    bases = [os.path.join(hwmon_dir, u) for u in units] + [dev]
+    for base in bases:
+        for cap_name, input_name in (("power1_cap", "power1_input"), ("power_cap", "power_average")):
+            cap = num(read_file(os.path.join(base, cap_name)), 1e-6)
+            if cap is not None:
+                return cap, num(read_file(os.path.join(base, input_name)), 1e-6)
+    return None, None
+
+
+def gpu_cards():
+    """One entry per AMD card: busy, VRAM, temperature, power cap, all from sysfs, read-only.
+
+    The label decides which temperature is the reported one: an edge sensor runs tens of
+    degrees below the junction sensor, and a machine's watchdog marks are junction numbers,
+    so junction wins; with no junction label, the highest reading, named. Every reading stays
+    in `temps`, because which sensor exists at all depends on the boot on this hardware.
+
+    Cards are counted by the **resolved** device path: the render nodes (`renderD128`, …) carry
+    a `device` symlink to the same card, so a reader that walks names counts every card twice —
+    measured on such a box, four entries for two MI50. Walking sorted names keeps the `cardN` name."""
+    out, seen = [], set()
+    try:
+        names = sorted(os.listdir(DRM_ROOT))
+    except OSError:
+        return out
+    for name in names:
+        dev = os.path.join(DRM_ROOT, name, "device")
+        if not os.path.isdir(dev):
+            continue
+        real = os.path.realpath(dev)
+        if real in seen:
+            continue
+        seen.add(real)
+        temps, units = [], []
+        hwmon = os.path.join(dev, "hwmon")
+        try:
+            units = sorted(os.listdir(hwmon))
+        except OSError:
+            pass
+        for unit in units:
+            base = os.path.join(hwmon, unit)
+            if not os.path.isdir(base):
+                continue
+            for entry in sorted(os.listdir(base)):
+                if not entry.startswith("temp") or not entry.endswith("_input"):
+                    continue
+                value = num(read_file(os.path.join(base, entry)), 0.001)
+                label = read_file(os.path.join(base, entry[:-6] + "_label")) or entry
+                if value is not None:
+                    temps.append((label, value))
+        pick = next((t for t in temps if t[0].lower() in ("junction", "hotspot")), None)
+        if pick is None and temps:
+            pick = max(temps, key=lambda t: t[1])
+        cap, draw = power_numbers(dev, hwmon, units)
+        out.append({"card": name,
+                    "busy_pct": num(read_file(os.path.join(dev, "gpu_busy_percent"))),
+                    "vram_used_mib": num(read_file(os.path.join(dev, "mem_info_vram_used")), 1 / 1048576.0, int),
+                    "vram_total_mib": num(read_file(os.path.join(dev, "mem_info_vram_total")), 1 / 1048576.0, int),
+                    "temp_c": pick[1] if pick else None,
+                    "temp_label": pick[0] if pick else None,
+                    "temps": [{"label": l, "c": v} for l, v in temps],
+                    "power_cap_w": cap, "power_input_w": draw})
+    return out
+
+
+def host_numbers():
+    """MemAvailable, and this process's resident, locked and pinned memory.
+
+    Three fields, because the machine we measured says they are not interchangeable. The
+    model's host footprint is **VmRSS**: 22,23 GB for a 35B MoE. `VmLck` and `VmPin` are 0
+    there — quartz maps the weights as ordinary file-backed pages, the container's cgroup
+    confirms it (`file 22,86 GB`, `unevictable 0`), so the model is page cache, not locked
+    memory. That matters beyond the monitor: an `ulimit memlock` and a "90 % pinned" check are
+    not the binding constraint on this line, and dropping caches between measurement runs
+    evicts these pages, so a cold run pays the re-read. The two lock counters stay in the
+    answer because they are the honest counters of locking, and 0 is the truth here."""
+    mem = {}
+    for line in (read_file(os.path.join(PROC_ROOT, "meminfo")) or "").splitlines():
+        key, _, rest = line.partition(":")
+        fields = rest.split()
+        if fields:
+            mem[key.strip()] = num(fields[0], 1 / 1048576.0)
+    rss = locked = pinned = None
+    for line in (read_file(os.path.join(PROC_ROOT, "self", "status")) or "").splitlines():
+        fields = line.split()
+        if len(fields) < 2:
+            continue
+        value = num(fields[1], 1 / 1048576.0)
+        if line.startswith("VmRSS:"):
+            rss = value
+        elif line.startswith("VmLck:"):
+            locked = value
+        elif line.startswith("VmPin:"):
+            pinned = value
+    return {"mem_total_gb": mem.get("MemTotal"), "mem_available_gb": mem.get("MemAvailable"),
+            "rss_gb": rss, "locked_gb": locked, "pinned_gb": pinned}
+
+
+def uptime_s():
+    """Seconds since this process started: /proc/self/stat's start field against /proc/uptime.
+    A model load takes minutes, so 'since the server started' is what a monitor reader wants."""
+    stat, up = read_file(os.path.join(PROC_ROOT, "self", "stat")), read_file(os.path.join(PROC_ROOT, "uptime"))
+    if not stat or not up:
+        return None
+    try:
+        fields = stat.rsplit(") ", 1)[1].split()          # the comm field can hold spaces
+        start = int(fields[19]) / os.sysconf("SC_CLK_TCK")
+        return round(float(up.split()[0]) - start, 1)
+    except (IndexError, ValueError, OSError):
+        return None
+
+
+class gen_slot:
+    """Counts the requests the engine is generating for, around the generate call. The answer
+    to 'may I start a measurement run now' is this number, so it belongs in the stats."""
+
+    def __enter__(self):
+        with STATS["mu"]:
+            STATS["in_flight"] += 1
+        return self
+
+    def __exit__(self, *exc):
+        with STATS["mu"]:
+            STATS["in_flight"] -= 1
+
+
+LIVE = {"mu": threading.Lock(), "by": {}}
+LIVE_GAP = 1.0        # s without a note: this stream stopped calling back
+
+
+def live_open(key):
+    with LIVE["mu"]:
+        LIVE["by"][key] = {"n": 0, "n0": None, "t0": None, "t1": None}
+
+
+def live_note(key, n):
+    """One emit batch of one request. The first callback of a request is its prefill's token
+    and is kept out of the rate — Progress' own rule, kept here so the two agree."""
+    now = time.time()
+    with LIVE["mu"]:
+        row = LIVE["by"].get(key)
+        if row is None:
+            return
+        row["n"] += n
+        if row["n0"] is None:
+            row["n0"], row["t0"] = n, now
+        row["t1"] = now
+
+
+def live_close(key):
+    with LIVE["mu"]:
+        LIVE["by"].pop(key, None)
+
+
+class live_slot:
+    """Opens and closes one live row around a generate call, in the shape Progress.held uses:
+    it closes on an exception too, so a finished request leaves no phantom stream."""
+
+    def __init__(self, key):
+        self.key = key
+
+    def __enter__(self):
+        live_open(self.key)
+        return self
+
+    def __exit__(self, *exc):
+        live_close(self.key)
+
+
+def live_numbers():
+    """What is decoding now.
+
+    These counters are fed from the emit callback, not from `Progress`: Progress is the
+    --progress printer and is fed only when that is on, and on the box this was measured on it is
+    off — measured there:
+    a full run showed `streams 1, decode_tps 0`. A monitor built on Progress alone would watch
+    an idling engine. `progress_streams` is reported beside the live rows, so what the printer
+    sees stays visible. A prefill is in no decode window, so `prefill_tps` and
+    `tokens_per_round` come from the last finished request and are named for what they are."""
+    now = time.time()
+    rows = []
+    with LIVE["mu"]:
+        streams = len(LIVE["by"])
+        for x in LIVE["by"].values():
+            if x["n0"] is not None and x["t0"] and x["t1"] and x["t1"] > x["t0"] and now - x["t1"] <= LIVE_GAP:
+                rows.append({"n": x["n"], "tok_s": round((x["n"] - x["n0"]) / (x["t1"] - x["t0"]), 1)})
+    with PROGRESS.mu:
+        progress_streams = len(PROGRESS.live)
+    return {"streams": streams, "decoding": len(rows),
+            "decode_tps": round(sum(r["tok_s"] for r in rows), 1),
+            "per_stream": rows, "progress_streams": progress_streams}
+
+
+def trace_files(limit=5):
+    """The newest trace names: which arm ran, and when, from what the arm left behind."""
+    if not TRACE:
+        return []
+    try:
+        entries = [(os.path.getmtime(os.path.join(TRACE, f)), f) for f in os.listdir(TRACE)]
+    except OSError:
+        return []
+    return [f for _, f in sorted(entries, reverse=True)[:limit]]
+
+
+def stats_json():
+    """GET /stats: the model, the run label, what is in flight, what is decoding, the last request,
+    the totals, the cards, the host. Every value is derivable without the engine's C API.
+    `queued` is the one number the Python side cannot see — the engine's queue depth wants a
+    scheduler accessor the server does not expose — so it answers null, not a guess. The key is
+    reported as present or absent, never as its value."""
+    eng = getattr(Handler, "eng", None)
+    model = None
+    if eng is not None:
+        model = {"id": Handler.model_id,
+                 "arch": getattr(eng, "arch", None),
+                 "name": eng.info.name.decode(errors="replace") if getattr(eng, "info", None) else None,
+                 "max_ctx": getattr(eng, "max_ctx", None),
+                 "vision": bool(getattr(eng, "info", None) and eng.info.vision),
+                 "dspine": bool(getattr(eng, "info", None) and eng.info.dspine)}
+    live = live_numbers()
+    with STATS["mu"]:
+        in_flight, last, totals = STATS["in_flight"], STATS["last"], dict(STATS["totals"])
+    if last:
+        if last.get("prompt_ms"):
+            live["prefill_tps"] = round(1000.0 * last["prompt_n"] / last["prompt_ms"], 1)
+        live["tokens_per_round"] = last.get("tokens_per_cycle")
+    return {"model": model,
+            "arm": env_str("QZ_ARM") or (os.path.basename(TRACE) if TRACE else None),
+            "trace_dir": TRACE, "trace_files": trace_files(),
+            "in_flight": in_flight, "queued": None,
+            "live": live, "last": last, "totals": totals,
+            "gpu": gpu_cards(), "host": host_numbers(),
+            "uptime_s": uptime_s(), "pid": os.getpid(),
+            "lib": os.path.basename(Handler.args.lib) if getattr(Handler, "args", None) else None,
+            "key": {"set": Handler.key is not None}}
 
 
 class Progress:
@@ -971,6 +1250,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._unauthorized(False)
         if self.path in ("/health", "/v1/health"):
             self._json(200, {"status": "ok", "cards": self.args.tp})
+        elif self.path == "/stats":
+            self._json(200, stats_json())        # the monitor's answer: no engine contact
         elif self.path == "/v1/models":
             self._json(200, {"object": "list", "data": [{"id": self.model_id, "object": "model",
                                                          "owned_by": "quartz", "max_ctx": self.eng.max_ctx}]})
@@ -1267,7 +1548,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._stream(rid, created, chat, prompt, max_new, stop, want_ids, think_open, ign, sampling,
                                 req.get("tools") if chat else None, tr, imgs, notes)
         watch = ClientWatch(self.connection, None)   # bound to its own request id by generate
-        text, ids, st, finish = self.eng.generate(prompt, max_new, lambda s: True, stop, want_ids or tr is not None, ign,
+        with gen_slot():
+            text, ids, st, finish = self.eng.generate(prompt, max_new, lambda s: True, stop, want_ids or tr is not None, ign,
                                                   sampling, imgs, chat and self.eng.dialect.output_specials(think_open, req.get("tools")), watch=watch,
                                                   session=self.headers.get("x-session-id"))
         gone = watch.gone or st.stop == 2
@@ -1284,7 +1566,7 @@ class Handler(BaseHTTPRequestHandler):
             choice = {"index": 0, "message": msg, "finish_reason": finish}
         else:
             choice = {"index": 0, "text": text, "finish_reason": finish}
-        self._summary(st, choice["finish_reason"], gone)
+        self._summary(st, choice["finish_reason"], gone, rid)
         self._trace(tr, chat, text, ids, st, choice["finish_reason"], think_open, req.get("tools"), max_new, complete)
         if finish == "error":
             return self._json(500, ENGINE_ERROR)
@@ -1331,13 +1613,26 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:                  # tracing never breaks a request
             log("trace failed: %r" % e)
 
-    def _summary(self, st, finish, gone=False):
+    def _summary(self, st, finish, gone=False, rid=None):
         t = self._timings(st)
         why = "client gone" if gone else finish
         log("%d tok %.1f t/s %.2f/rnd %s | prompt %d, %d cached, %.1f s, %.0f t/s%s" % (
             t["predicted_n"], t["predicted_per_second"], t["tokens_per_cycle"], self.eng.drafter_name(st.dspine),
             st.n_prompt, t["cache_n"], t["prompt_ms"] / 1000, t["prompt_per_second"],
             "" if why == "stop" else " | " + why))
+        with STATS["mu"]:                       # the monitor's numbers, kept beside the log line
+            total = STATS["totals"]
+            total["requests"] += 1
+            total["prompt_tokens"] += st.n_prompt
+            total["gen_tokens"] += st.n_gen
+            total["prefill_s"] = round(total["prefill_s"] + st.prefill_ms / 1000.0, 3)
+            total["decode_s"] = round(total["decode_s"] + st.decode_ms / 1000.0, 3)
+            total["cache_hit_tokens"] += t["cache_n"]
+            if gone:
+                total["aborted"] += 1
+            if finish == "error":
+                total["errors"] += 1
+            STATS["last"] = dict(t, rid=rid, stop=why, when=int(time.time()))
 
     @staticmethod
     def _usage(prompt, st):
@@ -1398,7 +1693,8 @@ class Handler(BaseHTTPRequestHandler):
                 return send({"index": 0, "text": s, "finish_reason": None})
 
         watch = ClientWatch(self.connection, None)   # bound to its own request id by generate
-        text, ids, st, finish = self.eng.generate(prompt, max_new, on_text, stop, want_ids or tr is not None, ign, sampling, imgs,
+        with gen_slot():
+            text, ids, st, finish = self.eng.generate(prompt, max_new, on_text, stop, want_ids or tr is not None, ign, sampling, imgs,
                                                   chat and self.eng.dialect.output_specials(think_open, tools), watch=watch,
                                                   session=self.headers.get("x-session-id"))
         gone = gone or watch.gone or st.stop == 2
@@ -1406,7 +1702,7 @@ class Handler(BaseHTTPRequestHandler):
         if chat:
             calls = ps.close(complete)
             finish = tool_finish(finish, calls)
-        self._summary(st, finish, gone)
+        self._summary(st, finish, gone, rid)
         self._trace(tr, chat, text, ids, st, finish, think_open, tools, max_new, complete)
         if gone:                                 # nothing goes to a client that left
             self.close_connection = True

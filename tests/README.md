@@ -14,3 +14,5 @@ Each gate takes the server file as its first argument and defaults to
 `quartz/server/quartz_server.py` in this repository. Exit 0 = every case passed;
 exit 1 = at least one failed, with the case named. Requirements: python3 with
 nothing beyond the standard library.
+
+    python3 tests/python/smoke_stats.py     # GET /stats: the card and host readers, on a fake sysfs and a fake /proc

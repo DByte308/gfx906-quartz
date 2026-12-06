@@ -13,6 +13,7 @@ the ones that are decoding share their rounds, 2-3 on Qwen3.8 and up to 8 on Ink
 | `POST` | `/v1/completions` | Plain text, or a list of token ids as `prompt` |
 | `GET` | `/v1/models` | The loaded model, id `quartz-<general.name>` (slugged), the same rule for every architecture |
 | `GET` | `/health`, `/v1/health` | Liveness |
+| `GET` | `/stats` | The monitor: model, the run label, in-flight, live rates, last request, totals, cards, host |
 | `GET` | `/`, `/static/<file>` | The web UI, from `quartz/server/web/` |
 
 With a key set (`QZ_API_KEY_FILE` / `QZ_API_KEY`, see
@@ -42,6 +43,32 @@ second mount. The type comes from the extension, every file answer carries
 answers 404. The UI is not a liveness path, so the key is asked for in front of it like in
 front of every endpoint. Nothing here touches the engine, and no rebuild is needed: the UI
 is Python-side work laid next to the server file.
+
+## Monitor
+
+`GET /stats` answers the numbers a monitor needs, as JSON, **without touching the engine**: a
+monitor read must never be the reason a generating model pauses.
+
+| Field | Notes |
+|:---|:---|
+| `model` | `id`, `arch`, `name`, `max_ctx`, `vision`, `dspine` |
+| `arm`, `trace_dir`, `trace_files` | the run label: `QZ_ARM` when set, otherwise the `QZ_TRACE` directory's name — which run produced these traces — plus the directory and its five newest files |
+| `in_flight`, `queued` | requests the engine is generating for. `queued` is `null`: the queue depth is not visible from Python and would want a scheduler accessor the server does not expose — it is answered null, not guessed |
+| `live` | streams held, streams decoding, decode tok/s summed, per stream, and `progress_streams` (the `--progress` printer's own count). The counters are fed from the **emit callback**: `Progress` is only fed when `--progress` is on, and it is off by default — a monitor built on it alone watches an idling engine during a full run. A prefill is in no decode window, so `prefill_tps` and `tokens_per_round` are the **last request's** values and say so |
+| `last` | the last request: prompt and generated rows, prefill and decode ms, cached rows, tokens per round, tok/s, stop reason, request id, time |
+| `totals` | requests, prompt and generated rows, prefill and decode seconds, cache-hit rows, aborted, errors |
+| `gpu` | per card: busy %, VRAM used/total in MiB, `temp_c` with its `temp_label`, every reading in `temps`, `power_cap_w` and `power_input_w`. Cards are counted by the **resolved** device path — the render nodes point at the same PCI device, and walking names counts every card twice |
+
+The power cap is read where the kernel puts it — `…/device/hwmon/hwmonN/power1_cap`, the only path that exists on the two-MI50 gfx906 box this was measured on, with `…/device/power_cap` as the older-name fallback — and the cap is a **soft** target: `power_input_w` measures above it in spikes (100 W cap, 158 W measured), so both are reported and neither stands for the other.
+| `host` | `mem_total_gb`, `mem_available_gb`, and this process's `rss_gb` (`VmRSS`), `locked_gb` (`VmLck`), `pinned_gb` (`VmPin`). The model's host footprint is **`rss_gb`** — 22,23 GB for a 35B MoE on the box this was measured on — because quartz maps its weights as ordinary file-backed pages: both lock counters read 0 there (the container's cgroup: `file 22,86 GB`, `unevictable 0`). They stay in the answer as the honest counters of locking, and 0 is the truth |
+| `uptime_s`, `pid`, `lib` | seconds since the server started (a model load takes minutes), the pid, the library's file name |
+| `key` | `{"set": true|false}` — the key's presence, never its value |
+
+The temperature is chosen **by label**: `junction` (or `hotspot`) wins over `edge`, because
+watchdog marks are junction numbers; with no such label, the highest reading, and its label is
+named. Every reading stays in `temps`, because which sensor exists at all depends on the boot.
+A number that is absent, unreadable, or a kernel `auto` is `null` — the monitor prints nothing
+rather than a guess.
 
 ## Request fields
 
