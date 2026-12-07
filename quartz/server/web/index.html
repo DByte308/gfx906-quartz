@@ -99,6 +99,7 @@
 <header>
   <h1>quartz</h1>
   <span class="tag" id="model">reading /v1/models …</span>
+  <span class="tag" id="ctx" title="this tab's conversation window, read from the last answer's usage: prompt rows + generated rows, against the model's ctx — the monitor's Context tile is the engine's view over all streams, this one is the conversation you are in">ctx –</span>
   <span class="tag sess" title="names the conversation for the prefix cache; one per browser tab">
     session <input id="sid" spellcheck="false">
     <button id="sidnew" title="new id (parallel / subagent tests)">↻</button>
@@ -228,11 +229,24 @@ function status(text, cls) {
 
 // The banner: what the engine answers on /v1/models. No fields invented — id and max_ctx
 // are the two the endpoint carries.
+let CTX_MAX = null;          // the model's ceiling, the one /v1/models names
+
+// The chat header's fill: THIS tab's conversation, from the usage of its last answer. It is
+// deliberately not the monitor's number: /stats answers for the engine (every stream it
+// holds, the last request of any client), while the reply's usage is this conversation's own
+// prompt and generated rows. Two sources, two labelled numbers, no blending.
+function setCtx(used) {
+  const pct = (used !== null && CTX_MAX) ? (100.0 * used / CTX_MAX).toFixed(1) : null;
+  $("ctx").textContent = "ctx " + number(used) + (CTX_MAX ? " / " + number(CTX_MAX) : "")
+    + (pct === null ? "" : " · " + pct + " %");
+}
+
 async function banner() {
   try {
     const r = await fetch("/v1/models");
     if (!r.ok) throw new Error("HTTP " + r.status);
     const m = (await r.json()).data[0];
+    CTX_MAX = (typeof m.max_ctx === "number" && m.max_ctx > 0) ? m.max_ctx : null;
     $("model").textContent = m.id + " · ctx " + number(m.max_ctx);
     $("health").textContent = "";
     // Qwen4 has no vision path (docs/requirements.md): say so before a picture is refused.
@@ -262,6 +276,11 @@ function number(n) { return (n === 0 || n) ? n.toLocaleString("en-US") : "–"; 
 
 function renderMeta(meta, finish, usage, timings, note, secs) {
   meta.replaceChildren();
+  // The window this conversation now occupies: prompt rows + generated rows, from the usage
+  // that closed the answer. Nothing is estimated here — no usage, no update.
+  if (usage && typeof usage.prompt_tokens === "number") {
+    setCtx(usage.prompt_tokens + (usage.completion_tokens || 0));
+  }
   const t = timings || {};
   const parts = [
     ["stop", finish || "?"],
@@ -738,6 +757,14 @@ function tiles(s) {
 
   add("In flight", fmt(s.in_flight, 0),
       "queue " + (gbn(s.queued) === null ? "– (not exposed)" : fmt(s.queued, 0)));
+  const ctxb = s.ctx || {};
+  add("Context", gbn(ctxb.used) === null ? "–" : fmt(ctxb.used, 0) + " tok",
+      (gbn(ctxb.pct) === null ? "no ctx ceiling in the answer"
+        : fmt(ctxb.pct, 1) + " % of ctx " + fmt(ctxb.max_ctx, 0))
+      + " · " + (ctxb.source === "live"
+        ? (gbn(ctxb.streams ? ctxb.streams.length : null) || 0) + " stream(s) in flight"
+        : ctxb.source === "last" ? "the last request's window"
+        : "no request yet"));
   add("Decode tok/s", fmt(live.decode_tps, 1),
       live.decoding ? live.decoding + " stream(s) decoding" : "engine idle");
   add("tok / round", fmt(live.tokens_per_round, 2), "last request");
@@ -910,6 +937,7 @@ $("prompt").focus();
 // browser and no engine. It exposes no secret — the key never reaches this page, the browser
 // sends its own credential, and /stats answers the key's presence, never its value.
 window.__quartz = { readSSE, params, chat,
+  front: { renderMeta, setCtx },
   monitor: { tiles, sampleOf, pushSample, chartData, cardNames, scaleFor, xTicks, drawChart,
              paint, pollMonitor, setMonitor, drawAll, MON, fmt, gbn, gb, clock,
              POLL_MS, WINDOW_S, PALETTE } };

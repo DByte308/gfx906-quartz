@@ -9,6 +9,8 @@
 
    Inputs:
      - tests/recorded/stats-box.json — the real GET /stats answer from a 2x MI50 gfx906 box (2026-12-06);
+       it was recorded before the `ctx` field landed, which is why the Context tile has a case
+       for a recording that answers no ctx block at all;
      - synthetic answers for what a live box never hands you on demand: cpu fields, a missing
        sensor, a card that vanishes, an empty answer, a request in flight, 401, network gone.
 
@@ -113,7 +115,7 @@ function loadPage(opts = {}) {
       }
       return {
         ok: true, status: 200,
-        json: async () => ({ data: [{ id: "quartz-qwen4-35b-a3b", max_ctx: 262144 }] }),
+        json: async () => ({ data: [opts.models || { id: "quartz-qwen4-35b-a3b", max_ctx: 262144 }] }),
         text: async () => "",
       };
     },
@@ -133,8 +135,9 @@ const BOX = JSON.parse(fs.readFileSync(fixture, "utf8"));
 const flat = (over = {}) => ({
   model: { id: "quartz-qwen4-35b-a3b", arch: "qwen4exp", name: "Qwen4-35B-A3B",
            max_ctx: 262144, vision: false, dspine: true },
-  arm: "arm-a2-qwen4-256k", trace_dir: "/data/logs/arm-a2-qwen4-256k", trace_files: [],
+  run: "arm-a2-qwen4-256k", trace_dir: "/data/logs/arm-a2-qwen4-256k", trace_files: [],
   in_flight: 0, queued: null,
+  ctx: { used: 3129, source: "last", streams: [], max_ctx: 262144, pct: 1.19 },
   live: { streams: 0, decoding: 0, decode_tps: 0, per_stream: [], progress_streams: 0,
           prefill_tps: 1721.9, tokens_per_round: 1.87 },
   last: { cache_n: 13, prompt_n: 1081, prompt_ms: 627.8, prompt_per_second: 1721.9,
@@ -521,6 +524,60 @@ async function main() {
     check("the empty CPU chart draws its reason on the canvas, not a zero line",
           cpuTexts.length >= 1 && p2.ops.filter((o) => o[0] === "lineTo").every((o) => isFinite(o[1])),
           JSON.stringify(cpuTexts.map((o) => o[1])));
+  }
+
+  // 12. The context window's fill: the monitor's tile (the engine over all its streams), the
+  //     chat header (this tab's own conversation), and the holes named instead of filled.
+  {
+    const tile = (s) => Object.fromEntries(M.tiles(s).map((x) => [x.k, x.v + "|" + x.sub]));
+    const tBox = tile(BOX);
+    check("the recording answers no ctx block: the tile prints '–' and invents no fill",
+          tBox["Context"].startsWith("–|"), tBox["Context"]);
+
+    const tLast = tile(flat());
+    check("nothing in flight: the tile shows the last request's window and names it as that",
+          tLast["Context"].startsWith("3,129 tok|") && /1\.2 % of ctx 262,144/.test(tLast["Context"])
+            && /last request's window/.test(tLast["Context"]), tLast["Context"]);
+
+    const tLive = tile(flat({ ctx: { used: 6144, source: "live", max_ctx: 262144, pct: 2.34,
+                                     streams: [{ prompt_n: 4096, gen_n: 0, tokens: 4096 },
+                                               { prompt_n: 1024, gen_n: 24, tokens: 1048 }] } }));
+    check("a running window is named live and counts the streams behind it",
+          tLive["Context"].startsWith("6,144 tok|") && /2\.3 %/.test(tLive["Context"])
+            && /2 stream\(s\) in flight/.test(tLive["Context"]), tLive["Context"]);
+
+    const tNo = tile(flat({ ctx: { used: 3129, source: "last", streams: [], max_ctx: null, pct: null } }));
+    check("no ceiling in the answer: the rows stay, the share is named missing, not 0 %",
+          tNo["Context"].startsWith("3,129 tok|") && /no ctx ceiling/.test(tNo["Context"]),
+          tNo["Context"]);
+    check("no ctx block at all in an empty answer: the tile is '–', its sub names 'no request yet'",
+          /no request yet/.test(tile({})["Context"]), tile({})["Context"]);
+  }
+
+  // 13. The chat header: this tab's window, from the usage of its own answer — not the engine's
+  //     number, which counts every stream and every client.
+  {
+    const p = loadPage({ stats: flat() });
+    await new Promise((r) => setImmediate(r));      // the banner's answer names the ceiling
+    const meta = { replaceChildren: () => {}, append: () => {} };
+    p.api.front.renderMeta(meta, "stop", { prompt_tokens: 1081, completion_tokens: 2048 },
+                            null, null, 1);
+    check("the header carries this tab's window: rows, ceiling, share",
+          p.byId("ctx").textContent === "ctx 3,129 / 262,144 · 1.2 %",
+          p.byId("ctx").textContent);
+    const before = p.byId("ctx").textContent;
+    p.api.front.renderMeta(meta, "stop", null, null, null, 1);
+    check("an answer with no usage leaves the header alone: no estimated fill",
+          p.byId("ctx").textContent === before, p.byId("ctx").textContent);
+
+    const q = loadPage({ stats: flat(), models: { id: "quartz-no-ctx" } });
+    await new Promise((r) => setImmediate(r));
+    q.api.front.renderMeta(meta, "stop", { prompt_tokens: 1081, completion_tokens: 2048 },
+                            null, null, 1);
+    check("a model that names no ctx: the rows stay, no percent is computed",
+          q.byId("ctx").textContent === "ctx 3,129", q.byId("ctx").textContent);
+    check("the header names its own source, so the two numbers are not read as one",
+          /id="ctx" title="[^"]*usage[^"]*monitor/.test(html), "the header names no source");
   }
 
   const failed = cases.filter((c) => !c[1]);
