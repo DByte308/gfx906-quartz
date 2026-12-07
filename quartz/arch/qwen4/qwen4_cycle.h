@@ -689,8 +689,9 @@ __device__ __forceinline__ void cy_fl_pair(cy_v4 a, cy_v4 b, __half * dst) {
 __device__ __forceinline__ void cy_fl_flash(
         const __half * __restrict__ kv_k, const __half * __restrict__ kv_v, const __half * __restrict__ q16,
         float * __restrict__ pm, float * __restrict__ pl, float * __restrict__ pacc,
-        int pos, __half * buf, __half * pw, int tid, int ns, const uint8_t * keep, const int * glist = nullptr) {
-    const int sp = blockIdx.x;
+        int pos, __half * buf, __half * pw, int tid, int ns, const uint8_t * keep, const int * glist = nullptr,
+        int sp_override = -1) {
+    const int sp = sp_override >= 0 ? sp_override : (int) blockIdx.x;
     if (sp >= ns) return;
     __builtin_amdgcn_s_dcache_inv();
     const int w = tid >> 6, lane = tid & 63;
@@ -2833,31 +2834,35 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
                                 qsa_select<CY_T>(Ap[t].index_scores, Ap[t].index_keep, complete, sm.index_sort);
                             else
                                 qsa_select_large<CY_T>(Ap[t].index_scores, Ap[t].index_keep, complete, sm.index_radix);
+                            if (Ap[0].index_gather) {
+                                __syncthreads();
+                                qsa_compact<CY_T>(Ap[t].index_keep, complete, Ap[t].index_list);
+                            }
                         }
                         bar();
-                        if (Ap[0].index_gather) {
-                            // each row's own kept pools in its own list, as qsa_compact
-                            // builds for the solo row: the flash must visit exactly the
-                            // row's positions in the solo tile/split order
-                            if (blockIdx.x == 0) {
-                                #pragma unroll
-                                for (int t = 0; t < T; ++t) {
-                                    if (pos0 + t < QSA_FIRST) continue;
-                                    qsa_compact<CY_T>(Ap[t].index_keep, (pos0 + t + 1) / CRATIO, Ap[t].index_list);
-                                }
-                            }
-                            bar();
-                        }
                     }
                 }
                 const int ns = nb < Q4_FL_NS ? nb : Q4_FL_NS;
+                const bool sflash = SPARSE && sparse_any;
+                const bool par_sflash = sflash && (T <= 2) && (nb >= T);
+                const int ns_fl = par_sflash ? ((nb / T) < Q4_FL_NS ? (nb / T) : Q4_FL_NS) : ns;
                 {
                     // Dense rounds keep the shared flash (extra splits carry exact zeros);
-                    // sparse rounds flash each row over its own list.
-                    const bool sflash = SPARSE && sparse_any;
-                    #pragma unroll
-                    for (int t = 0; t < T; ++t) {
-                        if (sflash) {
+                    // sparse rounds flash each row over its own list (in parallel for T <= 2).
+                    if (par_sflash) {
+                        const int t = blockIdx.x / ns_fl;
+                        const int sp = blockIdx.x % ns_fl;
+                        if (t < T) {
+                            const int pos = pos0 + t;
+                            const bool g = Ap[0].index_gather && pos >= QSA_FIRST;
+                            cy_fl_flash(L.kc, L.vc, Ap[t].q16, Ap[t].fl_pm, Ap[t].fl_pl, Ap[t].fl_pacc, pos,
+                                        sm.fl.buf, sm.fl.pw, tid, ns_fl, keep[t],
+                                        g ? Ap[t].index_list : nullptr, sp);
+                        }
+                        bar();
+                    } else if (sflash) {
+                        #pragma unroll
+                        for (int t = 0; t < T; ++t) {
                             const int pos = pos0 + t;
                             const bool g = Ap[0].index_gather && pos >= QSA_FIRST;
                             cy_fl_flash(L.kc, L.vc, Ap[t].q16, Ap[t].fl_pm, Ap[t].fl_pl, Ap[t].fl_pacc, pos,
@@ -2865,10 +2870,10 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
                                         g ? Ap[t].index_list : nullptr);
                             bar();
                         }
-                    }
-                    if (!sflash)
+                    } else {
                         cy_fl_flash_t<T>(L.kc, L.vc, Ap, pos0, sm.fl.buf, sm.fl.pw, tid, ns, keep, nullptr);
-                    bar();
+                        bar();
+                    }
                 }
                 // Parallel split-K reduction across T * QR_HQL blocks
                 for (int u = blockIdx.x; u < T * QR_HQL; u += nb) {
@@ -2878,8 +2883,8 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
                     const int npv = row_g ? Ap[t].index_list[0] * CRATIO + (pos + 1) % CRATIO
                                           : (SPARSE && sparse_any ? pos + 1 : pos0 + T);
                     const int ntile = (npv + Q4_FL_TP - 1) / Q4_FL_TP;
-                    const int ns_act = ntile < ns ? ntile : ns;
-                    const size_t base = (size_t) h * ns;
+                    const int ns_act = ntile < ns_fl ? ntile : ns_fl;
+                    const size_t base = (size_t) h * ns_fl;
                     if (tid < 64) {
                         const float mi = tid < ns_act ? Ap[t].fl_pm[base + tid] : Q4_FBIG;
                         const float M = cy_fl_wmax(mi);
