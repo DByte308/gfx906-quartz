@@ -202,7 +202,7 @@ against `qwen4_hparams.h` and prints what the file carries when they differ.
   attention pass, the step's shared-expert gate and cross-card tie rule. A 1-ulp
   difference would not stay small: int8 activation rounding and MoE router
   near-ties turn it into a different token within tens of tokens.
-- **Dynamic MTP $\leftrightarrow$ DFlash2 switch** (`QZ_QWEN4_SWITCH=1` with `--drafter`).
+- **Dynamic MTP $\leftrightarrow$ DFlash2 switch** (on by default with `--drafter`; `QZ_QWEN4_SWITCH=0` or `QZ_NO_SWITCH=1` off).
   Decode starts in MTP, promotes to DFlash2 when MTP saturates (`QZ_Q4SW_PROMOTE`
   consecutive full-accept rounds), and demotes back to MTP when DFlash2's
   sliding-window tok/s drops below MTP's measured reference rate, with

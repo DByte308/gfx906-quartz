@@ -19,7 +19,8 @@ inline bool q40_dflash2_enabled() {
 }
 
 inline bool q40_switch_enabled() {
-    return q40_dflash2_enabled() && qz_env_on("QZ_QWEN4_SWITCH");
+    return q40_dflash2_enabled() && qz_env_int("QZ_QWEN4_SWITCH", 1) != 0 &&
+           !qz_env_on("QZ_NO_SWITCH");
 }
 
 inline bool q40_mtp_enabled() {
