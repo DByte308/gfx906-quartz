@@ -77,6 +77,12 @@ struct q4c_args {
     unsigned int * xflag_mine, * xflag_px, * xseq;
     int * xerr;
     int card;
+#if QZ_NC == 4
+    // 2x2 pipeline-parallel inter-pair handoff (stage 0: cards 0,1 -> stage 1: cards 2,3)
+    int stage;
+    float * pp_in_mine, * pp_in_dst;
+    unsigned int * pp_flag_mine, * pp_flag_dst, * pp_seq;
+#endif
     float eps, rope_base, escale;
     // images move the rope behind the arena: a decode position q ropes at q + rope_shift,
     // and a QSA pool of prompt rows ropes at the stored (t, y, x) (rope3, rope3_n rows;
@@ -1236,6 +1242,51 @@ __device__ __forceinline__ void cy_wait_flag(const q4c_args & A, unsigned int xs
     }
 }
 
+#if QZ_NC == 4
+__device__ __forceinline__ void cy_pp_wait_flag(const q4c_args & A, unsigned int pps) {
+    const long long t0 = clock64();
+    for (unsigned int spin = 0;; ++spin) {
+        const unsigned int v = __hip_atomic_load(A.pp_flag_mine, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+        if ((int) (v - pps) >= 0) return;
+        if ((spin & 63u) == 63u) {
+            if (__hip_atomic_load(&A.xerr[1], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT)) return;
+            if (clock64() - t0 > QZ_XSPIN) {
+                if (atomicCAS(&A.xerr[1], 0, 1) == 0) { A.xerr[2] = 2; A.xerr[3] = (int) pps; A.xerr[4] = (int) v; }
+                return;
+            }
+        }
+        __builtin_amdgcn_s_sleep(1);
+    }
+}
+
+template <int T>
+__device__ __forceinline__ void cy_pp_push_R(const q4c_args * Ap, unsigned int pps, int nb) {
+    float4 * dst = (float4 *) (Ap[0].pp_in_dst + (size_t) (pps & 1) * T * HCD);
+    const int gt = blockIdx.x * CY_T + threadIdx.x;
+    const int stride = nb * CY_T;
+    #pragma unroll
+    for (int row = 0; row < T; ++row) {
+        const float4 * src = (const float4 *) Ap[row].R;
+        float4 * drow = dst + (size_t) row * (HCD / 4);
+        for (int i = gt; i < HCD / 4; i += stride) drow[i] = src[i];
+    }
+}
+
+template <int T>
+__device__ __forceinline__ void cy_pp_pull_R(const q4c_args * Ap, unsigned int pps, int nb) {
+    const qz_v4u * src = (const qz_v4u *) (Ap[0].pp_in_mine + (size_t) (pps & 1) * T * HCD);
+    const int gt = blockIdx.x * CY_T + threadIdx.x;
+    const int stride = nb * CY_T;
+    #pragma unroll
+    for (int row = 0; row < T; ++row) {
+        float4 * drow = (float4 *) Ap[row].R;
+        const qz_v4u * srow = src + (size_t) row * (HCD / 4);
+        for (int i = gt; i < HCD / 4; i += stride)
+            drow[i] = __builtin_bit_cast(float4, __builtin_nontemporal_load(srow + i));
+    }
+}
+#endif
+
 // Single-row decode, a two-row layer-major verifier, and the nextn block use
 // the same attention, expert and GatedResidual arithmetic.
 template <int T, bool DRAFT = false>
@@ -1271,6 +1322,15 @@ __global__ void __launch_bounds__(CY_T) q4_cycle(qz_barrier_state * bst, const q
     int kb = 0;
     auto bar = [&]() { qz_grid_barrier(bst, ++kb); };
     unsigned int xs = *(volatile unsigned int *) Ap[0].xseq;
+#if QZ_NC == 4
+    const int stage = DRAFT ? 1 : Ap[0].stage;
+    unsigned int pps = DRAFT ? 0u : (*(volatile unsigned int *) Ap[0].pp_seq + 1u);
+    const int sub_begin = (!DRAFT && stage == 1) ? 2 * Q4_SPLIT : 0;
+    const int sub_end   = (!DRAFT && stage == 0) ? (2 * Q4_SPLIT - 1) : (2 * layers);
+#else
+    constexpr int sub_begin = 0;
+    constexpr int sub_end   = 2 * layers;
+#endif
 
     if constexpr (DRAFT) {
         const auto & A = Ap[0];
@@ -1293,13 +1353,23 @@ __global__ void __launch_bounds__(CY_T) q4_cycle(qz_barrier_state * bst, const q
             cy_gemv_k<2 * D>(A.mtp_eh, D, s_aq, s_as, CY_ID, [&](int i, float v) { A.R[h * D + i] = v; });
         }
     } else {
-        for (int row = 0; row < T; ++row) {
-            const auto & A = Ap[row];
-            const int tok = batch.tok[row];
-            for (int i = cy_gt(); i < D; i += nb * CY_T) {
-                const float v = (float) A.emb_v[(int64_t) tok * A.emb_ld + i] * __half2float(A.emb_s[(int64_t) tok * (D / 32) + i / 32]);
-                #pragma unroll
-                for (int h = 0; h < HC; ++h) A.R[h * D + i] = v;
+#if QZ_NC == 4
+        if (stage == 1) {
+            if (blockIdx.x == 0 && tid == 0) cy_pp_wait_flag(Ap[0], pps);
+            bar();
+            __builtin_amdgcn_buffer_wbinvl1();
+            cy_pp_pull_R<T>(Ap, pps, nb);
+        } else
+#endif
+        {
+            for (int row = 0; row < T; ++row) {
+                const auto & A = Ap[row];
+                const int tok = batch.tok[row];
+                for (int i = cy_gt(); i < D; i += nb * CY_T) {
+                    const float v = (float) A.emb_v[(int64_t) tok * A.emb_ld + i] * __half2float(A.emb_s[(int64_t) tok * (D / 32) + i / 32]);
+                    #pragma unroll
+                    for (int h = 0; h < HC; ++h) A.R[h * D + i] = v;
+                }
             }
         }
     }
@@ -1653,7 +1723,7 @@ __global__ void __launch_bounds__(CY_T) q4_cycle(qz_barrier_state * bst, const q
 
         // ---- unified GatedResidual mixer (emitted ONCE for attn, FFN, and head!)
         const q4c_layer & L = A.L[is_head ? 0 : il];
-        const bool pre_q = sub_i > 0 && (DRAFT || sub_i != 2 * PLE_LAYER);
+        const bool pre_q = sub_i > sub_begin && (DRAFT || sub_i != 2 * PLE_LAYER);
         mix12(is_head ? A.head_norm : L.hc_norm[slot],
               is_head ? A.head_down : L.hc_di[slot],
               is_head ? A.head_up   : L.hc_up[slot], !is_head, pre_q);
@@ -2033,8 +2103,9 @@ __global__ void __launch_bounds__(CY_T) q4_cycle(qz_barrier_state * bst, const q
             }
         }
         const int next_sub = sub_i + 1;
-        const float * next_nw = (!DRAFT && next_sub == 2 * PLE_LAYER) ? nullptr
-                              : (next_sub == 2 * layers ? A.head_norm : A.L[next_sub >> 1].hc_norm[next_sub & 1]);
+        const float * next_nw = (next_sub > sub_end) ? nullptr
+                              : ((!DRAFT && next_sub == 2 * PLE_LAYER) ? nullptr
+                              : (next_sub == 2 * layers ? A.head_norm : A.L[next_sub >> 1].hc_norm[next_sub & 1]));
         exch_sum(il, slot, next_nw);
         if constexpr (T > 1) {
             if (row == 0 && slot == 0 && (L.recr || il == PLE_LAYER)) {
@@ -2053,10 +2124,25 @@ __global__ void __launch_bounds__(CY_T) q4_cycle(qz_barrier_state * bst, const q
         }
     };
 
-    for (int sub_i = 0; sub_i <= 2 * layers; ++sub_i) {
+    for (int sub_i = sub_begin; sub_i <= sub_end; ++sub_i) {
         #pragma unroll 1
         for (int row = 0; row < T; ++row) phase(Ap[row], row, sub_i);
     }
+#if QZ_NC == 4
+    if constexpr (!DRAFT) {
+        if (stage == 0) {
+            cy_pp_push_R<T>(Ap, pps, nb);
+            bar();
+            if (blockIdx.x == 0 && tid == 0) {
+                __threadfence_system();
+                __hip_atomic_store(Ap[0].pp_flag_dst, pps, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+                *(volatile unsigned int *) Ap[0].xseq = xs;
+                *(volatile unsigned int *) Ap[0].pp_seq = pps;
+            }
+            return;
+        }
+    }
+#endif
 
     // The verifier shares each vocabulary weight load across both target rows.
     float bv[T]; int bi[T];
@@ -2117,6 +2203,9 @@ __global__ void __launch_bounds__(CY_T) q4_cycle(qz_barrier_state * bst, const q
             A.best_v[0] = v; A.best_i[0] = i + A.card * A.nvl;
         }
         *(volatile unsigned int *) Ap[0].xseq = xs;
+#if QZ_NC == 4
+        if constexpr (!DRAFT) *(volatile unsigned int *) Ap[0].pp_seq = pps;
+#endif
     }
 }
 
@@ -2169,16 +2258,32 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
     auto bar = [&]() { qz_grid_barrier(bst, ++kb); };
     unsigned int xs = *(volatile unsigned int *) Ap[0].xseq;
     const float eps = Ap[0].eps;
-
-    // Embeddings for all T rows
-    #pragma unroll
-    for (int row = 0; row < T; ++row) {
-        const auto & A = Ap[row];
-        const int tok = batch_p->tok[row];
-        for (int i = cy_gt(); i < D; i += nb * CY_T) {
-            const float v = (float) A.emb_v[(int64_t) tok * A.emb_ld + i] * __half2float(A.emb_s[(int64_t) tok * (D / 32) + i / 32]);
-            #pragma unroll
-            for (int h = 0; h < HC; ++h) A.R[h * D + i] = v;
+#if QZ_NC == 4
+    const int stage = Ap[0].stage;
+    unsigned int pps = *(volatile unsigned int *) Ap[0].pp_seq + 1u;
+    const int sub_begin = (stage == 1) ? 2 * Q4_SPLIT : 0;
+    const int sub_end   = (stage == 0) ? (2 * Q4_SPLIT - 1) : (2 * NL);
+    if (stage == 1) {
+        if (blockIdx.x == 0 && tid == 0) cy_pp_wait_flag(Ap[0], pps);
+        bar();
+        __builtin_amdgcn_buffer_wbinvl1();
+        cy_pp_pull_R<T>(Ap, pps, nb);
+    } else
+#else
+    constexpr int sub_begin = 0;
+    constexpr int sub_end   = 2 * NL;
+#endif
+    {
+        // Embeddings for all T rows
+        #pragma unroll
+        for (int row = 0; row < T; ++row) {
+            const auto & A = Ap[row];
+            const int tok = batch_p->tok[row];
+            for (int i = cy_gt(); i < D; i += nb * CY_T) {
+                const float v = (float) A.emb_v[(int64_t) tok * A.emb_ld + i] * __half2float(A.emb_s[(int64_t) tok * (D / 32) + i / 32]);
+                #pragma unroll
+                for (int h = 0; h < HC; ++h) A.R[h * D + i] = v;
+            }
         }
     }
     bar();
@@ -2510,7 +2615,7 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
         bar();
     };
 
-    for (int sub_i = 0; sub_i <= 2 * NL; ++sub_i) {
+    for (int sub_i = sub_begin; sub_i <= sub_end; ++sub_i) {
         tid = tid_k;
         asm volatile ("" : "+v"(tid));
         wave = tid >> 6; lane = tid & 63;
@@ -2588,7 +2693,7 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
         }
 
         const q4c_layer & L = A0.L[is_head ? 0 : il];
-        const bool pre_q = sub_i > 0 && sub_i != 2 * PLE_LAYER;
+        const bool pre_q = sub_i > sub_begin && sub_i != 2 * PLE_LAYER;
         mix12_t(is_head ? A0.head_norm : L.hc_norm[slot],
                 is_head ? A0.head_down : L.hc_di[slot],
                 is_head ? A0.head_up   : L.hc_up[slot], !is_head, pre_q);
@@ -3255,10 +3360,24 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
             }
         }
         const int next_sub = sub_i + 1;
-        const float * next_nw = (next_sub == 2 * PLE_LAYER) ? nullptr
-                              : (next_sub == 2 * NL ? A0.head_norm : A0.L[next_sub >> 1].hc_norm[next_sub & 1]);
+        const float * next_nw = (next_sub > sub_end) ? nullptr
+                              : ((next_sub == 2 * PLE_LAYER) ? nullptr
+                              : (next_sub == 2 * NL ? A0.head_norm : A0.L[next_sub >> 1].hc_norm[next_sub & 1]));
         exch_sum_t(next_nw);
     }
+#if QZ_NC == 4
+    if (stage == 0) {
+        cy_pp_push_R<T>(Ap, pps, nb);
+        bar();
+        if (blockIdx.x == 0 && tid == 0) {
+            __threadfence_system();
+            __hip_atomic_store(Ap[0].pp_flag_dst, pps, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+            *(volatile unsigned int *) Ap[0].xseq = xs;
+            *(volatile unsigned int *) Ap[0].pp_seq = pps;
+        }
+        return;
+    }
+#endif
 
     constexpr int V = T;
     __shared__ float s_bv[CY_W];
@@ -3332,6 +3451,9 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
             }
         }
         *(volatile unsigned int *) Ap[0].xseq = xs;
+#if QZ_NC == 4
+        *(volatile unsigned int *) Ap[0].pp_seq = pps;
+#endif
     }
 }
 
@@ -4339,6 +4461,9 @@ __global__ void __launch_bounds__(CY_T) q4_commit(const q4c_args * Ap, int pos0,
     __shared__ __attribute__((aligned(16))) cy_gdn_sm_t<Q4_TMAX> gdn;
     const int tid = threadIdx.x, nb = gridDim.x, wave = tid >> 6, lane = tid & 63;
     // the PLE ring rows (the verify's commit block)
+#if QZ_NC == 4
+    if (Ap->stage == 0)
+#endif
     {
         constexpr int DIL = NGRAM, HIST = 3 * DIL;
         for (int r = 0; r < n_rep; ++r)
