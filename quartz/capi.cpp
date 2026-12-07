@@ -28,7 +28,7 @@ qz_ctx * qz_create(const char * model, int max_ctx, int slot_t, int adapt_slack)
         if (!g.open(model)) { fprintf(stderr, "quartz: cannot open %s\n", model); return nullptr; }
         arch = g.str("general.architecture");
         const char * drafter = qz_env_str("QZ_DRAFTER");
-        if (arch == "qwen4exp" && drafter && !qz_env_on("QZ_PLAIN")) {
+        if (arch == "qwen4exp" && drafter && !qz_env_on("QZ_PLAIN") && qz_env_int("QZ_QWEN4_DFLASH2", 1) != 0) {
             if (!qz_qwen4_check_drafter(g, drafter)) return nullptr;
         }
     }

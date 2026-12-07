@@ -587,8 +587,9 @@ public:
             // the prefill/decode hand-over: what the prompt cost, and the drafter decode
             // starts on (the switch mode starts on MTP)
             if (max_new > 1) {
-                const char * dmode = (fast_draft && engine.use_verify && engine.use_mtp && q40_switch_enabled())
-                                         ? "mtp" : (fast_draft && engine.use_verify) ? "df"
+                const bool df_on = fast_draft && engine.use_verify;
+                const char * dmode = (df_on && engine.use_mtp && q40_switch_enabled())
+                                         ? "mtp" : df_on ? "df"
                                          : engine.use_mtp ? "mtp" : "plain";
                 qz_stamp(stderr);
                 fprintf(stderr, "#%d prompt %d, %d cached, %.1f s, %.0f t/s -> decode (%s)\n",
@@ -732,7 +733,8 @@ public:
                 *target = sampler.sample_row(T_run - 1);
                 return T_run - 1;
             };
-            if (fast_draft && engine.use_verify && engine.use_mtp && q40_switch_enabled() && max_new > 1) {
+            const bool df_on = fast_draft && engine.use_verify;
+            if (df_on && engine.use_mtp && q40_switch_enabled() && max_new > 1) {
                 // Dynamic MTP <-> DFlash2 switch:
                 //   - Start in MTP (safe low-overhead baseline).
                 //   - Promote MTP -> DFlash2 when MTP saturates (consecutive full-accept rounds)
@@ -752,12 +754,12 @@ public:
                 }
                 if (smp) T_mtp = 2;
                 const int n_draft_mtp = T_mtp - 1;
-                const int promote_streak = std::max(1, qz_env_int("QZ_Q4SW_PROMOTE", 3));
-                const int cooldown_base  = std::max(0, qz_env_int("QZ_Q4SW_COOLDOWN", 8));
+                const int promote_streak = std::max(1, qz_env_int("QZ_Q4SW_PROMOTE", 2));
+                const int cooldown_base  = std::max(0, qz_env_int("QZ_Q4SW_COOLDOWN", 4));
                 const int cooldown_cap   = std::max(cooldown_base, qz_env_int("QZ_Q4SW_COOLDOWN_CAP", 128));
                 const int df_win_tok     = std::max(8, qz_env_int("QZ_Q4SW_WIN", 32));
-                const int df_min_rnds    = std::max(1, qz_env_int("QZ_Q4SW_MIN_RNDS", 4));
-                const double sw_margin   = qz_env_f("QZ_Q4SW_MARGIN", 1.00);
+                const int df_min_rnds    = std::max(1, qz_env_int("QZ_Q4SW_MIN_RNDS", 3));
+                const double sw_margin   = qz_env_f("QZ_Q4SW_MARGIN", 0.95);
                 const int pl_max_t       = pl_max_t_cfg();   // prompt lookup in the MTP stretches
                 int tot_pl_rnd = 0, tot_pl_acc = 0;
 
@@ -900,7 +902,9 @@ public:
                         tot_mtp_rnd += 1;
                         tot_mtp_ms  += dt_ms;
                         const double inst_tps = dt_ms > 0.0 ? n_tok * 1000.0 / dt_ms : 0.0;
-                        mtp_tps_ema = (mtp_tps_ema <= 0.0) ? inst_tps : (0.85 * mtp_tps_ema + 0.15 * inst_tps);
+                        if (!pl_round) {
+                            mtp_tps_ema = (mtp_tps_ema <= 0.0) ? inst_tps : (0.85 * mtp_tps_ema + 0.15 * inst_tps);
+                        }
                         seg_win.add(n_tok, dt_ms, df_win_tok);
 
                         prev_n_acc = retained;
@@ -1150,7 +1154,7 @@ public:
                             tot_df_rnd ? (double) tot_df_tok / tot_df_rnd : 0.0, tot_df_acc, tot_df_prop,
                             tot_ms, tot_ms > 0 ? (tot_mtp_tok + tot_df_tok) * 1000.0 / tot_ms : 0.0);
                 }
-            } else if (fast_draft && engine.use_verify && max_new > 1) {
+            } else if (df_on && max_new > 1) {
                 per_round = true;
                 df_ran = true;
                 st.dspine = 3;

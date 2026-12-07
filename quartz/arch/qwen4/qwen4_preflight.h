@@ -15,7 +15,7 @@ inline double q40_file_bytes(const char * p) {
 
 inline bool q40_dflash2_enabled() {
     return !qz_env_on("QZ_PLAIN") && qz_env_str("QZ_DRAFTER") != nullptr &&
-           qz_env_int("QWEN4_PREFILL", 1) != 0;
+           qz_env_int("QZ_QWEN4_DFLASH2", 1) != 0 && qz_env_int("QWEN4_PREFILL", 1) != 0;
 }
 
 inline bool q40_switch_enabled() {
