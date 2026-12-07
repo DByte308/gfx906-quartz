@@ -791,7 +791,7 @@ def ctx_numbers(ceiling):
 
 
 def trace_files(limit=5):
-    """The newest trace names: which arm ran, and when, from what the arm left behind."""
+    """The newest trace names: which run produced them, and when, from what it left behind."""
     if not TRACE:
         return []
     try:
@@ -826,7 +826,7 @@ def stats_json():
         live["tokens_per_round"] = last.get("tokens_per_cycle")
     ceiling = getattr(eng, "max_ctx", None) if eng is not None else None
     return {"model": model,
-            "arm": env_str("QZ_ARM") or (os.path.basename(TRACE) if TRACE else None),
+            "run": env_str("QZ_RUN") or (os.path.basename(TRACE) if TRACE else None),
             "trace_dir": TRACE, "trace_files": trace_files(),
             "in_flight": in_flight, "queued": None,
             "live": live, "ctx": ctx_numbers(ceiling),

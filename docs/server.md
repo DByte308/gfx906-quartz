@@ -52,7 +52,7 @@ monitor read must never be the reason a generating model pauses.
 | Field | Notes |
 |:---|:---|
 | `model` | `id`, `arch`, `name`, `max_ctx`, `vision`, `dspine` |
-| `arm`, `trace_dir`, `trace_files` | the run label: `QZ_ARM` when set, otherwise the `QZ_TRACE` directory's name — which run produced these traces — plus the directory and its five newest files |
+| `run`, `trace_dir`, `trace_files` | the run label: `QZ_RUN` when set, otherwise the `QZ_TRACE` directory's name — which run produced these traces — plus the directory and its five newest files |
 | `in_flight`, `queued` | requests the engine is generating for. `queued` is `null`: the queue depth is not visible from Python and would want a scheduler accessor the server does not expose — it is answered null, not guessed |
 | `live` | streams held, streams decoding, decode tok/s summed, per stream, and `progress_streams` (the `--progress` printer's own count). The counters are fed from the **emit callback**: `Progress` is only fed when `--progress` is on, and it is off by default — a monitor built on it alone watches an idling engine during a full run. A prefill is in no decode window, so `prefill_tps` and `tokens_per_round` are the **last request's** values and say so |
 | `last` | the last request: prompt and generated rows, prefill and decode ms, cached rows, tokens per round, tok/s, stop reason, request id, time |

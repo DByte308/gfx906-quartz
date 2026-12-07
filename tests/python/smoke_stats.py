@@ -143,7 +143,7 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         q.DRM_ROOT = fake_drm(os.path.join(tmp, "drm"))
         q.PROC_ROOT = fake_proc(os.path.join(tmp, "proc"))
-        trace = os.path.join(tmp, "arm-a2-qwen4-256k")
+        trace = os.path.join(tmp, "run-a2-qwen4-256k")
         os.makedirs(trace, exist_ok=True)
         for n in range(7):
             write(os.path.join(trace, "trace-%d.json" % n), "{}")
@@ -170,7 +170,7 @@ def main():
         check("the answer is json", head.get("content-type") == "application/json",
               "got %r" % head.get("content-type"))
         d = json.loads(body)
-        want = ["model", "arm", "trace_dir", "trace_files", "in_flight", "queued", "live",
+        want = ["model", "run", "trace_dir", "trace_files", "in_flight", "queued", "live",
                 "ctx", "last", "totals", "gpu", "host", "uptime_s", "pid", "lib", "key"]
         check("every planned field is in the answer", all(k in d for k in want),
               "missing %s" % [k for k in want if k not in d])
@@ -183,8 +183,8 @@ def main():
               d["model"]["id"] == "quartz-qwen4-35b-a3b" and d["model"]["arch"] == "qwen4exp"
               and d["model"]["max_ctx"] == 262144 and d["model"]["vision"] is False
               and d["model"]["dspine"] is True, "got %r" % d["model"])
-        check("the arm is the trace directory's name", d["arm"] == "arm-a2-qwen4-256k",
-              "got %r" % d["arm"])
+        check("the run label is the trace directory's name, and the field is `run`",
+              d["run"] == "run-a2-qwen4-256k" and "arm" not in d, "got %r" % d.get("run"))
         check("the five newest traces, newest first",
               d["trace_files"] == ["trace-6.json", "trace-5.json", "trace-4.json",
                                    "trace-3.json", "trace-2.json"], "got %r" % d["trace_files"])
@@ -394,15 +394,15 @@ def main():
         d = json.loads(request(port, "GET", "/stats", auth)[2])
         check("no sysfs, no trace dir: gpu is empty, traces are empty, no crash",
               d["gpu"] == [] and d["trace_files"] == [], "got %r / %r" % (d["gpu"], d["trace_files"]))
-        check("the arm is still named from the configuration, even when the dir is gone",
-              d["arm"] == "absent-trace", "got %r" % d["arm"])
-        os.environ["QZ_ARM"] = "A2-qwen4-256k"
+        check("the run is still named from the configuration, even when the dir is gone",
+              d["run"] == "absent-trace", "got %r" % d["run"])
+        os.environ["QZ_RUN"] = "A2-qwen4-256k"
         try:
             d = json.loads(request(port, "GET", "/stats", auth)[2])
-            check("QZ_ARM wins over the trace directory's name", d["arm"] == "A2-qwen4-256k",
-                  "got %r" % d["arm"])
+            check("QZ_RUN wins over the trace directory's name", d["run"] == "A2-qwen4-256k",
+                  "got %r" % d["run"])
         finally:
-            os.environ.pop("QZ_ARM")
+            os.environ.pop("QZ_RUN")
         q.DRM_ROOT = fake_drm(os.path.join(tmp, "drm2"))
 
         # X-API-Key and Basic reach the endpoint as every other endpoint does.

@@ -86,6 +86,7 @@ Qwen4 runs one request at a time and keeps prefix checkpoints for the resident s
 | Variable | Default | Effect |
 |---|---|---|
 | `QZ_TRACE` | unset | Directory for one JSON file per request, read with `quartz/server/quartz_trace.py` |
+| `QZ_RUN` | unset | The run label `GET /stats` answers as `run`: which run produced these traces. Unset, the `QZ_TRACE` directory's name stands in |
 | `QZ_SW_LOG` | off | One `sw_seg:` line per drafter segment while the switch is on: drafter, first position, tokens, rounds, ms, tok/s, tokens per round, why it ended and the numbers behind it. Qwen adds an `sw_ev:` line for a trigger edge that moves nothing and an `sw_out:` line with the DSpine-to-MTP hand-off times. Both models |
 | `QZ_ROUND_LOG` | unset | Path of a JSONL file: a line per request, per decode round (drafter, rows, accepted, ms, tokens) and per answer end, for requests that run through the batched prefill (`quartz/core/round_log.h`) |
 | `QZ_QWEN4_GATHER` | on | Qwen4: past the first 2,051 positions, decode, MTP verify and MTP draft attend only to the positions QSA selected (512 groups of 4 plus the unfinished last group) instead of scanning every position under a mask. Same math, rounding-level differences. `0` scans with the mask |
