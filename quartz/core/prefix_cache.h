@@ -174,6 +174,9 @@ public:
         // Optional: the request was aborted (the chunk never started, the state is as
         // the last chunk left it). The snapshots at or before the aborted chunk stay.
         std::function<bool()> aborted;
+        // Optional: a per-chunk progress line (rows done, rows in the prompt, this
+        // chunk's tok/s, seconds since the prefill started). Unset: the built-in line.
+        std::function<void(int, int, double, double)> prog;
     };
     // Prefill prompt rows up to P - 2 from the deepest matching snapshot, in chunks, with
     // a snapshot at each chunk end, at the end of the first message (the second `boundary`
@@ -216,8 +219,12 @@ public:
                 const auto t = clk::now();
                 const double ms = std::chrono::duration<double, std::milli>(t - tc).count();
                 const double tot = std::chrono::duration<double, std::milli>(t - t0).count();
-                qz_stamp(stderr);
-                fprintf(stderr, "  prefill %d/%d %.0f t/s %.1f s\n", b, P - 1, 1000.0 * (b - a) / ms, tot / 1000.0);
+                const double tps = ms > 0.0 ? 1000.0 * (b - a) / ms : 0.0;
+                if (h.prog) h.prog(b, P - 1, tps, tot / 1000.0);
+                else {
+                    qz_stamp(stderr);
+                    fprintf(stderr, "  prefill %d/%d %.0f t/s %.1f s\n", b, P - 1, tps, tot / 1000.0);
+                }
                 tc = t;
             }
             a = b;

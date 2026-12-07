@@ -49,7 +49,10 @@ class QzStats(ctypes.Structure):
                 ("n_prompt", ctypes.c_int), ("n_gen", ctypes.c_int),
                 ("prefill_cycles", ctypes.c_int), ("decode_cycles", ctypes.c_int),
                 ("decode_tok", ctypes.c_int), ("stop", ctypes.c_int), ("n_cached", ctypes.c_int),
-                ("dspine", ctypes.c_int), ("wide_cycles", ctypes.c_int)]
+                ("dspine", ctypes.c_int), ("wide_cycles", ctypes.c_int),
+                ("n_switch", ctypes.c_int), ("sw_mtp_ms", ctypes.c_double),
+                ("sw_df_ms", ctypes.c_double), ("sw_catch_ms", ctypes.c_double),
+                ("req_id", ctypes.c_int)]
 
 
 class QzSampling(ctypes.Structure):
@@ -482,10 +485,11 @@ class Progress:
             if len(act) > 1 and self.sw * 2 >= rounds:
                 per = " | ".join("#%s %d tok %.1f t/s %.2f/rnd" % (x["rid"][0] if x["rid"] else "?", x["n"],
                                                                   rate[id(x)], x["wn"] / x["wr"]) for x in act)
-                log("  .. batch S=%d %.1f t/s | %s" % (len(act), sum(rate.values()), per))
+                log("decode batch S=%d %.1f t/s | %s" % (len(act), sum(rate.values()), per))
             else:   # one stream, or solo slices taking turns
                 for x in act:
-                    log("  .. %d tok %.1f t/s %.2f/rnd" % (x["n"], rate[id(x)], x["wn"] / x["wr"]))
+                    log("decode #%s %d tok %.1f t/s %.2f/rnd" % (x["rid"][0] if x["rid"] else "?",
+                                                                x["n"], rate[id(x)], x["wn"] / x["wr"]))
             self._reset(now)
 
 
@@ -1186,10 +1190,15 @@ class Handler(BaseHTTPRequestHandler):
     def _summary(self, st, finish, gone=False):
         t = self._timings(st)
         why = "client gone" if gone else finish
-        log("%d tok %.1f t/s %.2f/rnd %s | prompt %d, %d cached, %.1f s, %.0f t/s%s" % (
-            t["predicted_n"], t["predicted_per_second"], t["tokens_per_cycle"], self.eng.drafter_name(st.dspine),
+        if st.dspine == 3 and st.sw_mtp_ms + st.sw_df_ms > 0:   # Qwen4 switch mode (plain DFlash2 is also 3)
+            mode = " | %d sw: mtp %.1f s, df %.1f s, catchup %.0f ms" % (
+                st.n_switch, st.sw_mtp_ms / 1000.0, st.sw_df_ms / 1000.0, st.sw_catch_ms)
+        else:
+            mode = " " + self.eng.drafter_name(st.dspine)
+        log("#%s done %d tok %.1f t/s %.2f/rnd%s | prompt %d, %d cached, %.1f s, %.0f t/s%s" % (
+            st.req_id or "?", t["predicted_n"], t["predicted_per_second"], t["tokens_per_cycle"], mode,
             st.n_prompt, t["cache_n"], t["prompt_ms"] / 1000, t["prompt_per_second"],
-            "" if why == "stop" else " | " + why))
+            "" if why == "stop" else " | stop %d %s" % (st.stop, why)))
 
     @staticmethod
     def _usage(prompt, st):

@@ -536,6 +536,16 @@ public:
                 res.yielded = yl;   // a yield mid-prefill: the chunks done are its progress
                 return finish(aborted ? 2 : yl ? 5 : -1);
             }
+            // the prefill/decode hand-over: what the prompt cost, and the drafter decode
+            // starts on (the switch mode starts on MTP)
+            if (max_new > 1) {
+                const char * dmode = (fast_draft && engine.use_verify && engine.use_mtp && q40_switch_enabled())
+                                         ? "mtp" : (fast_draft && engine.use_verify) ? "df" : "plain";
+                qz_stamp(stderr);
+                fprintf(stderr, "#%d prompt %d, %d cached, %.1f s, %.0f t/s -> decode (%s)\n",
+                        req_id, st.n_prompt, st.n_cached, st.prefill_ms / 1000.0,
+                        st.prefill_ms > 0.0 ? 1000.0 * (st.n_prompt - st.n_cached) / st.prefill_ms : 0.0, dmode);
+            }
             // MTP hands a round's tokens to the callback together (the server's progress
             // lines count callbacks as rounds); plain decode hands each one at once
             int32_t pend[Q4_TMAX + 1];
@@ -744,6 +754,13 @@ public:
                             next_rem >= 4 && next_room >= 4) {
                             // Transition MTP -> DFlash2:
                             // MTP KV cache is valid through `pos`; stage `pos + 1 .. pos + retained` in mtp_defer.
+                            {
+                                qz_stamp(stderr);
+                                fprintf(stderr, "  #%d switch mtp->df @pos %d (streak %d full, mtp %.1f t/s %.2f/rnd)\n",
+                                        req_id, (int) engine.toks.size(), mtp_full_streak,
+                                        seg_win.seg_ms > 0.0 ? seg_win.seg * 1000.0 / seg_win.seg_ms : 0.0,
+                                        seg_win.rnds > 0 ? (double) seg_win.seg / seg_win.rnds : 0.0);
+                            }
                             if (sw_log) {
                                 char det[96];
                                 std::snprintf(det, sizeof(det), "streak=%d ref_tps=%.1f", mtp_full_streak, mtp_ref_tps());
@@ -908,6 +925,12 @@ public:
                         const double ref_tps = mtp_ref_tps();
                         if (seg_win.rnds >= df_min_rnds && seg_win.tps() < sw_margin * ref_tps) {
                             // Transition DFlash2 -> MTP: commit pending target rows + batch-fill MTP KV cache.
+                            {
+                                qz_stamp(stderr);
+                                fprintf(stderr, "  #%d switch df->mtp @pos %d (win %.1f < ref %.1f t/s, df %.2f/rnd)\n",
+                                        req_id, (int) engine.toks.size(), seg_win.tps(), sw_margin * ref_tps,
+                                        seg_win.rnds > 0 ? (double) seg_win.seg / seg_win.rnds : 0.0);
+                            }
                             if (sw_log) {
                                 char det[96];
                                 std::snprintf(det, sizeof(det), "win_tps=%.1f<%.1f(ref=%.1f)",
@@ -942,6 +965,10 @@ public:
                 if (seg_win.rnds > 0 && sw_log) {
                     qz_sw_seg_log(in_df ? "dflash2" : "mtp", seg_start_pos, seg_win.seg, seg_win.rnds, seg_win.seg_ms, "end");
                 }
+                st.n_switch = n_switches;
+                st.sw_mtp_ms = tot_mtp_ms;
+                st.sw_df_ms = tot_df_ms;
+                st.sw_catch_ms = sw_catchup_ms;
                 if (pending_rows > 0) {
                     engine.commit_pending((int) engine.toks.size(), pending_rows);
                     pending_rows = 0;
@@ -1534,6 +1561,26 @@ private:
             return engine.run_prompt(prompt, n);
         }
 
+        // progress: one stamped line per chunk, once the prompt has more than one chunk
+        // of new rows (a cached or short prompt stays quiet). The chunk loops below call
+        // pf_line after each chunk; the snapshot path hands it to the prefix cache.
+        const auto pf_t0 = std::chrono::steady_clock::now();
+        auto pf_tc = pf_t0;
+        int pf_prev = 0;
+        bool pf_on = false;
+        auto pf_line = [&](int b, int total) {
+            if (!pf_on) return;
+            sync_prefill();
+            const auto t = std::chrono::steady_clock::now();
+            const double ms = std::chrono::duration<double, std::milli>(t - pf_tc).count();
+            qz_stamp(stderr);
+            fprintf(stderr, "#%d prefill %d/%d %.0f t/s %.1f s\n", req_id, b, total,
+                    ms > 0.0 ? 1000.0 * (b - pf_prev) / ms : 0.0,
+                    std::chrono::duration<double>(t - pf_t0).count());
+            pf_tc = t;
+            pf_prev = b;
+        };
+
         if (engine.df_cache) {
             // DFlash2 prefix reuse: only restore a snapshot when the draft KV ring
             // still holds every row needed for the new prompt's sliding window.
@@ -1569,12 +1616,15 @@ private:
                 const int * head = std::find(prompt + 1, prompt + n, message_start);
                 prefix.head = head < prompt + n ? (int) (head - prompt) : -1;
             }
+            pf_on = end - start > P4_M;
+            pf_prev = start;
             for (int a = start; a < end && !aborted;) {
                 const int limit = std::min(end, (a / P4_M + 1) * P4_M);
                 const int b = (int) (std::find(prompt + a + 1, prompt + limit, message_start) - prompt);
                 engine.chunk(prompt + a, a, b - a, draft_floor, mm);
                 ++st.prefill_cycles;
                 if (!prefix.slots.empty()) prefix.take(b);
+                pf_line(b, end);
                 a = b;
             }
             return prefill_tail(prompt, end, st, mm);
@@ -1586,11 +1636,13 @@ private:
             const int end = n - 1;
             reset();
             st.n_cached = 0;
+            pf_on = end > P4_M;
             for (int a = 0; a < end && !aborted;) {
                 const int limit = std::min(end, (a / P4_M + 1) * P4_M);
                 const int b = (int) (std::find(prompt + a + 1, prompt + limit, message_start) - prompt);
                 engine.chunk(prompt + a, a, b - a, 0, mm);
                 ++st.prefill_cycles;
+                pf_line(b, end);
                 a = b;
             }
             return prefill_tail(prompt, end, st, mm);
@@ -1628,6 +1680,10 @@ private:
             return 0;
         };
         h.sync = [&] { sync_prefill(); };
+        h.prog = [&](int b, int total, double tps, double tot_s) {
+            qz_stamp(stderr);
+            fprintf(stderr, "#%d prefill %d/%d %.0f t/s %.1f s\n", req_id, b, total, tps, tot_s);
+        };
         h.aborted = [&] { return aborted || (yfl && yfl->load()); };
         h.shrink = [&](int a, int b) {   // today's boundary: the first message start in
             const int limit = std::min(b, (a / P4_M + 1) * P4_M);   // (a, the next P4_M multiple)

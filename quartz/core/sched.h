@@ -21,6 +21,7 @@
 #include "capi.h"
 #include "core/devices.h"
 #include "core/env.h"
+#include "mem.h"                   // qz_stamp: the engine's lines carry the server's timestamp
 
 #include <atomic>
 #include <chrono>
@@ -282,6 +283,7 @@ private:
     void finish_locked(const std::shared_ptr<qz_req> & r, int rc, int stop) {
         r->st = r->acc;
         r->st.stop = stop;
+        r->st.req_id = r->id;
         r->rc = rc;
         r->state = qz_req::DONE;
         r->cv.notify_all();
@@ -299,6 +301,10 @@ private:
         r.acc.decode_cycles += r.st.decode_cycles;
         r.acc.decode_tok += r.st.decode_tok;
         r.acc.wide_cycles += r.st.wide_cycles;
+        r.acc.n_switch += r.st.n_switch;
+        r.acc.sw_mtp_ms += r.st.sw_mtp_ms;
+        r.acc.sw_df_ms += r.st.sw_df_ms;
+        r.acc.sw_catch_ms += r.st.sw_catch_ms;
         if (r.slice == 0) r.acc.n_cached = r.st.n_cached;
         r.acc.n_prompt = r.n_prompt0;
         r.acc.dspine = r.st.dspine;
@@ -345,10 +351,12 @@ private:
                 r->state = qz_req::QUEUED;         // round robin: the back of the queue
                 r->t_yield = std::chrono::steady_clock::now();
                 queue.push_back(r);
-                if (slog)
+                if (slog) {
+                    qz_stamp(stderr);
                     fprintf(stderr, "qz_sched: yield id %d slice %d pos %d emitted %d (%d this slice, %.2f tok/rnd)\n",
                             r->id, r->slice - 1, r->n_prompt, (int) r->emitted.size(), r->st.n_gen,
                             r->st.decode_cycles ? (double) r->st.decode_tok / r->st.decode_cycles : 0.0);
+                }
                 return;
             }
             // done after all (max_new reached, or the output ends in a stop id): the
@@ -357,11 +365,14 @@ private:
         }
         // an abort that landed after the arch's last check still ends the request
         if (r->abort && r->st.stop != 2 && r->st.stop != 3) r->acc.stop = 2;
-        if (slog)
+        if (slog && r->slice > 0) {   // a single-slice request: the server's done line covers it
+            qz_stamp(stderr);
             fprintf(stderr, "qz_sched: done id %d slice %d emitted %d (%d this slice, %.2f tok/rnd) stop %d\n",
                     r->id, r->slice, (int) r->emitted.size(), r->st.n_gen,
                     r->st.decode_cycles ? (double) r->st.decode_tok / r->st.decode_cycles : 0.0, r->acc.stop);
+        }
         r->st = r->acc;
+        r->st.req_id = r->id;
         r->rc = rc;
         r->state = qz_req::DONE;
         r->cv.notify_all();
@@ -430,11 +441,13 @@ private:
                         r->yld = can_yield_ctx ? can_yield_ctx() : false;
                         r->n_cb = 0;
                         slice_t0 = std::chrono::steady_clock::now();
-                        if (r->slice > 0 && slog)          // a resume: the request was out since its yield
+                        if (r->slice > 0 && slog) {        // a resume: the request was out since its yield
+                            qz_stamp(stderr);
                             fprintf(stderr, "qz_sched: resume id %d slice %d pos %d emitted %d, gap %.1f ms\n",
                                     r->id, r->slice, r->n_prompt, (int) r->emitted.size(),
                                     std::chrono::duration<double, std::milli>(
                                         std::chrono::steady_clock::now() - r->t_yield).count());
+                        }
                     }
                 } else {
                     return;                             // stopping, drained

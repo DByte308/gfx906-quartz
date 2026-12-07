@@ -21,6 +21,9 @@ typedef struct qz_stats {
     int n_cached;                   // prompt tokens from the prefix cache
     int dspine;                     // speculative mode: Qwen4 1=MTP, 2=DFlash2 serial
     int wide_cycles;                // DSpine rounds with the 12-row verify
+    int n_switch;                   // MTP <-> DFlash2 switches during decode (Qwen4 switch mode)
+    double sw_mtp_ms, sw_df_ms, sw_catch_ms;   // decode ms in each drafter, and the switch catch-up
+    int req_id;                     // the request's scheduler id: the #N of the log lines
 } qz_stats;
 
 typedef bool (*qz_emit_cb)(void * user, const int32_t * toks, int n);
