@@ -95,6 +95,13 @@ Qwen4 runs one request at a time and keeps prefix checkpoints for the resident s
 | `QZ_QWEN4_TILESKIP` | on | Qwen4 prefill: attention skips 16-key tiles that no row of a 64-row query tile can see under QSA. Bit-identical. `0` scans every tile |
 | `QZ_QWEN4_SCOREGEMM` | on | Qwen4 prefill scores the QSA indexer for four rows per block (`qsa_score_gemm`). `0` uses the bit-identical per-row kernel (`qsa_score_tiles`) |
 | `QZ_QWEN4_SCORECHK` | off | Qwen4 prefill: run both indexer scoring kernels and print how many scores differ bitwise (`qwen4 scorechk:` lines). Slow; a unit test |
+| `QZ_RLOG` | off | Qwen4: one line per request with the drafts proposed and accepted (MTP, prompt lookup, DFlash2 widths) |
+| `QZ_QWEN4_V4_MEGA` | off | Qwen4: a 4-row verify runs the per-row persistent kernel (`q4_verify<4>`) instead of the 4-row HIP-graph verifier. Same tokens; for A/B timing |
+| `QZ_QWEN4_PLAN` | off | Qwen4: stop after the load plan and its memory ledger, before any GPU call |
+| `QZ_QWEN4_LOAD` | off | Qwen4: load every card's weights, report, free them and stop: a load test without a run |
+| `QWEN4_NODUMP` | unset | Qwen4 reference runner: run without writing the tensor dumps its dump directory asks for |
+| `QZ_LOAD_TIMING` | off | Print the weight loader's allocation and upload times |
+| `QZ_SERIAL_HOST_ALLOC` | off | The loader pins host memory on the calling thread instead of beside the device uploads; for timing the overlap |
 | `QZ_PLAIN` | off | Qwen: decode plain autoregressive (one target forward per token, no MTP head and no DSpine draft/verify) for the whole answer, a reference for A/B runs; with `--drafter`, DSpine's feature context rings are still kept filled |
 | `QZ_DS_ROWS` | unset | Inkling: `2`..`8` fixes the DSpark round's rows, the anchor and its drafts. Unset, each round picks its width from the recent acceptance and the measured round times |
 | `QZ_INK_BROWS` | unset | Inkling: `2`..`8` fixes each batched stream's rows (within the round's row cap, `QZ_INK_WMAX`). Unset, they follow each stream's acceptance and the measured round times |

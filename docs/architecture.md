@@ -194,6 +194,14 @@ against `qwen4_hparams.h` and prints what the file carries when they differ.
   start of the next round. Greedy keeps the draft only when it equals the
   row's pick. Under a sampler the draft is sampled and accepted with probability
   `min(1, p / q)`. `QZ_QWEN4_MTP=3` drafts two tokens and verifies three rows.
+- **Prompt lookup** (`QZ_QWEN4_PL`, on). Before a round, the last few tokens are
+  matched against the earlier context (prompt and output); a match proposes its
+  continuation as up to 7 drafts, verified as one wider round (4 or 8 rows)
+  instead of the MTP round. A round after a wide one runs the head's own pick at
+  T=2, since the MTP head's state then trails. It runs in MTP-only decode and in
+  the switch's MTP stretches. Greedy keeps drafts while they equal the row's
+  pick; a sampler treats each lookup draft as a point mass (kept with p(d),
+  otherwise drawn from p without d), so the output distribution is unchanged.
 - **Verify rows equal the decode step bit for bit**, so greedy output is the
   same with plain decoding, MTP 2 and MTP 3. The arch compiles without FP
   contraction (`qwen4_prelude.h`), because the compiler fused different mul+add
@@ -209,12 +217,23 @@ against `qwen4_hparams.h` and prints what the file carries when they differ.
   exponential cooldown backoff on quick probe relapses. DFlash2's KV ring stays
   live on every MTP round, while target hidden states during DFlash2 stretches
   are staged into the unused prefill buffer (`P[c].R`) and batch-filled into the
-  MTP KV cache only on DFlash2-to-MTP hand-offs.
+  MTP KV cache only on DFlash2-to-MTP hand-offs. Each DFlash2 round picks its
+  verify width T in {2, 3, 4, 8} for the most expected tokens per ms, from the
+  drafter's confidences and the measured round times (`QZ_QWEN4_DFLASH2_DYN`).
+  A DFlash2 stretch is judged only once it holds `QZ_Q4SW_WIN` tokens, so short
+  T=2 rounds cannot end it early.
 - **Sequence store and time slicing** behind `QZ_QWEN4_YIELD=1` (phase 1: the
   contiguous caches are saved and restored as 64-row pages, no page pool yet).
   Without it requests run one at a time. There is no batched decode yet.
 - **Images** (`--mmproj`) use the `qwen3vl_merger` encoder split over both cards,
   with M-RoPE positions in prefill and a per-request RoPE shift in decode. Image
   requests never yield.
+- **Four cards** (`make tp4`, experimental): two TP2 pairs in a pipeline, cards
+  0,1 run layers 0-19 and cards 2,3 run layers 20-39, the head and MTP. In decode
+  the first pair pushes the residual into a mailbox on the second pair and sets a
+  flag; in prefill two residual slots let the first pair start chunk k+1 while
+  the second runs chunk k. Plain and MTP only (no DFlash2, no images), verify up
+  to 4 rows. Not yet validated on four physical GPUs: the `QZ_VIRT=2` test setup
+  gives each card 30 CUs, and the decode kernels give wrong output on 30-block grids.
 - **Memory** is checked before the load by `qwen4_preflight.h`: VRAM per card,
   and the pinned host memory, which must be under 90 % of what is available.

@@ -1618,7 +1618,7 @@ __device__ __forceinline__ void p4_moe_body_128(const int4 tl, int bx,
         const char * __restrict__ W, const __half * __restrict__ sw, const char * __restrict__ W2, const __half * __restrict__ sw2,
         int64_t ldw, const int * __restrict__ perm, const int8_t * __restrict__ Ag, const float * __restrict__ sag, int Mp, int K,
         float * __restrict__ C, int ldc, int N, const p4_swo so) {
-    constexpr int BN = 64, NT = 32, RG = 8, RR = 16, NH = 2;
+    constexpr int BN = 64, NT = 32, RR = 16, NH = 2;
     __shared__ union {
         struct { pf_u32x4 wlo[128][4], whi[128][4]; unsigned short wd[4][128]; pf_xrow x[BN]; float xd[BN][4]; } g;
         struct { float a[32][BN + 1]; float u[BN * 32]; } f;

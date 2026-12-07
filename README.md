@@ -101,7 +101,7 @@ The forward pass quartz implements is in [docs/inkling2.md](docs/inkling2.md).
 
 | Feature | Details |
 |:---|:---|
-| **Speculative decode** | **MTP** is on by default (`QZ_QWEN4_MTP=0` turns it off): the model's own MTP block drafts one token per round and verifies it with the anchor in one 2-row pass. With a **DFlash2** `--drafter`, decode runs up to 8-row verify rounds (`QZ_QWEN4_DFLASH2_T`) and dynamically switches between MTP and DFlash2 on MTP saturation and measured wall-time throughput (`QZ_QWEN4_SWITCH=0` or `QZ_NO_SWITCH=1` keeps DFlash2 for the whole answer). All modes keep greedy output bit-identical to plain decoding and preserve the sampler's distribution |
+| **Speculative decode** | **MTP** is on by default (`QZ_QWEN4_MTP=0` turns it off): the model's own MTP block drafts one token per round and verifies it with the anchor in one 2-row pass. With a **DFlash2** `--drafter`, decode runs up to 8-row verify rounds (`QZ_QWEN4_DFLASH2_T`) with the width picked per round from the drafter's confidence, and dynamically switches between MTP and DFlash2 on MTP saturation and measured wall-time throughput (`QZ_QWEN4_SWITCH=0` or `QZ_NO_SWITCH=1` keeps DFlash2 for the whole answer). **Prompt lookup** (`QZ_QWEN4_PL`) drafts up to 7 tokens copied from earlier context when the output repeats it (code edits, quoting). All modes keep greedy output bit-identical to plain decoding and preserve the sampler's distribution |
 | **Sparse attention** | Past the first 2,051 positions the model's indexer keeps the best 2,048 keys for each query (QSA). Prefill skips the key tiles no query sees, and decode reads only the kept positions |
 | **Engram table** | The 21.8 GB n-gram embedding table stays in pinned host RAM; each token reads its 16 rows from there |
 | **Persistent decode** | One kernel per card runs the whole model for each token, or each MTP round |
@@ -109,7 +109,8 @@ The forward pass quartz implements is in [docs/inkling2.md](docs/inkling2.md).
 | **Prefix cache** | Up to six recurrent-state checkpoints in host memory; a prompt that extends one reuses its KV rows on the cards |
 | **Context** | Default 262,144 tokens (engine supports up to 1M as VRAM allows) |
 | **Images** | With `--mmproj`: the qwen3vl_merger encoder, images in chat as on Qwen3.8 (8..4096 tokens each) |
-| **Not supported** | Four cards, concurrent batching (time slicing is behind `QZ_QWEN4_YIELD=1`) |
+| **Four cards** | Experimental (`make tp4`): two TP2 pairs in a pipeline, plain or MTP only; not yet validated on four physical GPUs |
+| **Not supported** | Concurrent batching (time slicing is behind `QZ_QWEN4_YIELD=1`) |
 
 <img src="docs/images/bench/qwen4-35b-a3b.jpg" alt="Qwen4-35B-A3B Q8_0 on 2x MI50: session prompt processing, token generation, and context up to 264K tokens" width="880">
 
@@ -167,8 +168,10 @@ python3 quartz/server/quartz_server.py \
   --mmproj <projector.gguf>
 ```
 
-The server listens on `127.0.0.1:8090` (`--host 0.0.0.0` exposes it). It has
-**no authentication**: keep it behind a firewall or a reverse proxy. Concurrent
+The server listens on `127.0.0.1:8090` (`--host 0.0.0.0` exposes it). With no key
+set it answers every request, so keep it behind a firewall or a reverse proxy, or
+set an access key (`QZ_API_KEY_FILE`; [server](docs/server.md)). It also serves a
+web UI (chat and a monitor) at `/`, and the monitor's numbers at `GET /stats`. Concurrent
 requests take turns in time slices and decode together in batches
 ([concurrent serving](docs/concurrent-serving.md)); on Qwen4 they run one at a time
 unless `QZ_QWEN4_YIELD=1` turns on time slicing.

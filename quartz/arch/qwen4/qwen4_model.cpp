@@ -30,7 +30,6 @@ namespace q40 {
 #include "qwen4_dflash2_cache.h"
 #include "qwen4_engine.h"
 #include "qwen4_prefill.h"
-#include "qwen4_verify_probe.h"
 
 // The tensor families of the qwen4exp GGUF, as pinned by llama.cpp's MODEL_TENSORS
 // (merged #33626, gguf-py constants.py). Matched loosely over layer-name suffixes so a
@@ -1945,11 +1944,6 @@ private:
         for (int i = 1; i < 4; ++i)
             if (TS[i] <= max_fit_T && e[i] / MS[i] > e[best] / MS[best]) best = i;
         return TS[best];
-    }
-
-    qz_spec_out greedy_verify(int draft) {
-        const int target = engine.best_token();
-        return {target, target == draft};
     }
 
     qz_spec_out accept(qz_sampler & sampler, qz_sampler & proposal, int draft) {

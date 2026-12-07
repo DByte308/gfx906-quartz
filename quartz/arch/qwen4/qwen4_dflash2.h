@@ -1991,18 +1991,6 @@ struct q4_df_fast {
         if (out_dist) *out_dist = *C[0].out_dist_h;
         return true;
     }
-
-    std::array<int, DFF_P> propose(
-            int anchor, int abs_pos,
-            const char * const emb_v[2], const __half * const emb_s[2],
-            const char * const out_v[2], const __half * const out_s[2],
-            const double * const inv_freq[2],
-            const __half * const ring_k[2], const __half * const ring_v[2]) {
-        std::array<int, DFF_P> out{};
-        if (!propose_checked(anchor, abs_pos, emb_v, emb_s, out_v, out_s, inv_freq, ring_k, ring_v, out))
-            out.fill(-1);
-        return out;
-    }
 };
 
 }  // namespace q40
