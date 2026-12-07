@@ -689,9 +689,8 @@ __device__ __forceinline__ void cy_fl_pair(cy_v4 a, cy_v4 b, __half * dst) {
 __device__ __forceinline__ void cy_fl_flash(
         const __half * __restrict__ kv_k, const __half * __restrict__ kv_v, const __half * __restrict__ q16,
         float * __restrict__ pm, float * __restrict__ pl, float * __restrict__ pacc,
-        int pos, __half * buf, __half * pw, int tid, int ns, const uint8_t * keep, const int * glist = nullptr,
-        int sp_override = -1) {
-    const int sp = sp_override >= 0 ? sp_override : (int) blockIdx.x;
+        int pos, __half * buf, __half * pw, int tid, int ns, const uint8_t * keep, const int * glist = nullptr) {
+    const int sp = blockIdx.x;
     if (sp >= ns) return;
     __builtin_amdgcn_s_dcache_inv();
     const int w = tid >> 6, lane = tid & 63;
@@ -2844,32 +2843,23 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
                 }
                 const int ns = nb < Q4_FL_NS ? nb : Q4_FL_NS;
                 const bool sflash = SPARSE && sparse_any;
-                const bool par_sflash = sflash && (T <= 2) && (nb >= T);
-                const int ns_fl = par_sflash ? ((nb / T) < Q4_FL_NS ? (nb / T) : Q4_FL_NS) : ns;
                 {
                     // Dense rounds keep the shared flash (extra splits carry exact zeros);
-                    // sparse rounds flash each row over its own list (in parallel for T <= 2).
-                    if (par_sflash) {
-                        const int t = blockIdx.x / ns_fl;
-                        const int sp = blockIdx.x % ns_fl;
-                        if (t < T) {
-                            const int pos = pos0 + t;
-                            const bool g = Ap[0].index_gather && pos >= QSA_FIRST;
-                            cy_fl_flash(L.kc, L.vc, Ap[t].q16, Ap[t].fl_pm, Ap[t].fl_pl, Ap[t].fl_pacc, pos,
-                                        sm.fl.buf, sm.fl.pw, tid, ns_fl, keep[t],
-                                        g ? Ap[t].index_list : nullptr, sp);
-                        }
-                        bar();
-                    } else if (sflash) {
+                    // sparse rounds flash each row over its own list with the solo row's
+                    // splits (its partial sums in the plain step's order, so MTP stays
+                    // bit-equal to plain), the rows back to back in each block: their
+                    // partials are per row, so one grid barrier covers them all.
+                    if (sflash) {
                         #pragma unroll
                         for (int t = 0; t < T; ++t) {
                             const int pos = pos0 + t;
                             const bool g = Ap[0].index_gather && pos >= QSA_FIRST;
+                            if (t) __syncthreads();   // the block's LDS tile buffers, reused
                             cy_fl_flash(L.kc, L.vc, Ap[t].q16, Ap[t].fl_pm, Ap[t].fl_pl, Ap[t].fl_pacc, pos,
                                         sm.fl.buf, sm.fl.pw, tid, ns, keep[t],
                                         g ? Ap[t].index_list : nullptr);
-                            bar();
                         }
+                        bar();
                     } else {
                         cy_fl_flash_t<T>(L.kc, L.vc, Ap, pos0, sm.fl.buf, sm.fl.pw, tid, ns, keep, nullptr);
                         bar();
@@ -2883,8 +2873,8 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
                     const int npv = row_g ? Ap[t].index_list[0] * CRATIO + (pos + 1) % CRATIO
                                           : (SPARSE && sparse_any ? pos + 1 : pos0 + T);
                     const int ntile = (npv + Q4_FL_TP - 1) / Q4_FL_TP;
-                    const int ns_act = ntile < ns_fl ? ntile : ns_fl;
-                    const size_t base = (size_t) h * ns_fl;
+                    const int ns_act = ntile < ns ? ntile : ns;
+                    const size_t base = (size_t) h * ns;
                     if (tid < 64) {
                         const float mi = tid < ns_act ? Ap[t].fl_pm[base + tid] : Q4_FBIG;
                         const float M = cy_fl_wmax(mi);
