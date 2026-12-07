@@ -249,10 +249,11 @@ async function banner() {
     CTX_MAX = (typeof m.max_ctx === "number" && m.max_ctx > 0) ? m.max_ctx : null;
     $("model").textContent = m.id + " · ctx " + number(m.max_ctx);
     $("health").textContent = "";
-    // Qwen4 has no vision path (docs/requirements.md): say so before a picture is refused.
-    if (/qwen4/i.test(m.id)) {
-      $("img").title = "Qwen4 has no vision path — the server answers 400";
-    }
+    // No capability is guessed from the model's name here. The image path is the server's
+    // own live state, and the picture below is drawn from /stats: model.vision is true when
+    // a --mmproj projector is attached. (The old rule read the model's name and pronounced
+    // the image path dead, citing docs/requirements.md — upstream shipped the encoder, the
+    // sentence became a lie, and it greyed the control on a box that was taking pictures.)
   } catch (e) {
     $("model").textContent = "/v1/models unreachable: " + e.message;
   }
@@ -848,9 +849,20 @@ function drawAll(t1) {
   }
 }
 
+// The image control's verdict, from the server's answer and nothing else: `model.vision`
+// is the live attach state. No model-name rule, no invented capability: an attached
+// projector opens the control, a server without one says why before a picture is refused.
+// null = the answer says nothing about the model, so the page stays silent.
+function imageNote(s) {
+  if (!s || !s.model) return null;
+  return s.model.vision ? "" : "no image path on this server — the server answers 400";
+}
+
 function paint(s, nowMs) {
   renderTiles(tiles(s));
   renderCards(s);
+  const imgnote = imageNote(s);
+  if (imgnote !== null) $("img").title = imgnote;
   pushSample(MON.samples, s, nowMs);
   drawAll(nowMs);
   const inflight = gbn(s.in_flight) || 0;
@@ -939,7 +951,7 @@ $("prompt").focus();
 window.__quartz = { readSSE, params, chat,
   front: { renderMeta, setCtx },
   monitor: { tiles, sampleOf, pushSample, chartData, cardNames, scaleFor, xTicks, drawChart,
-             paint, pollMonitor, setMonitor, drawAll, MON, fmt, gbn, gb, clock,
+             paint, pollMonitor, setMonitor, drawAll, imageNote, MON, fmt, gbn, gb, clock,
              POLL_MS, WINDOW_S, PALETTE } };
 </script>
 </body>

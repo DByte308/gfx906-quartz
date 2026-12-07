@@ -278,6 +278,29 @@ async function main() {
           p.byId("monstamp").textContent);
     check("an idling engine raises no chat warning", p.byId("monmess").textContent === "",
           p.byId("monmess").textContent);
+    // the image control carries the server's verdict, not a rule about a model's name
+    check("a server answering vision:false says why on the image control",
+          /no image path on this server/.test(p.byId("img").title), p.byId("img").title);
+    check("no capability rule is keyed to the model's name (this arch takes pictures through --mmproj)",
+          !/qwen4/i.test(p.byId("img").title) && !/has no vision/.test(html),
+          p.byId("img").title);
+  }
+
+  // 4b. The same page on an answer that says the image path is open: a --mmproj projector
+  // attached after the model info was read is the live state the field now reports.
+  {
+    const withProj = flat({ model: { id: "quartz-qwen4-35b-a3b", arch: "qwen4exp",
+                                     name: "Qwen4-35B-A3B", max_ctx: 262144,
+                                     vision: true, dspine: true } });
+    const p = loadPage({ stats: withProj });
+    p.api.monitor.paint(withProj, 1_796_556_614_000);
+    check("an attached projector leaves the image control open — no note, no grey",
+          p.byId("img").title === "", p.byId("img").title);
+    check("the verdict has three honest states: open, closed with a reason, silent",
+          M.imageNote(null) === null && M.imageNote({}) === null
+          && M.imageNote({ model: { vision: true } }) === ""
+          && /the server answers 400/.test(M.imageNote({ model: { vision: false } })),
+          "imageNote changed");
   }
 
   // 5. Chart data: one metric per chart, one line per GPU, nulls as gaps.
