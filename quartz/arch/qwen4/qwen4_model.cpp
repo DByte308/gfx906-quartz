@@ -262,7 +262,7 @@ public:
     bool supports_yield() const override { return q40_yield_enabled(); }
 
     ~q4_ctx() override {
-        for (int c = 0; c < 2; ++c) {
+        for (int c = 0; c < QZ_NC; ++c) {
             if (prefix.slots.empty()) break;
             (void) hipSetDevice(qz_dev_of(c));
             (void) hipStreamSynchronize(engine.P[c].st);
@@ -308,8 +308,8 @@ public:
             state.bytes = QR_RECURRENT * sizeof(float);
             qz_blob hidden;
             hidden.bytes = HCD * sizeof(float);
-            hipStream_t streams[2];
-            for (int c = 0; c < 2; ++c) {
+            hipStream_t streams[QZ_NC];
+            for (int c = 0; c < QZ_NC; ++c) {
                 state.live[c] = engine.C[c].recurrent;
                 hidden.live[c] = engine.C[c].mtp_hidden;
                 streams[c] = engine.P[c].st;
@@ -319,15 +319,16 @@ public:
             if (round_dev[0]) {
                 qz_blob round;
                 round.bytes = round_bytes;
-                for (int c = 0; c < 2; ++c) round.live[c] = round_dev[c];
+                for (int c = 0; c < QZ_NC; ++c) round.live[c] = round_dev[c];
                 blobs.push_back(round);
             }
-            prefix.init(blobs, Q40_PREFIX_SLOTS, streams, 2);
+            prefix.init(blobs, Q40_PREFIX_SLOTS, streams, QZ_NC);
             store_init();   // the store's saves and restores go through the pcache slots
         }
-        for (int c = 0; c < 2; ++c) {
+        for (int lc = 0; lc < 2; ++lc) {
+            const int c = Q4_HEAD0 + lc;
             engine.on(c);
-            topk[c] = engine.alloc<float2>((size_t) Q4_TMAX * QZ_TOPK_NB * QZ_TOPK, false);
+            topk[lc] = engine.alloc<float2>((size_t) Q4_TMAX * QZ_TOPK_NB * QZ_TOPK, false);
         }
         return true;
     }
@@ -412,7 +413,7 @@ public:
             int last_pos = -1;
             int prev_n_acc = 0;
             q4c_mtp_cu prev_cu[2] = {};
-            const float * draft_hid[2] = {engine.Y[0].h.R, engine.Y[1].h.R};
+            const float * draft_hid[2] = {engine.Y[Q4_HEAD0].h.R, engine.Y[Q4_HEAD0 + 1].h.R};
             if (fast_draft && engine.use_verify && max_new > 1) {
                 per_round = true;
                 df_ran = true;
@@ -575,12 +576,13 @@ public:
                     prev_n_acc = std::min(rr_hdr.prev_n_acc, Q4_MTP_TMAX - 1);
                     last_pos = rr_hdr.last_pos;
                     for (int k = 0; k < prev_n_acc; ++k)
-                        for (int c = 0; c < 2; ++c) {
-                            prev_cu[c].tok[k] = rr_hdr.cu_tok[k];
-                            prev_cu[c].pos[k] = rr_hdr.cu_pos[k];
-                            prev_cu[c].hid[k] = engine.Y[c].rows[k].R;
+                        for (int lc = 0; lc < 2; ++lc) {
+                            const int c = Q4_HEAD0 + lc;
+                            prev_cu[lc].tok[k] = rr_hdr.cu_tok[k];
+                            prev_cu[lc].pos[k] = rr_hdr.cu_pos[k];
+                            prev_cu[lc].hid[k] = engine.Y[c].rows[k].R;
                         }
-                    for (int c = 0; c < 2; ++c) draft_hid[c] = engine.Y[c].rows[prev_n_acc].R;
+                    for (int lc = 0; lc < 2; ++lc) draft_hid[lc] = engine.Y[Q4_HEAD0 + lc].rows[prev_n_acc].R;
                 } else next = smp ? sample(sampler) : next;
                 ++st.decode_cycles;
                 int T = 2;
@@ -620,18 +622,19 @@ public:
                         prev_n_acc = result.accepted ? 1 : 0;
                         if (result.accepted) {
                             engine.toks.push_back(vtoks[1]);
-                            for (int c = 0; c < 2; ++c) {
-                                prev_cu[c].tok[0] = vtoks[1];
-                                prev_cu[c].pos[0] = pos + 1;
-                                prev_cu[c].hid[0] = engine.Y[c].rows[0].R;
-                                draft_hid[c] = engine.Y[c].rows[1].R;
+                            for (int lc = 0; lc < 2; ++lc) {
+                                const int c = Q4_HEAD0 + lc;
+                                prev_cu[lc].tok[0] = vtoks[1];
+                                prev_cu[lc].pos[0] = pos + 1;
+                                prev_cu[lc].hid[0] = engine.Y[c].rows[0].R;
+                                draft_hid[lc] = engine.Y[c].rows[1].R;
                             }
                             ++accepted;
                             why = emit(vtoks[1]);
                             if (why || st.n_gen == max_new) break;
                             next = sample(sampler, 1);
                         } else {
-                            for (int c = 0; c < 2; ++c) draft_hid[c] = engine.Y[c].rows[0].R;
+                            for (int lc = 0; lc < 2; ++lc) draft_hid[lc] = engine.Y[Q4_HEAD0 + lc].rows[0].R;
                             next = result.id;
                         }
                     } else {
@@ -645,16 +648,17 @@ public:
                         accepted += m;
                         for (int k = 0; k < m; ++k) {
                             engine.toks.push_back(vtoks[k + 1]);
-                            for (int c = 0; c < 2; ++c) {
-                                prev_cu[c].tok[k] = vtoks[k + 1];
-                                prev_cu[c].pos[k] = pos + 1 + k;
-                                prev_cu[c].hid[k] = engine.Y[c].rows[k].R;
+                            for (int lc = 0; lc < 2; ++lc) {
+                                const int c = Q4_HEAD0 + lc;
+                                prev_cu[lc].tok[k] = vtoks[k + 1];
+                                prev_cu[lc].pos[k] = pos + 1 + k;
+                                prev_cu[lc].hid[k] = engine.Y[c].rows[k].R;
                             }
                             why = emit(vtoks[k + 1]);
                             if (why || st.n_gen == max_new) break;
                         }
                         if (why || st.n_gen == max_new) break;
-                        for (int c = 0; c < 2; ++c) draft_hid[c] = engine.Y[c].rows[m].R;
+                        for (int lc = 0; lc < 2; ++lc) draft_hid[lc] = engine.Y[Q4_HEAD0 + lc].rows[m].R;
                         next = target;
                     }
                 }
@@ -730,11 +734,12 @@ public:
                         const int k = std::min(prev_n_acc, std::max(0, f - 1 - last_pos));
                         if (k > 0) {
                             engine.commit_pending(f, k);
-                            const float * hid[2] = {engine.Y[0].rows[k].R, engine.Y[1].rows[k].R};
+                            const float * hid[2] = {engine.Y[Q4_HEAD0].rows[k].R, engine.Y[Q4_HEAD0 + 1].rows[k].R};
                             engine.launch_mtp(k, prev_cu, tok_f, f, hid, 1, nullptr);
                         }
                         if (last_pos >= 0)   // the hidden of row f - 1 for the next mtp_fill
-                            for (int c = 0; c < 2; ++c) {
+                            for (int lc = 0; lc < 2; ++lc) {
+                                const int c = Q4_HEAD0 + lc;
                                 engine.on(c);
                                 QR_CHECK(hipMemcpyAsync(engine.C[c].mtp_hidden, engine.Y[c].rows[k].R,
                                                          HCD * sizeof(float), hipMemcpyDeviceToDevice, engine.P[c].st));
@@ -776,15 +781,15 @@ private:
 
     // the store's positional arrays in the gathered page block, per card
     struct seq_buf { char * dev; size_t off, slice; };
-    std::vector<seq_buf> seq_bufs[2];
-    size_t seq_page_bytes = 0, seq_blob_bytes = 0;
+    std::vector<seq_buf> seq_bufs[QZ_NC];
+    size_t seq_page_bytes[QZ_NC] = {}, seq_blob_bytes = 0;
 
     // the carried round: the loop's state between rounds gathered into one block per
     // card (the staged GDN / PLE replay of the pending rows, the round's three hidden
     // rows), riding in a pcache blob and the store's blob like `recurrent`; rr holds the
     // scalars a prefill that restored one hands generate
-    std::vector<seq_buf> round_bufs[2];
-    float * round_dev[2] = {};
+    std::vector<seq_buf> round_bufs[QZ_NC];
+    float * round_dev[QZ_NC] = {};
     size_t round_bytes = 0;
     q4_round_hdr rr_hdr{};
     bool rr_live = false;
@@ -794,7 +799,7 @@ private:
     // gdn_rep_y / conv / ba and ple_pending, the catch-up hiddens prev_cu.hid and the
     // draft input draft_hid, i.e. rows[0..prev_n_acc].R)
     void round_init() {
-        for (int c = 0; c < 2; ++c) {
+        for (int c = 0; c < QZ_NC; ++c) {
             engine.on(c);
             size_t off = sizeof(q4_round_hdr);   // the header, then the pieces, the same layout per card
             auto add = [&](const void * dev, size_t bytes) {
@@ -813,7 +818,7 @@ private:
             add(engine.Y[c].rows[2].R, (size_t) HCD * sizeof(float));
             round_bytes = off;
         }
-        for (int c = 0; c < 2; ++c) {
+        for (int c = 0; c < QZ_NC; ++c) {
             engine.on(c);
             round_dev[c] = engine.alloc<float>(round_bytes / sizeof(float), false);
         }
@@ -841,7 +846,7 @@ private:
 
     // the round's pieces into the blob's block, stream-ordered before the snapshot's D2H
     void round_gather(const q4_round_hdr & h) {
-        for (int c = 0; c < 2; ++c) {
+        for (int c = 0; c < QZ_NC; ++c) {
             engine.on(c);
             QR_CHECK(hipMemcpyAsync(round_dev[c], &h, sizeof h, hipMemcpyHostToDevice, engine.P[c].st));
             for (const auto & b : round_bufs[c])
@@ -855,7 +860,7 @@ private:
     void round_scatter(const q4_round_hdr & h) {
         rr_hdr = h;
         rr_live = true;
-        for (int c = 0; c < 2; ++c) {
+        for (int c = 0; c < QZ_NC; ++c) {
             engine.on(c);
             for (const auto & b : round_bufs[c])
                 QR_CHECK(hipMemcpyAsync(b.dev, (const char *) round_dev[c] + b.off, b.slice,
@@ -869,7 +874,7 @@ private:
     // 64-row page, and the fixed state (the recurrent blob, the MTP input hidden). The
     // identity page mapping: no pool, ensure/commit/map/grow touch nothing at npg 0.
     void store_init() {
-        for (int c = 0; c < 2; ++c) {
+        for (int c = 0; c < QZ_NC; ++c) {
             engine.on(c);
             size_t off = 0;
             auto add = [&](const void * dev, size_t slice) {
@@ -877,7 +882,7 @@ private:
                 off += slice;
             };
             for (int il = 0; il < (engine.use_mtp ? NLA : NL); ++il)
-                if (is_attn(il)) {
+                if (is_attn(il) && q4_owns_layer(c, il)) {
                     add(engine.C[c].kc[il], (size_t) 64 * HD * sizeof(__half));
                     add(engine.C[c].vc[il], (size_t) 64 * HD * sizeof(__half));
                     if (engine.sparse_attention) {
@@ -887,27 +892,28 @@ private:
                         add(engine.C[c].ly[il].index.pooled, (size_t) (64 / CRATIO) * IDXD * sizeof(__half));
                     }
                 }
+            seq_page_bytes[c] = seq_bufs[c].empty() ? 0 : seq_bufs[c].back().off + seq_bufs[c].back().slice;
         }
-        seq_page_bytes = seq_bufs[0].empty() ? 0 : seq_bufs[0].back().off + seq_bufs[0].back().slice;
         seq_blob_bytes = QR_RECURRENT * sizeof(float) + (engine.use_mtp ? HCD * sizeof(float) : 0)
                        + (round_dev[0] ? round_bytes : 0);
         qz_seq_store::hooks sh;
-        sh.kv_page_bytes = [this](int) { return seq_page_bytes; };
+        sh.kv_page_bytes = [this](int c) { return seq_page_bytes[c]; };
         sh.kv_buffers = [](int) { return 1; };   // the block is the gathered page
         sh.kv_copy = [this](int i, const int * phys, int np, void * host, int dir, hipStream_t stm) {
             QR_CHECK(hipSetDevice(qz_dev_of(i)));
+            const size_t pb = seq_page_bytes[i];
             for (int j = 0; j < np;) {               // a run of consecutive pages per copy
                 const int ph = phys[j];
                 int n = 1;
                 while (j + n < np && phys[j + n] == ph + n) n++;
                 for (const auto & b : seq_bufs[i]) {   // the host pages are strided, the device run is not
                     char * dev = b.dev + (size_t) ph * b.slice;
-                    char * ho = (char *) host + (size_t) j * seq_page_bytes + b.off;
+                    char * ho = (char *) host + (size_t) j * pb + b.off;
                     if (dir == qz_seq_store::D2H)
-                        QR_CHECK(hipMemcpy2DAsync(ho, seq_page_bytes, dev, b.slice, b.slice, n,
+                        QR_CHECK(hipMemcpy2DAsync(ho, pb, dev, b.slice, b.slice, n,
                                                   hipMemcpyDeviceToHost, stm));
                     else
-                        QR_CHECK(hipMemcpy2DAsync(dev, b.slice, ho, seq_page_bytes, b.slice, n,
+                        QR_CHECK(hipMemcpy2DAsync(dev, b.slice, ho, pb, b.slice, n,
                                                   hipMemcpyHostToDevice, stm));
                 }
                 j += n;
@@ -947,8 +953,9 @@ private:
             if (engine.use_mtp) memcpy(sn.host[i][1], b + rb, hb);
             if (round_dev[0]) memcpy(sn.host[i][2], b + rb + hb, round_bytes);
         };
-        hipStream_t streams[2] = { engine.P[0].st, engine.P[1].st };
-        if (!seq.init(sh, 2, streams)) {
+        hipStream_t streams[QZ_NC];
+        for (int c = 0; c < QZ_NC; ++c) streams[c] = engine.P[c].st;
+        if (!seq.init(sh, QZ_NC, streams)) {
             fprintf(stderr, "qwen4: sequence store off (no host staging or QZ_KV_STORE=0)\n");
             return;
         }
@@ -958,7 +965,7 @@ private:
         engine.toks.clear();
         // Full attention and QSA use positional caches. A new prefill overwrites
         // their rows before any query can see them.
-        for (int c = 0; c < 2; ++c) {
+        for (int c = 0; c < QZ_NC; ++c) {
             engine.on(c);
             QR_CHECK(hipMemsetAsync(engine.C[c].recurrent, 0, QR_RECURRENT * sizeof(float), engine.P[c].st));
             if (engine.use_mtp)
@@ -967,10 +974,7 @@ private:
     }
 
     void sync_prefill() {
-        for (int c = 0; c < 2; ++c) {
-            engine.on(c);
-            QR_CHECK(hipStreamSynchronize(engine.P[c].st));
-        }
+        engine.sync_prefill();
     }
 
     int prefill(const int32_t * prompt, int n, const std::vector<uint64_t> & k, qz_stats & st) {
@@ -1069,7 +1073,7 @@ private:
             ++st.prefill_cycles;
             return 0;
         };
-        h.sync = [&] { sync_prefill(); };
+        h.sync = [&] { if constexpr (Q4_PP == 1) sync_prefill(); };
         h.aborted = [&] { return aborted || (yfl && yfl->load()); };
         h.shrink = [&](int a, int b) {   // today's boundary: the first message start in
             const int limit = std::min(b, (a / P4_M + 1) * P4_M);   // (a, the next P4_M multiple)
@@ -1110,7 +1114,7 @@ private:
     // decode step (on the decode streams), whose hidden feeds the first draft
     int prefill_tail(const int32_t * prompt, int end, qz_stats & st) {
         if (engine.use_mtp && !aborted) {
-            const float * hidden[] = {engine.C[0].mtp_hidden, engine.C[1].mtp_hidden};
+            const float * hidden[] = {engine.C[Q4_HEAD0].mtp_hidden, engine.C[Q4_HEAD0 + 1].mtp_hidden};
             engine.mtp_fill(prompt + end, end, 1, hidden);
         }
         sync_prefill();
@@ -1118,7 +1122,8 @@ private:
         ++st.prefill_cycles;
         const int next = engine.prefill_last(prompt[end], end);
         if (engine.use_mtp) {
-            for (int c = 0; c < 2; ++c) {
+            for (int lc = 0; lc < 2; ++lc) {
+                const int c = Q4_HEAD0 + lc;
                 engine.on(c);
                 QR_CHECK(hipMemcpyAsync(engine.C[c].mtp_hidden, engine.C[c].R, HCD * sizeof(float),
                                         hipMemcpyDeviceToDevice, engine.P[c].st));
@@ -1159,41 +1164,46 @@ private:
     }
 
     void read_topk_rows(qz_sampler & sampler, int nrows) {
-        for (int c = 0; c < 2; ++c) {
+        for (int lc = 0; lc < 2; ++lc) {
+            const int c = Q4_HEAD0 + lc;
             engine.on(c);
             for (int r = 0; r < nrows; ++r) {
                 const float * logits = r == 0 ? engine.C[c].logits : engine.Y[c].rows[r].logits;
                 qz_topk_rows<<<QZ_TOPK_NB, 256, 0, engine.P[c].st>>>(
-                        logits, engine.nvl, c * engine.nvl,
-                        topk[c] + (size_t) r * QZ_TOPK_NB * QZ_TOPK);
+                        logits, engine.nvl, lc * engine.nvl,
+                        topk[lc] + (size_t) r * QZ_TOPK_NB * QZ_TOPK);
                 QR_CHECK(hipGetLastError());
             }
         }
-        for (int c = 0; c < 2; ++c) {
+        for (int lc = 0; lc < 2; ++lc) {
+            const int c = Q4_HEAD0 + lc;
             engine.on(c);
-            auto & candidates = sampler.tk[c];
+            auto & candidates = sampler.tk[lc];
             candidates.resize((size_t) nrows * QZ_TOPK_NB * QZ_TOPK);
-            QR_CHECK(hipMemcpyAsync(candidates.data(), topk[c], candidates.size() * sizeof(float2),
+            QR_CHECK(hipMemcpyAsync(candidates.data(), topk[lc], candidates.size() * sizeof(float2),
                                     hipMemcpyDeviceToHost, engine.P[c].st));
         }
-        for (int c = 0; c < 2; ++c) {
+        for (int lc = 0; lc < 2; ++lc) {
+            const int c = Q4_HEAD0 + lc;
             engine.on(c);
             QR_CHECK(hipStreamSynchronize(engine.P[c].st));
         }
     }
 
     void read_topk(qz_sampler & sampler, int row) {
-        for (int c = 0; c < 2; ++c) {
+        for (int lc = 0; lc < 2; ++lc) {
+            const int c = Q4_HEAD0 + lc;
             engine.on(c);
             const float * logits = row == 0 ? engine.C[c].logits : engine.Y[c].rows[row].logits;
-            qz_topk_rows<<<QZ_TOPK_NB, 256>>>(logits, engine.nvl, c * engine.nvl, topk[c]);
+            qz_topk_rows<<<QZ_TOPK_NB, 256>>>(logits, engine.nvl, lc * engine.nvl, topk[lc]);
             QR_CHECK(hipGetLastError());
         }
-        for (int c = 0; c < 2; ++c) {
+        for (int lc = 0; lc < 2; ++lc) {
+            const int c = Q4_HEAD0 + lc;
             engine.on(c);
-            auto & candidates = sampler.tk[c];
+            auto & candidates = sampler.tk[lc];
             candidates.resize(QZ_TOPK_NB * QZ_TOPK);
-            QR_CHECK(hipMemcpy(candidates.data(), topk[c], candidates.size() * sizeof(float2), hipMemcpyDeviceToHost));
+            QR_CHECK(hipMemcpy(candidates.data(), topk[lc], candidates.size() * sizeof(float2), hipMemcpyDeviceToHost));
         }
     }
 
@@ -1215,16 +1225,24 @@ static qz_ctx * create(const char * model, const qz_create_opts & o) try {
     fprintf(stderr, "qwen4: %s: %s, %lld tensors in %d file(s), tokenizer pre %s, context %d trained\n", model,
             g.str("general.name").c_str(), (long long) gguf_get_n_tensors(g.ctx), (int) g.ctx->files.size(),
             g.str("tokenizer.ggml.pre").c_str(), hp.ctx_train);
-    if (QZ_NC != 2) {
-        fprintf(stderr, "qwen4: TP2 only: its %d kv heads do not split over %d cards\n", HKV, QZ_NC);
+    if (QZ_NC != 2 && QZ_NC != 4) {
+        fprintf(stderr, "qwen4: supports TP2 (2 cards) or 2x2 TP2xPP2 (4 cards), got %d\n", QZ_NC);
         return nullptr;
+    }
+    if constexpr (Q4_PP == 2) {
+        fprintf(stderr, "qwen4: 2x2 mode (TP2 x PP2): cards 0,1 own layers 0..%d, cards 2,3 own layers %d..%d + head/MTP\n",
+                Q4_SPLIT - 1, Q4_SPLIT, NL - 1);
+        if (q40_dflash2_enabled()) {
+            fprintf(stderr, "qwen4: dflash2 is currently TP2-only; run plain or MTP in 2x2 mode\n");
+            return nullptr;
+        }
     }
     const int ctx = std::min(o.max_ctx > 0 ? o.max_ctx : QSA_MAXCTX, QSA_MAXCTX);
     if (o.max_ctx > ctx)
         fprintf(stderr, "qwen4: capping context at the supported %d tokens\n", ctx);
     q40_plan p;
     qz_gguf dg;
-    double draft_bytes[2] = {};
+    double draft_bytes[QZ_NC] = {};
     double draft_host = 0;
     const char * draft = nullptr;
     if (q40_dflash2_enabled()) {
@@ -1234,9 +1252,12 @@ static qz_ctx * create(const char * model, const qz_create_opts & o) try {
             return nullptr;
         }
         draft = qz_env_str("QZ_DRAFTER");
-        if (!dg.open(draft) || !q4_df_cache::estimate(dg, draft_bytes) ||
-            !q4_df_fast::estimate(dg, draft_bytes, false))
+        double df_b[2] = {};
+        if (!dg.open(draft) || !q4_df_cache::estimate(dg, df_b) ||
+            !q4_df_fast::estimate(dg, df_b, false))
             return nullptr;
+        draft_bytes[Q4_HEAD0] = df_b[0];
+        draft_bytes[Q4_HEAD0 + 1] = df_b[1];
     }
     if (!q40_ledger(g, ctx, p, draft_bytes, draft_host)) return nullptr;
     if (qz_env_on("QZ_QWEN4_PLAN")) {

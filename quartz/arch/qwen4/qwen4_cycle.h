@@ -77,6 +77,12 @@ struct q4c_args {
     unsigned int * xflag_mine, * xflag_px, * xseq;
     int * xerr;
     int card;
+#if QZ_NC == 4
+    // 2x2 pipeline-parallel inter-pair handoff (stage 0: cards 0,1 -> stage 1: cards 2,3)
+    int stage;
+    float * pp_in_mine, * pp_in_dst;
+    unsigned int * pp_flag_mine, * pp_flag_dst, * pp_seq;
+#endif
     float eps, rope_base, escale;
     q4c_dbg dbg;
 };
@@ -1172,6 +1178,51 @@ __device__ __forceinline__ void cy_wait_flag(const q4c_args & A, unsigned int xs
     }
 }
 
+#if QZ_NC == 4
+__device__ __forceinline__ void cy_pp_wait_flag(const q4c_args & A, unsigned int pps) {
+    const long long t0 = clock64();
+    for (unsigned int spin = 0;; ++spin) {
+        const unsigned int v = __hip_atomic_load(A.pp_flag_mine, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+        if ((int) (v - pps) >= 0) return;
+        if ((spin & 63u) == 63u) {
+            if (__hip_atomic_load(&A.xerr[1], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT)) return;
+            if (clock64() - t0 > QZ_XSPIN) {
+                if (atomicCAS(&A.xerr[1], 0, 1) == 0) { A.xerr[2] = 2; A.xerr[3] = (int) pps; A.xerr[4] = (int) v; }
+                return;
+            }
+        }
+        __builtin_amdgcn_s_sleep(1);
+    }
+}
+
+template <int T>
+__device__ __forceinline__ void cy_pp_push_R(const q4c_args * Ap, unsigned int pps, int nb) {
+    float4 * dst = (float4 *) (Ap[0].pp_in_dst + (size_t) (pps & 1) * T * HCD);
+    const int gt = blockIdx.x * CY_T + threadIdx.x;
+    const int stride = nb * CY_T;
+    #pragma unroll
+    for (int row = 0; row < T; ++row) {
+        const float4 * src = (const float4 *) Ap[row].R;
+        float4 * drow = dst + (size_t) row * (HCD / 4);
+        for (int i = gt; i < HCD / 4; i += stride) drow[i] = src[i];
+    }
+}
+
+template <int T>
+__device__ __forceinline__ void cy_pp_pull_R(const q4c_args * Ap, unsigned int pps, int nb) {
+    const qz_v4u * src = (const qz_v4u *) (Ap[0].pp_in_mine + (size_t) (pps & 1) * T * HCD);
+    const int gt = blockIdx.x * CY_T + threadIdx.x;
+    const int stride = nb * CY_T;
+    #pragma unroll
+    for (int row = 0; row < T; ++row) {
+        float4 * drow = (float4 *) Ap[row].R;
+        const qz_v4u * srow = src + (size_t) row * (HCD / 4);
+        for (int i = gt; i < HCD / 4; i += stride)
+            drow[i] = __builtin_bit_cast(float4, __builtin_nontemporal_load(srow + i));
+    }
+}
+#endif
+
 // Single-row decode, a two-row layer-major verifier, and the nextn block use
 // the same attention, expert and GatedResidual arithmetic.
 template <int T, bool DRAFT = false>
@@ -1207,6 +1258,15 @@ __global__ void __launch_bounds__(CY_T) q4_cycle(qz_barrier_state * bst, const q
     int kb = 0;
     auto bar = [&]() { qz_grid_barrier(bst, ++kb); };
     unsigned int xs = *(volatile unsigned int *) Ap[0].xseq;
+#if QZ_NC == 4
+    const int stage = DRAFT ? 1 : Ap[0].stage;
+    unsigned int pps = DRAFT ? 0u : (*(volatile unsigned int *) Ap[0].pp_seq + 1u);
+    const int sub_begin = (!DRAFT && stage == 1) ? 2 * Q4_SPLIT : 0;
+    const int sub_end   = (!DRAFT && stage == 0) ? (2 * Q4_SPLIT - 1) : (2 * layers);
+#else
+    constexpr int sub_begin = 0;
+    constexpr int sub_end   = 2 * layers;
+#endif
 
     if constexpr (DRAFT) {
         const auto & A = Ap[0];
@@ -1229,13 +1289,23 @@ __global__ void __launch_bounds__(CY_T) q4_cycle(qz_barrier_state * bst, const q
             cy_gemv_k<2 * D>(A.mtp_eh, D, s_aq, s_as, CY_ID, [&](int i, float v) { A.R[h * D + i] = v; });
         }
     } else {
-        for (int row = 0; row < T; ++row) {
-            const auto & A = Ap[row];
-            const int tok = batch.tok[row];
-            for (int i = cy_gt(); i < D; i += nb * CY_T) {
-                const float v = (float) A.emb_v[(int64_t) tok * A.emb_ld + i] * __half2float(A.emb_s[(int64_t) tok * (D / 32) + i / 32]);
-                #pragma unroll
-                for (int h = 0; h < HC; ++h) A.R[h * D + i] = v;
+#if QZ_NC == 4
+        if (stage == 1) {
+            if (blockIdx.x == 0 && tid == 0) cy_pp_wait_flag(Ap[0], pps);
+            bar();
+            __builtin_amdgcn_buffer_wbinvl1();
+            cy_pp_pull_R<T>(Ap, pps, nb);
+        } else
+#endif
+        {
+            for (int row = 0; row < T; ++row) {
+                const auto & A = Ap[row];
+                const int tok = batch.tok[row];
+                for (int i = cy_gt(); i < D; i += nb * CY_T) {
+                    const float v = (float) A.emb_v[(int64_t) tok * A.emb_ld + i] * __half2float(A.emb_s[(int64_t) tok * (D / 32) + i / 32]);
+                    #pragma unroll
+                    for (int h = 0; h < HC; ++h) A.R[h * D + i] = v;
+                }
             }
         }
     }
@@ -1588,7 +1658,7 @@ __global__ void __launch_bounds__(CY_T) q4_cycle(qz_barrier_state * bst, const q
 
         // ---- unified GatedResidual mixer (emitted ONCE for attn, FFN, and head!)
         const q4c_layer & L = A.L[is_head ? 0 : il];
-        const bool pre_q = sub_i > 0 && (DRAFT || sub_i != 2 * PLE_LAYER);
+        const bool pre_q = sub_i > sub_begin && (DRAFT || sub_i != 2 * PLE_LAYER);
         mix12(is_head ? A.head_norm : L.hc_norm[slot],
               is_head ? A.head_down : L.hc_di[slot],
               is_head ? A.head_up   : L.hc_up[slot], !is_head, pre_q);
@@ -1973,8 +2043,9 @@ __global__ void __launch_bounds__(CY_T) q4_cycle(qz_barrier_state * bst, const q
             }
         }
         const int next_sub = sub_i + 1;
-        const float * next_nw = (!DRAFT && next_sub == 2 * PLE_LAYER) ? nullptr
-                              : (next_sub == 2 * layers ? A.head_norm : A.L[next_sub >> 1].hc_norm[next_sub & 1]);
+        const float * next_nw = (next_sub > sub_end) ? nullptr
+                              : ((!DRAFT && next_sub == 2 * PLE_LAYER) ? nullptr
+                              : (next_sub == 2 * layers ? A.head_norm : A.L[next_sub >> 1].hc_norm[next_sub & 1]));
         exch_sum(il, slot, next_nw);
         if constexpr (T > 1) {
             if (row == 0 && slot == 0 && (L.recr || il == PLE_LAYER)) {
@@ -1993,10 +2064,25 @@ __global__ void __launch_bounds__(CY_T) q4_cycle(qz_barrier_state * bst, const q
         }
     };
 
-    for (int sub_i = 0; sub_i <= 2 * layers; ++sub_i) {
+    for (int sub_i = sub_begin; sub_i <= sub_end; ++sub_i) {
         #pragma unroll 1
         for (int row = 0; row < T; ++row) phase(Ap[row], row, sub_i);
     }
+#if QZ_NC == 4
+    if constexpr (!DRAFT) {
+        if (stage == 0) {
+            cy_pp_push_R<T>(Ap, pps, nb);
+            bar();
+            if (blockIdx.x == 0 && tid == 0) {
+                __threadfence_system();
+                __hip_atomic_store(Ap[0].pp_flag_dst, pps, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+                *(volatile unsigned int *) Ap[0].xseq = xs;
+                *(volatile unsigned int *) Ap[0].pp_seq = pps;
+            }
+            return;
+        }
+    }
+#endif
 
     // The verifier shares each vocabulary weight load across both target rows.
     float bv[T]; int bi[T];
@@ -2057,6 +2143,9 @@ __global__ void __launch_bounds__(CY_T) q4_cycle(qz_barrier_state * bst, const q
             A.best_v[0] = v; A.best_i[0] = i + A.card * A.nvl;
         }
         *(volatile unsigned int *) Ap[0].xseq = xs;
+#if QZ_NC == 4
+        if constexpr (!DRAFT) *(volatile unsigned int *) Ap[0].pp_seq = pps;
+#endif
     }
 }
 
@@ -2109,16 +2198,32 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
     auto bar = [&]() { qz_grid_barrier(bst, ++kb); };
     unsigned int xs = *(volatile unsigned int *) Ap[0].xseq;
     const float eps = Ap[0].eps;
-
-    // Embeddings for all T rows
-    #pragma unroll
-    for (int row = 0; row < T; ++row) {
-        const auto & A = Ap[row];
-        const int tok = batch_p->tok[row];
-        for (int i = cy_gt(); i < D; i += nb * CY_T) {
-            const float v = (float) A.emb_v[(int64_t) tok * A.emb_ld + i] * __half2float(A.emb_s[(int64_t) tok * (D / 32) + i / 32]);
-            #pragma unroll
-            for (int h = 0; h < HC; ++h) A.R[h * D + i] = v;
+#if QZ_NC == 4
+    const int stage = Ap[0].stage;
+    unsigned int pps = *(volatile unsigned int *) Ap[0].pp_seq + 1u;
+    const int sub_begin = (stage == 1) ? 2 * Q4_SPLIT : 0;
+    const int sub_end   = (stage == 0) ? (2 * Q4_SPLIT - 1) : (2 * NL);
+    if (stage == 1) {
+        if (blockIdx.x == 0 && tid == 0) cy_pp_wait_flag(Ap[0], pps);
+        bar();
+        __builtin_amdgcn_buffer_wbinvl1();
+        cy_pp_pull_R<T>(Ap, pps, nb);
+    } else
+#else
+    constexpr int sub_begin = 0;
+    constexpr int sub_end   = 2 * NL;
+#endif
+    {
+        // Embeddings for all T rows
+        #pragma unroll
+        for (int row = 0; row < T; ++row) {
+            const auto & A = Ap[row];
+            const int tok = batch_p->tok[row];
+            for (int i = cy_gt(); i < D; i += nb * CY_T) {
+                const float v = (float) A.emb_v[(int64_t) tok * A.emb_ld + i] * __half2float(A.emb_s[(int64_t) tok * (D / 32) + i / 32]);
+                #pragma unroll
+                for (int h = 0; h < HC; ++h) A.R[h * D + i] = v;
+            }
         }
     }
     bar();
@@ -2446,7 +2551,7 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
         bar();
     };
 
-    for (int sub_i = 0; sub_i <= 2 * NL; ++sub_i) {
+    for (int sub_i = sub_begin; sub_i <= sub_end; ++sub_i) {
         tid = tid_k;
         asm volatile ("" : "+v"(tid));
         wave = tid >> 6; lane = tid & 63;
@@ -2524,7 +2629,7 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
         }
 
         const q4c_layer & L = A0.L[is_head ? 0 : il];
-        const bool pre_q = sub_i > 0 && sub_i != 2 * PLE_LAYER;
+        const bool pre_q = sub_i > sub_begin && sub_i != 2 * PLE_LAYER;
         mix12_t(is_head ? A0.head_norm : L.hc_norm[slot],
                 is_head ? A0.head_down : L.hc_di[slot],
                 is_head ? A0.head_up   : L.hc_up[slot], !is_head, pre_q);
@@ -3194,10 +3299,24 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
             }
         }
         const int next_sub = sub_i + 1;
-        const float * next_nw = (next_sub == 2 * PLE_LAYER) ? nullptr
-                              : (next_sub == 2 * NL ? A0.head_norm : A0.L[next_sub >> 1].hc_norm[next_sub & 1]);
+        const float * next_nw = (next_sub > sub_end) ? nullptr
+                              : ((next_sub == 2 * PLE_LAYER) ? nullptr
+                              : (next_sub == 2 * NL ? A0.head_norm : A0.L[next_sub >> 1].hc_norm[next_sub & 1]));
         exch_sum_t(next_nw);
     }
+#if QZ_NC == 4
+    if (stage == 0) {
+        cy_pp_push_R<T>(Ap, pps, nb);
+        bar();
+        if (blockIdx.x == 0 && tid == 0) {
+            __threadfence_system();
+            __hip_atomic_store(Ap[0].pp_flag_dst, pps, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+            *(volatile unsigned int *) Ap[0].xseq = xs;
+            *(volatile unsigned int *) Ap[0].pp_seq = pps;
+        }
+        return;
+    }
+#endif
 
     // Tile the eight-row head to limit the live quantized activations and picks.
     // The per-row dot and tie order are the same in both tiles.
@@ -3273,6 +3392,9 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
             }
         }
         *(volatile unsigned int *) Ap[0].xseq = xs;
+#if QZ_NC == 4
+        *(volatile unsigned int *) Ap[0].pp_seq = pps;
+#endif
     }
 }
 
@@ -4286,6 +4408,9 @@ __global__ void __launch_bounds__(CY_T) q4_commit(const q4c_args * Ap, int pos0,
     __shared__ __attribute__((aligned(16))) cy_gdn_sm_t<Q4_TMAX> gdn;
     const int tid = threadIdx.x, nb = gridDim.x, wave = tid >> 6, lane = tid & 63;
     // the PLE ring rows (the verify's commit block)
+#if QZ_NC == 4
+    if (Ap->stage == 0)
+#endif
     {
         constexpr int DIL = NGRAM, HIST = 3 * DIL;
         for (int r = 0; r < n_rep; ++r)
@@ -4375,7 +4500,7 @@ struct q4c_card {
 };
 
 struct q4c_engine : qr_engine {
-    q4c_card Y[2];
+    q4c_card Y[QZ_NC];
     bool use_verify = false;
     bool v8_use_graphs = false;
     bool v8_graph_init = false;
@@ -4432,7 +4557,7 @@ struct q4c_engine : qr_engine {
             v8_cv.notify_all();
             v8_c1_thr.join();
         }
-        for (int c = 0; c < 2; ++c) {
+        for (int c = 0; c < QZ_NC; ++c) {
             if (Y[c].v8_graph[0] || Y[c].v8_graph[1] || Y[c].v8_st || Y[c].v8_meta_h || Y[c].v8_best_h) {
                 on(c);
                 for (int gi = 0; gi < 2; ++gi) {
@@ -4463,7 +4588,7 @@ struct q4c_engine : qr_engine {
         if (!qr_engine::load(model, g)) return false;
         const bool need_v = use_mtp || use_verify;
         const int verify_rows = use_verify ? Q4_TMAX : Q4_MTP_TMAX;
-        for (int c = 0; c < 2; c++) {
+        for (int c = 0; c < QZ_NC; c++) {
             on(c);
             qr_card & K = C[c];
             q4c_card & Q = Y[c];
@@ -4482,12 +4607,13 @@ struct q4c_engine : qr_engine {
                 ks.push_back({(const void *) q4_verify<4, false>, 0, "q4_verify4"});
                 ks.push_back({(const void *) q4_verify<4, true>,  0, "q4_verify4s"});
             }
-            if (use_mtp) {
+            if (use_mtp && q4_owns_head(c)) {
                 ks.push_back({(const void *) q4_mtp_cycle<2>, 0, "q4_mtp2"});
                 ks.push_back({(const void *) q4_mtp_cycle<3>, 0, "q4_mtp3"});
             }
             if (!qz_resident(K.dev, ks.data(), (int) ks.size(), Q.ncu, CY_T)) return false;
             for (int il = 0; il < NL; il++) {
+                if (!q4_owns_layer(c, il)) continue;
                 bind(A.L[il], K, il);
                 if (need_v && A.L[il].recr) {
                     A.L[il].gdn_rep_y = alloc<float>((size_t) (verify_rows - 1) * QR_CCHL, false);
@@ -4495,9 +4621,11 @@ struct q4c_engine : qr_engine {
                     A.L[il].gdn_rep_ba = alloc<float>((size_t) (verify_rows - 1) * 2 * QR_HVL, false);
                 }
             }
-            const qr_layer & lp = K.ly[PLE_LAYER];
-            A.ple_key = lp.ple_key; A.ple_value = lp.ple_value;
-            A.pnk = lp.pnk; A.pnq = lp.pnq; A.pnc = lp.pnc; A.pconv = lp.pconv;
+            if (q4_owns_layer(c, PLE_LAYER)) {
+                const qr_layer & lp = K.ly[PLE_LAYER];
+                A.ple_key = lp.ple_key; A.ple_value = lp.ple_value;
+                A.pnk = lp.pnk; A.pnq = lp.pnq; A.pnc = lp.pnc; A.pconv = lp.pconv;
+            }
             A.ple_hist = K.ple_hist;
             if (need_v) A.ple_pending = alloc<float>((size_t) (verify_rows - 1) * HCD, false);
             A.ple_v = K.ple_v; A.ple_s = K.ple_s; A.ple_ld = K.ple_ld;
@@ -4505,7 +4633,7 @@ struct q4c_engine : qr_engine {
             A.out_w = K.out_w; A.head_down = K.head_down; A.head_up = K.head_up; A.head_norm = K.head_norm;
             A.nvl = nvl;
             A.R = K.R; A.inv = alloc<float>(HC); A.li = K.li; A.inj = K.inj; A.gate = K.gate; A.mixed = K.mixed;
-            A.y = alloc<float>((size_t) K.ly[0].qkvz.N + 2 * QR_HVL);
+            A.y = alloc<float>((size_t) K.ly[q4_layer_begin(c)].qkvz.N + 2 * QR_HVL);
             A.conv = K.conv; A.fo = K.fo; A.qg = K.qg; A.kr = K.kr; A.vr = K.vr; A.ao = K.ao; A.part = K.part;
             A.aq8k = alloc<int8_t>(HCD, false);
             A.as8k = alloc<float>(HCD / 32);
@@ -4530,7 +4658,15 @@ struct q4c_engine : qr_engine {
             A.xflag_mine = mailbox<unsigned int>(64, c, "qwen4 xflag");
             A.xseq = alloc<unsigned int>(1);
             A.xerr = alloc<int>(8);
-            A.card = c; A.eps = hp.eps; A.rope_base = hp.rope_base; A.escale = hp.expert_scale;
+            A.card = q4_local(c); A.eps = hp.eps; A.rope_base = hp.rope_base; A.escale = hp.expert_scale;
+#if QZ_NC == 4
+            A.stage = q4_stage(c);
+            A.pp_seq = alloc<unsigned int>(1);
+            if (A.stage == 1) {
+                A.pp_in_mine = mailbox<float>((size_t) 2 * (need_v ? verify_rows : 1) * HCD * sizeof(float), c, "qwen4 pp_in");
+                A.pp_flag_mine = mailbox<unsigned int>(64, c, "qwen4 pp_flag");
+            }
+#endif
             A.dbg.blk = alloc<float>((size_t) NL * 2 * D); A.dbg.comb = alloc<float>((size_t) NL * 2 * HCD);
             A.dbg.ids = alloc<int>(NL * NE_USED, false);
             A.dbg.head = alloc<float>(D); A.dbg.mix = alloc<float>((size_t) NL * 2 * D);
@@ -4547,7 +4683,7 @@ struct q4c_engine : qr_engine {
                     S.li = alloc<float>(HCR + HC, false);
                     S.inj = alloc<float>(HC, false);
                     S.mixed = alloc<float>(D, false);
-                    S.y = alloc<float>((size_t) K.ly[0].qkvz.N + 2 * QR_HVL, false);
+                    S.y = alloc<float>((size_t) K.ly[q4_layer_begin(c)].qkvz.N + 2 * QR_HVL, false);
                     S.conv = alloc<float>(QR_CCHL, false);
                     S.fo = alloc<float>(QR_HVL * SS, false);
                     S.qg = alloc<float>((size_t) QR_HQL * 2 * HD, false);
@@ -4574,7 +4710,7 @@ struct q4c_engine : qr_engine {
                     S.emb = alloc<float>(D, false);
                     S.key = alloc<float>(HCD, false);
                     S.val = alloc<float>(D, false);
-                    S.logits = alloc<float>(nvl, false);
+                    S.logits = q4_owns_head(c) ? alloc<float>(nvl, false) : nullptr;
                     S.best_v = alloc<float>(Q.ncu + 1, false);
                     S.best_i = alloc<int>(Q.ncu + 1, false);
                 }
@@ -4594,11 +4730,17 @@ struct q4c_engine : qr_engine {
                 }
             }
         }
-        for (int c = 0; c < 2; c++) {
-            Y[c].h.xin_px = Y[1 - c].h.xin_mine;
-            Y[c].h.xflag_px = Y[1 - c].h.xflag_mine;
+        for (int c = 0; c < QZ_NC; c++) {
+            Y[c].h.xin_px = Y[q4_peer(c)].h.xin_mine;
+            Y[c].h.xflag_px = Y[q4_peer(c)].h.xflag_mine;
+#if QZ_NC == 4
+            if (q4_stage(c) == 0) {
+                Y[c].h.pp_in_dst = Y[c + 2].h.pp_in_mine;
+                Y[c].h.pp_flag_dst = Y[c + 2].h.pp_flag_mine;
+            }
+#endif
         }
-        for (int c = 0; c < 2; c++) {
+        for (int c = 0; c < QZ_NC; c++) {
             on(c);
             auto & Q = Y[c];
             QR_CHECK(hipMemcpy(Q.d, &Q.h, sizeof(q4c_args), hipMemcpyHostToDevice));
@@ -4607,9 +4749,13 @@ struct q4c_engine : qr_engine {
             for (int t = 1; t < verify_rows; ++t) {
                 Q.rows[t].xin_px = Q.h.xin_px;
                 Q.rows[t].xflag_px = Q.h.xflag_px;
+#if QZ_NC == 4
+                Q.rows[t].pp_in_dst = Q.h.pp_in_dst;
+                Q.rows[t].pp_flag_dst = Q.h.pp_flag_dst;
+#endif
             }
             QR_CHECK(hipMemcpy(Q.verify, Q.rows, sizeof(q4c_args) * verify_rows, hipMemcpyHostToDevice));
-            if (!use_mtp) continue;
+            if (!use_mtp || !q4_owns_head(c)) continue;
             q4c_args M = Q.h;
             const auto & K = C[c];
             bind(M.L[0], K, MTP);
@@ -4641,11 +4787,16 @@ struct q4c_engine : qr_engine {
     int run_prompt(const int32_t * prompt, int n) { return run_prompt_as<q4c_engine>(prompt, n); }
     void fetch_logits() {
         last_logits.resize((size_t) 2 * nvl);
-        for (int c = 0; c < 2; c++) { on(c); QR_CHECK(hipMemcpy(last_logits.data() + (size_t) c * nvl, C[c].logits, (size_t) nvl * 4, hipMemcpyDeviceToHost)); }
+        for (int lc = 0; lc < 2; lc++) {
+            const int c = Q4_HEAD0 + lc;
+            on(c);
+            QR_CHECK(hipMemcpy(last_logits.data() + (size_t) lc * nvl, C[c].logits, (size_t) nvl * 4, hipMemcpyDeviceToHost));
+        }
     }
     template <int T, bool DRAFT = false>
     void launch(q4c_batch batch, int pos, int dbg = 0) {
-        for (int c = 0; c < 2; c++) {
+        const int c0 = DRAFT ? Q4_HEAD0 : 0;
+        for (int c = c0; c < QZ_NC; c++) {
             on(c);
             auto & Q = Y[c];
             QR_CHECK(hipMemsetAsync(Q.bst, 0, sizeof(qz_barrier_state), 0));
@@ -4653,7 +4804,7 @@ struct q4c_engine : qr_engine {
             hipLaunchKernelGGL((q4_cycle<T, DRAFT>), dim3(Q.ncu), dim3(CY_T), 0, 0, Q.bst, args, batch, pos, dbg);
             QR_CHECK(hipGetLastError());
         }
-        for (int c = 0; c < 2; c++) {
+        for (int c = c0; c < QZ_NC; c++) {
             on(c);
             QR_CHECK(hipDeviceSynchronize());
             qz_xerr_check(c, Y[c].h.xerr, (long long) pos);
@@ -4664,54 +4815,58 @@ struct q4c_engine : qr_engine {
                     int draft_tok, int draft_pos, const float * const * draft_hidden,
                     int n_draft, int * drafts_out) {
         const bool need3 = (n_cu >= 2) || (n_draft >= 2);
-        for (int c = 0; c < 2; c++) {
+        for (int lc = 0; lc < 2; lc++) {
+            const int c = Q4_HEAD0 + lc;
             on(c);
             auto & Q = Y[c];
             QR_CHECK(hipMemsetAsync(Q.bst, 0, sizeof(qz_barrier_state), 0));
             if (!need3)
                 hipLaunchKernelGGL((q4_mtp_cycle<2>), dim3(Q.ncu), dim3(CY_T), 0, 0,
                                    Q.bst, Q.draft,
-                                   n_cu, cu[c],
-                                   draft_tok, draft_pos, draft_hidden[c],
+                                   n_cu, cu[lc],
+                                   draft_tok, draft_pos, draft_hidden[lc],
                                    n_draft, drafts_out ? Q.out_drafts : nullptr,
                                    (q4c_batch *) nullptr, (const hparams *) nullptr, -1, -1);
             else
                 hipLaunchKernelGGL((q4_mtp_cycle<3>), dim3(Q.ncu), dim3(CY_T), 0, 0,
                                    Q.bst, Q.draft,
-                                   n_cu, cu[c],
-                                   draft_tok, draft_pos, draft_hidden[c],
+                                   n_cu, cu[lc],
+                                   draft_tok, draft_pos, draft_hidden[lc],
                                    n_draft, drafts_out ? Q.out_drafts : nullptr,
                                    (q4c_batch *) nullptr, (const hparams *) nullptr, -1, -1);
             QR_CHECK(hipGetLastError());
         }
-        for (int c = 0; c < 2; c++) {
+        for (int lc = 0; lc < 2; lc++) {
+            const int c = Q4_HEAD0 + lc;
             on(c);
             QR_CHECK(hipDeviceSynchronize());
             qz_xerr_check(c, Y[c].h.xerr, (long long) draft_pos);
         }
         if (drafts_out) {
-            on(0);
-            QR_CHECK(hipMemcpy(drafts_out, Y[0].out_drafts, (size_t) n_draft * sizeof(int), hipMemcpyDeviceToHost));
+            on(Q4_HEAD0);
+            QR_CHECK(hipMemcpy(drafts_out, Y[Q4_HEAD0].out_drafts, (size_t) n_draft * sizeof(int), hipMemcpyDeviceToHost));
         }
     }
 
     int best_token(int row = 0) {
         float bv[2]; int bi[2];
-        for (int c = 0; c < 2; c++) {
+        for (int lc = 0; lc < 2; lc++) {
+            const int c = Q4_HEAD0 + lc;
             on(c);
             const auto & A = row == 0 ? Y[c].h : Y[c].rows[row];
-            QR_CHECK(hipMemcpy(&bv[c], A.best_v, sizeof(float), hipMemcpyDeviceToHost));
-            QR_CHECK(hipMemcpy(&bi[c], A.best_i, sizeof(int), hipMemcpyDeviceToHost));
+            QR_CHECK(hipMemcpy(&bv[lc], A.best_v, sizeof(float), hipMemcpyDeviceToHost));
+            QR_CHECK(hipMemcpy(&bi[lc], A.best_i, sizeof(int), hipMemcpyDeviceToHost));
         }
         return bv[1] > bv[0] ? bi[1] : bi[0];
     }
 
     void bind_df_taps(float * t0, float * t1) {
         float * pt[2] = {t0, t1};
-        for (int c = 0; c < 2; ++c) {
+        for (int lc = 0; lc < 2; ++lc) {
+            const int c = Q4_HEAD0 + lc;
             on(c);
-            Y[c].h.df_taps = pt[c];
-            Y[c].rows[0].df_taps = pt[c];
+            Y[c].h.df_taps = pt[lc];
+            Y[c].rows[0].df_taps = pt[lc];
             if (Y[c].verify)
                 QR_CHECK(hipMemcpy(Y[c].verify, Y[c].rows, sizeof(q4c_args), hipMemcpyHostToDevice));
         }
@@ -4814,10 +4969,10 @@ struct q4c_engine : qr_engine {
                 memcpy(best_out, Y[0].v8_best_h, (size_t) T * sizeof(int));
             return;
         }
-        for (int c = 0; c < 2; c++) {
+        for (int c = 0; c < QZ_NC; c++) {
             on(c);
             auto & Q = Y[c];
-            int * ob = best_out ? Q.out_drafts : nullptr;
+            int * ob = (best_out && q4_owns_head(c)) ? Q.out_drafts : nullptr;
             QR_CHECK(hipMemcpyAsync(Q.batch_d, &batch, sizeof(q4c_batch), hipMemcpyHostToDevice, 0));
             QR_CHECK(hipMemsetAsync(Q.bst, 0, sizeof(qz_barrier_state), 0));
             if (T == 2) {
@@ -4832,14 +4987,14 @@ struct q4c_engine : qr_engine {
             }
             QR_CHECK(hipGetLastError());
         }
-        for (int c = 0; c < 2; c++) {
+        for (int c = 0; c < QZ_NC; c++) {
             on(c);
             QR_CHECK(hipDeviceSynchronize());
             qz_xerr_check(c, Y[c].h.xerr, (long long) pos);
         }
         if (best_out) {
-            on(0);
-            QR_CHECK(hipMemcpy(best_out, Y[0].out_drafts, (size_t) T * sizeof(int), hipMemcpyDeviceToHost));
+            on(Q4_HEAD0);
+            QR_CHECK(hipMemcpy(best_out, Y[Q4_HEAD0].out_drafts, (size_t) T * sizeof(int), hipMemcpyDeviceToHost));
         }
     }
 
@@ -4848,13 +5003,13 @@ struct q4c_engine : qr_engine {
     // commit them. The MTP layer's K/V catch-up for the same rows is launch_mtp's.
     void commit_pending(int pos0, int n_rep) {
         if (n_rep <= 0) return;
-        for (int c = 0; c < 2; c++) {
+        for (int c = 0; c < QZ_NC; c++) {
             on(c);
             auto & Q = Y[c];
             hipLaunchKernelGGL((q4_commit), dim3(Q.ncu), dim3(CY_T), 0, 0, Q.d, pos0, n_rep);
             QR_CHECK(hipGetLastError());
         }
-        for (int c = 0; c < 2; c++) {
+        for (int c = 0; c < QZ_NC; c++) {
             on(c);
             QR_CHECK(hipDeviceSynchronize());
             qz_xerr_check(c, Y[c].h.xerr, (long long) pos0);
@@ -4865,6 +5020,15 @@ struct q4c_engine : qr_engine {
     void mtp_and_verify(int T, int n_cu, const q4c_mtp_cu (&cu)[2],
                         int anchor, int pos, const float * const * draft_hidden,
                         int * drafts_out, int * best_out) {
+        if constexpr (Q4_PP == 2) {
+            const int n_draft = T - 1;
+            launch_mtp(n_cu, cu, anchor, pos, draft_hidden, n_draft, drafts_out);
+            int vtoks[Q4_MTP_TMAX];
+            vtoks[0] = anchor;
+            for (int k = 0; k < n_draft; ++k) vtoks[1 + k] = drafts_out[k];
+            verify(T, vtoks, pos, n_cu, best_out);
+            return;
+        }
         const int n_draft = T - 1;
         const bool need3 = (n_cu >= 2) || (n_draft >= 2);
         const bool sp = sparse_attention && (pos + T - 1) >= QSA_FIRST;

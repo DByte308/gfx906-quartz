@@ -18,8 +18,8 @@ inline bool q40_mtp_enabled() {
 // Trunk KV, and for sparse attention the replicated raw and pooled keys, converted
 // indexer weights, and the query, score and keep buffers for prefill and decode.
 inline double q40_ctx_bytes(int ctx) {
-    const int layers = NL / ATT_EVERY + (q40_mtp_enabled() ? 1 : 0);
-    const double kv = (double) layers * (HKV / QZ_NC) * HD * 2 * sizeof(__half) * ctx;
+    const int layers = q4_stage_attn(Q4_PP - 1) + (q40_mtp_enabled() ? 1 : 0);
+    const double kv = (double) layers * (HKV / 2) * HD * 2 * sizeof(__half) * ctx;
     if (ctx <= QSA_FIRST) return kv;
     const int pools = ctx / CRATIO;
     const double keys = (double) layers * (ctx + pools) * IDXD * sizeof(__half);
@@ -35,8 +35,9 @@ inline double q40_ctx_bytes(int ctx) {
 // estimates until the engine exists (M2/M3 measure them, as qwen35 and inkling2 did).
 constexpr double Q40_PF_FIXED = 1.5e9, Q40_PF_HEADROOM = 0.25e9;
 inline double q40_state_bytes() {
-    const double s = (double) NRECR * (HV / QZ_NC) * SS * SS * 4;
-    const double conv = (double) NRECR * (NCONV - 1) * (CCH / QZ_NC) * 4;
+    const int nrecr = q4_stage_recr(0);
+    const double s = (double) nrecr * (HV / 2) * SS * SS * 4;
+    const double conv = (double) nrecr * (NCONV - 1) * (CCH / 2) * 4;
     const double ple = (double) (NCONV - 1) * NGRAM * HCD * 4;   // the dilated conv history
     return s + conv + ple;
 }
@@ -46,7 +47,8 @@ constexpr int Q40_PREFIX_SLOTS = 6;
 // replay rows (Q4_TMAX = 3 verify rows, 2 staged per GDN layer), the round's hiddens
 inline double q40_round_bytes() {
     constexpr int Q40_ROUND_ROWS = 2;   // Q4_TMAX - 1, qwen4_cycle.h
-    const double gdn = (double) NRECR * Q40_ROUND_ROWS * (2 * (CCH / QZ_NC) + 2 * (HV / QZ_NC)) * 4;
+    const int nrecr = q4_stage_recr(0);
+    const double gdn = (double) nrecr * Q40_ROUND_ROWS * (2 * (CCH / 2) + 2 * (HV / 2)) * 4;
     return gdn + (double) (Q40_ROUND_ROWS + 3) * HCD * 4 + 64;
 }
 inline bool q40_batched_prefill() {
@@ -71,7 +73,7 @@ struct q40_plan {
 inline void q40_hooks(qz_loader & L, int c) {
     L.slice = q40_tp_slice;
     if (c == 0) L.host = q40_host_tensor;
-    else L.skip = q40_host_tensor;
+    L.skip = [c](const char * name) { return q40_skip_tensor(c, name); };
 }
 
 // the ledger, from the GGUF alone (no GPU call); false when a plan fails

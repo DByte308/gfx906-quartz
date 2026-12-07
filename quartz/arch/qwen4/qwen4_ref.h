@@ -104,7 +104,7 @@ struct qr_layer {
 constexpr size_t QR_GDN_HIST = (NCONV - 1) * QR_CCHL;
 constexpr size_t QR_GDN_STATE = (size_t) QR_HVL * SS * SS;
 constexpr size_t QR_PLE_HIST = (NCONV - 1) * NGRAM * HCD;
-constexpr size_t QR_RECURRENT = NRECR * (QR_GDN_HIST + QR_GDN_STATE) + QR_PLE_HIST;
+constexpr size_t QR_RECURRENT = (NRECR / Q4_PP) * (QR_GDN_HIST + QR_GDN_STATE) + QR_PLE_HIST;
 
 struct qr_card {
     int c = 0, dev = -1;
@@ -157,7 +157,7 @@ static void free_weights(qz_loader & L) {
 
 struct qr_engine {
     hparams hp;
-    qr_card C[2];
+    qr_card C[QZ_NC];
     qr_dump dump;
     std::vector<int32_t> toks;   // the sequence so far, for the PLE n-gram rows
     int nvl = 0;                 // vocabulary rows per card
@@ -182,7 +182,7 @@ struct qr_engine {
             if (a.mailbox) (void) qz_xfree(a.ptr);
             else (void) hipFree(a.ptr);
         }
-        for (int c = 1; c >= 0; --c) {
+        for (int c = QZ_NC - 1; c >= 0; --c) {
             if (C[c].dev >= 0 && hipSetDevice(C[c].dev) == hipSuccess)
                 free_weights(C[c].L);
         }
@@ -209,7 +209,7 @@ struct qr_engine {
     void on(int c) { QR_CHECK(hipSetDevice(C[c].dev)); }
 
     bool load(const char * model, const qz_gguf & g) {
-        for (int c = 0; c < 2; c++) {
+        for (int c = 0; c < QZ_NC; c++) {
             qr_card & K = C[c];
             K.c = c; K.dev = qz_dev_of(c);
             q40_hooks(K.L, c);
@@ -219,7 +219,7 @@ struct qr_engine {
             fprintf(stderr, "qwen4 m2: card %d loaded in %.1f s\n", c, K.L.load_seconds);
         }
         if (!qz_peer_enable()) return false;
-        for (int c = 0; c < 2; c++) {
+        for (int c = 0; c < QZ_NC; c++) {
             qr_card & K = C[c];
             on(c);
             const qz_loader & L = K.L;
@@ -229,6 +229,7 @@ struct qr_engine {
             float * recurrent = K.recurrent;
             auto bn = [](int il, const char * s) { return "blk." + std::to_string(il) + "." + s; };
             for (int il = 0; il < (use_mtp ? NLA : NL); il++) {
+                if (!q4_owns_layer(c, il)) continue;
                 qr_layer & l = K.ly[il];
                 l.recr = is_attn(il) ? false : true;
                 const char * br[2] = {"attn", "ffn"};
@@ -292,30 +293,33 @@ struct qr_engine {
                     l.pconv = (const __half *) qr_raw(L, bn(il, "ple_conv1d.weight"), GGML_TYPE_F16);
                 }
             }
-            K.out_w = qr_q8(L, "output.weight");
-            K.head_down = qr_q8(L, "output_hc_down.weight");
-            K.head_up = qr_q8(L, "output_hc_up.weight");
-            K.head_norm = qr_f32(L, "output_hc_norm.weight");
-            if (use_mtp) {
-                K.mtp_eh = qr_q8(L, bn(MTP, "nextn.eh_proj.weight"));
-                K.mtp_enorm = qr_f32(L, bn(MTP, "nextn.enorm.weight"));
-                K.mtp_hnorm = qr_f32(L, bn(MTP, "nextn.hnorm.weight"));
-                K.mtp_head_norm = qr_f32(L, bn(MTP, "nextn.hc_head_norm.weight"));
-                K.mtp_head_down = qr_q8(L, bn(MTP, "nextn.hc_head_down.weight"));
-                K.mtp_head_up = qr_q8(L, bn(MTP, "nextn.hc_head_up.weight"));
-                K.mtp_hidden = alloc<float>(HCD);
+            if (q4_owns_head(c)) {
+                K.out_w = qr_q8(L, "output.weight");
+                K.head_down = qr_q8(L, "output_hc_down.weight");
+                K.head_up = qr_q8(L, "output_hc_up.weight");
+                K.head_norm = qr_f32(L, "output_hc_norm.weight");
+                if (use_mtp) {
+                    K.mtp_eh = qr_q8(L, bn(MTP, "nextn.eh_proj.weight"));
+                    K.mtp_enorm = qr_f32(L, bn(MTP, "nextn.enorm.weight"));
+                    K.mtp_hnorm = qr_f32(L, bn(MTP, "nextn.hnorm.weight"));
+                    K.mtp_head_norm = qr_f32(L, bn(MTP, "nextn.hc_head_norm.weight"));
+                    K.mtp_head_down = qr_q8(L, bn(MTP, "nextn.hc_head_down.weight"));
+                    K.mtp_head_up = qr_q8(L, bn(MTP, "nextn.hc_head_up.weight"));
+                }
+                nvl = K.out_w.N;
             }
+            if (use_mtp) K.mtp_hidden = alloc<float>(HCD);
             const qw e = qr_q8(L, "token_embd.weight");
             K.emb_v = e.v; K.emb_s = e.s; K.emb_ld = e.ldv;
             const qw p = qr_q8(L, "per_layer_token_embd.weight");
             K.ple_v = p.v; K.ple_s = p.s; K.ple_ld = p.ldv;
-            nvl = K.out_w.N;
             // shapes the kernels assume
-            const qr_layer & l0 = K.ly[0];
+            const int lb = q4_layer_begin(c);
+            const qr_layer & l0 = K.ly[lb];
             if (l0.qkvz.N != QR_CCHL + QR_HVL * SS || l0.ge.N != NE * FFE / 2 || l0.de.K != FFE / 2 || l0.de.N != NE * D || l0.ssm_out.K != QR_HVL * SS
-                || K.ly[3].wq.N != QR_HQL * 2 * HD || K.ly[3].wo.K != QR_HQL * HD) {
+                || K.ly[lb + 3].wq.N != QR_HQL * 2 * HD || K.ly[lb + 3].wo.K != QR_HQL * HD) {
                 fprintf(stderr, "qwen4 m2: card %d slice shapes: qkvz %d ge %d de %dx%d ssm_out K %d wq %d wo K %d\n", c,
-                        l0.qkvz.N, l0.ge.N, l0.de.K, l0.de.N, l0.ssm_out.K, K.ly[3].wq.N, K.ly[3].wo.K);
+                        l0.qkvz.N, l0.ge.N, l0.de.K, l0.de.N, l0.ssm_out.K, K.ly[lb + 3].wq.N, K.ly[lb + 3].wo.K);
                 return false;
             }
             // activations
@@ -332,7 +336,7 @@ struct qr_engine {
             K.gated = alloc<float>(HCD); K.pnorm = alloc<float>(HCD); K.pconv_out = alloc<float>(HCD);
             K.rows = alloc<int>(PLE_HEADS, false);
             K.ple_hist = recurrent;
-            K.logits = alloc<float>(nvl);
+            if (q4_owns_head(c)) K.logits = alloc<float>(nvl);
         }
         return true;
     }

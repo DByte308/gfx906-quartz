@@ -74,12 +74,52 @@ static inline bool q40_tp_spec(const char * name, int card, int nc, int64_t ne1,
     return true;
 }
 
-// the loader's hook: this build's card count
+// Pipeline-parallel pairs (2x2 when QZ_NC == 4: two TP2 pairs, layers [0,20) on cards 0,1
+// and layers [20,40) + MTP + LM head on cards 2,3). When QZ_NC == 2 (Q4_PP == 1), all
+// stage helpers constant-fold away with zero overhead on the TP2 build.
+constexpr int Q4_PP    = QZ_NC / 2;
+constexpr int Q4_SPLIT = 20;
+constexpr int Q4_HEAD0 = QZ_NC - 2;   // first card of the head-owning TP2 pair (0 for TP2, 2 for 2x2)
+
+static inline constexpr int  q4_stage(int c) { return Q4_PP == 1 ? 0 : (c >> 1); }
+static inline constexpr int  q4_local(int c) { return c & 1; }
+static inline constexpr int  q4_peer(int c)  { return c ^ 1; }
+static inline constexpr int  q4_layer_begin(int c) { return Q4_PP == 1 ? 0 : (c < 2 ? 0 : Q4_SPLIT); }
+static inline constexpr int  q4_layer_end(int c)   { return Q4_PP == 1 ? NL : (c < 2 ? Q4_SPLIT : NL); }
+static inline constexpr bool q4_owns_head(int c)   { return Q4_PP == 1 ? true : (c >= 2); }
+static inline constexpr bool q4_owns_layer(int c, int il) {
+    if constexpr (Q4_PP == 1) return true;
+    return il == MTP ? (c >= 2) : (c < 2 ? il < Q4_SPLIT : il >= Q4_SPLIT);
+}
+static inline constexpr int  q4_stage_recr(int stage) {
+    if constexpr (Q4_PP == 1) return NRECR;
+    return stage == 0 ? (Q4_SPLIT - Q4_SPLIT / ATT_EVERY) : (NRECR - (Q4_SPLIT - Q4_SPLIT / ATT_EVERY));
+}
+static inline constexpr int  q4_stage_attn(int stage) {
+    if constexpr (Q4_PP == 1) return NL / ATT_EVERY;
+    return stage == 0 ? (Q4_SPLIT / ATT_EVERY) : (NL / ATT_EVERY - Q4_SPLIT / ATT_EVERY);
+}
+
+// the loader's hook: TP2 slice inside each card's pair
 static inline bool q40_tp_slice(const char * name, int card, int64_t ne1, qz_slice & s) {
-    return q40_tp_spec(name, card, QZ_NC, ne1, s);
+    return q40_tp_spec(name, q4_local(card), 2, ne1, s);
 }
 
 // the tensors read a few rows at a time, in pinned host memory once for every card
 static inline bool q40_host_tensor(const char * name) {
     return strcmp(name, "token_embd.weight") == 0 || strcmp(name, "per_layer_token_embd.weight") == 0;
+}
+
+// tensors card `c` should skip during load: host tensors on c > 0, and non-owned stage tensors in 2x2
+static inline bool q40_skip_tensor(int c, const char * name) {
+    if (c > 0 && q40_host_tensor(name)) return true;
+    if constexpr (Q4_PP == 2) {
+        if (strncmp(name, "blk.", 4) == 0) {
+            const int il = (int) strtol(name + 4, nullptr, 10);
+            return !q4_owns_layer(c, il);
+        }
+        if (strcmp(name, "output.weight") == 0 || strncmp(name, "output_hc_", 10) == 0)
+            return !q4_owns_head(c);
+    }
+    return false;
 }
