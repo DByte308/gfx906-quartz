@@ -2084,33 +2084,39 @@ struct q4p_engine : q4c_engine {
                        const int * rope3 = nullptr) {
         hipStream_t s = st ? st : b.st;
         index_blas_check(rocblas_set_stream(b.index_blas, s));
-        auto project = [&](const float * weights, const float * inputs, float * output, int width, int rows) {
+        // Both projections always run over the buffers' full P4_M rows: rocBLAS picks its
+        // kernel (and so each row's summation order) by the matrix shape, and a chunk-sized
+        // shape made a row's keys depend on the chunk it was prefilled in, so a prompt
+        // restored from a prefix snapshot (other chunk ends) attended differently from the
+        // same prompt prefilled fresh. The rows past m are computed and ignored.
+        auto project = [&](const float * weights, float * output, int width) {
             const float alpha = 1.f, beta = 0.f;
             index_blas_check(rocblas_sgemm(b.index_blas, rocblas_operation_transpose, rocblas_operation_none,
-                                           width, rows, D, &alpha, weights, D, inputs, D, &beta, output, width));
+                                           width, P4_M, D, &alpha, weights, D, b.MIX, D, &beta, output, width));
         };
-        project(layer.wk, b.MIX, b.index_raw, IDXD, m);
+        project(layer.wk, b.index_raw, IDXD);
         qsa_store_raw<<<(m * IDXD + 255) / 256, 256, 0, s>>>(b.index_raw, layer.raw + (size_t) p0 * IDXD, m * IDXD);
         const int pooled = (p0 + m) / CRATIO - p0 / CRATIO;
         if (pooled > 0) qsa_pool_rows<<<pooled, 64, 0, s>>>(layer, p0 / CRATIO, rope3, hp.rope_base, hp.eps);
         const int sparse_rows = p0 + m - first_sparse;
         if (sparse_rows > 0) {
-            project(layer.wq, b.MIX + (size_t) (first_sparse - p0) * D, b.index_q, NIDX * IDXD, sparse_rows);
-            qsa_query_rows<<<sparse_rows, NIDX * 64, 0, s>>>(b.index_q, layer.qnorm, first_sparse, rope3, hp.rope_base, hp.eps);
+            project(layer.wq, b.index_q, NIDX * IDXD);
+            float * const iq = b.index_q + (size_t) (first_sparse - p0) * NIDX * IDXD;   // row first_sparse
+            qsa_query_rows<<<sparse_rows, NIDX * 64, 0, s>>>(iq, layer.qnorm, first_sparse, rope3, hp.rope_base, hp.eps);
             const int stride = capacity / CRATIO;
             const int complete = (p0 + m) / CRATIO;
             if (!b.index_scores) {
-                qsa_mask_rows<<<sparse_rows, QSA_PF_THREADS, 0, s>>>(layer.pooled, b.index_q, b.index_keep, first_sparse, stride);
+                qsa_mask_rows<<<sparse_rows, QSA_PF_THREADS, 0, s>>>(layer.pooled, iq, b.index_keep, first_sparse, stride);
             } else {
                 const int tiles = (complete + QSA_SCORE_TILE - 1) / QSA_SCORE_TILE;
                 static const bool score_gemm = qz_env_int("QZ_QWEN4_SCOREGEMM", 1) != 0;
                 if (score_gemm)
                     qsa_score_gemm<<<dim3(tiles, (sparse_rows + QSG_ROWS * QSG_WAVES - 1) / (QSG_ROWS * QSG_WAVES)), 256, 0, s>>>(
-                        layer.pooled, b.index_q, b.index_scores, first_sparse, stride, sparse_rows);
+                        layer.pooled, iq, b.index_scores, first_sparse, stride, sparse_rows);
                 else
-                    qsa_score_tiles<<<dim3(tiles, sparse_rows), QSA_PF_THREADS, 0, s>>>(layer.pooled, b.index_q, b.index_scores, first_sparse, stride);
+                    qsa_score_tiles<<<dim3(tiles, sparse_rows), QSA_PF_THREADS, 0, s>>>(layer.pooled, iq, b.index_scores, first_sparse, stride);
                 if (b.index_chk) {
-                    qsa_score_tiles<<<dim3(tiles, sparse_rows), QSA_PF_THREADS, 0, s>>>(layer.pooled, b.index_q, b.index_chk, first_sparse, stride);
+                    qsa_score_tiles<<<dim3(tiles, sparse_rows), QSA_PF_THREADS, 0, s>>>(layer.pooled, iq, b.index_chk, first_sparse, stride);
                     (void) hipMemsetAsync(b.index_bad, 0, sizeof(unsigned int), s);
                     qsa_score_cmp<<<sparse_rows, 256, 0, s>>>(b.index_scores, b.index_chk, first_sparse, stride, b.index_bad);
                     unsigned int bad = 0;
