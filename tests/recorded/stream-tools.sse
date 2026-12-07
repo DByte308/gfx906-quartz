@@ -1,0 +1,22 @@
+data: {"id": "chatcmpl-bba154349dc64c3692ac42e3", "object": "chat.completion.chunk", "created": 1796553058, "model": "quartz-qwen4-35b-a3b", "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": null}]}
+
+data: {"id": "chatcmpl-bba154349dc64c3692ac42e3", "object": "chat.completion.chunk", "created": 1796553058, "model": "quartz-qwen4-35b-a3b", "choices": [{"index": 0, "delta": {"reasoning_content": "The use"}, "finish_reason": null}]}
+
+data: {"id": "chatcmpl-bba154349dc64c3692ac42e3", "object": "chat.completion.chunk", "created": 1796553058, "model": "quartz-qwen4-35b-a3b", "choices": [{"index": 0, "delta": {"reasoning_content": "r wants the "}, "finish_reason": null}]}
+
+data: {"id": "chatcmpl-bba154349dc64c3692ac42e3", "object": "chat.completion.chunk", "created": 1796553058, "model": "quartz-qwen4-35b-a3b", "choices": [{"index": 0, "delta": {"reasoning_content": "weather f"}, "finish_reason": null}]}
+
+data: {"id": "chatcmpl-bba154349dc64c3692ac42e3", "object": "chat.completion.chunk", "created": 1796553058, "model": "quartz-qwen4-35b-a3b", "choices": [{"index": 0, "delta": {"reasoning_content": "or "}, "finish_reason": null}]}
+
+data: {"id": "chatcmpl-bba154349dc64c3692ac42e3", "object": "chat.completion.chunk", "created": 1796553058, "model": "quartz-qwen4-35b-a3b", "choices": [{"index": 0, "delta": {"reasoning_content": "Langen. C"}, "finish_reason": null}]}
+
+data: {"id": "chatcmpl-bba154349dc64c3692ac42e3", "object": "chat.completion.chunk", "created": 1796553058, "model": "quartz-qwen4-35b-a3b", "choices": [{"index": 0, "delta": {"reasoning_content": "all th"}, "finish_reason": null}]}
+
+data: {"id": "chatcmpl-bba154349dc64c3692ac42e3", "object": "chat.completion.chunk", "created": 1796553058, "model": "quartz-qwen4-35b-a3b", "choices": [{"index": 0, "delta": {"reasoning_content": "e tool."}, "finish_reason": null}]}
+
+data: {"id": "chatcmpl-bba154349dc64c3692ac42e3", "object": "chat.completion.chunk", "created": 1796553058, "model": "quartz-qwen4-35b-a3b", "choices": [{"index": 0, "delta": {"tool_calls": [{"id": "call_53573fc7f50c4ba982bee712", "type": "function", "function": {"name": "hol_wetter", "arguments": "{\"stadt\": \"Langen\"}"}, "index": 0}]}, "finish_reason": null}]}
+
+data: {"id": "chatcmpl-bba154349dc64c3692ac42e3", "object": "chat.completion.chunk", "created": 1796553058, "model": "quartz-qwen4-35b-a3b", "choices": [{"index": 0, "finish_reason": "tool_calls", "delta": {}}], "usage": {"prompt_tokens": 177, "completion_tokens": 42, "total_tokens": 219, "prompt_tokens_details": {"cached_tokens": 0}}, "timings": {"cache_n": 0, "prompt_n": 177, "prompt_ms": 309.8, "prompt_per_second": 571.4, "predicted_n": 42, "predicted_ms": 367.3, "predicted_per_second": 111.6, "tokens_per_cycle": 1.95}}
+
+data: [DONE]
+
