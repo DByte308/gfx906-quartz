@@ -655,6 +655,83 @@ public:
                 engine.launch_mtp(rem, cu, anc_tok, anc_pos, anc_hid, 1, out_d0);
             };
             const float * draft_hid[2] = {engine.Y[0].h.R, engine.Y[1].h.R};
+            // An accepted draft row k (token tok at position p): the next MTP round's catch-up input.
+            const auto keep_row = [&](int k, int tok, int p) {
+                prev_cu_tok[k] = tok;
+                prev_cu_pos[k] = p;
+                for (int c = 0; c < 2; ++c) {
+                    prev_cu_hid[c][k] = engine.Y[c].rows[k].R;
+                    if (k < Q4_MTP_TMAX - 1) {
+                        prev_cu[c].tok[k] = tok;
+                        prev_cu[c].pos[k] = p;
+                        prev_cu[c].hid[k] = engine.Y[c].rows[k].R;
+                    }
+                }
+            };
+            // The prompt-lookup round plan (MTP and switch-MTP loops). Returns 0 for the plain
+            // fused MTP round (no lookup candidate, the carried rows fit it); otherwise the MTP
+            // head has run (it catches up the carried rows and the anchor) and the return is the
+            // verify width: > 2 with the lookup drafts in vtoks[1 ..], or 2 with the head's
+            // argmax in vtoks[1]. t_cap bounds the width (room, tokens left). The plan reads
+            // only the history and the head's argmax, never the target's draws, so a sampled
+            // round over it stays exact.
+            const auto pl_plan = [&](int pl_max_t, int t_cap, int32_t anchor, int pos, int n_prev,
+                                     int * vtoks) -> int {
+                while (pl_max_t > t_cap) pl_max_t = pl_max_t >= 8 ? 4 : pl_max_t >= 4 ? 3 : 0;
+                int pl_cand[Q4_TMAX] = {};
+                int match_n = 0;
+                const int n_pl_pre = (pl_max_t >= 3)
+                    ? pl_suffix_match(engine.toks, &anchor, 1, pl_cand, pl_max_t - 1, 3, 5, &match_n)
+                    : 0;
+                if (n_pl_pre < 2 && n_prev < Q4_MTP_TMAX) return 0;
+                int mtp_d0 = 0;
+                flush_and_mtp(n_prev, anchor, pos, draft_hid, &mtp_d0);
+                int n_pl = 0;
+                int conf_n = 0;
+                if (n_pl_pre >= 2 && pl_cand[0] == mtp_d0) {
+                    n_pl = n_pl_pre;
+                    conf_n = match_n + 1;   // the head confirmed the next token too
+                } else if (pl_max_t >= 3) {
+                    int32_t tail2[2] = {anchor, mtp_d0};
+                    const int n2 = pl_suffix_match(engine.toks, tail2, 2, pl_cand + 1, pl_max_t - 2, 3, 5, &conf_n);
+                    if (n2 >= 1) {
+                        pl_cand[0] = mtp_d0;
+                        n_pl = 1 + n2;
+                    }
+                }
+                int T_run = 2;
+                if (n_pl >= 7 && pl_max_t >= 8 && (conf_n >= 5 || n_prev >= 3)) T_run = 8;
+                else if (n_pl >= 3 && pl_max_t >= 4)                         T_run = 4;
+                else if (n_pl >= 2 && pl_max_t >= 3)                         T_run = 3;
+                if (T_run > 2) for (int k = 0; k < T_run - 1; ++k) vtoks[1 + k] = pl_cand[k];
+                else vtoks[1] = mtp_d0;
+                return T_run;
+            };
+            // Speculative sampling over a lookup round's drafts: each draft is a point-mass
+            // proposal, so row r keeps it with probability p(d) and otherwise draws from p
+            // without d. Returns the accepted count; *target is the round's next token.
+            const auto pl_accept_sampled = [&](int T_run, const int * vtoks, int * target) -> int {
+                read_topk_rows(sampler, T_run);
+                std::uniform_real_distribution<double> uniform(0.0, 1.0);
+                std::vector<float> p;
+                int ids[QZ_TOPK];
+                double qv[QZ_TOPK];
+                for (int r = 0; r < T_run - 1; ++r) {
+                    const int np = sampler.row_chain(r, p);
+                    if (np == 1) p.assign(1, 1.0f);
+                    const int d = vtoks[r + 1];
+                    for (int i = 0; i < np; ++i) {
+                        ids[i] = sampler.cand[i].second;
+                        qv[i] = ids[i] == d ? 1.0 : 0.0;
+                    }
+                    const double u = uniform(sampler.rng);
+                    const double u2 = uniform(sampler.rng);
+                    const qz_spec_out out = qz_spec_row(ids, p.data(), np, d, 1.0, qv, u, u2);
+                    if (!out.accepted) { *target = out.id; return r; }
+                }
+                *target = sampler.sample_row(T_run - 1);
+                return T_run - 1;
+            };
             if (fast_draft && engine.use_verify && engine.use_mtp && q40_switch_enabled() && max_new > 1) {
                 // Dynamic MTP <-> DFlash2 switch:
                 //   - Start in MTP (safe low-overhead baseline).
@@ -681,6 +758,8 @@ public:
                 const int df_win_tok     = std::max(8, qz_env_int("QZ_Q4SW_WIN", 32));
                 const int df_min_rnds    = std::max(1, qz_env_int("QZ_Q4SW_MIN_RNDS", 4));
                 const double sw_margin   = qz_env_f("QZ_Q4SW_MARGIN", 1.00);
+                const int pl_max_t       = pl_max_t_cfg();   // prompt lookup in the MTP stretches
+                int tot_pl_rnd = 0, tot_pl_acc = 0;
 
                 const char * emb_v[2] = {reinterpret_cast<const char *>(engine.C[0].emb_v),
                                          reinterpret_cast<const char *>(engine.C[1].emb_v)};
@@ -754,23 +833,37 @@ public:
 
                     if (!in_df) {
                         if (room < T_mtp) break;
-                        if (!win.grow(seq, pos, T_mtp - 1)) { why = -1; break; }
                         const auto rt0 = clock::now();
                         int vtoks[Q4_TMAX] = {anchor};
                         int vbest[Q4_TMAX] = {};
-                        if (smp) {
-                            engine.launch_mtp(prev_n_acc, prev_cu, anchor, pos, draft_hid, 1, nullptr);
-                            vtoks[1] = sample(draft_sampler);
-                            engine.verify(T_mtp, vtoks, pos, prev_n_acc, nullptr);
+                        // a lookup round when the history repeats (the plan as the MTP loop's)
+                        const int T_run = pl_plan(pl_max_t, std::min(room, rem + 1), anchor, pos, prev_n_acc, vtoks);
+                        const bool pl_round = T_run > 2;
+                        int round_draft = n_draft_mtp;
+                        if (T_run == 0) {
+                            if (!win.grow(seq, pos, T_mtp - 1)) { why = -1; break; }
+                            if (smp) {
+                                engine.launch_mtp(prev_n_acc, prev_cu, anchor, pos, draft_hid, 1, nullptr);
+                                vtoks[1] = sample(draft_sampler);
+                                engine.verify(T_mtp, vtoks, pos, prev_n_acc, nullptr);
+                            } else {
+                                engine.mtp_and_verify(T_mtp, prev_n_acc, prev_cu, anchor, pos, draft_hid, vtoks + 1, vbest);
+                            }
                         } else {
-                            engine.mtp_and_verify(T_mtp, prev_n_acc, prev_cu, anchor, pos, draft_hid, vtoks + 1, vbest);
+                            if (!win.grow(seq, pos, T_run - 1)) { why = -1; break; }
+                            if (smp && !pl_round) vtoks[1] = sample(draft_sampler);   // the head's logits
+                            round_draft = T_run - 1;
+                            engine.verify(T_run, vtoks, pos, prev_n_acc, smp ? nullptr : vbest);
                         }
                         ++st.decode_cycles;
-                        tot_mtp_prop += n_draft_mtp;
+                        tot_mtp_prop += round_draft;
+                        if (pl_round) ++tot_pl_rnd;
                         engine.toks.push_back(anchor);
                         int m = 0;
                         int target = 0;
-                        if (smp) {
+                        if (smp && pl_round) {
+                            m = pl_accept_sampled(T_run, vtoks, &target);
+                        } else if (smp) {
                             const qz_spec_out result = accept(sampler, draft_sampler, vtoks[1]);
                             if (result.accepted) {
                                 m = 1;
@@ -780,7 +873,7 @@ public:
                             }
                         } else {
                             target = vbest[0];
-                            while (m < n_draft_mtp && target == vtoks[m + 1]) {
+                            while (m < round_draft && target == vtoks[m + 1]) {
                                 ++m;
                                 target = vbest[m];
                             }
@@ -794,6 +887,7 @@ public:
                             if (st.n_gen == max_new) break;
                         }
                         tot_mtp_acc += retained;
+                        if (pl_round) tot_pl_acc += retained;
                         // Keep DFlash2 KV ring live on every MTP round (df_taps already written by q4_verify).
                         if (why != 2) {
                             engine.fill_df(pos, 1 + retained);
@@ -811,18 +905,14 @@ public:
 
                         prev_n_acc = retained;
                         pending_rows = retained;
-                        for (int k = 0; k < retained; ++k)
-                            for (int c = 0; c < 2; ++c) {
-                                prev_cu[c].tok[k] = vtoks[k + 1];
-                                prev_cu[c].pos[k] = pos + 1 + k;
-                                prev_cu[c].hid[k] = engine.Y[c].rows[k].R;
-                            }
+                        for (int k = 0; k < retained; ++k) keep_row(k, vtoks[k + 1], pos + 1 + k);
                         for (int c = 0; c < 2; ++c) draft_hid[c] = engine.Y[c].rows[retained].R;
 
                         if (why || st.n_gen == max_new) break;
                         next = target;
 
-                        if (m == n_draft_mtp) ++mtp_full_streak;
+                        // a lookup round keeps the stretch in MTP (DFlash2 would drop the lookup)
+                        if (!pl_round && m == round_draft) ++mtp_full_streak;
                         else mtp_full_streak = 0;
                         if (cooldown > 0) --cooldown;
 
@@ -1049,12 +1139,13 @@ public:
                     const double tot_ms = tot_mtp_ms + tot_df_ms + sw_catchup_ms;
                     fprintf(stderr,
                             "qwen4 switch: gen=%d switches=%d catchup=%.1fms | "
-                            "mtp=%d tok (%d rnd, %.1f t/s, %.2f tok/rnd, acc=%d/%d) | "
+                            "mtp=%d tok (%d rnd, %.1f t/s, %.2f tok/rnd, acc=%d/%d, pl %d rnd %d acc) | "
                             "df=%d tok (%d rnd, %.1f t/s, %.2f tok/rnd, acc=%d/%d) | "
                             "loop=%.1fms (%.1f t/s)\n",
                             st.n_gen, n_switches, sw_catchup_ms,
                             tot_mtp_tok, tot_mtp_rnd, tot_mtp_ms > 0 ? tot_mtp_tok * 1000.0 / tot_mtp_ms : 0.0,
                             tot_mtp_rnd ? (double) tot_mtp_tok / tot_mtp_rnd : 0.0, tot_mtp_acc, tot_mtp_prop,
+                            tot_pl_rnd, tot_pl_acc,
                             tot_df_tok, tot_df_rnd, tot_df_ms > 0 ? tot_df_tok * 1000.0 / tot_df_ms : 0.0,
                             tot_df_rnd ? (double) tot_df_tok / tot_df_rnd : 0.0, tot_df_acc, tot_df_prop,
                             tot_ms, tot_ms > 0 ? (tot_mtp_tok + tot_df_tok) * 1000.0 / tot_ms : 0.0);
@@ -1231,8 +1322,8 @@ public:
                     const int v = atoi(ev);
                     if (v >= 2 && v <= 3) T = v;
                 }
-                if (smp) T = 2;   // sampled speculative verify runs T=2
-                const int pl_max_t = (!smp && engine.use_verify) ? pl_max_t_cfg() : 0;
+                if (smp) T = 2;   // the sampled head round runs T=2 (lookup rounds are wider)
+                const int pl_max_t = engine.use_verify ? pl_max_t_cfg() : 0;
                 const int n_draft = T - 1;
                 int proposals = 0, accepted = 0, pl_hits = 0, pl_acc = 0;
                 // a carried round's anchor was the earlier slice's last token: not emitted again
@@ -1251,72 +1342,52 @@ public:
                     int vtoks[Q4_TMAX] = {anchor};
                     int vbest[Q4_TMAX] = {};
                     int round_draft = n_draft;
-                    if (smp) {
+                    const int T_run = pl_plan(pl_max_t, std::max(2, engine.capacity - pos), anchor, pos,
+                                              prev_n_acc, vtoks);
+                    const bool pl_round = T_run > 2;
+                    if (T_run == 0) {
+                        // the plain round: the fused MTP + verify (greedy), the head's draw (sampled)
                         if (!win.grow(seq, pos, T - 1)) { why = -1; break; }
-                        engine.launch_mtp(prev_n_acc, prev_cu, anchor, pos, draft_hid, 1, nullptr);
-                        vtoks[1] = sample(draft_sampler);
-                        engine.verify(T, vtoks, pos, prev_n_acc, nullptr);
-                    } else {
-                        int pl_cand[Q4_TMAX] = {};
-                        int match_n = 0;
-                        const int n_pl_pre = (pl_max_t >= 3)
-                            ? pl_suffix_match(engine.toks, &anchor, 1, pl_cand, pl_max_t - 1, 3, 5, &match_n)
-                            : 0;
-                        if (n_pl_pre < 2 && prev_n_acc < Q4_MTP_TMAX) {
-                            // Fast path: zero-overhead fused MTP + verify (100% identical to baseline)
-                            if (!win.grow(seq, pos, T - 1)) { why = -1; break; }
-                            engine.mtp_and_verify(T, prev_n_acc, prev_cu, anchor, pos, draft_hid, vtoks + 1, vbest);
+                        if (smp) {
+                            engine.launch_mtp(prev_n_acc, prev_cu, anchor, pos, draft_hid, 1, nullptr);
+                            vtoks[1] = sample(draft_sampler);
+                            engine.verify(T, vtoks, pos, prev_n_acc, nullptr);
                         } else {
-                            // Hybrid PL + MTP path (or overflow catch-up after a T>3 PL round)
-                            int mtp_d0 = 0;
-                            flush_and_mtp(prev_n_acc, anchor, pos, draft_hid, &mtp_d0);
-                            int n_pl = 0;
-                            int conf_n = 0;
-                            if (n_pl_pre >= 2 && pl_cand[0] == mtp_d0) {
-                                n_pl = n_pl_pre;
-                                conf_n = match_n + 1;   // MTP confirmed the next token too
-                            } else if (pl_max_t >= 3) {
-                                int32_t tail2[2] = {anchor, mtp_d0};
-                                const int n2 = pl_suffix_match(engine.toks, tail2, 2, pl_cand + 1, pl_max_t - 2, 3, 5, &conf_n);
-                                if (n2 >= 1) {
-                                    pl_cand[0] = mtp_d0;
-                                    n_pl = 1 + n2;
-                                }
-                            }
-                            int T_run = 2;
-                            if (n_pl >= 7 && pl_max_t >= 8 && (conf_n >= 5 || prev_n_acc >= 3)) T_run = 8;
-                            else if (n_pl >= 3 && pl_max_t >= 4)                               T_run = 4;
-                            else if (n_pl >= 2 && pl_max_t >= 3)                               T_run = 3;
-                            if (T_run > 2) {
-                                if (!win.grow(seq, pos, T_run - 1)) { why = -1; break; }
-                                for (int k = 0; k < T_run - 1; ++k) vtoks[1 + k] = pl_cand[k];
-                                round_draft = T_run - 1;
-                                ++pl_hits;
-                            } else {
-                                if (!win.grow(seq, pos, 1)) { why = -1; break; }
-                                vtoks[1] = mtp_d0;
-                                round_draft = 1;
-                            }
-                            engine.verify(T_run, vtoks, pos, prev_n_acc, vbest);
+                            engine.mtp_and_verify(T, prev_n_acc, prev_cu, anchor, pos, draft_hid, vtoks + 1, vbest);
                         }
+                    } else {
+                        // the lookup round, or the head's T=2 round after a wide one (the head ran)
+                        if (!win.grow(seq, pos, T_run - 1)) { why = -1; break; }
+                        if (smp && !pl_round) vtoks[1] = sample(draft_sampler);   // the head's logits
+                        round_draft = T_run - 1;
+                        if (pl_round) ++pl_hits;
+                        engine.verify(T_run, vtoks, pos, prev_n_acc, smp ? nullptr : vbest);
                     }
                     ++st.decode_cycles;
                     proposals += round_draft;
                     engine.toks.push_back(anchor);
-                    if (smp) {
+                    if (smp && pl_round) {
+                        int target = 0;
+                        const int m = pl_accept_sampled(T_run, vtoks, &target);
+                        prev_n_acc = m;
+                        accepted += m;
+                        pl_acc += m;
+                        for (int k = 0; k < m; ++k) {
+                            engine.toks.push_back(vtoks[k + 1]);
+                            keep_row(k, vtoks[k + 1], pos + 1 + k);
+                            why = emit(vtoks[k + 1]);
+                            if (why || st.n_gen == max_new) break;
+                        }
+                        if (why || st.n_gen == max_new) break;
+                        for (int c = 0; c < 2; ++c) draft_hid[c] = engine.Y[c].rows[m].R;
+                        next = target;
+                    } else if (smp) {
                         const qz_spec_out result = accept(sampler, draft_sampler, vtoks[1]);
                         prev_n_acc = result.accepted ? 1 : 0;
                         if (result.accepted) {
                             engine.toks.push_back(vtoks[1]);
-                            prev_cu_tok[0] = vtoks[1];
-                            prev_cu_pos[0] = pos + 1;
-                            for (int c = 0; c < 2; ++c) {
-                                prev_cu[c].tok[0] = vtoks[1];
-                                prev_cu[c].pos[0] = pos + 1;
-                                prev_cu[c].hid[0] = engine.Y[c].rows[0].R;
-                                prev_cu_hid[c][0] = engine.Y[c].rows[0].R;
-                                draft_hid[c] = engine.Y[c].rows[1].R;
-                            }
+                            keep_row(0, vtoks[1], pos + 1);
+                            for (int c = 0; c < 2; ++c) draft_hid[c] = engine.Y[c].rows[1].R;
                             ++accepted;
                             why = emit(vtoks[1]);
                             if (why || st.n_gen == max_new) break;
@@ -1337,16 +1408,7 @@ public:
                         if (round_draft > n_draft) pl_acc += m;
                         for (int k = 0; k < m; ++k) {
                             engine.toks.push_back(vtoks[k + 1]);
-                            prev_cu_tok[k] = vtoks[k + 1];
-                            prev_cu_pos[k] = pos + 1 + k;
-                            for (int c = 0; c < 2; ++c) {
-                                prev_cu_hid[c][k] = engine.Y[c].rows[k].R;
-                                if (k < Q4_MTP_TMAX - 1) {
-                                    prev_cu[c].tok[k] = vtoks[k + 1];
-                                    prev_cu[c].pos[k] = pos + 1 + k;
-                                    prev_cu[c].hid[k] = engine.Y[c].rows[k].R;
-                                }
-                            }
+                            keep_row(k, vtoks[k + 1], pos + 1 + k);
                             why = emit(vtoks[k + 1]);
                             if (why || st.n_gen == max_new) break;
                         }
