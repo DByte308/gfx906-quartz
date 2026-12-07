@@ -4,7 +4,7 @@
 #include "core/spec_accept.h"
 #include "core/switch.h"
 #include "qwen4_dflash2_context_kernels.h"
-#include "qwen4_dflash2_fast.h"
+#include "qwen4_dflash2.h"
 #include "qwen4_dflash2_kv_ring.h"
 #include "qwen4_dflash2_taps.h"
 
@@ -28,7 +28,7 @@ namespace q40 {
 #include "qwen4_qsa.h"
 #include "qwen4_ref.h"
 #include "qwen4_dflash2_cache.h"
-#include "qwen4_cycle.h"
+#include "qwen4_engine.h"
 #include "qwen4_prefill.h"
 #include "qwen4_verify_probe.h"
 

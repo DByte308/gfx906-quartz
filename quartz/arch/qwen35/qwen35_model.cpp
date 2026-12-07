@@ -1,4 +1,5 @@
 // qwen35: the C API model (q35_ctx) over the engine, prefill, DSpine and vision.
+#include "core/graph.h"
 #include "qwen35_prelude.h"
 #include "core/round_log.h"
 #include "core/switch.h"

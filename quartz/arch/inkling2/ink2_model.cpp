@@ -1,6 +1,7 @@
 // inkling2_loop, the C API model (ink2_ctx). Prefill runs in batched chunks
 // (ink2_prefill.h) from the deepest prefix-cache snapshot (quartz/core/prefix_cache.h).
 // Decode is one step() per token.
+#include "core/graph.h"
 #include "ink2_prelude.h"
 #include "core/prefix_cache.h"
 #include "core/seq_store.h"

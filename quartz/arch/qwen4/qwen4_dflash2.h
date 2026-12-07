@@ -5,6 +5,7 @@
 // and optional per-card HIP graph capture with monotonic peer flags.
 #pragma once
 
+#include "core/graph.h"
 #include "core/link.h"
 #include "kernels/dev.h"
 #include "loader.h"
@@ -1895,18 +1896,11 @@ struct q4_df_fast {
             for (int c = 0; c < 2 && cap_ok; ++c) {
                 if (C[c].graph[nspl]) continue;
                 hipError_t err = hipSetDevice(qz_dev_of(c));
-                hipGraph_t gr = nullptr;
                 if (err == hipSuccess)
-                    err = hipStreamBeginCapture(C[c].st, hipStreamCaptureModeThreadLocal);
-                if (err == hipSuccess) {
-                    hipError_t enq = enqueue_card(c, nspl, emb_v[c], emb_s[c], out_v[c], out_s[c],
-                                                  inv_freq[c], ring_k[c], ring_v[c]);
-                    hipError_t end_e = hipStreamEndCapture(C[c].st, &gr);
-                    err = (enq != hipSuccess) ? enq : end_e;
-                }
-                if (err == hipSuccess)
-                    err = hipGraphInstantiate(&C[c].graph[nspl], gr, nullptr, nullptr, 0);
-                if (gr) (void)hipGraphDestroy(gr);
+                    err = qz_graph_capture(C[c].st, hipStreamCaptureModeThreadLocal, C[c].graph[nspl], [&] {
+                        return enqueue_card(c, nspl, emb_v[c], emb_s[c], out_v[c], out_s[c],
+                                            inv_freq[c], ring_k[c], ring_v[c]);
+                    });
                 if (err != hipSuccess) {
                     fprintf(stderr, "qwen4 dflash2: graph capture failed on card %d (nspl=%d, err=%s); falling back to direct\n",
                             c, nspl, hipGetErrorString(err));

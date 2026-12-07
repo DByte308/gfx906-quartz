@@ -2,7 +2,7 @@
 // Dedicated high-occupancy multi-kernel HIP-graph verifier for Qwen4 T=8 (dense rounds).
 // Breaks out of the 1-block/CU (25% occupancy) persistent megakernel so every GEMV, MoE,
 // GDN, and attention op runs as a focused 48-64 VGPR kernel at 2-4x higher occupancy with
-// zero spills, while preserving 100% bit-exact parity with q4_cycle / q4_verify<8>.
+// zero spills, while preserving 100% bit-exact parity with the persistent decode and verify kernels.
 // Included inside namespace q40 from qwen4_cycle.h (inherits #pragma clang fp contract(off)).
 
 constexpr int V8_T = 8;
@@ -1062,17 +1062,6 @@ __global__ void __launch_bounds__(256) k_v8_moe_gsus_router(const q4c_args * Ap,
     }
 }
 
-__global__ void __launch_bounds__(512) k_v8_moe_sgw(const q4c_args * Ap, int il) {
-    __shared__ float s_red[CY_W];
-    const int t = blockIdx.x;
-    const int tid = threadIdx.x;
-    const q4c_layer & L = Ap[0].L[il];
-    float s = 0.f;
-    for (int i = tid; i < D; i += 512) s += L.sgw[i] * Ap[t].mixed[i];
-    s = cy_bsum(s, s_red);
-    if (tid == 0) Ap[t].sg[0] = qr_sigm(s);
-}
-
 template <int VT>
 __global__ void __launch_bounds__(VT * 64) k_v8_moe_topk_dedup(const q4c_args * Ap, q4_v8_ws * ws) {
     __shared__ int s_ids[VT][NE_USED];
@@ -1730,10 +1719,4 @@ static inline void q4_vg_enqueue(const q4c_args & Ah, const q4c_args * verify_d,
 
     hipLaunchKernelGGL((k_v8_vocab<VT>), dim3(V8_VOCAB_BLOCKS), dim3(512), 0, st, verify_d, ws_d);
     hipLaunchKernelGGL((k_v8_argmax<VT>), dim3(1), dim3(VT * 64), 0, st, verify_d, ws_d, out_best_d);
-}
-
-template <bool SPARSE>
-static inline void q4_v8_enqueue(const q4c_args & Ah, const q4c_args * verify_d, q4_v8_ws * ws_d,
-                                 int * out_best_d, int ncu, hipStream_t st) {
-    q4_vg_enqueue<8, SPARSE>(Ah, verify_d, ws_d, out_best_d, ncu, st);
 }

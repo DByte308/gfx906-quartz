@@ -1531,23 +1531,12 @@ inline bool qz_ds_graph_capture(qz_ds_graph & G, int c, qz_ds_block & d, qz_ds_c
         G.nsp_cur = 0;
         G.ok = false;
     };
-    hipError_t e = hipStreamBeginCapture(d.st, hipStreamCaptureModeGlobal);
+    const hipError_t e = qz_graph_capture(d.st, hipStreamCaptureModeGlobal, G.ex, [&] {
+        qz_ds_block_round2_card(c, d, cx, D, 0, 0, 0, nt);
+        return hipSuccess;
+    }, &G.g);
     if (e != hipSuccess) {
-        fprintf(stderr, "qz_ds_block: card %d: capture begin failed: %s, the draft stays on direct launches\n", c, hipGetErrorString(e));
-        return false;
-    }
-    qz_ds_block_round2_card(c, d, cx, D, 0, 0, 0, nt);
-    e = hipStreamEndCapture(d.st, &G.g);
-    if (e != hipSuccess || !G.g) {
-        fprintf(stderr, "qz_ds_block: card %d: capture end failed: %s, the draft stays on direct launches\n", c, hipGetErrorString(e));
-        hipGraph_t gx = nullptr;
-        (void) hipStreamEndCapture(d.st, &gx);   // detach
-        if (gx) (void) hipGraphDestroy(gx);
-        cleanup();
-        return false;
-    }
-    if (hipGraphInstantiateWithFlags(&G.ex, G.g, 0) != hipSuccess) {
-        fprintf(stderr, "qz_ds_block: card %d: instantiate failed: %s, the draft stays on direct launches\n", c, hipGetErrorString(hipGetLastError()));
+        fprintf(stderr, "qz_ds_block: card %d: graph capture failed: %s, staying on direct launches\n", c, hipGetErrorString(e));
         cleanup();
         return false;
     }

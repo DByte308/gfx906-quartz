@@ -1347,23 +1347,12 @@ struct ink2_dspark {
             if (G.g) { (void) hipGraphDestroy(G.g); G.g = nullptr; }
             G.ok = false;
         };
-        hipError_t e = hipStreamBeginCapture(st, hipStreamCaptureModeGlobal);
+        const hipError_t e = qz_graph_capture(st, hipStreamCaptureModeGlobal, G.ex, [&] {
+            draft_card(c, nd, smp, nsp_init);
+            return hipSuccess;
+        }, &G.g);
         if (e != hipSuccess) {
-            fprintf(stderr, "dspark: card %d: capture begin failed: %s, staying on direct launches\n", c, hipGetErrorString(e));
-            return false;
-        }
-        draft_card(c, nd, smp, nsp_init);
-        e = hipStreamEndCapture(st, &G.g);
-        if (e != hipSuccess || !G.g) {
-            fprintf(stderr, "dspark: card %d: capture end failed: %s, staying on direct launches\n", c, hipGetErrorString(e));
-            hipGraph_t gx = nullptr;
-            (void) hipStreamEndCapture(st, &gx);
-            if (gx) (void) hipGraphDestroy(gx);
-            cleanup();
-            return false;
-        }
-        if (hipGraphInstantiateWithFlags(&G.ex, G.g, 0) != hipSuccess) {
-            fprintf(stderr, "dspark: card %d: instantiate failed: %s, staying on direct launches\n", c, hipGetErrorString(hipGetLastError()));
+            fprintf(stderr, "dspark: card %d: graph capture failed: %s, staying on direct launches\n", c, hipGetErrorString(e));
             cleanup();
             return false;
         }

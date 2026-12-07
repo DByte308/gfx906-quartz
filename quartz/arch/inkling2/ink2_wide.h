@@ -393,11 +393,7 @@ struct ink2_wide {
     bool cap_end_launch(vw_graph & G, int seg, bool do_exch) {
         for (int c = 0; c < QZ_NC; c++) {
             ICHECK(hipSetDevice(qz_dev_of(c)));
-            hipGraph_t gr = nullptr;
-            hipError_t e = hipStreamEndCapture(E->C[c].st, &gr);
-            if (e != hipSuccess || !gr) { if (gr) (void) hipGraphDestroy(gr); return false; }
-            e = hipGraphInstantiateWithFlags(&G.ex[seg][c], gr, 0);
-            (void) hipGraphDestroy(gr);
+            const hipError_t e = qz_graph_end_capture(E->C[c].st, G.ex[seg][c]);
             if (e != hipSuccess) return false;
         }
         for (int c = 0; c < QZ_NC; c++) {
