@@ -157,6 +157,7 @@ template <int T, int CAP = QZ_TMAX, int TR = QZ_TMAX> __device__ __forceinline__
     __syncthreads();
 }
 
+#ifndef QZ_MTP_KERNELS_ONLY
 // The conv window and the recurrent state of a decode round's replay rows, committed
 // without a round of their own: the rows the last cycle left in ring slot `par` (the
 // lazy commit a following cycle's replay would flush). The commit_tail of a snapshot
@@ -194,6 +195,7 @@ __global__ void __launch_bounds__(512) qz_dn_commit(qz_trunk_args A, int il, int
                   rp, rc, A.y_gate, W->dt_bias, W->ssm_a, W->ssm_norm_w,
                   A.pl_vals, A.pl_scal, h, A.eps, (qz_dn_rows_lds<1> *) lds_raw, threadIdx.x);
 }
+#endif
 
 // T=1 immediate-commit DeltaNet recurrence across 2*HV blocks (48 CUs on TP2, 24 on TP4):
 //   - Waves 0..3 fetch 64 columns x 128 rows of dn_state (nontemporal) WHILE waves 4,5,6
@@ -928,7 +930,7 @@ __device__ __forceinline__ void qz_mtp_head_sampled(
 // temperature softmax (uniform A.mtp_u[am_step]), whose q lands in A.mtp_q[am_step].
 template <int T, bool HEAD>
 __device__ __forceinline__ void qz_mtp_pass(
-        qz_barrier_state * bst, int & kb, qz_trunk_args & A, const qz_mtp_w * M,
+        qz_barrier_state * bst, int & kb, qz_trunk_args & A, const qz_mtp_w * M, const int * ptab,
         int p0, const int (&ptok)[T], const float * ph, int ph_str,
         int am_row, int * am_out, int am_step, unsigned int & xs) {
     using Gm = qz_geo<>;
@@ -1091,7 +1093,7 @@ __device__ __forceinline__ void qz_mtp_pass(
             const int it = (int) blockIdx.x - T * Gm::HQ;
             const int t = it / Gm::HKV, kh = it % Gm::HKV;
             const int p = p0 + t;
-            const size_t row = qz_kv_row(p, Gm::HKV, kh);
+            const size_t row = qz_kv_row_at((size_t) ptab[p >> 6], p, Gm::HKV, kh);
             qz_head_norm_rope(A.y_k + (size_t) t * Gm::AKV + (size_t) kh * QZ_HD, W->k_norm_w,
                               p + A.rope_shift, A.eps, aq, red, tid);
             if (tid < QZ_HD) W->kv_k[row + tid] = aq[tid];
@@ -1110,7 +1112,7 @@ __device__ __forceinline__ void qz_mtp_pass(
         for (int it = blockIdx.x; it < T * Gm::HKV; it += gridDim.x) {
             const int t = it / Gm::HKV, kh = it % Gm::HKV;
             const int p = p0 + t;
-            const size_t row = qz_kv_row(p, Gm::HKV, kh);
+            const size_t row = qz_kv_row_at((size_t) ptab[p >> 6], p, Gm::HKV, kh);
             qz_head_norm_rope(A.y_k + (size_t) t * Gm::AKV + (size_t) kh * QZ_HD, W->k_norm_w,
                               p + A.rope_shift, A.eps, aq, red, tid);
             if (tid < QZ_HD) W->kv_k[row + tid] = aq[tid];
@@ -1123,7 +1125,7 @@ __device__ __forceinline__ void qz_mtp_pass(
     // fl9c attention: split-K, FL9_NS partials per (row, head), rows causal to p0 + t.
     {
         qz_fl9c_flash<T, Gm::HQ, Gm::HKV>(W->kv_k, W->kv_v, A.q_f16, A.pm, A.pl, A.pacc, p0,
-                                          kt, (__half *) part, tid);
+                                          kt, (__half *) part, tid, ptab);
         qz_grid_barrier(bst, ++kb);
         // Per (row, head) merge, gate, requant.
         const int ns_act_m = min(FL9_NS, (p0 + T + FL9_TP - 1) / FL9_TP);
@@ -1895,53 +1897,14 @@ qz_cycle(qz_barrier_state * bst, qz_trunk_args A) {
     }
 }
 
-// MTP draft pass, run right after qz_cycle with no host sync. Catches up over the
-// accepted rows, then drafts the next cycle's tokens into ctl[3..].
-template <int N> __device__ __forceinline__ void qz_mtp_catchup(
-        qz_barrier_state * bst, int & kb, qz_trunk_args & A, int bonus, unsigned int & xs) {
-    int ptk[N];
-    #pragma unroll
-    for (int t = 0; t < N; t++) ptk[t] = t < N - 1 ? A.toks[t + 1] : bonus;
-    qz_mtp_pass<N, true>(bst, kb, A, A.mtp, A.pos + 1, ptk, A.h_nextn, QZ_D, N - 1, &A.ctl[3], 0, xs);
-}
-
+// The two draft widths are instantiated in separate source files.
 template <int T>
-__global__ void __launch_bounds__(512)
-qz_mtp(qz_barrier_state * bst, qz_trunk_args A) {
-    int kb = (int) __hip_atomic_load(&bst->gen, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-    unsigned int xs = 0;
-    xs = __hip_atomic_load(A.xseq, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-    const int n_acc = A.ctl[0];
-    const int bonus = A.ctl[1];
-    if (A.pos == 0) {
-        int pzt[T];
-        #pragma unroll
-        for (int t = 0; t < T; t++) pzt[t] = A.toks[0];
-        qz_mtp_pass<T, false>(bst, kb, A, A.mtp, 0, pzt, nullptr, 0, 0, nullptr, 0, xs);
-    }
-    // catch-up over the accepted prefix only; n_acc comes from ctl[0] and is uniform
-    if (n_acc == 1)      qz_mtp_catchup<1>(bst, kb, A, bonus, xs);
-    else if (n_acc == 2) qz_mtp_catchup<2>(bst, kb, A, bonus, xs);
-    else if (n_acc == 3) { if constexpr (T >= 3) qz_mtp_catchup<3>(bst, kb, A, bonus, xs); }
-    else                 { if constexpr (T >= 4) qz_mtp_catchup<4>(bst, kb, A, bonus, xs); }
-    int hrow = n_acc - 1;            // hidden row feeding the draft chain
-    int tn = T;                      // rows in the next cycle
-    if (A.mtp_t > 0 && A.mtp_t < T) tn = A.mtp_t;
-    else if (A.mtp_t < 0) {          // -(Tc + 8 * slack)
-        const int tc = (-A.mtp_t) & 7, slack = (-A.mtp_t) >> 3;
-        tn = n_acc >= tc - slack ? T : T - 1;
-    }
-    if (A.mtp_t != 0 && blockIdx.x == 0 && threadIdx.x == 0) A.ctl[7] = tn;   // ctl holds 8 ints
-    for (int i = 1; i <= tn - 2; i++) {
-        qz_grid_barrier(bst, ++kb);   // d_i is stored by the last pass's argmax,
-                                      // behind that pass's final barrier
-        const int pdt[1] = { A.ctl[2 + i] };
-        qz_mtp_pass<1, true>(bst, kb, A, A.mtp, A.pos + n_acc + i, pdt,
-                             A.mtp_h + (size_t) hrow * QZ_D, 0, 0, &A.ctl[2 + i + 1], i, xs);
-        hrow = 0;
-    }
-    if (blockIdx.x == 0 && threadIdx.x == 0) *A.xseq = xs;
-}
+__global__ void __launch_bounds__(512) qz_mtp(qz_barrier_state * bst, qz_trunk_args A, const int * ptab);
+
+#ifdef QZ_XCHECK
+// The fan-out counters are device-local to the model translation unit.
+#include "qwen35_mtp.hip"
+#endif
 
 // ---- Batched MTP drafting (mvs_batch.h) ----
 // Batched greedy lm_head (draft #1) + batched draft #2 + batched draft #3 across M streams

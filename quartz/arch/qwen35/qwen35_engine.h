@@ -559,8 +559,8 @@ inline void qz_engine::launch_mtp(int T) {
         CHECK(hipSetDevice(qz_dev_of(c)));
         put(K);
         memcpy(K.A.mtp_u, u, sizeof(u));
-        if (T == 4) hipLaunchKernelGGL((qz_mtp<4>), dim3(grid), dim3(512), qz_cycle_smem<4>() + xstage, K.st, K.bst_m, K.A);
-        else        hipLaunchKernelGGL((qz_mtp<3>), dim3(grid), dim3(512), qz_cycle_smem<3>() + xstage, K.st, K.bst_m, K.A);
+        if (T == 4) hipLaunchKernelGGL((qz_mtp<4>), dim3(grid), dim3(512), qz_cycle_smem<4>() + xstage, K.st, K.bst_m, K.A, K.ptab_d);
+        else        hipLaunchKernelGGL((qz_mtp<3>), dim3(grid), dim3(512), qz_cycle_smem<3>() + xstage, K.st, K.bst_m, K.A, K.ptab_d);
         CHECK(hipGetLastError());
     }
     CHECK(hipSetDevice(qz_dev_of(0)));

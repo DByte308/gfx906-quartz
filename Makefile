@@ -9,9 +9,13 @@ CXXFLAGS := -O2 -std=c++17 $(ARCH)
 INC     := -I quartz -I $(UNI) -I third_party
 ENGINE  := quartz/loader.cpp $(wildcard quartz/core/*.cpp) $(wildcard quartz/vision/*.cpp) $(wildcard quartz/arch/*/*.cpp)
 UNICODE := $(UNI)/unicode.cpp $(UNI)/unicode-data.cpp
-HEADERS := $(wildcard quartz/*.h quartz/*.hip quartz/core/*.h quartz/kernels/*.h quartz/vision/*.h quartz/arch/*/*.h quartz/arch/*/*.hip) $(UNI)/unicode.h third_party/stb/stb_image.h
+SOURCES := quartz/capi.cpp quartz/tokapi.cpp $(ENGINE) $(UNICODE)
+OBJECTS := $(addprefix $(BIN)/obj/,$(SOURCES:.cpp=.o))
+DEPS    := $(OBJECTS:.o=.d)
+CONFIG  := $(BIN)/obj/build-config
 
-.PHONY: all lib tp4 clean
+.PHONY: all lib tp4 clean FORCE
+.DELETE_ON_ERROR:
 all: lib
 lib: $(BIN)/libquartz.so
 
@@ -25,12 +29,26 @@ tp4:
 	$(MAKE) BIN=build/tp4 CXXFLAGS="$(CXXFLAGS) -DQZ_NC=4" lib
 endif
 
-$(BIN):
-	mkdir -p $@
+# Rebuild cached objects if the compiler or flags change in this output directory.
+quote = '$(subst ','"'"',$(1))'
+write_config = printf '%s\n' $(foreach var,HIPCC CXXFLAGS INC SOURCES,$(call quote,$($(var))))
+
+ifeq ($(shell $(write_config) | cmp -s - "$(CONFIG)" && echo match),)
+$(CONFIG): FORCE
+endif
+$(CONFIG):
+	@mkdir -p $(@D)
+	@$(write_config) > $@.tmp && mv -f $@.tmp $@
+
+$(BIN)/obj/%.o: %.cpp $(CONFIG) Makefile
+	@mkdir -p $(@D)
+	$(HIPCC) $(CXXFLAGS) -fPIC $(INC) -MMD -MP -MF $(@:.o=.d) -MT $@ -c $< -o $@
 
 # libquartz: decode, sampling, C API, tokenizer, unicode tables, image encoder (rocBLAS)
-$(BIN)/libquartz.so: quartz/capi.cpp quartz/tokapi.cpp $(ENGINE) $(HEADERS) | $(BIN)
-	$(HIPCC) $(CXXFLAGS) -fPIC -shared $(INC) quartz/capi.cpp quartz/tokapi.cpp $(ENGINE) $(UNICODE) -lrocblas -o $@
+$(BIN)/libquartz.so: $(OBJECTS)
+	$(HIPCC) $(CXXFLAGS) -shared $^ -lrocblas -o $@
+
+-include $(DEPS)
 
 clean:
 	rm -rf build

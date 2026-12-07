@@ -93,6 +93,9 @@ with `--mmproj` on Qwen.
 - `make` builds `build/bin/libquartz.so` with `hipcc`; `make tp4` builds the
   4-card library into `build/tp4`. A library runs one card count only. rocBLAS serves the
   vision encoders and Qwen4's prefill indexer. There is no cmake, no submodule and no llama.cpp tree.
+- Use `make -j"$(nproc)"` or `make -j"$(nproc)" tp4` to compile source files in
+  parallel. Each build directory caches its own objects, and editing a header
+  rebuilds the objects that include it.
 - `hipcc` comes from `PATH`, else `$(ROCM_PATH)/bin/hipcc` (`ROCM_PATH`
   defaults to `/opt/rocm`). With only a versioned install and no `hipcc` on
   `PATH`, point the build at it: `make ROCM_PATH=/opt/rocm-<version>`. At run time
