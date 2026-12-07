@@ -910,7 +910,10 @@ public:
                         next = target;
 
                         const double ref_tps = mtp_ref_tps();
-                        if (seg_win.rnds >= df_min_rnds && seg_win.tps() < sw_margin * ref_tps) {
+                        // judged only once the stretch holds a full window of tokens: with the
+                        // adaptive T, df_min_rnds rounds can be as few as 6-10 tokens
+                        if (seg_win.rnds >= df_min_rnds && seg_win.seg >= df_win_tok &&
+                            seg_win.tps() < sw_margin * ref_tps) {
                             // Transition DFlash2 -> MTP: commit pending target rows + batch-fill MTP KV cache.
                             {
                                 qz_stamp(stderr);
@@ -934,9 +937,10 @@ public:
                             prev_n_acc = 0;
                             for (int c = 0; c < 2; ++c) draft_hid[c] = engine.C[c].mtp_hidden;
                             in_df = false;
-                            // Exponential backoff on failed probes (exited within 2 * df_min_rnds);
-                            // reset backoff if DFlash2 held for a real stretch.
-                            if (seg_win.rnds <= 2 * df_min_rnds) {
+                            // Exponential backoff on failed probes (exited within 2 * df_win_tok
+                            // tokens, the same for T=8 and T=2/3 rounds); reset backoff if
+                            // DFlash2 held for a real stretch.
+                            if (seg_win.seg <= 2 * df_win_tok) {
                                 cur_cooldown = std::min(std::max(1, cur_cooldown * 2), cooldown_cap);
                             } else {
                                 cur_cooldown = cooldown_base;
