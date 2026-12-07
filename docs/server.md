@@ -13,6 +13,64 @@ the ones that are decoding share their rounds, 2-3 on Qwen3.8 and up to 8 on Ink
 | `POST` | `/v1/completions` | Plain text, or a list of token ids as `prompt` |
 | `GET` | `/v1/models` | The loaded model, id `quartz-<general.name>` (slugged), the same rule for every architecture |
 | `GET` | `/health`, `/v1/health` | Liveness |
+| `GET` | `/stats` | The monitor: model, the run label, in-flight, live rates, the context window's fill, last request, totals, cards, host |
+| `GET` | `/`, `/static/<file>` | The web UI, from `quartz/server/web/` |
+
+With a key set (`QZ_API_KEY_FILE` / `QZ_API_KEY`, see
+[configuration](configuration.md)), every endpoint above but the two liveness paths asks
+for it: `Authorization: Bearer <key>`, with `X-API-Key` accepted as the plain form. A
+request without it is a 401 that never reaches the engine, and a POST is denied before
+its body is read, so that connection closes. With no key set the server answers every
+request, as it always did.
+
+A 401 answers with both `WWW-Authenticate: Bearer realm="quartz"` and
+`WWW-Authenticate: Basic realm="quartz"`. **HTTP Basic is accepted as a third form** — the
+key as the password, the user name not compared — because a browser cannot put a bearer
+header on a page load: it asks once and then sends the credential with every request the
+page makes, its document, its scripts, its `fetch` calls. A credential that is not base64,
+or carries no separating colon, is a 401. The password is compared in constant time, like
+the bearer token, and never appears in a log line. Over plain http the credential crosses
+the network in base64, exactly as a bearer token does: both want a tunnel or TLS beyond a
+trusted network.
+
+## Web UI
+
+`GET /` answers `quartz/server/web/index.html`, `GET /static/<file>` a file from that same
+directory: the server serves its own UI, so a container that mounts the tree needs no
+second mount. The type comes from the extension, every file answer carries
+`Cache-Control: no-store`, and a directory is never listed. The request path is unquoted,
+`..` is refused, and the resolved path has to stay inside `web/` — a symlink out of it
+answers 404. The UI is not a liveness path, so the key is asked for in front of it like in
+front of every endpoint. Nothing here touches the engine, and no rebuild is needed: the UI
+is Python-side work laid next to the server file.
+
+## Monitor
+
+`GET /stats` answers the numbers a monitor needs, as JSON, **without touching the engine**: a
+monitor read must never be the reason a generating model pauses.
+
+| Field | Notes |
+|:---|:---|
+| `model` | `id`, `arch`, `name`, `max_ctx`, `vision`, `dspine`. `vision` is the **live** state: true when a `--mmproj` projector is attached, true as well for an arch that carries its own encoder in at load. The projector is attached **after** the model info was read, so the load-time info snapshot alone reads false on a server that does serve pictures — the field follows the server's own attach flag, not the snapshot, and a UI has no reason to guess the capability from the model's name |
+| `run`, `trace_dir`, `trace_files` | the run label: `QZ_RUN` when set, otherwise the `QZ_TRACE` directory's name — which run produced these traces — plus the directory and its five newest files |
+| `in_flight`, `queued` | requests the engine is generating for. `queued` is `null`: the queue depth is not visible from Python and would want a scheduler accessor the server does not expose — it is answered null, not guessed |
+| `live` | streams held, streams decoding, decode tok/s summed, per stream, and `progress_streams` (the `--progress` printer's own count). The counters are fed from the **emit callback**: `Progress` is only fed when `--progress` is on, and it is off by default — a monitor built on it alone watches an idling engine during a full run. A prefill is in no decode window, so `prefill_tps` and `tokens_per_round` are the **last request's** values and say so |
+| `last` | the last request: prompt and generated rows, prefill and decode ms, cached rows, tokens per round, tok/s, stop reason, request id, time |
+| `ctx` | the context window's fill: `used` (rows in use), `pct` (their share of the model's ceiling), `max_ctx` (that ceiling), `streams` (per in-flight request: `prompt_n`, `gen_n`, `tokens`) and `source` — `live` while requests run (summed over the streams the engine holds), `last` for the window of the **last finished** request, `null` when no request has run. A finished request's rows move to state the Python side cannot see (the parked sequences, the page table), so a live residency number wants a scheduler accessor the server does not expose: `source` names which of the two honest readings is on the screen, and no third number is invented. In the `last` reading the window is `prompt_n + cache_n + predicted_n`: `last.prompt_n` is the llama-server convention (rows **processed**, the prefix cache's rows subtracted), and a cached row occupies the window like a freshly prefilled one |
+| `totals` | requests, prompt and generated rows, prefill and decode seconds, cache-hit rows, aborted, errors |
+| `gpu` | per card: busy %, VRAM used/total in MiB, `temp_c` with its `temp_label`, every reading in `temps`, `power_cap_w` and `power_input_w`. Cards are counted by the **resolved** device path — the render nodes point at the same PCI device, and walking names counts every card twice |
+| `host` | `mem_total_gb`, `mem_available_gb`, and this process's `rss_gb` (`VmRSS`), `locked_gb` (`VmLck`), `pinned_gb` (`VmPin`). The model's host footprint is **`rss_gb`** — 22,23 GB for a 35B MoE on the box this was measured on — because quartz maps its weights as ordinary file-backed pages: both lock counters read 0 there (the container's cgroup: `file 22,86 GB`, `unevictable 0`). They stay in the answer as the honest counters of locking, and 0 is the truth |
+| `cpu` | `count` (cores), `load1/5/15`, and `pct` — the share of CPU time spent on work **between two reads** of `/proc/stat`. The counter is cumulative since boot, so a single read answers nothing and **the first read is `null`**: a polling monitor has a number from its second poll on, a one-shot `curl` does not. `load1` is reported beside it because the two answer different questions — CPU time over the poll interval against runnable tasks — and on a power-capped GPU box they diverge widely. Guest time is inside user time in the kernel's accounting and is not added again |
+| `uptime_s`, `pid`, `lib` | seconds since the server started (a model load takes minutes), the pid, the library's file name |
+| `key` | `{"set": true|false}` — the key's presence, never its value |
+
+The power cap is read where the kernel puts it — `…/device/hwmon/hwmonN/power1_cap`, the only path that exists on the two-MI50 gfx906 box this was measured on, with `…/device/power_cap` as the older-name fallback — and the cap is a **soft** target: `power_input_w` measures above it in spikes (100 W cap, 158 W measured), so both are reported and neither stands for the other.
+
+The temperature is chosen **by label**: `junction` (or `hotspot`) wins over `edge`, because
+watchdog marks are junction numbers; with no such label, the highest reading, and its label is
+named. Every reading stays in `temps`, because which sensor exists at all depends on the boot.
+A number that is absent, unreadable, or a kernel `auto` is `null` — the monitor prints nothing
+rather than a guess.
 
 ## Request fields
 

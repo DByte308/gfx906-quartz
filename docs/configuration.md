@@ -23,7 +23,7 @@ Every flag and environment variable, with its default.
 | `--mmproj` | unset | Vision projector (`qwen3vl_merger` for Qwen, `inkling2v` for Inkling); enables image input |
 | `--lib` | `build/bin/libquartz.so` | Engine library; with `--tp 4`, `build/tp4/libquartz.so` |
 | `--tp` | `2` (or `QZ_TP`) | Cards in tensor parallel: `2`, or `4` (experimental; needs `make tp4` and P2P on every pair, no `--mmproj`). Qwen4 runs 4 cards as two TP2 pairs in a pipeline (cards 0,1 layers 0-19, cards 2,3 layers 20-39 + head + MTP), plain or MTP only (no `--drafter`); not yet validated on four physical GPUs |
-| `--host`, `--port` | `127.0.0.1`, `8090` | Bind address; no authentication |
+| `--host`, `--port` | `127.0.0.1`, `8090` | Bind address; with a key set (`QZ_API_KEY_FILE` below) every endpoint but `/health` asks for it |
 | `--max-ctx` | `262144` | Context length, at least 1024. Memory per context is in [requirements](requirements.md#memory) |
 | `--temp` | `1.0` (Inkling: `0.6`) | Default temperature; 0 is greedy |
 | `--top-k`, `--top-p`, `--min-p` | `20`, `0.95` (Inkling: `1.0`), `0` | Default sampling; top-k 1..64 |
@@ -37,6 +37,8 @@ variable is on for any value but `0`.
 
 | Variable | Default | Effect |
 |---|---|---|
+| `QZ_API_KEY_FILE` | unset | Path of a file holding one access key (`chmod 600`). Once a key is set, every endpoint but `/health` and `/v1/health` answers 401 unless the request carries `Authorization: Bearer <key>` (or `X-API-Key`). The file is the shape a key on a shared machine should take: it can be readable by no one else, while an environment is readable through `/proc` by whoever can read the process |
+| `QZ_API_KEY` | unset | The key itself, for a test; `QZ_API_KEY_FILE` wins when both are set. Neither set: the server answers unauthenticated, as it always did, and the start-up line says `no key` |
 | `QZ_DEVICES` | `0,1` | The cards to use, as HIP ordinals: two, or four with `QZ_TP=4` (`0,1,2,3`). On a machine with other GPUs the server first hides the non-gfx906 cards, so ordinals count gfx906 cards only |
 | `QZ_TP` | `2` | Card count, `2` or `4`; the library must be built for it (`make tp4` for 4). The server's `--tp` sets it |
 | `QZ_LINK` | `auto` | How the two cards reach each other (four cards: P2P only): `auto` takes a peer pair when there is one and pinned host memory otherwise; `p2p` refuses unless the pair has peer access; `host` forces host memory and never enables peer access. Same kernels and same greedy output either way, slower over host memory |
@@ -86,6 +88,7 @@ Qwen4 runs one request at a time and keeps prefix checkpoints for the resident s
 | Variable | Default | Effect |
 |---|---|---|
 | `QZ_TRACE` | unset | Directory for one JSON file per request, read with `quartz/server/quartz_trace.py` |
+| `QZ_RUN` | unset | The run label `GET /stats` answers as `run`: which run produced these traces. Unset, the `QZ_TRACE` directory's name stands in |
 | `QZ_SW_LOG` | off | One `sw_seg:` line per drafter segment while the switch is on: drafter, first position, tokens, rounds, ms, tok/s, tokens per round, why it ended and the numbers behind it. Qwen adds an `sw_ev:` line for a trigger edge that moves nothing and an `sw_out:` line with the DSpine-to-MTP hand-off times. Both models |
 | `QZ_ROUND_LOG` | unset | Path of a JSONL file: a line per request, per decode round (drafter, rows, accepted, ms, tokens) and per answer end, for requests that run through the batched prefill (`quartz/core/round_log.h`) |
 | `QZ_QWEN4_GATHER` | on | Qwen4: past the first 2,051 positions, decode, MTP verify and MTP draft attend only to the positions QSA selected (512 groups of 4 plus the unfinished last group) instead of scanning every position under a mask. Same math, rounding-level differences. `0` scans with the mask |

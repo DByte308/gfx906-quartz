@@ -5,6 +5,7 @@ import argparse
 import base64
 import codecs
 import ctypes
+import hmac
 import json
 import re
 import os
@@ -41,7 +42,81 @@ def env_int(name, default):
     except ValueError:
         sys.exit("%s=%s: not a number" % (name, v))
 
+
+# The access key. QZ_API_KEY_FILE names a file holding one key, the shape a key on a shared
+# machine should take: the file can go to 600, while an environment is readable through
+# /proc by whoever can read the process. QZ_API_KEY is the key itself, for a test. Neither
+# set: the server answers unauthenticated, as it always did, and says so as it starts.
+def api_key():
+    path = env_str("QZ_API_KEY_FILE")
+    if path:
+        try:
+            with open(path) as f:
+                key = f.readline().strip()
+        except OSError as e:
+            sys.exit("QZ_API_KEY_FILE=%s: %s" % (path, e))
+        if not key:
+            sys.exit("QZ_API_KEY_FILE=%s: the file holds no key" % path)
+        return key
+    return env_str("QZ_API_KEY")
+
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+
+# The password of a Basic credential, "" when the blob is not one.
+#
+# A browser cannot put a bearer token on a page load, so the key is also taken as the
+# password of HTTP Basic: the browser asks for it once and then sends the credential with
+# every request the page makes — the document, its scripts, its fetches. The user name is
+# nobody's to use, so it is not compared; the password is the key, compared in constant
+# time like everywhere else here. A blob that is not base64, or without the separating
+# colon, yields "" — that is a 401, never a traceback.
+def basic_password(blob):
+    try:
+        text = base64.b64decode(blob, validate=True).decode("utf-8", "replace")
+    except ValueError:                       # binascii.Error is a ValueError
+        return ""
+    return text.partition(":")[2]            # the first colon splits; a password may hold more
+
+
+# The web UI, served by this server. It sits next to the server file, so a container that
+# already mounts the tree needs no second mount; deployment puts the files here, the server
+# only ever reads them. No key, no model, no rebuild: the UI is Python-side work.
+WEB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
+
+CONTENT_TYPES = {
+    ".html": "text/html; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".json": "application/json",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".ico": "image/x-icon",
+    ".woff2": "font/woff2",
+    ".txt": "text/plain; charset=utf-8",
+}
+
+
+def web_file(url_path):
+    """The file inside WEB_DIR that a request path names, or None when it names none.
+
+    The path is unquoted first, so `%2e%2e` is judged as the `..` it means. `..` is refused
+    before the filesystem is asked, and the answer is judged on the *resolved* path: a join
+    that leaves the tree — through a symlink, through an absolute `/etc/passwd` after
+    `/static/` — is refused as well. A directory is not a file, so there is no listing.
+    """
+    path = urllib.parse.unquote(urllib.parse.urlsplit(url_path).path)
+    if path in ("/", ""):
+        path = "/index.html"                      # the root is the UI, nothing is listed
+    rel = path[len("/static/"):] if path.startswith("/static/") else path.lstrip("/")
+    if not rel or any(part == ".." for part in rel.split("/")):
+        return None
+    base = os.path.realpath(WEB_DIR)
+    found = os.path.realpath(os.path.join(base, rel))
+    if found != base and not found.startswith(base + os.sep):
+        return None
+    return found if os.path.isfile(found) else None
 
 
 class QzStats(ctypes.Structure):
@@ -331,6 +406,8 @@ class Engine:
         # its tokens per round (PROGRESS: one line for all streams decoding at once)
         every = getattr(Handler.args, "progress", 0) or 0
         lg = PROGRESS.join(rid_box := [])
+        live_key = "r%d" % id(lg)
+        live = live_slot(live_key, len(prompt))
 
         def flush(final):
             text = state["text"]
@@ -345,6 +422,7 @@ class Engine:
                 PROGRESS.add(lg, n, every)
             else:
                 lg["n"] += n
+            live_note(live_key, n)
             for i in range(n):
                 t = toks[i]
                 if want_ids:
@@ -371,7 +449,7 @@ class Engine:
         rid = rid_box
         w = watch or ClientWatch(None, None)
         w.abort = lambda: rid and self.L.qz_abort_id(self.ctx, rid[0])
-        with w, PROGRESS.held(lg):   # stopped and joined before this returns
+        with w, PROGRESS.held(lg), live:   # stopped and joined before this returns
             req = QzReqC()
             req.prompt, req.n_prompt = arr, len(prompt)
             req.images, req.n_images = ids, len(images)
@@ -408,6 +486,363 @@ TRACE = env_str("QZ_TRACE")
 ENGINE_STOP = {0: "max_new/arena", 1: "eog", 2: "abort", 3: "client gone", -1: "error"}
 ENGINE_ERROR = {"error": {"message": "the engine failed during generation (see the server log)",
                           "type": "server_error", "code": 500}}
+
+
+# The monitor's numbers: one JSON answer on GET /stats, from sysfs, /proc
+# and the server's own counters. Nothing here asks the engine — reading a monitor must never
+# touch a generating model, so it can never be the reason a measurement run pauses. The two
+# roots are module globals because the smoke test points them at a fake tree: the reader is
+# judged on its shape, not on one machine's hardware.
+DRM_ROOT = "/sys/class/drm"
+PROC_ROOT = "/proc"
+
+STATS = {"mu": threading.Lock(), "in_flight": 0, "last": None,
+         "totals": {"requests": 0, "prompt_tokens": 0, "gen_tokens": 0, "prefill_s": 0.0,
+                    "decode_s": 0.0, "cache_hit_tokens": 0, "aborted": 0, "errors": 0}}
+
+
+def num(text, scale=1.0, cast=float):
+    """A sysfs number as a number, or None. Absent, unreadable and a kernel's 'auto' all
+    become None: a monitor that prints a guess is worse than one that prints nothing."""
+    if text is None:
+        return None
+    try:
+        return cast(round(int(text) * scale, 2))
+    except ValueError:
+        return None
+
+
+def read_file(path):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+
+def power_numbers(dev, hwmon_dir, units):
+    """The power cap and the draw, from the path this kernel offers.
+
+    Measured on a gfx906 box with two MI50: only `…/device/hwmon/hwmonN/power1_cap` exists — no
+    `device/power_cap`, no rocm-smi, no amd-smi — and the machine's watchdog script names the
+    same precedence. The cap is a soft target: at a 100 W cap, `power1_input` measures 158 W
+    in a spike, so both numbers are reported and neither stands for the other."""
+    bases = [os.path.join(hwmon_dir, u) for u in units] + [dev]
+    for base in bases:
+        for cap_name, input_name in (("power1_cap", "power1_input"), ("power_cap", "power_average")):
+            cap = num(read_file(os.path.join(base, cap_name)), 1e-6)
+            if cap is not None:
+                return cap, num(read_file(os.path.join(base, input_name)), 1e-6)
+    return None, None
+
+
+def gpu_cards():
+    """One entry per AMD card: busy, VRAM, temperature, power cap, all from sysfs, read-only.
+
+    The label decides which temperature is the reported one: an edge sensor runs tens of
+    degrees below the junction sensor, and a machine's watchdog marks are junction numbers,
+    so junction wins; with no junction label, the highest reading, named. Every reading stays
+    in `temps`, because which sensor exists at all depends on the boot on this hardware.
+
+    Cards are counted by the **resolved** device path: the render nodes (`renderD128`, …) carry
+    a `device` symlink to the same card, so a reader that walks names counts every card twice —
+    measured on such a box, four entries for two MI50. Walking sorted names keeps the `cardN` name."""
+    out, seen = [], set()
+    try:
+        names = sorted(os.listdir(DRM_ROOT))
+    except OSError:
+        return out
+    for name in names:
+        dev = os.path.join(DRM_ROOT, name, "device")
+        if not os.path.isdir(dev):
+            continue
+        real = os.path.realpath(dev)
+        if real in seen:
+            continue
+        seen.add(real)
+        temps, units = [], []
+        hwmon = os.path.join(dev, "hwmon")
+        try:
+            units = sorted(os.listdir(hwmon))
+        except OSError:
+            pass
+        for unit in units:
+            base = os.path.join(hwmon, unit)
+            if not os.path.isdir(base):
+                continue
+            for entry in sorted(os.listdir(base)):
+                if not entry.startswith("temp") or not entry.endswith("_input"):
+                    continue
+                value = num(read_file(os.path.join(base, entry)), 0.001)
+                label = read_file(os.path.join(base, entry[:-6] + "_label")) or entry
+                if value is not None:
+                    temps.append((label, value))
+        pick = next((t for t in temps if t[0].lower() in ("junction", "hotspot")), None)
+        if pick is None and temps:
+            pick = max(temps, key=lambda t: t[1])
+        cap, draw = power_numbers(dev, hwmon, units)
+        out.append({"card": name,
+                    "busy_pct": num(read_file(os.path.join(dev, "gpu_busy_percent"))),
+                    "vram_used_mib": num(read_file(os.path.join(dev, "mem_info_vram_used")), 1 / 1048576.0, int),
+                    "vram_total_mib": num(read_file(os.path.join(dev, "mem_info_vram_total")), 1 / 1048576.0, int),
+                    "temp_c": pick[1] if pick else None,
+                    "temp_label": pick[0] if pick else None,
+                    "temps": [{"label": l, "c": v} for l, v in temps],
+                    "power_cap_w": cap, "power_input_w": draw})
+    return out
+
+
+def host_numbers():
+    """MemAvailable, and this process's resident, locked and pinned memory.
+
+    Three fields, because the machine we measured says they are not interchangeable. The
+    model's host footprint is **VmRSS**: 22,23 GB for a 35B MoE. `VmLck` and `VmPin` are 0
+    there — quartz maps the weights as ordinary file-backed pages, the container's cgroup
+    confirms it (`file 22,86 GB`, `unevictable 0`), so the model is page cache, not locked
+    memory. That matters beyond the monitor: an `ulimit memlock` and a "90 % pinned" check are
+    not the binding constraint on this line, and dropping caches between measurement runs
+    evicts these pages, so a cold run pays the re-read. The two lock counters stay in the
+    answer because they are the honest counters of locking, and 0 is the truth here."""
+    mem = {}
+    for line in (read_file(os.path.join(PROC_ROOT, "meminfo")) or "").splitlines():
+        key, _, rest = line.partition(":")
+        fields = rest.split()
+        if fields:
+            mem[key.strip()] = num(fields[0], 1 / 1048576.0)
+    rss = locked = pinned = None
+    for line in (read_file(os.path.join(PROC_ROOT, "self", "status")) or "").splitlines():
+        fields = line.split()
+        if len(fields) < 2:
+            continue
+        value = num(fields[1], 1 / 1048576.0)
+        if line.startswith("VmRSS:"):
+            rss = value
+        elif line.startswith("VmLck:"):
+            locked = value
+        elif line.startswith("VmPin:"):
+            pinned = value
+    return {"mem_total_gb": mem.get("MemTotal"), "mem_available_gb": mem.get("MemAvailable"),
+            "rss_gb": rss, "locked_gb": locked, "pinned_gb": pinned}
+
+
+CPU = {"mu": threading.Lock(), "prev": None}
+
+
+def cpu_numbers():
+    """Core count, load average, and the share of CPU time spent on work.
+
+    `pct` is a **delta** between two reads of `/proc/stat`: the counter is cumulative since
+    boot, so one read answers nothing and the first read returns null. A monitor polls, so from
+    the second poll on it has a number; a one-shot `curl` does not, and null is the honest
+    answer there. `idle + iowait` is the idle side. The guest fields are counted inside user
+    time by the kernel's own accounting, so they are not added a second time — adding them
+    pushes the share above 100 % on a virtualised host.
+
+    The load average is reported next to it because they answer different questions: `pct` is
+    this host's CPU time over the poll interval, `load1` counts runnable tasks (a queue,
+    including tasks waiting on CPU), and on a box with a 100 W GPU cap the two diverge widely.
+    """
+    out = {"count": os.cpu_count(), "load1": None, "load5": None, "load15": None, "pct": None}
+    try:
+        out["load1"], out["load5"], out["load15"] = [round(v, 2) for v in os.getloadavg()]
+    except (OSError, AttributeError, ValueError):
+        pass                                   # no getloadavg here: null, not 0
+    fields = (read_file(os.path.join(PROC_ROOT, "stat")) or "").split("\n", 1)[0].split()
+    if fields and fields[0] == "cpu":
+        nums = [v for v in (num(f) for f in fields[1:9]) if v is not None]
+        if len(nums) >= 5:
+            idle = nums[3] + nums[4]
+            total = sum(nums)
+            with CPU["mu"]:
+                prev, CPU["prev"] = CPU["prev"], (total, idle)
+            if prev is not None and total > prev[0] and idle >= prev[1]:
+                span = total - prev[0]
+                out["pct"] = round(100.0 * (span - (idle - prev[1])) / span, 1)
+    return out
+
+
+def uptime_s():
+    """Seconds since this process started: /proc/self/stat's start field against /proc/uptime.
+    A model load takes minutes, so 'since the server started' is what a monitor reader wants."""
+    stat, up = read_file(os.path.join(PROC_ROOT, "self", "stat")), read_file(os.path.join(PROC_ROOT, "uptime"))
+    if not stat or not up:
+        return None
+    try:
+        fields = stat.rsplit(") ", 1)[1].split()          # the comm field can hold spaces
+        start = int(fields[19]) / os.sysconf("SC_CLK_TCK")
+        return round(float(up.split()[0]) - start, 1)
+    except (IndexError, ValueError, OSError):
+        return None
+
+
+class gen_slot:
+    """Counts the requests the engine is generating for, around the generate call. The answer
+    to 'may I start a measurement run now' is this number, so it belongs in the stats."""
+
+    def __enter__(self):
+        with STATS["mu"]:
+            STATS["in_flight"] += 1
+        return self
+
+    def __exit__(self, *exc):
+        with STATS["mu"]:
+            STATS["in_flight"] -= 1
+
+
+LIVE = {"mu": threading.Lock(), "by": {}}
+LIVE_GAP = 1.0        # s without a note: this stream stopped calling back
+
+
+def live_open(key, prompt_n=0):
+    """Opens one live row. `prompt_n` is the request's prompt length, kept because a context
+    window is its prompt rows plus its emitted rows, and both are counted on this side."""
+    with LIVE["mu"]:
+        LIVE["by"][key] = {"n": 0, "n0": None, "t0": None, "t1": None, "p": prompt_n}
+
+
+def live_note(key, n):
+    """One emit batch of one request. The first callback of a request is its prefill's token
+    and is kept out of the rate — Progress' own rule, kept here so the two agree."""
+    now = time.time()
+    with LIVE["mu"]:
+        row = LIVE["by"].get(key)
+        if row is None:
+            return
+        row["n"] += n
+        if row["n0"] is None:
+            row["n0"], row["t0"] = n, now
+        row["t1"] = now
+
+
+def live_close(key):
+    with LIVE["mu"]:
+        LIVE["by"].pop(key, None)
+
+
+class live_slot:
+    """Opens and closes one live row around a generate call, in the shape Progress.held uses:
+    it closes on an exception too, so a finished request leaves no phantom stream."""
+
+    def __init__(self, key, prompt_n=0):
+        self.key = key
+        self.prompt_n = prompt_n
+
+    def __enter__(self):
+        live_open(self.key, self.prompt_n)
+        return self
+
+    def __exit__(self, *exc):
+        live_close(self.key)
+
+
+def live_numbers():
+    """What is decoding now.
+
+    These counters are fed from the emit callback, not from `Progress`: Progress is the
+    --progress printer and is fed only when that is on, and on the box this was measured on it is
+    off — measured there:
+    a full run showed `streams 1, decode_tps 0`. A monitor built on Progress alone would watch
+    an idling engine. `progress_streams` is reported beside the live rows, so what the printer
+    sees stays visible. A prefill is in no decode window, so `prefill_tps` and
+    `tokens_per_round` come from the last finished request and are named for what they are."""
+    now = time.time()
+    rows = []
+    with LIVE["mu"]:
+        streams = len(LIVE["by"])
+        for x in LIVE["by"].values():
+            if x["n0"] is not None and x["t0"] and x["t1"] and x["t1"] > x["t0"] and now - x["t1"] <= LIVE_GAP:
+                rows.append({"n": x["n"], "tok_s": round((x["n"] - x["n0"]) / (x["t1"] - x["t0"]), 1)})
+    with PROGRESS.mu:
+        progress_streams = len(PROGRESS.live)
+    return {"streams": streams, "decoding": len(rows),
+            "decode_tps": round(sum(r["tok_s"] for r in rows), 1),
+            "per_stream": rows, "progress_streams": progress_streams}
+
+
+def ctx_numbers(ceiling):
+    """How full the context window is: rows in use, and their share of the model's ceiling.
+
+    A request's window is its prompt rows plus the rows it has emitted — what the engine
+    carries while it generates — and both numbers are already counted here, so the answer
+    needs no engine call and never touches a generating model.
+
+    While requests run, `source` is `live` and `used` is summed over the streams the engine
+    holds. With nothing in flight, the window of the **last finished request** is reported and
+    named for what it is: a finished request's rows move to state the Python side cannot see
+    (the parked sequences, the page table), so a true residency number wants a scheduler
+    accessor and is not invented here. The `last` block's `prompt_n` is the llama-server
+    convention — rows **processed**, the prefix cache's rows subtracted — so `cache_n` is added
+    back: a cached row occupies the window exactly like a freshly prefilled one, and a session
+    with a long cached prefix would otherwise read 10.000 rows too empty. No ceiling, and no
+    request yet, answer null — the same rule as `queued`."""
+    with LIVE["mu"]:
+        rows = [{"prompt_n": x["p"], "gen_n": x["n"], "tokens": x["p"] + x["n"]}
+                for x in LIVE["by"].values()]
+    if rows:
+        used, source = sum(r["tokens"] for r in rows), "live"
+    else:
+        with STATS["mu"]:
+            last = STATS["last"]
+        if last and last.get("prompt_n") is not None:
+            used = last["prompt_n"] + (last.get("cache_n") or 0) + (last.get("predicted_n") or 0)
+            source = "last"
+        else:
+            used, source = None, None
+    return {"used": used, "source": source, "streams": rows,
+            "max_ctx": ceiling,
+            "pct": round(100.0 * used / ceiling, 2) if used is not None and ceiling else None}
+
+
+def trace_files(limit=5):
+    """The newest trace names: which run produced them, and when, from what it left behind."""
+    if not TRACE:
+        return []
+    try:
+        entries = [(os.path.getmtime(os.path.join(TRACE, f)), f) for f in os.listdir(TRACE)]
+    except OSError:
+        return []
+    return [f for _, f in sorted(entries, reverse=True)[:limit]]
+
+
+def stats_json():
+    """GET /stats: the model, the run label, what is in flight, what is decoding, the last request,
+    the totals, the cards, the host. Every value is derivable without the engine's C API.
+    `queued` is the one number the Python side cannot see — the engine's queue depth wants a
+    scheduler accessor the server does not expose — so it answers null, not a guess. `ctx` is
+    the context window's fill, from the counters the server already keeps (see ctx_numbers).
+    The key is reported as present or absent, never as its value."""
+    eng = getattr(Handler, "eng", None)
+    model = None
+    if eng is not None:
+        model = {"id": Handler.model_id,
+                 "arch": getattr(eng, "arch", None),
+                 "name": eng.info.name.decode(errors="replace") if getattr(eng, "info", None) else None,
+                 "max_ctx": getattr(eng, "max_ctx", None),
+                 # `vision` is the live state: main() attaches the projector after the model
+                 # info was read, so the info snapshot taken at load says false for a server
+                 # that serves pictures. The attach flag decides; the model's own rail stays
+                 # as the fallback for an arch that carries its encoder at load.
+                 "vision": bool(getattr(eng, "vision", False)
+                                or (getattr(eng, "info", None) and eng.info.vision)),
+                 "dspine": bool(getattr(eng, "info", None) and eng.info.dspine)}
+    live = live_numbers()
+    with STATS["mu"]:
+        in_flight, last, totals = STATS["in_flight"], STATS["last"], dict(STATS["totals"])
+    if last:
+        if last.get("prompt_ms"):
+            live["prefill_tps"] = round(1000.0 * last["prompt_n"] / last["prompt_ms"], 1)
+        live["tokens_per_round"] = last.get("tokens_per_cycle")
+    ceiling = getattr(eng, "max_ctx", None) if eng is not None else None
+    return {"model": model,
+            "run": env_str("QZ_RUN") or (os.path.basename(TRACE) if TRACE else None),
+            "trace_dir": TRACE, "trace_files": trace_files(),
+            "in_flight": in_flight, "queued": None,
+            "live": live, "ctx": ctx_numbers(ceiling),
+            "last": last, "totals": totals,
+            "gpu": gpu_cards(), "host": host_numbers(), "cpu": cpu_numbers(),
+            "uptime_s": uptime_s(), "pid": os.getpid(),
+            "lib": os.path.basename(Handler.args.lib) if getattr(Handler, "args", None) else None,
+            "key": {"set": Handler.key is not None}}
 
 
 class Progress:
@@ -784,6 +1219,7 @@ class Handler(BaseHTTPRequestHandler):
     eng = None
     args = None
     model_id = "quartz"
+    key = None                               # the access key (api_key()); None: no token asked for
     sent_head = False                      # a response head is out: no second one
     # the previous prompt per session, for the `common` trace metric: bounded, the oldest
     # session drops first
@@ -810,7 +1246,7 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *a):
         log(fmt % a)
 
-    def _json(self, code, obj):
+    def _json(self, code, obj, extra=()):
         if self.sent_head:                   # a stream is out: its head cannot be sent again
             self.close_connection = True
             return
@@ -818,6 +1254,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             self.send_response(code)
             self.send_header("Content-Type", "application/json")
+            for name, value in extra:        # a response head may carry more than the type
+                self.send_header(name, value)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.sent_head = True
@@ -825,22 +1263,96 @@ class Handler(BaseHTTPRequestHandler):
         except OSError:                      # the client is gone: nothing left to tell it
             self.close_connection = True
 
-    def _err(self, code, msg):
-        self._json(code, {"error": {"message": msg, "type": "invalid_request_error", "code": code}})
+    def _err(self, code, msg, extra=()):
+        self._json(code, {"error": {"message": msg, "type": "invalid_request_error", "code": code}}, extra)
+
+    def _file(self, code, body, ctype):
+        """A body that is not JSON: the UI and its files. `no-store` because a browser must
+        not hold an old UI against a server that has moved on; the UI is small enough to
+        come back on every load, and a stale page on a shared machine is the worse price."""
+        if self.sent_head:
+            self.close_connection = True
+            return
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.sent_head = True
+            self.wfile.write(body)
+        except OSError:                      # the client is gone: nothing left to tell it
+            self.close_connection = True
+
+    def _static(self, url_path):
+        """Serve one file of the UI. A path that names nothing is a 404 with the server's own
+        error shape, so the browser's console and our own fetch() read the same answer."""
+        found = web_file(url_path)
+        if found is None:
+            return self._err(404, "not found")
+        try:
+            with open(found, "rb") as f:
+                body = f.read()
+        except OSError:                      # unreadable is a server fault, not a missing file
+            log("static: %s: %s" % (found, traceback.format_exc()))
+            return self._err(500, "the file could not be read")
+        ctype = CONTENT_TYPES.get(os.path.splitext(found)[1].lower(), "application/octet-stream")
+        self._file(200, body, ctype)
+
+    # The paths a key is not asked for: liveness, which answers a status and the card count
+    # and nothing of a session. A watchdog should reach it without a secret.
+    _OPEN_PATHS = ("/health", "/v1/health")
+
+    def _authorized(self):
+        """The token check, in front of every endpoint. No key configured: every request
+        passes, as it always did. A key is never compared with ==: that stops at the first
+        difference, and a timing ladder over the network makes an oracle out of a guess."""
+        if Handler.key is None:
+            return True
+        if urllib.parse.urlsplit(self.path).path in Handler._OPEN_PATHS:
+            return True
+        head = self.headers.get("Authorization") or ""
+        name, _, rest = head.partition(" ")   # the scheme names the shape of the rest
+        if name.lower() == "bearer":
+            got = rest.strip()
+        elif name.lower() == "basic":
+            got = basic_password(rest.strip())
+        else:
+            got = self.headers.get("X-API-Key") or ""
+        return hmac.compare_digest(got.strip(), Handler.key)
+
+    def _unauthorized(self, body_unread):
+        self._err(401, "a key is required: `Authorization: Bearer <key>`, `X-API-Key`, "
+                      "or HTTP Basic with the key as the password",
+                  [("WWW-Authenticate", 'Bearer realm="quartz"'),
+                   ("WWW-Authenticate", 'Basic realm="quartz"')])
+        if body_unread:                      # the body is still on the wire: no keep-alive
+            self.close_connection = True
 
     def do_GET(self):
         self.sent_head = False               # one handler instance serves a kept-alive connection's requests
+        if not self._authorized():
+            return self._unauthorized(False)
         if self.path in ("/health", "/v1/health"):
             self._json(200, {"status": "ok", "cards": self.args.tp})
+        elif self.path == "/stats":
+            self._json(200, stats_json())        # the monitor's answer: no engine contact
         elif self.path == "/v1/models":
             self._json(200, {"object": "list", "data": [{"id": self.model_id, "object": "model",
                                                          "owned_by": "quartz", "max_ctx": self.eng.max_ctx}]})
+        elif urllib.parse.urlsplit(self.path).path in ("/", "/index.html") \
+                or urllib.parse.urlsplit(self.path).path.startswith("/static/"):
+            # The UI. Only these paths are new: the endpoints above keep matching the request
+            # path exactly, query string included, as they always did.
+            return self._static(self.path)
         else:
             self._err(404, "not found")
 
     def do_POST(self):
         self.sent_head = False               # as in do_GET: the response about to go out is this request's
         try:
+            if not self._authorized():       # before the body: a denied request never reaches the engine
+                return self._unauthorized(True)
             req = self._body()
             if self.path == "/v1/chat/completions":
                 return self._complete(req, chat=True)
@@ -1123,7 +1635,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._stream(rid, created, chat, prompt, max_new, stop, want_ids, think_open, ign, sampling,
                                 req.get("tools") if chat else None, tr, imgs, notes)
         watch = ClientWatch(self.connection, None)   # bound to its own request id by generate
-        text, ids, st, finish = self.eng.generate(prompt, max_new, lambda s: True, stop, want_ids or tr is not None, ign,
+        with gen_slot():
+            text, ids, st, finish = self.eng.generate(prompt, max_new, lambda s: True, stop, want_ids or tr is not None, ign,
                                                   sampling, imgs, chat and self.eng.dialect.output_specials(think_open, req.get("tools")), watch=watch,
                                                   session=self.headers.get("x-session-id"))
         gone = watch.gone or st.stop == 2
@@ -1140,7 +1653,7 @@ class Handler(BaseHTTPRequestHandler):
             choice = {"index": 0, "message": msg, "finish_reason": finish}
         else:
             choice = {"index": 0, "text": text, "finish_reason": finish}
-        self._summary(st, choice["finish_reason"], gone)
+        self._summary(st, choice["finish_reason"], gone, rid)
         self._trace(tr, chat, text, ids, st, choice["finish_reason"], think_open, req.get("tools"), max_new, complete)
         if finish == "error":
             return self._json(500, ENGINE_ERROR)
@@ -1187,7 +1700,7 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:                  # tracing never breaks a request
             log("trace failed: %r" % e)
 
-    def _summary(self, st, finish, gone=False):
+    def _summary(self, st, finish, gone=False, rid=None):
         t = self._timings(st)
         why = "client gone" if gone else finish
         if st.dspine == 3 and st.sw_mtp_ms + st.sw_df_ms > 0:   # Qwen4 switch mode (plain DFlash2 is also 3)
@@ -1199,6 +1712,19 @@ class Handler(BaseHTTPRequestHandler):
             st.req_id or "?", t["predicted_n"], t["predicted_per_second"], t["tokens_per_cycle"], mode,
             st.n_prompt, t["cache_n"], t["prompt_ms"] / 1000, t["prompt_per_second"],
             "" if why == "stop" else " | stop %d %s" % (st.stop, why)))
+        with STATS["mu"]:                       # the monitor's numbers, kept beside the log line
+            total = STATS["totals"]
+            total["requests"] += 1
+            total["prompt_tokens"] += st.n_prompt
+            total["gen_tokens"] += st.n_gen
+            total["prefill_s"] = round(total["prefill_s"] + st.prefill_ms / 1000.0, 3)
+            total["decode_s"] = round(total["decode_s"] + st.decode_ms / 1000.0, 3)
+            total["cache_hit_tokens"] += t["cache_n"]
+            if gone:
+                total["aborted"] += 1
+            if finish == "error":
+                total["errors"] += 1
+            STATS["last"] = dict(t, rid=rid, stop=why, when=int(time.time()))
 
     @staticmethod
     def _usage(prompt, st):
@@ -1259,7 +1785,8 @@ class Handler(BaseHTTPRequestHandler):
                 return send({"index": 0, "text": s, "finish_reason": None})
 
         watch = ClientWatch(self.connection, None)   # bound to its own request id by generate
-        text, ids, st, finish = self.eng.generate(prompt, max_new, on_text, stop, want_ids or tr is not None, ign, sampling, imgs,
+        with gen_slot():
+            text, ids, st, finish = self.eng.generate(prompt, max_new, on_text, stop, want_ids or tr is not None, ign, sampling, imgs,
                                                   chat and self.eng.dialect.output_specials(think_open, tools), watch=watch,
                                                   session=self.headers.get("x-session-id"))
         gone = gone or watch.gone or st.stop == 2
@@ -1267,7 +1794,7 @@ class Handler(BaseHTTPRequestHandler):
         if chat:
             calls = ps.close(complete)
             finish = tool_finish(finish, calls)
-        self._summary(st, finish, gone)
+        self._summary(st, finish, gone, rid)
         self._trace(tr, chat, text, ids, st, finish, think_open, tools, max_new, complete)
         if gone:                                 # nothing goes to a client that left
             self.close_connection = True
@@ -1462,6 +1989,10 @@ def main():
     args = ap.parse_args()
     if args.max_ctx < 1024:
         ap.error("--max-ctx must be at least 1024")
+    Handler.key = api_key()                  # read before the model load: a key file that is unreadable fails here, not minutes later
+    if Handler.key is None and args.host not in ("127.0.0.1", "localhost", "::1"):
+        log("warning: bound to %s with no key set (QZ_API_KEY_FILE / QZ_API_KEY): everyone who can "
+            "reach this port can run the model" % args.host)
     if args.lib is None:
         args.lib = os.path.join(REPO, "build/bin/libquartz.so" if args.tp == 2 else "build/tp4/libquartz.so")
     if args.check_drafter:
@@ -1521,7 +2052,8 @@ def main():
         time.time() - t0, Handler.eng.max_ctx, Handler.eng.drafter_name(drafted), " + vision" if args.mmproj else "",
         " | %d cards" % args.tp if args.tp != 2 else "",
         " | link " + start.link if start.link else "",
-        args.host, args.port, " | trace " + TRACE if TRACE else ""))
+        args.host, args.port,
+        (" | key" if Handler.key else " | no key") + (" | trace " + TRACE if TRACE else "")))
     httpd = ThreadingHTTPServer((args.host, args.port), Handler)
     tell_supervisor(b"1")                    # the supervisor stops waiting
     httpd.serve_forever()
