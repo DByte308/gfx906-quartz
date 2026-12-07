@@ -590,6 +590,7 @@ public:
                 st.dspine = 3;
                 const bool sw_log = qz_sw_log_on();
                 const int max_t_df = qz_env_int("QZ_QWEN4_DFLASH2_T", 8);
+                const bool dyn_t = qz_env_int("QZ_QWEN4_DFLASH2_DYN", 1) != 0;
                 int T_mtp = 2;
                 if (const char * ev = getenv("QZ_QWEN4_MTP")) {
                     const int v = atoi(ev);
@@ -817,25 +818,11 @@ public:
                                 throw qr_error{};
                         } else {
                             if (!fast_draft->propose_checked(anchor, pos, emb_v, emb_s, out_v, out_s,
-                                                             inv_freq, ring_k, ring_v, draft))
+                                                             inv_freq, ring_k, ring_v, draft, nullptr, &dist))
                                 throw qr_error{};
                         }
                         if (aborted) { why = 2; break; }
-                        int T = max_fit_T;
-                        if (smp && sampling.temp > 0.0f && max_fit_T > 2) {
-                            double s = 1.0, e2 = 1.0, e4 = 1.0, e8 = 1.0;
-                            for (int k = 0; k < DFF_P; ++k) {
-                                s *= (double) std::clamp(dist.picked_q[k], 0.05f, 0.98f);
-                                if (k < 1) e2 += s;
-                                if (k < 3) e4 += s;
-                                e8 += s;
-                            }
-                            int best_T = 2;
-                            double best_rate = e2 / 11.0;
-                            if (max_fit_T >= 4 && e4 / 14.5 > best_rate) { best_T = 4; best_rate = e4 / 14.5; }
-                            if (max_fit_T >= 8 && e8 / 16.5 > best_rate) { best_T = 8; }
-                            T = best_T;
-                        }
+                        const int T = dyn_t ? df_pick_T(dist, max_fit_T) : max_fit_T;
                         const int n_draft = T - 1;
                         int vtoks[Q4_TMAX] = {};
                         int vbest[Q4_TMAX] = {};
@@ -1046,25 +1033,7 @@ public:
                             throw qr_error{};
                     }
                     if (aborted) { why = 2; break; }
-                    int T = max_fit_T;
-                    if (dyn_t && max_fit_T > 2) {
-                        // Expected accepted tokens E[acc](T) = 1 + sum_{j=0}^{T-2} prod_{k<=j} p_k
-                        // Pick T in {2, 3, 4, 8} maximizing E[acc](T) / round_latency_ms(T).
-                        double s = 1.0, e2 = 1.0, e3 = 1.0, e4 = 1.0, e8 = 1.0;
-                        for (int k = 0; k < DFF_P; ++k) {
-                            s *= (double) std::clamp(dist.picked_q[k], 0.05f, 0.98f);
-                            if (k < 1) e2 += s;
-                            if (k < 2) e3 += s;
-                            if (k < 3) e4 += s;
-                            e8 += s;
-                        }
-                        int best_T = 2;
-                        double best_rate = e2 / 10.0;
-                        if (max_fit_T >= 3 && e3 / 11.5 > best_rate) { best_T = 3; best_rate = e3 / 11.5; }
-                        if (max_fit_T >= 4 && e4 / 13.0 > best_rate) { best_T = 4; best_rate = e4 / 13.0; }
-                        if (max_fit_T >= 8 && e8 / 16.5 > best_rate) { best_T = 8; }
-                        T = best_T;
-                    }
+                    const int T = dyn_t ? df_pick_T(dist, max_fit_T) : max_fit_T;
                     if (T == 2) ++n_t2;
                     else if (T == 3) ++n_t3;
                     else if (T == 4) ++n_t4;
@@ -1751,6 +1720,27 @@ private:
             sync_prefill();
         }
         return next;
+    }
+
+    // DFlash2's verify width for the next round (QZ_QWEN4_DFLASH2_DYN, default on): the T in
+    // {2, 3, 4, 8} up to max_fit_T with the most expected tokens per ms, from the drafter's
+    // per-position confidences (greedy: its top-16 softmax mass on the pick; sampled: q).
+    // E[acc](T) = 1 + sum_{j<T-1} prod_{k<=j} p_k; the round times are the verify rounds'
+    // measured on 2x MI50 (T2 ~10, T4 ~12, T8 ~16 ms; T3 between).
+    static int df_pick_T(const df_draft_dist & dist, int max_fit_T) {
+        if (max_fit_T <= 2) return max_fit_T;
+        constexpr int TS[] = {2, 3, 4, 8};
+        constexpr double MS[] = {10.0, 11.0, 12.0, 16.0};
+        double s = 1.0, e[4] = {1.0, 1.0, 1.0, 1.0};
+        for (int k = 0; k < DFF_P; ++k) {
+            s *= (double) std::clamp(dist.picked_q[k], 0.05f, 0.98f);
+            for (int i = 0; i < 4; ++i)
+                if (k < TS[i] - 1) e[i] += s;
+        }
+        int best = 0;
+        for (int i = 1; i < 4; ++i)
+            if (TS[i] <= max_fit_T && e[i] / MS[i] > e[best] / MS[best]) best = i;
+        return TS[best];
     }
 
     qz_spec_out greedy_verify(int draft) {
