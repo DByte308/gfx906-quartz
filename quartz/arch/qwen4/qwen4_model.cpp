@@ -588,7 +588,8 @@ public:
             // starts on (the switch mode starts on MTP)
             if (max_new > 1) {
                 const char * dmode = (fast_draft && engine.use_verify && engine.use_mtp && q40_switch_enabled())
-                                         ? "mtp" : (fast_draft && engine.use_verify) ? "df" : "plain";
+                                         ? "mtp" : (fast_draft && engine.use_verify) ? "df"
+                                         : engine.use_mtp ? "mtp" : "plain";
                 qz_stamp(stderr);
                 fprintf(stderr, "#%d prompt %d, %d cached, %.1f s, %.0f t/s -> decode (%s)\n",
                         req_id, st.n_prompt, st.n_cached, st.prefill_ms / 1000.0,
