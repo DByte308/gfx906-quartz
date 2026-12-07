@@ -1786,6 +1786,23 @@ struct q4p_engine : q4c_engine {
             }
             const bool recr = C[0].ly[il].recr;
             const int tap = (df_cache || dump.dflash2_taps) ? df_tap_index(il) : -1;
+            // Layer-39 lightcone skip: when !use_mtp, nothing reads layer 39's output R for prefill rows
+            // (prefill_last / decode only read K.kc[39], K.vc[39], and layer 39 indexer keys).
+            if (il == NL - 1 && !use_mtp && !dump.full() && tap < 0) {
+                for (int c = 0; c < 2; c++) {
+                    on(c);
+                    p4_card & b = P[c];
+                    qr_card & K = C[c];
+                    const qr_layer & l = K.ly[il];
+                    mix(c, l.hc_norm[0], l.hc_di[0], l.hc_up[0], m, Mp, nullptr, pre_normed);
+                    gemm(c, b.P2K, l.wk, b.KR, HD, HD, m, Mp);
+                    gemm(c, b.P2K, l.wv, b.VR, HD, HD, m, Mp);
+                    k4_attn_prep<true><<<m, HD, 0, b.st>>>(nullptr, b.KR, b.VR, nullptr, l.kn, nullptr,
+                        K.kc[il], K.vc[il], p0, hp.rope_base, hp.eps);
+                    if (sparse_attention) prefill_index(b, l.index, p0, m, p0 + m);
+                }
+                break;
+            }
             // ---- attention / GDN block
             for (int c = 0; c < 2; c++) {
                 on(c);
