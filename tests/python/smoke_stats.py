@@ -171,7 +171,7 @@ def main():
               "got %r" % head.get("content-type"))
         d = json.loads(body)
         want = ["model", "arm", "trace_dir", "trace_files", "in_flight", "queued", "live",
-                "last", "totals", "gpu", "host", "uptime_s", "pid", "lib", "key"]
+                "ctx", "last", "totals", "gpu", "host", "uptime_s", "pid", "lib", "key"]
         check("every planned field is in the answer", all(k in d for k in want),
               "missing %s" % [k for k in want if k not in d])
         check("the key's value is never in the answer", KEY not in body.decode("utf-8", "replace"),
@@ -190,6 +190,9 @@ def main():
                                    "trace-3.json", "trace-2.json"], "got %r" % d["trace_files"])
         check("a queue depth the Python side cannot see is null, not a guess",
               d["queued"] is None, "got %r" % d["queued"])
+        check("with no request yet the context block answers null and says so",
+              d["ctx"] == {"used": None, "source": None, "streams": [], "max_ctx": 262144,
+                            "pct": None}, "got %r" % d["ctx"])
 
         # ---- the cards, from the fake tree
         by = {c["card"]: c for c in d["gpu"]}
@@ -257,7 +260,7 @@ def main():
         # full run showed streams 1 and decode_tps 0 — a monitor built on Progress alone
         # watches an idling engine.
         key = "live-test"
-        q.live_open(key)
+        q.live_open(key, 1000)
         try:
             q.live_note(key, 1)                    # the prefill's token: out of the rate
             for _ in range(19):
@@ -272,6 +275,13 @@ def main():
             inside = json.loads(request(port, "GET", "/stats", auth)[2])
             check("the live block reaches the endpoint", inside["live"]["decoding"] == 1,
                   "got %r" % inside["live"])
+            check("a running request's window is its prompt rows plus its emitted rows",
+                  inside["ctx"]["source"] == "live" and inside["ctx"]["used"] == 1039
+                  and inside["ctx"]["streams"] == [{"prompt_n": 1000, "gen_n": 39, "tokens": 1039}],
+                  "got %r" % inside["ctx"])
+            check("the fill is a share of the model's own ceiling",
+                  inside["ctx"]["max_ctx"] == 262144 and inside["ctx"]["pct"] == 0.4,
+                  "got %r" % inside["ctx"])
         finally:
             q.live_close(key)
         got = q.live_numbers()
@@ -289,8 +299,36 @@ def main():
             got = q.live_numbers()
             check("a stream that went silent is held but not decoding",
                   got["streams"] == 1 and got["decoding"] == 0, "got %r" % got)
+            check("a stream that went silent still fills the window: it holds rows",
+                  q.ctx_numbers(262144)["used"] == 6, "got %r" % q.ctx_numbers(262144))
         finally:
             q.live_close("stale")
+
+        # ---- ctx: the window's fill, summed over the streams the engine holds
+        q.live_open("ctx-two", 100)
+        q.live_note("ctx-two", 7)
+        q.live_open("ctx-three", 0)
+        q.live_note("ctx-three", 3)
+        try:
+            got = q.ctx_numbers(262144)
+            check("two streams in flight: the fill is summed and each stream is named",
+                  got["used"] == 110 and len(got["streams"]) == 2 and got["source"] == "live",
+                  "got %r" % got)
+            check("a row opened without a prompt length counts its emitted rows, not a guess",
+                  any(r["prompt_n"] == 0 and r["tokens"] == 3 for r in got["streams"]), "got %r" % got)
+        finally:
+            q.live_close("ctx-two")
+            q.live_close("ctx-three")
+
+        with q.live_slot("slot-prompt", 4096):
+            got = q.ctx_numbers(262144)
+        check("the slot carries the prompt length the generate call passed",
+              got["source"] == "live" and got["used"] == 4096
+              and got["streams"] == [{"prompt_n": 4096, "gen_n": 0, "tokens": 4096}], "got %r" % got)
+        empty = q.ctx_numbers(None)
+        check("no ceiling, nothing in flight, nothing finished: pct and used are null, not 0",
+              empty["pct"] is None and empty["max_ctx"] is None and empty["used"] is None
+              and empty["source"] is None, "got %r" % empty)
 
         # live_slot must close on an exception too — an engine error leaves no phantom stream.
         try:
@@ -329,12 +367,25 @@ def main():
               d["live"].get("prefill_tps") == 400.0, "got %r" % d["live"])
         check("tokens_per_round comes from the last request too",
               d["live"].get("tokens_per_round") == 2.5, "got %r" % d["live"])
+        check("nothing in flight: the last request's window is reported and named as such",
+              d["ctx"]["source"] == "last" and d["ctx"]["used"] == 25
+              and d["ctx"]["streams"] == [] and d["ctx"]["pct"] == 0.01, "got %r" % d["ctx"])
+        with q.STATS["mu"]:
+            q.STATS["last"] = {"prompt_n": 1081, "cache_n": 900, "predicted_n": 2048}
+        cached = q.ctx_numbers(262144)
+        check("the window counts cached rows: `last.prompt_n` excludes them, so the fill adds them back",
+              cached["used"] == 1081 + 900 + 2048 and cached["source"] == "last"
+              and cached["pct"] == 1.54, "got %r" % cached)
+        with q.STATS["mu"]:
+            q.STATS["last"] = {"prompt_n": 20, "cache_n": 0, "predicted_n": 5}
 
         # ---- the endpoint without an engine, and with nothing to read
         q.Handler.eng = None
         d = json.loads(request(port, "GET", "/stats", auth)[2])
         check("no engine loaded: the endpoint answers, model is null",
               d["model"] is None and d["totals"] is not None, "got %r" % d["model"])
+        check("no engine: no ceiling, so pct is null while the rows are counted",
+              d["ctx"]["max_ctx"] is None and d["ctx"]["pct"] is None, "got %r" % d["ctx"])
         q.Handler.eng = SimpleNamespace(arch="qwen4exp", max_ctx=262144,
                                         info=SimpleNamespace(name=b"Qwen4-35B-A3B", vision=0, dspine=1),
                                         drafter_name=lambda st: "mtp")

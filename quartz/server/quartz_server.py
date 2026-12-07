@@ -404,7 +404,7 @@ class Engine:
         every = getattr(Handler.args, "progress", 0) or 0
         lg = PROGRESS.join(rid_box := [])
         live_key = "r%d" % id(lg)
-        live = live_slot(live_key)
+        live = live_slot(live_key, len(prompt))
 
         def flush(final):
             text = state["text"]
@@ -690,9 +690,11 @@ LIVE = {"mu": threading.Lock(), "by": {}}
 LIVE_GAP = 1.0        # s without a note: this stream stopped calling back
 
 
-def live_open(key):
+def live_open(key, prompt_n=0):
+    """Opens one live row. `prompt_n` is the request's prompt length, kept because a context
+    window is its prompt rows plus its emitted rows, and both are counted on this side."""
     with LIVE["mu"]:
-        LIVE["by"][key] = {"n": 0, "n0": None, "t0": None, "t1": None}
+        LIVE["by"][key] = {"n": 0, "n0": None, "t0": None, "t1": None, "p": prompt_n}
 
 
 def live_note(key, n):
@@ -718,11 +720,12 @@ class live_slot:
     """Opens and closes one live row around a generate call, in the shape Progress.held uses:
     it closes on an exception too, so a finished request leaves no phantom stream."""
 
-    def __init__(self, key):
+    def __init__(self, key, prompt_n=0):
         self.key = key
+        self.prompt_n = prompt_n
 
     def __enter__(self):
-        live_open(self.key)
+        live_open(self.key, self.prompt_n)
         return self
 
     def __exit__(self, *exc):
@@ -753,6 +756,40 @@ def live_numbers():
             "per_stream": rows, "progress_streams": progress_streams}
 
 
+def ctx_numbers(ceiling):
+    """How full the context window is: rows in use, and their share of the model's ceiling.
+
+    A request's window is its prompt rows plus the rows it has emitted — what the engine
+    carries while it generates — and both numbers are already counted here, so the answer
+    needs no engine call and never touches a generating model.
+
+    While requests run, `source` is `live` and `used` is summed over the streams the engine
+    holds. With nothing in flight, the window of the **last finished request** is reported and
+    named for what it is: a finished request's rows move to state the Python side cannot see
+    (the parked sequences, the page table), so a true residency number wants a scheduler
+    accessor and is not invented here. The `last` block's `prompt_n` is the llama-server
+    convention — rows **processed**, the prefix cache's rows subtracted — so `cache_n` is added
+    back: a cached row occupies the window exactly like a freshly prefilled one, and a session
+    with a long cached prefix would otherwise read 10.000 rows too empty. No ceiling, and no
+    request yet, answer null — the same rule as `queued`."""
+    with LIVE["mu"]:
+        rows = [{"prompt_n": x["p"], "gen_n": x["n"], "tokens": x["p"] + x["n"]}
+                for x in LIVE["by"].values()]
+    if rows:
+        used, source = sum(r["tokens"] for r in rows), "live"
+    else:
+        with STATS["mu"]:
+            last = STATS["last"]
+        if last and last.get("prompt_n") is not None:
+            used = last["prompt_n"] + (last.get("cache_n") or 0) + (last.get("predicted_n") or 0)
+            source = "last"
+        else:
+            used, source = None, None
+    return {"used": used, "source": source, "streams": rows,
+            "max_ctx": ceiling,
+            "pct": round(100.0 * used / ceiling, 2) if used is not None and ceiling else None}
+
+
 def trace_files(limit=5):
     """The newest trace names: which arm ran, and when, from what the arm left behind."""
     if not TRACE:
@@ -768,8 +805,9 @@ def stats_json():
     """GET /stats: the model, the run label, what is in flight, what is decoding, the last request,
     the totals, the cards, the host. Every value is derivable without the engine's C API.
     `queued` is the one number the Python side cannot see — the engine's queue depth wants a
-    scheduler accessor the server does not expose — so it answers null, not a guess. The key is
-    reported as present or absent, never as its value."""
+    scheduler accessor the server does not expose — so it answers null, not a guess. `ctx` is
+    the context window's fill, from the counters the server already keeps (see ctx_numbers).
+    The key is reported as present or absent, never as its value."""
     eng = getattr(Handler, "eng", None)
     model = None
     if eng is not None:
@@ -786,11 +824,13 @@ def stats_json():
         if last.get("prompt_ms"):
             live["prefill_tps"] = round(1000.0 * last["prompt_n"] / last["prompt_ms"], 1)
         live["tokens_per_round"] = last.get("tokens_per_cycle")
+    ceiling = getattr(eng, "max_ctx", None) if eng is not None else None
     return {"model": model,
             "arm": env_str("QZ_ARM") or (os.path.basename(TRACE) if TRACE else None),
             "trace_dir": TRACE, "trace_files": trace_files(),
             "in_flight": in_flight, "queued": None,
-            "live": live, "last": last, "totals": totals,
+            "live": live, "ctx": ctx_numbers(ceiling),
+            "last": last, "totals": totals,
             "gpu": gpu_cards(), "host": host_numbers(), "cpu": cpu_numbers(),
             "uptime_s": uptime_s(), "pid": os.getpid(),
             "lib": os.path.basename(Handler.args.lib) if getattr(Handler, "args", None) else None,

@@ -13,7 +13,7 @@ the ones that are decoding share their rounds, 2-3 on Qwen3.8 and up to 8 on Ink
 | `POST` | `/v1/completions` | Plain text, or a list of token ids as `prompt` |
 | `GET` | `/v1/models` | The loaded model, id `quartz-<general.name>` (slugged), the same rule for every architecture |
 | `GET` | `/health`, `/v1/health` | Liveness |
-| `GET` | `/stats` | The monitor: model, the run label, in-flight, live rates, last request, totals, cards, host |
+| `GET` | `/stats` | The monitor: model, the run label, in-flight, live rates, the context window's fill, last request, totals, cards, host |
 | `GET` | `/`, `/static/<file>` | The web UI, from `quartz/server/web/` |
 
 With a key set (`QZ_API_KEY_FILE` / `QZ_API_KEY`, see
@@ -56,6 +56,7 @@ monitor read must never be the reason a generating model pauses.
 | `in_flight`, `queued` | requests the engine is generating for. `queued` is `null`: the queue depth is not visible from Python and would want a scheduler accessor the server does not expose — it is answered null, not guessed |
 | `live` | streams held, streams decoding, decode tok/s summed, per stream, and `progress_streams` (the `--progress` printer's own count). The counters are fed from the **emit callback**: `Progress` is only fed when `--progress` is on, and it is off by default — a monitor built on it alone watches an idling engine during a full run. A prefill is in no decode window, so `prefill_tps` and `tokens_per_round` are the **last request's** values and say so |
 | `last` | the last request: prompt and generated rows, prefill and decode ms, cached rows, tokens per round, tok/s, stop reason, request id, time |
+| `ctx` | the context window's fill: `used` (rows in use), `pct` (their share of the model's ceiling), `max_ctx` (that ceiling), `streams` (per in-flight request: `prompt_n`, `gen_n`, `tokens`) and `source` — `live` while requests run (summed over the streams the engine holds), `last` for the window of the **last finished** request, `null` when no request has run. A finished request's rows move to state the Python side cannot see (the parked sequences, the page table), so a live residency number wants a scheduler accessor the server does not expose: `source` names which of the two honest readings is on the screen, and no third number is invented. In the `last` reading the window is `prompt_n + cache_n + predicted_n`: `last.prompt_n` is the llama-server convention (rows **processed**, the prefix cache's rows subtracted), and a cached row occupies the window like a freshly prefilled one |
 | `totals` | requests, prompt and generated rows, prefill and decode seconds, cache-hit rows, aborted, errors |
 | `gpu` | per card: busy %, VRAM used/total in MiB, `temp_c` with its `temp_label`, every reading in `temps`, `power_cap_w` and `power_input_w`. Cards are counted by the **resolved** device path — the render nodes point at the same PCI device, and walking names counts every card twice |
 
