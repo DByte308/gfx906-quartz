@@ -101,7 +101,7 @@ The forward pass quartz implements is in [docs/inkling2.md](docs/inkling2.md).
 
 | Feature | Details |
 |:---|:---|
-| **Speculative decode** | **MTP** is on by default (`QZ_QWEN4_MTP=0` turns it off): the model's own MTP block drafts one token per round and verifies it with the anchor in one 2-row pass. With a **DFlash2** `--drafter`, decode runs up to 8-row verify rounds (`QZ_QWEN4_DFLASH2_T`). Both keep greedy output bit-identical to plain decoding and preserve the sampler's distribution |
+| **Speculative decode** | **MTP** is on by default (`QZ_QWEN4_MTP=0` turns it off): the model's own MTP block drafts one token per round and verifies it with the anchor in one 2-row pass. With a **DFlash2** `--drafter`, decode runs up to 8-row verify rounds (`QZ_QWEN4_DFLASH2_T`). Set `QZ_QWEN4_SWITCH=1` with `--drafter` to dynamically switch between MTP and DFlash2 on MTP saturation and measured wall-time throughput. All modes keep greedy output bit-identical to plain decoding and preserve the sampler's distribution |
 | **Sparse attention** | Past the first 2,051 positions the model's indexer keeps the best 2,048 keys for each query (QSA). Prefill skips the key tiles no query sees, and decode reads only the kept positions |
 | **Engram table** | The 21.8 GB n-gram embedding table stays in pinned host RAM; each token reads its 16 rows from there |
 | **Persistent decode** | One kernel per card runs the whole model for each token, or each MTP round |
@@ -112,6 +112,8 @@ The forward pass quartz implements is in [docs/inkling2.md](docs/inkling2.md).
 | **Not supported** | Four cards, concurrent batching (time slicing is behind `QZ_QWEN4_YIELD=1`) |
 
 <img src="docs/images/bench/qwen4-35b-a3b.jpg" alt="Qwen4-35B-A3B Q8_0 on 2x MI50: session prompt processing, token generation, and context up to 264K tokens" width="880">
+
+<img src="docs/images/bench/qwen4-35b-a3b-switch.png" alt="Qwen4-35B-A3B Q8_0 on 2x MI50: 128K Pi session comparing MTP, DFlash2, and dynamic Switch" width="880">
 
 Measured on two MI50s with P2P:
 

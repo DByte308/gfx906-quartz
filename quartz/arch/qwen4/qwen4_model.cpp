@@ -2,6 +2,7 @@
 #include "qwen4_prelude.h"
 
 #include "core/spec_accept.h"
+#include "core/switch.h"
 #include "qwen4_dflash2_context_kernels.h"
 #include "qwen4_dflash2_fast.h"
 #include "qwen4_dflash2_kv_ring.h"
@@ -559,7 +560,403 @@ public:
             int prev_n_acc = 0;
             q4c_mtp_cu prev_cu[2] = {};
             const float * draft_hid[2] = {engine.Y[0].h.R, engine.Y[1].h.R};
-            if (fast_draft && engine.use_verify && max_new > 1) {
+            if (fast_draft && engine.use_verify && engine.use_mtp && q40_switch_enabled() && max_new > 1) {
+                // Dynamic MTP <-> DFlash2 switch:
+                //   - Start in MTP (safe low-overhead baseline).
+                //   - Promote MTP -> DFlash2 when MTP saturates (consecutive full-accept rounds)
+                //     and cooldown has expired.
+                //   - Demote DFlash2 -> MTP when DFlash2's sliding-window throughput drops below
+                //     margin * mtp_tps_ref (after min_rnds in DFlash2).
+                per_round = true;
+                df_ran = true;
+                st.dspine = 3;
+                const bool sw_log = qz_sw_log_on();
+                const int max_t_df = qz_env_int("QZ_QWEN4_DFLASH2_T", 8);
+                int T_mtp = 2;
+                if (const char * ev = getenv("QZ_QWEN4_MTP")) {
+                    const int v = atoi(ev);
+                    if (v >= 2 && v <= 3) T_mtp = v;
+                }
+                if (smp) T_mtp = 2;
+                const int n_draft_mtp = T_mtp - 1;
+                const int promote_streak = std::max(1, qz_env_int("QZ_Q4SW_PROMOTE", 3));
+                const int cooldown_base  = std::max(0, qz_env_int("QZ_Q4SW_COOLDOWN", 8));
+                const int cooldown_cap   = std::max(cooldown_base, qz_env_int("QZ_Q4SW_COOLDOWN_CAP", 128));
+                const int df_win_tok     = std::max(8, qz_env_int("QZ_Q4SW_WIN", 32));
+                const int df_min_rnds    = std::max(1, qz_env_int("QZ_Q4SW_MIN_RNDS", 4));
+                const double sw_margin   = qz_env_f("QZ_Q4SW_MARGIN", 1.00);
+
+                const char * emb_v[2] = {reinterpret_cast<const char *>(engine.C[0].emb_v),
+                                         reinterpret_cast<const char *>(engine.C[1].emb_v)};
+                const __half * emb_s[2] = {engine.C[0].emb_s, engine.C[1].emb_s};
+                const char * out_v[2] = {reinterpret_cast<const char *>(engine.C[0].out_w.v),
+                                         reinterpret_cast<const char *>(engine.C[1].out_w.v)};
+                const __half * out_s[2] = {engine.C[0].out_w.s, engine.C[1].out_w.s};
+                const double * inv_freq[2] = {engine.df_cache->cards[0].freq, engine.df_cache->cards[1].freq};
+                const __half * ring_k[2] = {engine.df_cache->cards[0].ring_k, engine.df_cache->cards[1].ring_k};
+                const __half * ring_v[2] = {engine.df_cache->cards[0].ring_v, engine.df_cache->cards[1].ring_v};
+
+                qz_sampler draft_sampler;
+                draft_sampler.set(smp ? &sampling : nullptr);
+                draft_sampler.rng.seed(sampling.seed ^ 0x5bd1e995u);
+
+                if (smp) next = sample(sampler);
+                for (int c = 0; c < 2; ++c) draft_hid[c] = engine.C[c].mtp_hidden;
+
+                bool in_df = false;
+                int pending_rows = 0;
+                int mtp_full_streak = 0;
+                int cooldown = 0;
+                int cur_cooldown = cooldown_base;
+                int n_switches = 0;
+                double sw_catchup_ms = 0.0;
+
+                // Deferred MTP KV-cache fill buffer (reuses engine.P[c].R during decode).
+                std::vector<int32_t> mtp_defer_toks;
+                mtp_defer_toks.reserve(256);
+                int mtp_defer_p0 = (int) engine.toks.size();
+
+                auto flush_mtp_defer = [&]() {
+                    const int m = (int) mtp_defer_toks.size();
+                    if (m <= 0) return;
+                    const auto t0 = clock::now();
+                    const float * prev_hid[2] = {engine.C[0].mtp_hidden, engine.C[1].mtp_hidden};
+                    engine.mtp_fill(mtp_defer_toks.data(), mtp_defer_p0, m, prev_hid);
+                    for (int c = 0; c < 2; ++c) {
+                        engine.on(c);
+                        QR_CHECK(hipMemcpyAsync(engine.C[c].mtp_hidden,
+                                                engine.P[c].R + (size_t) (m - 1) * HCD,
+                                                HCD * sizeof(float), hipMemcpyDeviceToDevice, engine.P[c].st));
+                        QR_CHECK(hipStreamSynchronize(engine.P[c].st));
+                    }
+                    sw_catchup_ms += std::chrono::duration<double, std::milli>(clock::now() - t0).count();
+                    mtp_defer_p0 += m;
+                    mtp_defer_toks.clear();
+                };
+
+                // Telemetry & online rate trackers.
+                qz_rate_win seg_win;
+                int seg_start_pos = (int) engine.toks.size();
+                int tot_mtp_tok = 0, tot_mtp_rnd = 0, tot_mtp_prop = 0, tot_mtp_acc = 0;
+                int tot_df_tok  = 0, tot_df_rnd  = 0, tot_df_prop  = 0, tot_df_acc  = 0;
+                double tot_mtp_ms = 0.0, tot_df_ms = 0.0;
+                double mtp_tps_ema = 0.0;
+
+                auto mtp_ref_tps = [&]() -> double {
+                    if (tot_mtp_rnd >= 6 && mtp_tps_ema > 0.0) return mtp_tps_ema;
+                    // Before 6 MTP rounds, use Qwen4 MTP's typical ~1.82 tok/rnd over measured ms/rnd.
+                    if (tot_mtp_rnd > 0 && tot_mtp_ms > 0.0) return 1.82 * 1000.0 * tot_mtp_rnd / tot_mtp_ms;
+                    return 180.0;
+                };
+
+                while (st.n_gen < max_new && !(why = emit(next)) && st.n_gen < max_new) {
+                    if ((why = flush())) break;
+                    const int anchor = next;
+                    const int pos = (int) engine.toks.size();
+                    const int rem = max_new - st.n_gen;
+                    const int room = engine.capacity - pos;
+
+                    if (!in_df) {
+                        if (room < T_mtp) break;
+                        if (!win.grow(seq, pos, T_mtp - 1)) { why = -1; break; }
+                        const auto rt0 = clock::now();
+                        int vtoks[Q4_TMAX] = {anchor};
+                        int vbest[Q4_TMAX] = {};
+                        if (smp) {
+                            engine.launch_mtp(prev_n_acc, prev_cu, anchor, pos, draft_hid, 1, nullptr);
+                            vtoks[1] = sample(draft_sampler);
+                            engine.verify(T_mtp, vtoks, pos, prev_n_acc, nullptr);
+                        } else {
+                            engine.mtp_and_verify(T_mtp, prev_n_acc, prev_cu, anchor, pos, draft_hid, vtoks + 1, vbest);
+                        }
+                        ++st.decode_cycles;
+                        tot_mtp_prop += n_draft_mtp;
+                        engine.toks.push_back(anchor);
+                        int m = 0;
+                        int target = 0;
+                        if (smp) {
+                            const qz_spec_out result = accept(sampler, draft_sampler, vtoks[1]);
+                            if (result.accepted) {
+                                m = 1;
+                                target = sample(sampler, 1);
+                            } else {
+                                target = result.id;
+                            }
+                        } else {
+                            target = vbest[0];
+                            while (m < n_draft_mtp && target == vtoks[m + 1]) {
+                                ++m;
+                                target = vbest[m];
+                            }
+                        }
+                        int retained = 0;
+                        for (int k = 0; k < m; ++k) {
+                            why = emit(vtoks[k + 1]);
+                            if (why == 1 || why == 2) break;
+                            engine.toks.push_back(vtoks[k + 1]);
+                            ++retained;
+                            if (st.n_gen == max_new) break;
+                        }
+                        tot_mtp_acc += retained;
+                        // Keep DFlash2 KV ring live on every MTP round (df_taps already written by q4_verify).
+                        if (why != 2) {
+                            engine.fill_df(pos, 1 + retained);
+                            for (int c = 0; c < 2; ++c) { engine.on(c); QR_CHECK(hipStreamSynchronize(engine.P[c].st)); }
+                            engine.commit_df(pos + 1 + retained);
+                        }
+                        const double dt_ms = std::chrono::duration<double, std::milli>(clock::now() - rt0).count();
+                        const int n_tok = 1 + retained;
+                        tot_mtp_tok += n_tok;
+                        tot_mtp_rnd += 1;
+                        tot_mtp_ms  += dt_ms;
+                        const double inst_tps = dt_ms > 0.0 ? n_tok * 1000.0 / dt_ms : 0.0;
+                        mtp_tps_ema = (mtp_tps_ema <= 0.0) ? inst_tps : (0.85 * mtp_tps_ema + 0.15 * inst_tps);
+                        seg_win.add(n_tok, dt_ms, df_win_tok);
+
+                        prev_n_acc = retained;
+                        pending_rows = retained;
+                        for (int k = 0; k < retained; ++k)
+                            for (int c = 0; c < 2; ++c) {
+                                prev_cu[c].tok[k] = vtoks[k + 1];
+                                prev_cu[c].pos[k] = pos + 1 + k;
+                                prev_cu[c].hid[k] = engine.Y[c].rows[k].R;
+                            }
+                        for (int c = 0; c < 2; ++c) draft_hid[c] = engine.Y[c].rows[retained].R;
+
+                        if (why || st.n_gen == max_new) break;
+                        next = target;
+
+                        if (m == n_draft_mtp) ++mtp_full_streak;
+                        else mtp_full_streak = 0;
+                        if (cooldown > 0) --cooldown;
+
+                        const int next_rem = max_new - st.n_gen;
+                        const int next_room = engine.capacity - (int) engine.toks.size();
+                        if (cooldown == 0 && mtp_full_streak >= promote_streak &&
+                            next_rem >= 4 && next_room >= 4) {
+                            // Transition MTP -> DFlash2:
+                            // MTP KV cache is valid through `pos`; stage `pos + 1 .. pos + retained` in mtp_defer.
+                            if (sw_log) {
+                                char det[96];
+                                std::snprintf(det, sizeof(det), "streak=%d ref_tps=%.1f", mtp_full_streak, mtp_ref_tps());
+                                qz_sw_seg_log("mtp", seg_start_pos, seg_win.seg, seg_win.rnds, seg_win.seg_ms, "promote", det);
+                            }
+                            const auto st0 = clock::now();
+                            for (int c = 0; c < 2; ++c) {
+                                engine.on(c);
+                                QR_CHECK(hipMemcpyAsync(engine.C[c].mtp_hidden, engine.Y[c].rows[0].R,
+                                                        HCD * sizeof(float), hipMemcpyDeviceToDevice, engine.P[c].st));
+                                for (int k = 0; k < retained; ++k) {
+                                    QR_CHECK(hipMemcpyAsync(engine.P[c].R + (size_t) k * HCD,
+                                                            engine.Y[c].rows[1 + k].R,
+                                                            HCD * sizeof(float), hipMemcpyDeviceToDevice, engine.P[c].st));
+                                }
+                                QR_CHECK(hipStreamSynchronize(engine.P[c].st));
+                            }
+                            sw_catchup_ms += std::chrono::duration<double, std::milli>(clock::now() - st0).count();
+                            mtp_defer_p0 = pos + 1;
+                            mtp_defer_toks.clear();
+                            for (int k = 0; k < retained; ++k) mtp_defer_toks.push_back(vtoks[1 + k]);
+                            in_df = true;
+                            mtp_full_streak = 0;
+                            ++n_switches;
+                            seg_win.reset();
+                            seg_start_pos = (int) engine.toks.size();
+                        }
+                    } else {
+                        int max_fit_T = 2;
+                        if (max_t_df >= 8 && rem >= 7 && room >= 8) max_fit_T = 8;
+                        else if (max_t_df >= 4 && rem >= 3 && room >= 4) max_fit_T = 4;
+                        else if (room >= 2) max_fit_T = 2;
+                        else break;
+                        if (!win.grow(seq, pos, max_fit_T - 1)) { why = -1; break; }
+
+                        const auto rt0 = clock::now();
+                        std::array<int, DFF_P> draft{};
+                        df_draft_dist dist{};
+                        if (smp) {
+                            df_samp_cfg scfg{};
+                            scfg.temp = sampling.temp;
+                            scfg.top_p = sampling.top_p;
+                            scfg.min_p = sampling.min_p;
+                            scfg.top_k = sampling.top_k;
+                            scfg.min_keep = sampling.min_keep;
+                            scfg.n_order = sampling.n_order;
+                            for (int oi = 0; oi < sampling.n_order; ++oi) scfg.order[oi] = sampling.order[oi];
+                            std::uniform_real_distribution<float> uf(0.0f, 1.0f);
+                            for (int r = 0; r < DFF_P; ++r) scfg.u[r] = uf(sampler.rng);
+                            scfg.q_temp_scale = 1.0f;
+                            scfg.q_unfiltered = 0;
+                            if (!fast_draft->propose_checked(anchor, pos, emb_v, emb_s, out_v, out_s,
+                                                             inv_freq, ring_k, ring_v, draft, &scfg, &dist))
+                                throw qr_error{};
+                        } else {
+                            if (!fast_draft->propose_checked(anchor, pos, emb_v, emb_s, out_v, out_s,
+                                                             inv_freq, ring_k, ring_v, draft))
+                                throw qr_error{};
+                        }
+                        if (aborted) { why = 2; break; }
+                        int T = max_fit_T;
+                        if (smp && sampling.temp > 0.0f && max_fit_T > 2) {
+                            double s = 1.0, e2 = 1.0, e4 = 1.0, e8 = 1.0;
+                            for (int k = 0; k < DFF_P; ++k) {
+                                s *= (double) std::clamp(dist.picked_q[k], 0.05f, 0.98f);
+                                if (k < 1) e2 += s;
+                                if (k < 3) e4 += s;
+                                e8 += s;
+                            }
+                            int best_T = 2;
+                            double best_rate = e2 / 11.0;
+                            if (max_fit_T >= 4 && e4 / 14.5 > best_rate) { best_T = 4; best_rate = e4 / 14.5; }
+                            if (max_fit_T >= 8 && e8 / 16.5 > best_rate) { best_T = 8; }
+                            T = best_T;
+                        }
+                        const int n_draft = T - 1;
+                        int vtoks[Q4_TMAX] = {};
+                        int vbest[Q4_TMAX] = {};
+                        vtoks[0] = anchor;
+                        for (int k = 0; k < n_draft; ++k) vtoks[1 + k] = draft[k];
+                        engine.verify(T, vtoks, pos, pending_rows, smp ? nullptr : vbest);
+                        ++st.decode_cycles;
+                        tot_df_prop += n_draft;
+                        engine.toks.push_back(anchor);
+                        int m = 0;
+                        int target = 0;
+                        if (smp) {
+                            read_topk_rows(sampler, T);
+                            std::uniform_real_distribution<double> uniform(0.0, 1.0);
+                            std::vector<float> p;
+                            int ids[QZ_TOPK];
+                            double qv[QZ_TOPK];
+                            for (int r = 0; r < n_draft; ++r) {
+                                const int np = sampler.row_chain(r, p);
+                                if (np == 1) p.assign(1, 1.0f);
+                                const int nq = dist.n[r];
+                                const int * qids = dist.ids + r * DFF_TOP;
+                                const float * qprobs = dist.q + r * DFF_TOP;
+                                auto q_of = [&](int tok) -> double {
+                                    for (int j = 0; j < nq; ++j)
+                                        if (qids[j] == tok) return (double) qprobs[j];
+                                    return 0.0;
+                                };
+                                for (int i = 0; i < np; ++i) {
+                                    ids[i] = sampler.cand[i].second;
+                                    qv[i] = q_of(ids[i]);
+                                }
+                                const double u = uniform(sampler.rng);
+                                const double u2 = uniform(sampler.rng);
+                                const qz_spec_out out = qz_spec_row(ids, p.data(), np, draft[r], q_of(draft[r]), qv, u, u2);
+                                if (out.accepted) {
+                                    ++m;
+                                } else {
+                                    target = out.id;
+                                    break;
+                                }
+                            }
+                            if (m == n_draft) target = sampler.sample_row(n_draft);
+                        } else {
+                            target = vbest[0];
+                            while (m < n_draft && target == draft[m]) {
+                                ++m;
+                                target = vbest[m];
+                            }
+                        }
+                        int retained_draft = 0;
+                        for (int k = 0; k < m; ++k) {
+                            why = emit(draft[k]);
+                            if (why == 1 || why == 2) break;
+                            engine.toks.push_back(draft[k]);
+                            ++retained_draft;
+                            if (st.n_gen == max_new) break;
+                        }
+                        tot_df_acc += retained_draft;
+                        pending_rows = retained_draft;
+                        const int n_acc = 1 + retained_draft;
+                        if (why != 2) {
+                            if ((int) mtp_defer_toks.size() + n_acc > P4_M) flush_mtp_defer();
+                            const size_t base = mtp_defer_toks.size();
+                            for (int k = 0; k < n_acc; ++k) mtp_defer_toks.push_back(vtoks[k]);
+                            engine.fill_df(pos, n_acc);
+                            for (int c = 0; c < 2; ++c) {
+                                engine.on(c);
+                                for (int k = 0; k < n_acc; ++k) {
+                                    QR_CHECK(hipMemcpyAsync(engine.P[c].R + (base + k) * HCD,
+                                                            engine.Y[c].rows[k].R,
+                                                            HCD * sizeof(float), hipMemcpyDeviceToDevice, engine.P[c].st));
+                                }
+                                QR_CHECK(hipStreamSynchronize(engine.P[c].st));
+                            }
+                            engine.commit_df(pos + n_acc);
+                        }
+                        const double dt_ms = std::chrono::duration<double, std::milli>(clock::now() - rt0).count();
+                        tot_df_tok += n_acc;
+                        tot_df_rnd += 1;
+                        tot_df_ms  += dt_ms;
+                        seg_win.add(n_acc, dt_ms, df_win_tok);
+
+                        if (why || st.n_gen == max_new) break;
+                        next = target;
+
+                        const double ref_tps = mtp_ref_tps();
+                        if (seg_win.rnds >= df_min_rnds && seg_win.tps() < sw_margin * ref_tps) {
+                            // Transition DFlash2 -> MTP: commit pending target rows + batch-fill MTP KV cache.
+                            if (sw_log) {
+                                char det[96];
+                                std::snprintf(det, sizeof(det), "win_tps=%.1f<%.1f(ref=%.1f)",
+                                              seg_win.tps(), sw_margin * ref_tps, ref_tps);
+                                qz_sw_seg_log("dflash2", seg_start_pos, seg_win.seg, seg_win.rnds, seg_win.seg_ms, "rate", det);
+                            }
+                            const auto st0 = clock::now();
+                            if (pending_rows > 0) {
+                                engine.commit_pending((int) engine.toks.size(), pending_rows);
+                                pending_rows = 0;
+                            }
+                            sw_catchup_ms += std::chrono::duration<double, std::milli>(clock::now() - st0).count();
+                            flush_mtp_defer();
+                            prev_n_acc = 0;
+                            for (int c = 0; c < 2; ++c) draft_hid[c] = engine.C[c].mtp_hidden;
+                            in_df = false;
+                            // Exponential backoff on failed probes (exited within 2 * df_min_rnds);
+                            // reset backoff if DFlash2 held for a real stretch.
+                            if (seg_win.rnds <= 2 * df_min_rnds) {
+                                cur_cooldown = std::min(std::max(1, cur_cooldown * 2), cooldown_cap);
+                            } else {
+                                cur_cooldown = cooldown_base;
+                            }
+                            cooldown = cur_cooldown;
+                            mtp_full_streak = 0;
+                            ++n_switches;
+                            seg_win.reset();
+                            seg_start_pos = (int) engine.toks.size();
+                        }
+                    }
+                }
+                if (seg_win.rnds > 0 && sw_log) {
+                    qz_sw_seg_log(in_df ? "dflash2" : "mtp", seg_start_pos, seg_win.seg, seg_win.rnds, seg_win.seg_ms, "end");
+                }
+                if (pending_rows > 0) {
+                    engine.commit_pending((int) engine.toks.size(), pending_rows);
+                    pending_rows = 0;
+                }
+                if (why != 2) {
+                    const int callback_stop = flush();
+                    if (!why) why = callback_stop;
+                }
+                if (sw_log || qz_env_on("QZ_RLOG")) {
+                    const double tot_ms = tot_mtp_ms + tot_df_ms + sw_catchup_ms;
+                    fprintf(stderr,
+                            "qwen4 switch: gen=%d switches=%d catchup=%.1fms | "
+                            "mtp=%d tok (%d rnd, %.1f t/s, %.2f tok/rnd, acc=%d/%d) | "
+                            "df=%d tok (%d rnd, %.1f t/s, %.2f tok/rnd, acc=%d/%d) | "
+                            "loop=%.1fms (%.1f t/s)\n",
+                            st.n_gen, n_switches, sw_catchup_ms,
+                            tot_mtp_tok, tot_mtp_rnd, tot_mtp_ms > 0 ? tot_mtp_tok * 1000.0 / tot_mtp_ms : 0.0,
+                            tot_mtp_rnd ? (double) tot_mtp_tok / tot_mtp_rnd : 0.0, tot_mtp_acc, tot_mtp_prop,
+                            tot_df_tok, tot_df_rnd, tot_df_ms > 0 ? tot_df_tok * 1000.0 / tot_df_ms : 0.0,
+                            tot_df_rnd ? (double) tot_df_tok / tot_df_rnd : 0.0, tot_df_acc, tot_df_prop,
+                            tot_ms, tot_ms > 0 ? (tot_mtp_tok + tot_df_tok) * 1000.0 / tot_ms : 0.0);
+                }
+            } else if (fast_draft && engine.use_verify && max_new > 1) {
                 per_round = true;
                 df_ran = true;
                 st.dspine = 3;
