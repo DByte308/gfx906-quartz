@@ -28,9 +28,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <functional>
 #include <list>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <sys/mman.h>
@@ -166,6 +168,46 @@ public:
     // With the page pool on, the entry takes a reference on the live pages 0 .. claim
     // instead (no page copy); d0 only decides whether it is worth keeping.
 
+    void free_held() {
+        for (int c = 0; c < ncard; c++)
+            if (held.blk[c]) { pool_free(held.blk[c], block_bytes(c, held)); held.blk[c] = nullptr; }
+        for (int p : held.vpg) unref(p);
+        held = entry{};
+    }
+
+    template <class Fn>
+    void parallel_cards(Fn && fn) {
+        std::exception_ptr errs[QZ_NC_MAX];
+        std::thread th[QZ_NC_MAX];
+        int started = 1;
+        auto run_card = [&](int c) {
+            try {
+                fn(c);
+            } catch (...) {
+                errs[c] = std::current_exception();
+                (void) hipSetDevice(qz_dev_of(c));
+                (void) hipStreamSynchronize(st[c]);
+            }
+        };
+        if (ncard > 1) {
+            try {
+                for (; started < ncard; started++) {
+                    const int c = started;
+                    th[c] = std::thread([&, c]() { run_card(c); });
+                }
+            } catch (...) {
+                errs[0] = std::current_exception();
+                for (int c = 1; c < started; c++) th[c].join();
+                chk(hipSetDevice(qz_dev_of(0)));
+                std::rethrow_exception(errs[0]);
+            }
+        }
+        run_card(0);
+        for (int c = 1; c < started; c++) th[c].join();
+        chk(hipSetDevice(qz_dev_of(0)));
+        for (int c = 0; c < ncard; c++) if (errs[c]) std::rethrow_exception(errs[c]);
+    }
+
     // a clean end: the live state is at the claim row (commit_tail ran)
     bool save_live(const std::vector<uint64_t> & keys, uint64_t owner, int hint, int d0,
                    const qz_pcache::slot * sn2 = nullptr, const std::vector<qz_blob> * blobs = nullptr,
@@ -175,32 +217,38 @@ public:
         if (!alloc_entry(keys, owner, hint, d0, claim)) return false;
         const auto t0 = std::chrono::steady_clock::now();
         entry & e = pending();
-        for (int c = 0; c < ncard; c++) {
-            chk(hipSetDevice(qz_dev_of(c)));
-            if (e.vpg.empty()) copy_pages(c, phys_of(e.pg0, e.pg1), host_pages(e), e.blk[c], D2H);
-            h.blob_copy(c, blob_st[c], D2H, st[c]);
-            chk(hipStreamSynchronize(st[c]));
-            memcpy(entry_blob(e, c), blob_st[c], h.blob_bytes(c));
-            if (sn2 && blobs) {     // the prompt's snapshot, host to host
-                size_t off = 0;
-                for (size_t j = 0; j < blobs->size(); j++) {
-                    memcpy((char *) entry_blob2(e, c) + off, sn2->host[c][j], (*blobs)[j].bytes);
-                    off += (*blobs)[j].bytes;
+        const int * ph = e.vpg.empty() ? phys_of(e.pg0, e.pg1) : nullptr;
+        const int np = host_pages(e);
+        if (sn2 && blobs) e.pos2 = sn2->pos;
+        if (sn3 && blobs) e.pos3 = sn3->pos;
+        try {
+            parallel_cards([&](int c) {
+                chk(hipSetDevice(qz_dev_of(c)));
+                if (ph) copy_pages(c, ph, np, e.blk[c], D2H);
+                h.blob_copy(c, blob_st[c], D2H, st[c]);
+                chk(hipStreamSynchronize(st[c]));
+                memcpy(entry_blob(e, c), blob_st[c], h.blob_bytes(c));
+                if (sn2 && blobs) {     // the prompt's snapshot, host to host
+                    size_t off = 0;
+                    for (size_t j = 0; j < blobs->size(); j++) {
+                        memcpy((char *) entry_blob2(e, c) + off, sn2->host[c][j], (*blobs)[j].bytes);
+                        off += (*blobs)[j].bytes;
+                    }
+                    tail(c, sn2->pos, (char *) entry_blob2(e, c) + off);
                 }
-                tail(c, sn2->pos, (char *) entry_blob2(e, c) + off);
-                e.pos2 = sn2->pos;
-            }
-            if (sn3 && blobs) {     // the siblings' shared head, host to host
-                size_t off = 0;
-                for (size_t j = 0; j < blobs->size(); j++) {
-                    memcpy((char *) entry_blob3(e, c) + off, sn3->host[c][j], (*blobs)[j].bytes);
-                    off += (*blobs)[j].bytes;
+                if (sn3 && blobs) {     // the siblings' shared head, host to host
+                    size_t off = 0;
+                    for (size_t j = 0; j < blobs->size(); j++) {
+                        memcpy((char *) entry_blob3(e, c) + off, sn3->host[c][j], (*blobs)[j].bytes);
+                        off += (*blobs)[j].bytes;
+                    }
+                    tail(c, sn3->pos, (char *) entry_blob3(e, c) + off);
                 }
-                tail(c, sn3->pos, (char *) entry_blob3(e, c) + off);
-                e.pos3 = sn3->pos;
-            }
+            });
+        } catch (...) {
+            free_held();
+            throw;
         }
-        chk(hipSetDevice(qz_dev_of(0)));
         insert(pending(), t0, d0);
         return true;
     }
@@ -214,17 +262,23 @@ public:
         entry & e = pending();
         e.keys.resize(claim + 1);
         const auto t0 = std::chrono::steady_clock::now();
-        for (int c = 0; c < ncard; c++) {
-            chk(hipSetDevice(qz_dev_of(c)));
-            if (e.vpg.empty()) copy_pages(c, phys_of(e.pg0, e.pg1), host_pages(e), e.blk[c], D2H);
-            size_t off = 0;
-            for (size_t j = 0; j < blobs.size(); j++) {
-                memcpy((char *) entry_blob(e, c) + off, sn.host[c][j], blobs[j].bytes);
-                off += blobs[j].bytes;
-            }
-            tail(c, sn.pos, (char *) entry_blob(e, c) + off);
+        const int * ph = e.vpg.empty() ? phys_of(e.pg0, e.pg1) : nullptr;
+        const int np = host_pages(e);
+        try {
+            parallel_cards([&](int c) {
+                chk(hipSetDevice(qz_dev_of(c)));
+                if (ph) copy_pages(c, ph, np, e.blk[c], D2H);
+                size_t off = 0;
+                for (size_t j = 0; j < blobs.size(); j++) {
+                    memcpy((char *) entry_blob(e, c) + off, sn.host[c][j], blobs[j].bytes);
+                    off += blobs[j].bytes;
+                }
+                tail(c, sn.pos, (char *) entry_blob(e, c) + off);
+            });
+        } catch (...) {
+            free_held();
+            throw;
         }
-        chk(hipSetDevice(qz_dev_of(0)));
         insert(pending(), t0, d0);
         return true;
     }
@@ -293,13 +347,13 @@ public:
         size_t bytes = 0;
         if (npg)
             for (int lp = pa; lp <= e.pg1; lp++) fresh(lp, &e);
-        for (int c = 0; c < ncard; c++) {
+        const int * ph = phys_of(pa, e.pg1);
+        for (int c = 0; c < ncard; c++) bytes += (size_t) np * h.kv_page_bytes(c);
+        parallel_cards([&](int c) {
             chk(hipSetDevice(qz_dev_of(c)));
-            copy_pages(c, phys_of(pa, e.pg1), np, e.blk[c] + (size_t) (pa - e.pg0) * h.kv_page_bytes(c) / h.kv_buffers(c),
+            copy_pages(c, ph, np, e.blk[c] + (size_t) (pa - e.pg0) * h.kv_page_bytes(c) / h.kv_buffers(c),
                        H2D, e.pg1 - e.pg0 + 1);
-            bytes += (size_t) np * h.kv_page_bytes(c);
-        }
-        chk(hipSetDevice(qz_dev_of(0)));
+        });
         e.last_use = now_s();
         if (bytes_out) *bytes_out = bytes;
         return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -665,15 +719,21 @@ private:
             evict(e);
             return;
         }
+        try {
+            parallel_cards([&](int c) {
+                chk(hipSetDevice(qz_dev_of(c)));
+                copy_pages(c, e.vpg.data() + x.pg0, x.pg1 - x.pg0 + 1, nb[c], D2H);
+                const size_t pb = (size_t) (x.pg1 - x.pg0 + 1) * h.kv_page_bytes(c);
+                memcpy(nb[c] + pb, entry_blob(e, c), 3 * h.blob_bytes(c));
+            });
+        } catch (...) {
+            for (int c = 0; c < ncard; c++) if (nb[c]) pool_free(nb[c], block_bytes(c, x));
+            throw;
+        }
         for (int c = 0; c < ncard; c++) {
-            chk(hipSetDevice(qz_dev_of(c)));
-            copy_pages(c, e.vpg.data() + x.pg0, x.pg1 - x.pg0 + 1, nb[c], D2H);
-            const size_t pb = (size_t) (x.pg1 - x.pg0 + 1) * h.kv_page_bytes(c);
-            memcpy(nb[c] + pb, entry_blob(e, c), 3 * h.blob_bytes(c));
             pool_free(e.blk[c], block_bytes(c, e));
             e.blk[c] = nb[c];
         }
-        chk(hipSetDevice(qz_dev_of(0)));
         for (int p : e.vpg) unref(p);
         e.vpg.clear();
         e.pg0 = x.pg0;
