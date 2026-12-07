@@ -196,18 +196,26 @@ static void probe(const qz_gguf & g) {
 static bool test_load(const char * model, const qz_gguf & g, const q40_plan & p) {
     qz_mem_baseline(QZ_NC);
     qz_loader L[QZ_NC];
-    bool ok = true;
-    for (int c = 0; c < QZ_NC && ok; c++) {
-        qz_mem_scope mem("weights");
+    std::vector<qz_load_target> targets;
+    for (int c = 0; c < QZ_NC; c++) {
         q40_hooks(L[c], c);
-        if (!L[c].load(model, g, qz_dev_of(c), c)) { fprintf(stderr, "qwen4: card %d load failed\n", c); ok = false; break; }
+        targets.push_back({&L[c], qz_dev_of(c), c});
+    }
+    bool ok;
+    {
+        qz_mem_scope mem("weights");
+        ok = qz_load_weights(model, g, targets);
+    }
+    if (ok) fprintf(stderr, "qwen4: weights loaded across %d cards in %.1f s\n", QZ_NC, L[0].load_seconds);
+    for (int c = 0; c < QZ_NC && ok; c++) {
         for (const char * h : {"token_embd.weight", "per_layer_token_embd.weight"})
             if (c > 0 && !qz_host_share(L[c], L[0], h)) { fprintf(stderr, "qwen4: card %d: no host copy of %s\n", c, h); ok = false; }
-        fprintf(stderr, "qwen4: card %d loaded in %.1f s: %.2f GB of VRAM used, the ledger says %.2f GB\n", c,
-                L[c].load_seconds, ((double) L[c].free_before - (double) L[c].free_after) / 1e9, p.w[c] / 1e9);
+        fprintf(stderr, "qwen4: card %d used %.2f GB of VRAM, the ledger says %.2f GB\n", c,
+                ((double) L[c].free_before - (double) L[c].free_after) / 1e9, p.w[c] / 1e9);
     }
     if (ok) qz_mem_report(stderr, QZ_NC);
-    for (int c = 0; c < QZ_NC; c++) free_weights(L[c]);
+    for (int c = QZ_NC - 1; c >= 0; c--)
+        if (hipSetDevice(qz_dev_of(c)) == hipSuccess) free_weights(L[c]);
     return ok;
 }
 

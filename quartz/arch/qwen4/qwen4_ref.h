@@ -209,15 +209,17 @@ struct qr_engine {
     void on(int c) { QR_CHECK(hipSetDevice(C[c].dev)); }
 
     bool load(const char * model, const qz_gguf & g) {
+        std::vector<qz_load_target> targets;
         for (int c = 0; c < 2; c++) {
             qr_card & K = C[c];
             K.c = c; K.dev = qz_dev_of(c);
             q40_hooks(K.L, c);
-            if (!K.L.load(model, g, K.dev, c)) { fprintf(stderr, "qwen4 m2: card %d load failed\n", c); return false; }
-            for (const char * h : {"token_embd.weight", "per_layer_token_embd.weight"})
-                if (c > 0 && !qz_host_share(K.L, C[0].L, h)) { fprintf(stderr, "qwen4 m2: card %d: no host copy of %s\n", c, h); return false; }
-            fprintf(stderr, "qwen4 m2: card %d loaded in %.1f s\n", c, K.L.load_seconds);
+            targets.push_back({&K.L, K.dev, c});
         }
+        if (!qz_load_weights(model, g, targets)) return false;
+        for (const char * h : {"token_embd.weight", "per_layer_token_embd.weight"})
+            if (!qz_host_share(C[1].L, C[0].L, h)) { fprintf(stderr, "qwen4 m2: card 1: no host copy of %s\n", h); return false; }
+        fprintf(stderr, "qwen4 m2: weights loaded across 2 cards in %.1f s\n", C[0].L.load_seconds);
         if (!qz_peer_enable()) return false;
         for (int c = 0; c < 2; c++) {
             qr_card & K = C[c];

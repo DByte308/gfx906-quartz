@@ -52,7 +52,7 @@ public:
     int64_t host_bytes = 0;
     size_t free_before = 0;
     size_t free_after = 0;
-    double load_seconds = 0;
+    double load_seconds = 0;             // wall time for the shared weight load
 
     // skip(name) leaves a tensor unallocated and marks it shared
     std::function<bool(const char *)> skip;
@@ -69,6 +69,15 @@ public:
     int64_t find(const char * name) const;   // index into ts, -1 when absent
     const qz_dev_tensor * get(const char * name) const { const int64_t i = find(name); return i < 0 ? nullptr : &ts[i]; }
 };
+
+struct qz_load_target {
+    qz_loader * loader;
+    int dev;
+    int card;
+};
+
+// Plan all destinations and stage their weights together in GGUF file order.
+bool qz_load_weights(const char * path, const qz_gguf & g, const std::vector<qz_load_target> & targets);
 
 // One copy of tensor `name` in pinned host memory for all cards, for a tensor read a few
 // rows at a time (the token embedding): set before each card's load (or plan), card 0's

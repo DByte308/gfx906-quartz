@@ -4,10 +4,11 @@
 
 #include <algorithm>
 #include <chrono>
-#include <cinttypes>
 #include <cstdio>
 #include <fcntl.h>
+#include <future>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #define CHECK(x) do { hipError_t e_ = (x); if (e_ != hipSuccess) { \
@@ -33,6 +34,7 @@ bool qz_loader::plan(const qz_gguf & g, int card) {
         file_of[t] = gguf_get_tensor_file(g.ctx, t);
         ts[t].src_ne0 = ts[t].ne0;
         ts[t].src_ne1 = ts[t].ne1;
+        ts[t].slice = {};
         if (card >= 0 && slice && slice(ts[t].name.c_str(), card, ts[t].ne1, ts[t].slice)) {
             if (ts[t].type != GGML_TYPE_Q8_0 && ts[t].type != GGML_TYPE_F32) {
                 fprintf(stderr, "qz_loader: cannot slice %s (type)\n", ts[t].name.c_str()); return false;
@@ -51,58 +53,89 @@ bool qz_loader::plan(const qz_gguf & g, int card) {
     return true;
 }
 
-bool qz_loader::load(const char * path, const qz_gguf & g, int dev, int card) {
-    if (!g.ctx) return false;
-    CHECK(hipSetDevice(dev));
-    size_t total_b = 0;
-    CHECK(hipMemGetInfo(&free_before, &total_b));
-    if (!plan(g, card)) return false;
+namespace {
+
+struct weight_file {
+    int fd = -1;
+    const uint8_t * data = nullptr;
+    size_t size = 0;
+    size_t discarded = 0;
+
+    ~weight_file() {
+        if (data) munmap(const_cast<uint8_t *>(data), size);
+        if (fd >= 0) close(fd);
+    }
+
+    bool open_map(const std::string & path) {
+        fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+        struct stat info;
+        if (fd < 0 || fstat(fd, &info) != 0 || info.st_size <= 0) {
+            fprintf(stderr, "qz_loader: cannot open or size %s\n", path.c_str());
+            return false;
+        }
+        size = (size_t) info.st_size;
+        void * map = mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
+        if (map == MAP_FAILED) {
+            fprintf(stderr, "qz_loader: cannot map %s\n", path.c_str());
+            return false;
+        }
+        // Tensor order follows file offsets. Let the kernel use a larger
+        // read-ahead window while discard_through releases consumed pages.
+        (void) posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
+        data = (const uint8_t *) map;
+        return true;
+    }
+
+    // Drop only pages all destinations have finished reading. Retain the
+    // kernel's read-ahead beyond this point for upcoming tensors.
+    void discard_through(size_t end) {
+        if (end <= discarded) return;
+        const size_t len = end - discarded;
+        madvise(const_cast<uint8_t *>(data) + discarded, len, MADV_DONTNEED);
+        posix_fadvise(fd, (off_t) discarded, (off_t) len, POSIX_FADV_DONTNEED);
+        discarded = end;
+    }
+    void discard_before(size_t offset, size_t page) {
+        if (!page) return;
+        const size_t consumed = offset / page * page;
+        const size_t batch = (size_t) 256 << 20;
+        if (consumed > discarded && consumed - discarded >= batch)
+            discard_through(consumed);
+    }
+
+};
+
+using load_clock = std::chrono::steady_clock;
+using load_seconds = std::chrono::duration<double>;
+
+struct allocation_timing {
+    load_seconds host{};
+    load_seconds vram{};
+    load_seconds staging{};
+    load_seconds host_wait{};
+};
+
+bool pin_host_weight(qz_dev_tensor & t) {
+    // Mapped and portable so every GPU can read the owner's copy.
+    const unsigned flags = hipHostMallocPortable | hipHostMallocMapped;
+    if (t.type == GGML_TYPE_Q8_0) {
+        CHECK(hipHostMalloc(&t.vals, (size_t)(t.vstride * t.ne1), flags));
+        CHECK(hipHostMalloc(&t.scal, (size_t)(t.ne0 * t.ne1 / 16), flags));
+    } else {
+        CHECK(hipHostMalloc(&t.vals, (size_t) t.bytes(), flags));
+    }
+    return true;
+}
+
+struct host_weight_job {
+    qz_dev_tensor * tensor;
+    int dev;
+    std::promise<bool> ready;
+};
+
+bool allocate_vram_weights(qz_loader & L, allocation_timing * timing) {
+    auto & ts = L.ts;
     const int64_t nt = (int64_t) ts.size();
-
-    // the files the tensors live in: `path` alone, or every shard of a split GGUF
-    std::vector<std::string> paths = g.ctx->files;
-    if (paths.empty()) paths.push_back(path);
-    const size_t nf = paths.size();
-    std::vector<FILE *> fs(nf, nullptr);
-    std::vector<const uint8_t *> maps(nf, nullptr);
-    std::vector<size_t> map_lens(nf, 0);
-    auto close_files = [&]() {
-        for (size_t i = 0; i < nf; i++) {
-            if (maps[i]) munmap((void *) maps[i], map_lens[i]);
-            if (fs[i]) fclose(fs[i]);
-            maps[i] = nullptr; fs[i] = nullptr;
-        }
-    };
-    std::vector<uint64_t> flen(nf, 0);
-    for (size_t i = 0; i < nf; i++) {
-        fs[i] = fopen(paths[i].c_str(), "rb");
-        if (!fs[i]) { fprintf(stderr, "qz_loader: cannot open %s\n", paths[i].c_str()); close_files(); return false; }
-        fseek(fs[i], 0, SEEK_END);
-        flen[i] = (uint64_t) ftell(fs[i]);
-    }
-    // every tensor must end inside its file, so a truncated download fails here
-    for (int64_t t = 0; t < nt; t++) {
-        const double bs = (double) ggml_type_size(ts[t].type) / ggml_blck_size(ts[t].type);
-        const uint64_t end = raw_off[t] + (uint64_t) ((double) ts[t].src_ne0 * ts[t].src_ne1 * bs);
-        const uint32_t fi = file_of[t];
-        if (fi >= nf || end > flen[fi]) {
-            fprintf(stderr, "qz_loader: %s ends at byte %" PRIu64 ", past the end of %s (%" PRIu64 " bytes): truncated file?\n",
-                    ts[t].name.c_str(), end, fi < nf ? paths[fi].c_str() : "?", fi < nf ? flen[fi] : 0);
-            close_files(); return false;
-        }
-    }
-    // sliced tensors gather their rows and blocks from a read-only map
-    if (card >= 0) {
-        for (size_t i = 0; i < nf; i++) {
-            map_lens[i] = (size_t) flen[i];
-            const void * m = mmap(nullptr, map_lens[i], PROT_READ, MAP_PRIVATE, fileno(fs[i]), 0);
-            if (m == MAP_FAILED) { fprintf(stderr, "qz_loader: mmap failed\n"); close_files(); return false; }
-            maps[i] = (const uint8_t *) m;
-            madvise((void *) maps[i], map_lens[i], MADV_SEQUENTIAL);
-        }
-    }
-    if ((size_t) need_bytes > free_before) { fprintf(stderr, "qz_loader: weights do not fit\n"); close_files(); return false; }
-
     // allocate big-first so the pool fragments cleanly
     std::vector<int64_t> order(nt);
     for (int64_t i = 0; i < nt; i++) order[i] = i;
@@ -111,166 +144,324 @@ bool qz_loader::load(const char * path, const qz_gguf & g, int dev, int card) {
     });
     for (int64_t oi : order) {
         qz_dev_tensor & t = ts[oi];
-        if (t.shared) continue;
+        if (t.shared || t.host) continue;
         const char * role = t.name == "token_embd.weight" ? "embd" : t.name == "output.weight" ? "head" : "weights";
-        if (t.host) {   // pinned and mapped for every GPU (one pointer works on all of them)
-            const unsigned fl = hipHostMallocPortable | hipHostMallocMapped;
-            if (t.type == GGML_TYPE_Q8_0) {
-                CHECK(hipHostMalloc(&t.vals, (size_t)(t.vstride * t.ne1), fl));
-                CHECK(hipHostMalloc(&t.scal, (size_t)(t.ne0 * t.ne1 / 16), fl));
-            } else {
-                CHECK(hipHostMalloc(&t.vals, (size_t) t.bytes(), fl));
-            }
-            continue;
-        }
+        const auto start = timing ? load_clock::now() : load_clock::time_point{};
         if (t.type == GGML_TYPE_Q8_0) {
             CHECK(qz_dmalloc(&t.vals, (size_t)(t.vstride * t.ne1), role));
             CHECK(qz_dmalloc(&t.scal, (size_t)(t.ne0 * t.ne1 / 16), role));
         } else {
             CHECK(qz_dmalloc(&t.vals, (size_t) t.bytes(), role));
         }
+        if (timing) timing->vram += load_clock::now() - start;
+    }
+    return true;
+}
+
+// A failed group must release the weights allocated before the failure.
+struct weight_rollback {
+    const std::vector<qz_load_target> & targets;
+    size_t started = 0;
+
+    ~weight_rollback() {
+        for (size_t i = 0; i < started; i++) {
+            const auto & target = targets[i];
+            if (hipSetDevice(target.dev) != hipSuccess) continue;
+            for (auto & d : target.loader->ts) {
+                if (d.shared) continue;
+                if (d.host) {
+                    if (d.vals) (void) hipHostFree(d.vals);
+                    if (d.scal) (void) hipHostFree(d.scal);
+                } else {
+                    (void) qz_dfree(d.vals);
+                    (void) qz_dfree(d.scal);
+                }
+                d.vals = d.scal = nullptr;
+            }
+        }
+    }
+};
+
+struct weight_upload {
+    static constexpr size_t CHUNK = (size_t) 64 << 20;
+    int dev = -1;
+    uint8_t * pin[2] = {};
+    hipEvent_t ev[2] = {};
+    hipStream_t st = nullptr;
+    int cur = 0;
+
+    ~weight_upload() {
+        if (dev < 0 || hipSetDevice(dev) != hipSuccess) return;
+        if (st) (void) hipStreamSynchronize(st);
+        if (st) (void) hipStreamDestroy(st);
+        for (int i = 0; i < 2; i++) {
+            if (ev[i]) (void) hipEventDestroy(ev[i]);
+            if (pin[i]) (void) hipHostFree(pin[i]);
+        }
     }
 
-    // Stream and repack through two pinned buffers. A chunk is repacked into one
-    // buffer while the other's async copy runs, which avoids small pageable copies.
-    const auto t0 = std::chrono::steady_clock::now();
-    const size_t CHUNK = (size_t) 64 << 20;
-    uint8_t * pin[2] = { nullptr, nullptr };
-    hipEvent_t ev[2] = { nullptr, nullptr };
-    hipStream_t st = nullptr;
-    CHECK(hipHostMalloc((void **) &pin[0], CHUNK, hipHostMallocDefault));
-    CHECK(hipHostMalloc((void **) &pin[1], CHUNK, hipHostMallocDefault));
-    CHECK(hipEventCreateWithFlags(&ev[0], hipEventDisableTiming));
-    CHECK(hipEventCreateWithFlags(&ev[1], hipEventDisableTiming));
-    CHECK(hipStreamCreateWithFlags(&st, hipStreamNonBlocking));
-    bool ok = true;
-    int cur = 0;
-    // hand out the next pinned buffer once its previous copy has landed
-    // Keep the file out of the page cache as it streams (QZ_KEEP_PAGECACHE=1: keep it). A 29 GB read fills the
-    // cache, the kernel then reclaims and compacts memory, and each migration of a GPU-mapped host page makes
-    // KFD evict every queue of the process on both cards for 100+ ms: the multi-stream decode's round stalls.
-    const bool drop_pc = !qz_env_on("QZ_KEEP_PAGECACHE");
-    size_t since_drop = 0;
-    auto drop_cache = [&]() {
-        if (!drop_pc) return;
-        for (size_t i = 0; i < nf; i++) {
-            if (maps[i]) madvise((void *) maps[i], map_lens[i], MADV_DONTNEED);   // clean read-only pages: refault from the file
-            posix_fadvise(fileno(fs[i]), 0, 0, POSIX_FADV_DONTNEED);
+    bool init(int device) {
+        dev = device;
+        CHECK(hipStreamCreateWithFlags(&st, hipStreamNonBlocking));
+        for (int i = 0; i < 2; i++) {
+            CHECK(hipHostMalloc((void **) &pin[i], CHUNK, hipHostMallocDefault));
+            CHECK(hipEventCreateWithFlags(&ev[i], hipEventDisableTiming));
+            CHECK(hipEventRecord(ev[i], st));
         }
-        since_drop = 0;
-    };
-    auto take = [&]() -> uint8_t * {
-        if ((since_drop += CHUNK) >= ((size_t) 2 << 30)) drop_cache();
-        cur ^= 1;
-        if (hipEventSynchronize(ev[cur]) != hipSuccess) ok = false;
-        return pin[cur];
-    };
-    auto submit = [&](void * dev_dst, const void * src, size_t n) {
-        if (n && hipMemcpyAsync(dev_dst, src, n, hipMemcpyDefault, st) != hipSuccess) ok = false;   // VRAM or pinned host
-    };
-    // both events start signaled, so the first take() does not wait
-    CHECK(hipEventRecord(ev[0], st));
-    CHECK(hipEventRecord(ev[1], st));
+        return true;
+    }
 
-    std::vector<uint8_t> raw;
-    for (int64_t t = 0; t < nt && ok; t++) {
-        qz_dev_tensor & d = ts[t];
-        if (d.shared) continue;
-        FILE * f = fs[file_of[t]];
-        const uint8_t * map = maps[file_of[t]];
+    bool stage(qz_dev_tensor & d, weight_file & file, size_t off, size_t discard_page) {
+        const uint8_t * src = file.data + off;
+        auto take = [&]() -> uint8_t * {
+            cur ^= 1;
+            return hipEventSynchronize(ev[cur]) == hipSuccess ? pin[cur] : nullptr;
+        };
+        auto submit = [&](void * dst, const void * from, size_t n) {
+            return hipMemcpyAsync(dst, from, n, hipMemcpyDefault, st) == hipSuccess;
+        };
         const int64_t K = d.ne0, N = d.ne1, VS = d.vstride;
         const bool sliced = !d.slice.rows.empty() || !d.slice.cols.empty();
         if (sliced && d.type == GGML_TYPE_F32) {
             // small tensors (conv1d, dt_bias, ssm_a): one staging buffer
-            const float * src = (const float *)(map + raw_off[t]);
-            if ((size_t) d.bytes() > CHUNK) { fprintf(stderr, "f32 slice too big %s\n", d.name.c_str()); ok = false; break; }
-            float * buf = (float *) take();
+            const float * floats = (const float *) src;
+            if (!d.host && (size_t) d.bytes() > CHUNK) {
+                fprintf(stderr, "f32 slice too big %s\n", d.name.c_str());
+                return false;
+            }
+            float * buf = d.host ? (float *) d.vals : (float *) take();
+            if (!buf) return false;
             for (int64_t r = 0; r < N; r++) {
                 const int64_t sr = d.slice.rows.empty() ? r : d.slice.rows[r];
                 for (int64_t k = 0; k < K; k++) {
                     const int64_t sc = d.slice.cols.empty() ? k : d.slice.cols[k];
-                    buf[r * K + k] = sr < 0 ? 0.f : src[sr * d.src_ne0 + sc];
+                    buf[r * K + k] = sr < 0 ? 0.f : floats[sr * d.src_ne0 + sc];
                 }
             }
-            submit(d.vals, buf, (size_t) d.bytes());
-            if (hipEventRecord(ev[cur], st) != hipSuccess) ok = false;
-            continue;
-        }
-        if (sliced) {
-            // Q8_0: gather the selected 34-byte blocks of each selected row, then
-            // repack exactly as the whole-model path does
-            const int64_t src_raw = (d.src_ne0 / 32) * 34;
-            const int64_t row_raw = (K / 32) * 34;
-            const int64_t batch = std::max<int64_t>(1, std::min<int64_t>(N, (int64_t)(CHUNK / (size_t)(VS + K / 16))));
-            std::vector<uint8_t> rr((size_t) row_raw), zr((size_t) row_raw, 0);   // zr: a padding row
-            for (int64_t r = 0; r < N && ok; r += batch) {
-                const int64_t nr = std::min(batch, N - r);
-                uint8_t * buf = take();
-                uint32_t * vals = (uint32_t *) buf;
-                uint16_t * scal = (uint16_t *)(buf + nr * VS);
-                if (VS != K) memset(buf, 0, (size_t)(nr * VS));
-                for (int64_t i = 0; i < nr; i++) {
-                    const int64_t sr = d.slice.rows.empty() ? r + i : d.slice.rows[r + i];
-                    const uint8_t * srow = sr < 0 ? nullptr : map + raw_off[t] + sr * src_raw;
-                    const uint8_t * use = sr < 0 ? zr.data() : srow;
-                    if (sr >= 0 && !d.slice.cols.empty()) {
-                        for (size_t b = 0; b < d.slice.cols.size(); b++)
-                            memcpy(rr.data() + b * 34, srow + (size_t) d.slice.cols[b] * 34, 34);
-                        use = rr.data();
-                    }
-                    qz_repack_row_q8(use, (int) K, vals + i * (VS / 4), scal + i * (K / 32));
-                }
-                submit((char *) d.vals + r * VS, vals, (size_t)(nr * VS));
-                submit((char *) d.scal + r * K / 16, scal, (size_t)(nr * K / 16));
-                if (hipEventRecord(ev[cur], st) != hipSuccess) ok = false;
-            }
-            continue;
+            return d.host || (submit(d.vals, buf, (size_t) d.bytes()) &&
+                              hipEventRecord(ev[cur], st) == hipSuccess);
         }
         if (d.type != GGML_TYPE_Q8_0) {
             const size_t nb = (size_t) d.bytes();
-            fseek(f, (long) raw_off[t], SEEK_SET);
-            for (size_t o = 0; o < nb && ok; o += CHUNK) {
+            for (size_t o = 0; o < nb; o += CHUNK) {
                 const size_t n = std::min(CHUNK, nb - o);
-                uint8_t * buf = take();
-                if (fread(buf, 1, n, f) != n) { fprintf(stderr, "short read %s\n", d.name.c_str()); ok = false; break; }
-                submit((char *) d.vals + o, buf, n);
-                if (hipEventRecord(ev[cur], st) != hipSuccess) ok = false;
+                auto * dst = (uint8_t *) d.vals + o;
+                uint8_t * buf = d.host ? dst : take();
+                if (!buf) return false;
+                memcpy(buf, src + o, n);
+                file.discard_before(off + o + n, discard_page);
+                if (d.host) continue;
+                if (!submit(dst, buf, n)) return false;
+                CHECK(hipEventRecord(ev[cur], st));
             }
-            continue;
+            return true;
         }
-        // Q8_0: K bytes per row in the values plane, K/16 in the scale plane
-        const int64_t row_raw = (K / 32) * 34;
+        // Q8_0: repack selected blocks directly into the pinned values and
+        // scales. A contiguous column slice is just a narrower source row.
+        const int64_t src_raw = (d.src_ne0 / 32) * 34;
         const int64_t batch = std::max<int64_t>(1, std::min<int64_t>(N, (int64_t)(CHUNK / (size_t)(VS + K / 16))));
-        raw.resize((size_t)(batch * row_raw));
-        for (int64_t r = 0; r < N && ok; r += batch) {
+        const auto & cols = d.slice.cols;
+        const bool contiguous = std::adjacent_find(cols.begin(), cols.end(),
+                [](int32_t a, int32_t b) { return b != a + 1; }) == cols.end();
+        const size_t col_offset = cols.empty() ? 0 : (size_t) cols.front() * 34;
+        for (int64_t r = 0; r < N; r += batch) {
             const int64_t nr = std::min(batch, N - r);
-            fseek(f, (long)(raw_off[t] + r * row_raw), SEEK_SET);
-            if (fread(raw.data(), 1, (size_t)(nr * row_raw), f) != (size_t)(nr * row_raw)) {
-                fprintf(stderr, "short read %s row %" PRId64 "\n", d.name.c_str(), r); ok = false; break;
-            }
-            uint8_t * buf = take();
+            auto * dst_vals = (uint8_t *) d.vals + r * VS;
+            auto * dst_scal = (uint8_t *) d.scal + r * K / 16;
+            // Host tensors already have a CPU-writable pinned destination.
+            uint8_t * buf = d.host ? dst_vals : take();
+            if (!buf) return false;
             uint32_t * vals = (uint32_t *) buf;
-            uint16_t * scal = (uint16_t *)(buf + nr * VS);
+            uint16_t * scal = (uint16_t *)(d.host ? dst_scal : buf + nr * VS);
             if (VS != K) memset(buf, 0, (size_t)(nr * VS));
-            for (int64_t i = 0; i < nr; i++)
-                qz_repack_row_q8(raw.data() + i * row_raw, (int) K, vals + i * (VS / 4), scal + i * (K / 32));
-            submit((char *) d.vals + r * VS, vals, (size_t)(nr * VS));
-            submit((char *) d.scal + r * K / 16, scal, (size_t)(nr * K / 16));
-            if (hipEventRecord(ev[cur], st) != hipSuccess) ok = false;
+            for (int64_t i = 0; i < nr; i++) {
+                const int64_t sr = d.slice.rows.empty() ? r + i : d.slice.rows[r + i];
+                if (sr == QZ_SLICE_ZERO) {
+                    memset(vals + i * (VS / 4), 0, (size_t) K);
+                    memset(scal + i * (K / 32), 0, (size_t)(K / 16));
+                    continue;
+                }
+                const uint8_t * srow = src + sr * src_raw;
+                uint32_t * row_vals = vals + i * (VS / 4);
+                uint16_t * row_scales = scal + i * (K / 32);
+                if (contiguous) {
+                    qz_repack_row_q8(srow + col_offset, (int) K, row_vals, row_scales);
+                } else {
+                    for (size_t b = 0; b < cols.size(); b++)
+                        qz_repack_q8_block(srow + (size_t) cols[b] * 34, row_vals + b * 8, row_scales + b);
+                }
+            }
+            if (d.slice.rows.empty()) file.discard_before(off + (r + nr) * src_raw, discard_page);
+            if (d.host) continue;
+            if (!submit(dst_vals, vals, (size_t)(nr * VS)) ||
+                !submit(dst_scal, scal, (size_t)(nr * K / 16))) return false;
+            CHECK(hipEventRecord(ev[cur], st));
+        }
+        return true;
+    }
+};
+
+} // namespace
+
+bool qz_loader::load(const char * path, const qz_gguf & g, int dev, int card) {
+    return qz_load_weights(path, g, {{this, dev, card}});
+}
+
+bool qz_load_weights(const char * path, const qz_gguf & g, const std::vector<qz_load_target> & targets) {
+    if (!g.ctx || targets.empty()) return false;
+    const auto start = load_clock::now();
+    for (const auto & target : targets)
+        if (!target.loader->plan(g, target.card)) return false;
+
+    const qz_loader & layout = *targets.front().loader;
+    const size_t nt = layout.ts.size();
+    std::vector<std::string> paths = g.ctx->files;
+    if (paths.empty()) paths.push_back(path);
+    std::vector<weight_file> files(paths.size());
+    for (size_t i = 0; i < paths.size(); i++)
+        if (!files[i].open_map(paths[i])) return false;
+
+    std::vector<size_t> order(nt);
+    std::vector<size_t> source_bytes(nt);
+    for (size_t t = 0; t < nt; t++) {
+        order[t] = t;
+        const auto & d = layout.ts[t];
+        const double bs = (double) ggml_type_size(d.type) / ggml_blck_size(d.type);
+        const uint64_t bytes = (uint64_t)((double) d.src_ne0 * d.src_ne1 * bs);
+        const uint64_t off = layout.raw_off[t];
+        const uint32_t fi = layout.file_of[t];
+        if (fi >= files.size() || off > files[fi].size || bytes > files[fi].size - off) {
+            fprintf(stderr, "qz_loader: %s exceeds %s: truncated file?\n",
+                    d.name.c_str(), fi < paths.size() ? paths[fi].c_str() : "unknown shard");
+            return false;
+        }
+        source_bytes[t] = bytes;
+    }
+    std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        if (layout.file_of[a] != layout.file_of[b]) return layout.file_of[a] < layout.file_of[b];
+        return layout.raw_off[a] < layout.raw_off[b];
+    });
+
+    const auto alloc_start = load_clock::now();
+    const bool log_timing = qz_env_on("QZ_LOAD_TIMING");
+    allocation_timing timing;
+    size_t total = 0;
+    weight_rollback rollback{targets};
+    std::vector<weight_upload> uploads(targets.size());
+    for (size_t i = 0; i < targets.size(); i++) {
+        const auto & target = targets[i];
+        qz_loader & L = *target.loader;
+        CHECK(hipSetDevice(target.dev));
+        CHECK(hipMemGetInfo(&L.free_before, &total));
+        if ((size_t) L.need_bytes > L.free_before) {
+            fprintf(stderr, "qz_loader: weights do not fit on device %d\n", target.dev);
+            return false;
+        }
+        ++rollback.started;
+        if (!allocate_vram_weights(L, log_timing ? &timing : nullptr)) return false;
+        const auto staging_start = log_timing ? load_clock::now() : load_clock::time_point{};
+        if (!uploads[i].init(target.dev)) return false;
+        if (log_timing) timing.staging += load_clock::now() - staging_start;
+    }
+
+    // Publish each host tensor as soon as its allocation completes. The
+    // worker follows file order, so an early embedding can stream while the
+    // much larger table in a later shard is still being pinned.
+    std::vector<host_weight_job> host_jobs;
+    for (size_t t : order) {
+        for (const auto & target : targets) {
+            auto & d = target.loader->ts[t];
+            if (d.host && !d.shared) host_jobs.push_back({&d, target.dev, {}});
         }
     }
-    const hipError_t es = hipStreamSynchronize(st);
-    (void) hipStreamDestroy(st);
-    (void) hipEventDestroy(ev[0]);
-    (void) hipEventDestroy(ev[1]);
-    (void) hipHostFree(pin[0]);
-    (void) hipHostFree(pin[1]);
-    drop_cache();
-    close_files();
-    if (!ok || es != hipSuccess) { fprintf(stderr, "qz_loader: streaming failed\n"); return false; }
-    CHECK(hipDeviceSynchronize());
-    load_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    CHECK(hipMemGetInfo(&free_after, &total_b));
+    std::vector<std::future<bool>> host_ready;
+    host_ready.reserve(host_jobs.size());
+    for (auto & job : host_jobs) host_ready.push_back(job.ready.get_future());
+    auto pin_host = [&]() {
+        bool ok = true;
+        for (auto & job : host_jobs) {
+            if (ok) {
+                const auto start_pin = log_timing ? load_clock::now() : load_clock::time_point{};
+                const hipError_t error = hipSetDevice(job.dev);
+                ok = error == hipSuccess && pin_host_weight(*job.tensor);
+                if (!ok) fprintf(stderr, "qz_loader: unable to pin %s for device %d (%s)\n",
+                                 job.tensor->name.c_str(), job.dev,
+                                 error == hipSuccess ? "allocation failed" : hipGetErrorString(error));
+                if (log_timing) timing.host += load_clock::now() - start_pin;
+            }
+            job.ready.set_value(ok);
+        }
+    };
+    // This future outlives the streaming loop and joins on early returns,
+    // before device and host buffers are freed by the rollback guard.
+    std::future<void> host_worker;
+    if (!host_jobs.empty()) {
+        if (qz_env_on("QZ_SERIAL_HOST_ALLOC")) {
+            pin_host();
+        } else {
+            try {
+                host_worker = std::async(std::launch::async, pin_host);
+            } catch (const std::system_error &) {
+                pin_host();
+            }
+        }
+    }
+
+    size_t next_host_job = 0;
+    const auto stream_start = load_clock::now();
+    const bool drop_cache = !qz_env_on("QZ_KEEP_PAGECACHE");
+    const long page_size = sysconf(_SC_PAGESIZE);
+    const size_t page = drop_cache && page_size > 0 ? (size_t) page_size : 0;
+    for (size_t j = 0; j < nt; j++) {
+        const size_t t = order[j];
+        weight_file & file = files[layout.file_of[t]];
+        const size_t off = layout.raw_off[t];
+        // Use the next tensor's start as the watermark, so padding and any
+        // overlap in source ranges cannot evict pages a later tensor needs.
+        file.discard_before(off, page);
+        // Large host embeddings have one reader. Reclaim their consumed pages
+        // during the upload, provided the next tensor cannot overlap them.
+        const bool overlaps = j + 1 < nt && layout.file_of[order[j + 1]] == layout.file_of[t] &&
+                              layout.raw_off[order[j + 1]] < off + source_bytes[t];
+        const auto readers = std::count_if(targets.begin(), targets.end(), [t](const qz_load_target & target) {
+            return !target.loader->ts[t].shared;
+        });
+        const size_t discard_page = readers == 1 && !overlaps ? page : 0;
+        for (size_t i = 0; i < targets.size(); i++) {
+            auto & d = targets[i].loader->ts[t];
+            if (d.shared) continue;
+            if (d.host) {
+                const auto wait_start = log_timing ? load_clock::now() : load_clock::time_point{};
+                if (!host_ready[next_host_job++].get()) return false;
+                if (log_timing) timing.host_wait += load_clock::now() - wait_start;
+            }
+            CHECK(hipSetDevice(targets[i].dev));
+            if (!uploads[i].stage(d, file, off, discard_page)) {
+                fprintf(stderr, "qz_loader: streaming %s to device %d failed\n", d.name.c_str(), targets[i].dev);
+                return false;
+            }
+        }
+    }
+    if (host_worker.valid()) host_worker.get();
+    const auto drain_start = load_clock::now();
+    if (drop_cache)
+        for (auto & file : files) file.discard_through(file.size);
+    for (size_t i = 0; i < targets.size(); i++) {
+        CHECK(hipSetDevice(targets[i].dev));
+        CHECK(hipStreamSynchronize(uploads[i].st));
+        CHECK(hipMemGetInfo(&targets[i].loader->free_after, &total));
+    }
+    uploads.clear();
+    rollback.started = 0;
+    const auto end = load_clock::now();
+    if (log_timing) {
+        fprintf(stderr, "qz_loader: %.3f s plan/map, %.3f s allocate, %.3f s stream, %.3f s drain/cleanup\n",
+                load_seconds(alloc_start - start).count(), load_seconds(stream_start - alloc_start).count(),
+                load_seconds(drain_start - stream_start).count(), load_seconds(end - drain_start).count());
+        fprintf(stderr, "qz_loader: allocation breakdown: %.3f s pinned host weights, %.3f s VRAM weights, %.3f s upload buffers and streams, %.3f s waiting for host weights\n",
+                timing.host.count(), timing.vram.count(), timing.staging.count(), timing.host_wait.count());
+    }
+    for (const auto & target : targets) target.loader->load_seconds = load_seconds(end - start).count();
     return true;
 }
 

@@ -910,14 +910,19 @@ static qz_ctx * create(const char * path, const qz_create_opts & o) {
     qz_mem_baseline(QZ_NC);
     if (qz_ncard != QZ_NC) { fprintf(stderr, "inkling2: built for %d cards, QZ_TP=%d\n", QZ_NC, qz_ncard); delete c; return nullptr; }
     if (!qz_peer_enable()) { delete c; return nullptr; }
+    {
+        qz_mem_scope mem("weights");
+        std::vector<qz_load_target> targets;
+        for (int i = 0; i < QZ_NC; i++) {
+            c->E.C[i].ld.slice = ink2_tp_slice;
+            targets.push_back({&c->E.C[i].ld, qz_dev_of(i), i});
+        }
+        if (!qz_load_weights(path, g, targets)) { delete c; return nullptr; }
+    }
+    fprintf(stderr, "inkling2: weights loaded across %d cards in %.1f s\n", QZ_NC, c->E.C[0].ld.load_seconds);
     for (int i = 0; i < QZ_NC; i++) {
         ink2_card & K = c->E.C[i];
-        {
-            qz_mem_scope mem("weights");
-            K.ld.slice = ink2_tp_slice;
-            if (!K.ld.load(path, g, qz_dev_of(i), i)) { fprintf(stderr, "inkling2: card %d load failed\n", i); delete c; return nullptr; }
-        }
-        fprintf(stderr, "inkling2: card %d weights %.2f GB in %.1f s, %.2f GB free\n", i, K.ld.need_bytes / 1e9, K.ld.load_seconds, K.ld.free_after / 1e9);
+        fprintf(stderr, "inkling2: card %d weights %.2f GB, %.2f GB free\n", i, K.ld.need_bytes / 1e9, K.ld.free_after / 1e9);
         ICHECK(hipSetDevice(qz_dev_of(i)));
         ICHECK(qz_card_stream(i, &K.st));
         c->E.bind(i);

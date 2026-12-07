@@ -970,16 +970,20 @@ struct ink2_dspark {
         if (g_.u32("dflash.block_count") != DS_NL || g_.u32("dflash.block_size") != DS_BS || g_.u32("dflash.embedding_length") != D) {
             fprintf(stderr, "dspark: unsupported drafter shape\n"); return false;
         }
+        std::vector<qz_load_target> targets;
+        for (int c = 0; c < QZ_NC; c++) {
+            K[c].ld.slice = ink2_ds_tp_slice;
+            if (c != 0) K[c].ld.skip = chain_only;
+            targets.push_back({&K[c].ld, qz_dev_of(c), c});
+        }
+        {
+            qz_mem_scope mem("dspark weights");
+            if (!qz_load_weights(path, g_, targets)) return false;
+        }
         char n[96];
         for (int c = 0; c < QZ_NC; c++) {
             card & k = K[c];
             ICHECK(hipSetDevice(qz_dev_of(c)));
-            {
-                qz_mem_scope mem("dspark weights");
-                k.ld.slice = ink2_ds_tp_slice;
-                if (c != 0) k.ld.skip = chain_only;
-                if (!k.ld.load(path, g_, qz_dev_of(c), c)) { fprintf(stderr, "dspark: card %d load failed\n", c); return false; }
-            }
             for (int l = 0; l < DS_NL; l++) {
                 auto nm = [&](const char * s) { snprintf(n, sizeof(n), "blk.%d.%s.weight", l, s); return n; };
                 layer & y = k.L[l];

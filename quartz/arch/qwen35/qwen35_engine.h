@@ -258,19 +258,28 @@ inline int qz_engine::init(const char * path, int steps_, int slot_t_, int adapt
 
     const int n_pages = qz_kv_pages(steps);
     const int n_pages_m = qz_kv_pages_mtp(steps);
+    std::vector<qz_load_target> targets;
+    bool emb_host = false;
     for (int c = 0; c < QZ_NC; c++) {
         qz_card & K = C[c];
         K.dev = qz_dev_of(c);
-        qz_mem_scope mem_target("target");
         K.ld.slice = qz_tp_slice;
         // The token embedding is read a few rows at a time (a row per decode step, a chunk's
         // rows per prefill GEMM, the drafter's 16), so it lives once in pinned host memory
         // and every card reads it over PCIe: 1.35 GB less VRAM per card. QZ_EMB_VRAM=1 keeps
         // a copy on each card.
-        const bool emb_host = qz_host_once(K.ld, c, "token_embd.weight");
-        if (!K.ld.load(path, g, qz_dev_of(c), c)) { fprintf(stderr, "card %d load failed\n", c); return 1; }
+        emb_host = qz_host_once(K.ld, c, "token_embd.weight");
+        targets.push_back({&K.ld, K.dev, c});
+    }
+    {
+        qz_mem_scope mem_target("target");
+        if (!qz_load_weights(path, g, targets)) return 1;
+    }
+    printf("engine: weights loaded across %d cards in %.1f s\n", QZ_NC, C[0].ld.load_seconds);
+    for (int c = 0; c < QZ_NC; c++) {
+        qz_card & K = C[c];
         if (emb_host && c > 0 && !qz_host_share(K.ld, C[0].ld, "token_embd.weight")) { fprintf(stderr, "missing embedding\n"); return 1; }
-        printf("card %d: weights %.2f GB in %.1f s, %.2f GB free%s\n", c, K.ld.need_bytes / 1e9, K.ld.load_seconds, K.ld.free_after / 1e9,
+        printf("card %d: weights %.2f GB, %.2f GB free%s\n", c, K.ld.need_bytes / 1e9, K.ld.free_after / 1e9,
                emb_host && c == 0 ? "; embedding in host memory" : "");
         CHECK(hipSetDevice(qz_dev_of(c)));
         CHECK(qz_card_stream(c, &K.st));
