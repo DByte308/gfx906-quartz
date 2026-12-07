@@ -4431,7 +4431,7 @@ struct q4c_card {
     q4_v8_meta * v8_meta_h = nullptr;
     int * v8_best_h = nullptr;
     hipStream_t v8_st = nullptr;
-    hipGraphExec_t v8_graph[2] = {nullptr, nullptr};   // [0] = dense, [1] = sparse QSA
+    hipGraphExec_t v8_graph[4] = {nullptr, nullptr, nullptr, nullptr}; // [0..1]=T8 dense/sparse, [2..3]=T4 dense/sparse
     int ncu = 0;
 };
 
@@ -4448,7 +4448,18 @@ struct q4c_engine : qr_engine {
     bool v8_c1_work = false;
     bool v8_c1_use_gr = false;
     bool v8_c1_sp = false;
+    int v8_c1_T = V8_T;
     hipError_t v8_c1_err = hipSuccess;
+
+    static inline void vg_enqueue(int T, bool sp, const q4c_card & Q) {
+        if (T == 4) {
+            if (sp) q4_vg_enqueue<4, true>(Q.h, Q.verify, Q.v8_ws, Q.out_drafts, Q.ncu, Q.v8_st);
+            else    q4_vg_enqueue<4, false>(Q.h, Q.verify, Q.v8_ws, Q.out_drafts, Q.ncu, Q.v8_st);
+        } else {
+            if (sp) q4_vg_enqueue<8, true>(Q.h, Q.verify, Q.v8_ws, Q.out_drafts, Q.ncu, Q.v8_st);
+            else    q4_vg_enqueue<8, false>(Q.h, Q.verify, Q.v8_ws, Q.out_drafts, Q.ncu, Q.v8_st);
+        }
+    }
 
     void v8_start_c1_worker() {
         if (v8_c1_thr.joinable()) return;
@@ -4460,6 +4471,8 @@ struct q4c_engine : qr_engine {
                 if (v8_c1_stop) break;
                 const bool use_gr = v8_c1_use_gr;
                 const bool sp = v8_c1_sp;
+                const int T = v8_c1_T;
+                const int gi = (T == 4 ? 2 : 0) + (sp ? 1 : 0);
                 lk.unlock();
                 auto & Q = Y[1];
                 hipError_t err = hipSetDevice(1);
@@ -4467,10 +4480,9 @@ struct q4c_engine : qr_engine {
                     err = hipMemcpyAsync(&Q.v8_ws->meta, Q.v8_meta_h, sizeof(q4_v8_meta), hipMemcpyHostToDevice, Q.v8_st);
                 if (err == hipSuccess) {
                     if (use_gr) {
-                        err = hipGraphLaunch(Q.v8_graph[sp ? 1 : 0], Q.v8_st);
+                        err = hipGraphLaunch(Q.v8_graph[gi], Q.v8_st);
                     } else {
-                        if (sp) q4_v8_enqueue<true>(Q.h, Q.verify, Q.v8_ws, Q.out_drafts, Q.ncu, Q.v8_st);
-                        else    q4_v8_enqueue<false>(Q.h, Q.verify, Q.v8_ws, Q.out_drafts, Q.ncu, Q.v8_st);
+                        vg_enqueue(T, sp, Q);
                         err = hipGetLastError();
                     }
                 }
@@ -4494,9 +4506,10 @@ struct q4c_engine : qr_engine {
             v8_c1_thr.join();
         }
         for (int c = 0; c < 2; ++c) {
-            if (Y[c].v8_graph[0] || Y[c].v8_graph[1] || Y[c].v8_st || Y[c].v8_meta_h || Y[c].v8_best_h) {
+            if (Y[c].v8_graph[0] || Y[c].v8_graph[1] || Y[c].v8_graph[2] || Y[c].v8_graph[3] ||
+                Y[c].v8_st || Y[c].v8_meta_h || Y[c].v8_best_h) {
                 on(c);
-                for (int gi = 0; gi < 2; ++gi) {
+                for (int gi = 0; gi < 4; ++gi) {
                     if (Y[c].v8_graph[gi]) { (void) hipGraphExecDestroy(Y[c].v8_graph[gi]); Y[c].v8_graph[gi] = nullptr; }
                 }
                 if (Y[c].v8_st) { (void) hipStreamDestroy(Y[c].v8_st); Y[c].v8_st = nullptr; }
@@ -4816,8 +4829,9 @@ struct q4c_engine : qr_engine {
         }
         const bool sp = sparse_attention && (pos + T - 1) >= QSA_FIRST;
         static const bool no_graphs = qz_env_on("QZ_NO_GRAPHS");
-        if (T == V8_T && Y[0].v8_ws && Y[1].v8_ws) {
-            const int gi = sp ? 1 : 0;
+        static const bool v4_use_mega = qz_env_on("QZ_QWEN4_V4_MEGA");
+        if ((T == V8_T || (T == 4 && !v4_use_mega)) && Y[0].v8_ws && Y[1].v8_ws) {
+            const int gi = (T == 4 ? 2 : 0) + (sp ? 1 : 0);
             q4_v8_meta meta{};
             meta.pos0 = pos;
             meta.n_rep = n_rep;
@@ -4836,8 +4850,7 @@ struct q4c_engine : qr_engine {
                     hipGraph_t gr = nullptr;
                     hipError_t err = hipStreamBeginCapture(Q.v8_st, hipStreamCaptureModeThreadLocal);
                     if (err == hipSuccess) {
-                        if (sp) q4_v8_enqueue<true>(Q.h, Q.verify, Q.v8_ws, Q.out_drafts, Q.ncu, Q.v8_st);
-                        else    q4_v8_enqueue<false>(Q.h, Q.verify, Q.v8_ws, Q.out_drafts, Q.ncu, Q.v8_st);
+                        vg_enqueue(T, sp, Q);
                         hipError_t enq = hipGetLastError();
                         hipError_t end_e = hipStreamEndCapture(Q.v8_st, &gr);
                         err = (enq != hipSuccess) ? enq : end_e;
@@ -4846,8 +4859,8 @@ struct q4c_engine : qr_engine {
                         err = hipGraphInstantiate(&Q.v8_graph[gi], gr, nullptr, nullptr, 0);
                     if (gr) (void) hipGraphDestroy(gr);
                     if (err != hipSuccess) {
-                        fprintf(stderr, "qwen4 v8: graph capture failed on card %d (sp=%d, %s); falling back to direct\n",
-                                c, gi, hipGetErrorString(err));
+                        fprintf(stderr, "qwen4 v%d: graph capture failed on card %d (sp=%d, %s); falling back to direct\n",
+                                T, c, sp ? 1 : 0, hipGetErrorString(err));
                         cap_ok = false;
                     }
                 }
@@ -4870,6 +4883,7 @@ struct q4c_engine : qr_engine {
                 std::lock_guard<std::mutex> lk(v8_mu);
                 v8_c1_use_gr = use_gr;
                 v8_c1_sp = sp;
+                v8_c1_T = T;
                 v8_c1_err = hipSuccess;
                 v8_c1_work = true;
             }
@@ -4881,8 +4895,7 @@ struct q4c_engine : qr_engine {
                 if (use_gr) {
                     QR_CHECK(hipGraphLaunch(Q.v8_graph[gi], Q.v8_st));
                 } else {
-                    if (sp) q4_v8_enqueue<true>(Q.h, Q.verify, Q.v8_ws, Q.out_drafts, Q.ncu, Q.v8_st);
-                    else    q4_v8_enqueue<false>(Q.h, Q.verify, Q.v8_ws, Q.out_drafts, Q.ncu, Q.v8_st);
+                    vg_enqueue(T, sp, Q);
                     QR_CHECK(hipGetLastError());
                 }
                 if (best_out)
