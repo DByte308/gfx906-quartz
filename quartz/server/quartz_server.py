@@ -888,6 +888,8 @@ class Handler(BaseHTTPRequestHandler):
     def _sampling(self, req):
         """(QzSampling or None for greedy, error string or None, notes). The numbers were
         checked by _validate: a missing one takes the --temp / --top-k default."""
+        if env_on("QZ_FORCE_GREEDY"):
+            return None, None, []
         a = self.args
         temp = a.temp if req.get("temperature") is None else float(req["temperature"])
         top_k = a.top_k if req.get("top_k") is None else int(req["top_k"])
