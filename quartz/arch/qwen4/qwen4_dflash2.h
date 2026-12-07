@@ -1350,6 +1350,11 @@ __global__ void __launch_bounds__(512) dff_merge_and_select(
                 }
                 const int best_id = top_i[row][best_k];
                 out_ids[row] = best_id;
+                if (out_dist) {
+                    float sum_e = 0.0f;
+                    for (int k = 0; k < 16; ++k) sum_e += expf(cand_score[k] - best_s);
+                    out_dist->picked_q[row] = 1.0f / sum_e;
+                }
                 cur_prev = best_id;
             } else {
                 for (int k = 0; k < DFF_TOP; ++k) { s_sc[k] = cand_score[k]; s_cid[k] = top_i[row][k]; }
