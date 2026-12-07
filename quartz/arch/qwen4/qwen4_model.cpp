@@ -252,7 +252,7 @@ public:
         snprintf(out->name, sizeof out->name, "%s", name.c_str());
         out->n_vocab = VOCAB;
         out->max_ctx = max_ctx();
-        out->dspine = engine.use_verify ? 3 : (int) engine.use_mtp;
+        out->dspine = fast_draft ? 3 : (int) engine.use_mtp;
     }
     void abort() override { aborted = true; }
     void clear_abort() override { aborted = false; }
@@ -272,9 +272,57 @@ public:
         }
     }
 
+    static int pl_max_t_cfg() {
+        const int cap = Q4_TMAX;
+        if (const char * ev = getenv("QZ_QWEN4_PL")) {
+            const int v = atoi(ev);
+            if (v <= 0) return 0;
+            if (v >= 8 && cap >= 8) return 8;
+            if (v >= 4) return 4;
+            if (v >= 3) return 3;
+            return 0;
+        }
+        return cap;
+    }
+
+    static int pl_suffix_match(const std::vector<int32_t> & toks, const int32_t * tail, int ntail,
+                               int * out, int max_draft, int min_n = 3, int max_n = 5,
+                               int * match_n_out = nullptr) {
+        if (match_n_out) *match_n_out = 0;
+        const int n_hist = (int) toks.size();
+        const int total = n_hist + ntail;
+        if (total < min_n + 2 || max_draft <= 0) return 0;
+        const int eff_max = std::min(max_n, total - 2);
+        int32_t suf[8];
+        for (int i = 0; i < eff_max; ++i) {
+            const int idx = total - eff_max + i;
+            suf[i] = (idx < n_hist) ? toks[idx] : tail[idx - n_hist];
+        }
+        const int scan_lo = std::max(0, n_hist - 65536);
+        for (int n = eff_max; n >= min_n; --n) {
+            const int32_t * pat = suf + (eff_max - n);
+            const int32_t last = pat[n - 1];
+            for (int i = n_hist - 2; i >= scan_lo + n - 1; --i) {
+                if (toks[i] != last) continue;
+                bool ok = true;
+                for (int j = 1; j < n; ++j) {
+                    if (toks[i - j] != pat[n - 1 - j]) { ok = false; break; }
+                }
+                if (!ok) continue;
+                const int avail = std::min(max_draft, n_hist - (i + 1));
+                if (avail >= 1) {
+                    for (int k = 0; k < avail; ++k) out[k] = toks[i + 1 + k];
+                    if (match_n_out) *match_n_out = n;
+                    return avail;
+                }
+            }
+        }
+        return 0;
+    }
+
     bool load(const char * model, const qz_gguf & gguf, const char * draft, const qz_gguf & dg) {
         engine.use_mtp = q40_mtp_enabled();
-        engine.use_verify = draft != nullptr;
+        engine.use_verify = (draft != nullptr) || (engine.use_mtp && pl_max_t_cfg() > Q4_MTP_TMAX);
         if (!engine.load(model, gguf) || !engine.pf_alloc()) return false;
         if (draft) {
             engine.df_cache = std::make_unique<q4_df_cache>();
@@ -412,6 +460,34 @@ public:
             int last_pos = -1;
             int prev_n_acc = 0;
             q4c_mtp_cu prev_cu[2] = {};
+            int prev_cu_tok[Q4_TMAX] = {};
+            int prev_cu_pos[Q4_TMAX] = {};
+            const float * prev_cu_hid[2][Q4_TMAX] = {};
+            const auto flush_and_mtp = [&](int n_acc, int anc_tok, int anc_pos,
+                                           const float * const * anc_hid, int * out_d0) {
+                int idx = 0;
+                while (n_acc - idx >= Q4_MTP_TMAX) {
+                    q4c_mtp_cu cu[2]{};
+                    for (int k = 0; k < 2; ++k)
+                        for (int c = 0; c < 2; ++c) {
+                            cu[c].tok[k] = prev_cu_tok[idx + k];
+                            cu[c].pos[k] = prev_cu_pos[idx + k];
+                            cu[c].hid[k] = prev_cu_hid[c][idx + k];
+                        }
+                    const float * h3[2] = {prev_cu_hid[0][idx + 2], prev_cu_hid[1][idx + 2]};
+                    engine.launch_mtp(2, cu, prev_cu_tok[idx + 2], prev_cu_pos[idx + 2], h3, 1, nullptr);
+                    idx += 3;
+                }
+                const int rem = n_acc - idx;
+                q4c_mtp_cu cu[2]{};
+                for (int k = 0; k < rem; ++k)
+                    for (int c = 0; c < 2; ++c) {
+                        cu[c].tok[k] = prev_cu_tok[idx + k];
+                        cu[c].pos[k] = prev_cu_pos[idx + k];
+                        cu[c].hid[k] = prev_cu_hid[c][idx + k];
+                    }
+                engine.launch_mtp(rem, cu, anc_tok, anc_pos, anc_hid, 1, out_d0);
+            };
             const float * draft_hid[2] = {engine.Y[0].h.R, engine.Y[1].h.R};
             if (fast_draft && engine.use_verify && max_new > 1) {
                 per_round = true;
@@ -574,12 +650,16 @@ public:
                     next = rr_hdr.next;
                     prev_n_acc = std::min(rr_hdr.prev_n_acc, Q4_MTP_TMAX - 1);
                     last_pos = rr_hdr.last_pos;
-                    for (int k = 0; k < prev_n_acc; ++k)
+                    for (int k = 0; k < prev_n_acc; ++k) {
+                        prev_cu_tok[k] = rr_hdr.cu_tok[k];
+                        prev_cu_pos[k] = rr_hdr.cu_pos[k];
                         for (int c = 0; c < 2; ++c) {
                             prev_cu[c].tok[k] = rr_hdr.cu_tok[k];
                             prev_cu[c].pos[k] = rr_hdr.cu_pos[k];
                             prev_cu[c].hid[k] = engine.Y[c].rows[k].R;
+                            prev_cu_hid[c][k] = engine.Y[c].rows[k].R;
                         }
+                    }
                     for (int c = 0; c < 2; ++c) draft_hid[c] = engine.Y[c].rows[prev_n_acc].R;
                 } else next = smp ? sample(sampler) : next;
                 ++st.decode_cycles;
@@ -589,8 +669,9 @@ public:
                     if (v >= 2 && v <= 3) T = v;
                 }
                 if (smp) T = 2;   // sampled speculative verify runs T=2
+                const int pl_max_t = (!smp && engine.use_verify) ? pl_max_t_cfg() : 0;
                 const int n_draft = T - 1;
-                int proposals = 0, accepted = 0;
+                int proposals = 0, accepted = 0, pl_hits = 0, pl_acc = 0;
                 // a carried round's anchor was the earlier slice's last token: not emitted again
                 bool emitted = rr_live;
                 while (st.n_gen < max_new && (emitted || !(why = emit(next))) && st.n_gen < max_new) {
@@ -598,32 +679,77 @@ public:
                     if ((why = flush())) break;   // the last round's tokens + this anchor
                     // the round boundary: the anchor is emitted, no round is pending; a
                     // yield here carries the round, the resume re-enters the loop
-                    if (q40_yield_enabled() && yield_flag.load()) { why = 5; break; }
+                    if (q40_yield_enabled() && prev_n_acc < Q4_MTP_TMAX && yield_flag.load()) { why = 5; break; }
                     const int32_t anchor = next;
                     const int pos = (int) engine.toks.size();
-                    if (!win.grow(seq, pos, T - 1)) { why = -1; break; }   // the round's rows through pos + T - 1
                     last_pos = pos;
                     int vtoks[Q4_TMAX] = {anchor};
                     int vbest[Q4_TMAX] = {};
+                    int round_draft = n_draft;
                     if (smp) {
+                        if (!win.grow(seq, pos, T - 1)) { why = -1; break; }
                         engine.launch_mtp(prev_n_acc, prev_cu, anchor, pos, draft_hid, 1, nullptr);
                         vtoks[1] = sample(draft_sampler);
                         engine.verify(T, vtoks, pos, prev_n_acc, nullptr);
                     } else {
-                        engine.mtp_and_verify(T, prev_n_acc, prev_cu, anchor, pos, draft_hid, vtoks + 1, vbest);
+                        int pl_cand[Q4_TMAX] = {};
+                        int match_n = 0;
+                        const int n_pl_pre = (pl_max_t >= 3)
+                            ? pl_suffix_match(engine.toks, &anchor, 1, pl_cand, pl_max_t - 1, 3, 5, &match_n)
+                            : 0;
+                        if (n_pl_pre < 2 && prev_n_acc < Q4_MTP_TMAX) {
+                            // Fast path: zero-overhead fused MTP + verify (100% identical to baseline)
+                            if (!win.grow(seq, pos, T - 1)) { why = -1; break; }
+                            engine.mtp_and_verify(T, prev_n_acc, prev_cu, anchor, pos, draft_hid, vtoks + 1, vbest);
+                        } else {
+                            // Hybrid PL + MTP path (or overflow catch-up after a T>3 PL round)
+                            int mtp_d0 = 0;
+                            flush_and_mtp(prev_n_acc, anchor, pos, draft_hid, &mtp_d0);
+                            int n_pl = 0;
+                            int conf_n = 0;
+                            if (n_pl_pre >= 2 && pl_cand[0] == mtp_d0) {
+                                n_pl = n_pl_pre;
+                                conf_n = match_n + 1;   // MTP confirmed the next token too
+                            } else if (pl_max_t >= 3) {
+                                int32_t tail2[2] = {anchor, mtp_d0};
+                                const int n2 = pl_suffix_match(engine.toks, tail2, 2, pl_cand + 1, pl_max_t - 2, 3, 5, &conf_n);
+                                if (n2 >= 1) {
+                                    pl_cand[0] = mtp_d0;
+                                    n_pl = 1 + n2;
+                                }
+                            }
+                            int T_run = 2;
+                            if (n_pl >= 7 && pl_max_t >= 8 && (conf_n >= 5 || prev_n_acc >= 3)) T_run = 8;
+                            else if (n_pl >= 3 && pl_max_t >= 4)                               T_run = 4;
+                            else if (n_pl >= 2 && pl_max_t >= 3)                               T_run = 3;
+                            if (T_run > 2) {
+                                if (!win.grow(seq, pos, T_run - 1)) { why = -1; break; }
+                                for (int k = 0; k < T_run - 1; ++k) vtoks[1 + k] = pl_cand[k];
+                                round_draft = T_run - 1;
+                                ++pl_hits;
+                            } else {
+                                if (!win.grow(seq, pos, 1)) { why = -1; break; }
+                                vtoks[1] = mtp_d0;
+                                round_draft = 1;
+                            }
+                            engine.verify(T_run, vtoks, pos, prev_n_acc, vbest);
+                        }
                     }
                     ++st.decode_cycles;
-                    proposals += n_draft;
+                    proposals += round_draft;
                     engine.toks.push_back(anchor);
                     if (smp) {
                         const qz_spec_out result = accept(sampler, draft_sampler, vtoks[1]);
                         prev_n_acc = result.accepted ? 1 : 0;
                         if (result.accepted) {
                             engine.toks.push_back(vtoks[1]);
+                            prev_cu_tok[0] = vtoks[1];
+                            prev_cu_pos[0] = pos + 1;
                             for (int c = 0; c < 2; ++c) {
                                 prev_cu[c].tok[0] = vtoks[1];
                                 prev_cu[c].pos[0] = pos + 1;
                                 prev_cu[c].hid[0] = engine.Y[c].rows[0].R;
+                                prev_cu_hid[c][0] = engine.Y[c].rows[0].R;
                                 draft_hid[c] = engine.Y[c].rows[1].R;
                             }
                             ++accepted;
@@ -637,18 +763,24 @@ public:
                     } else {
                         int m = 0;
                         int target = vbest[0];
-                        while (m < n_draft && target == vtoks[m + 1]) {
+                        while (m < round_draft && target == vtoks[m + 1]) {
                             ++m;
                             target = vbest[m];
                         }
                         prev_n_acc = m;
                         accepted += m;
+                        if (round_draft > n_draft) pl_acc += m;
                         for (int k = 0; k < m; ++k) {
                             engine.toks.push_back(vtoks[k + 1]);
+                            prev_cu_tok[k] = vtoks[k + 1];
+                            prev_cu_pos[k] = pos + 1 + k;
                             for (int c = 0; c < 2; ++c) {
-                                prev_cu[c].tok[k] = vtoks[k + 1];
-                                prev_cu[c].pos[k] = pos + 1 + k;
-                                prev_cu[c].hid[k] = engine.Y[c].rows[k].R;
+                                prev_cu_hid[c][k] = engine.Y[c].rows[k].R;
+                                if (k < Q4_MTP_TMAX - 1) {
+                                    prev_cu[c].tok[k] = vtoks[k + 1];
+                                    prev_cu[c].pos[k] = pos + 1 + k;
+                                    prev_cu[c].hid[k] = engine.Y[c].rows[k].R;
+                                }
                             }
                             why = emit(vtoks[k + 1]);
                             if (why || st.n_gen == max_new) break;
@@ -662,7 +794,9 @@ public:
                     const int f = flush();
                     if (!why) why = f;
                 }
-                if (qz_env_on("QZ_RLOG")) fprintf(stderr, "qwen4: MTP(T=%d) accepted %d/%d proposals\n", T, accepted, proposals);
+                if (qz_env_on("QZ_RLOG"))
+                    fprintf(stderr, "qwen4: MTP(T=%d, PL<=%d) accepted %d/%d proposals (pl_rounds=%d, pl_acc=%d)\n",
+                            T, pl_max_t, accepted, proposals, pl_hits, pl_acc);
             } else {
                 for (int i = 0; i < max_new; ++i) {
                     if (aborted) { why = 2; break; }
@@ -731,7 +865,7 @@ public:
                         if (k > 0) {
                             engine.commit_pending(f, k);
                             const float * hid[2] = {engine.Y[0].rows[k].R, engine.Y[1].rows[k].R};
-                            engine.launch_mtp(k, prev_cu, tok_f, f, hid, 1, nullptr);
+                            flush_and_mtp(k, tok_f, f, hid, nullptr);
                         }
                         if (last_pos >= 0)   // the hidden of row f - 1 for the next mtp_fill
                             for (int c = 0; c < 2; ++c) {
