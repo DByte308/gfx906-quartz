@@ -183,6 +183,26 @@ def main():
               d["model"]["id"] == "quartz-qwen4-35b-a3b" and d["model"]["arch"] == "qwen4exp"
               and d["model"]["max_ctx"] == 262144 and d["model"]["vision"] is False
               and d["model"]["dspine"] is True, "got %r" % d["model"])
+        # an attached projector is the live state, and the load-time info snapshot is not:
+        # main() attaches --mmproj after qz_model_info_get, so a server that serves pictures
+        # would read vision:false on the snapshot alone (measured on such a box: the image
+        # path worked while the field, and the UI's image control, said false)
+        q.Handler.eng.vision = True
+        code, _, body = request(port, "GET", "/stats", auth)
+        check("an attached projector turns model.vision, with the info snapshot still at 0",
+              code == 200 and json.loads(body)["model"]["vision"] is True,
+              "got %r" % json.loads(body)["model"])
+        q.Handler.eng.vision = False
+        code, _, body = request(port, "GET", "/stats", auth)
+        check("detached again: the field is false, so the UI closes the image path on fact",
+              code == 200 and json.loads(body)["model"]["vision"] is False,
+              "got %r" % json.loads(body)["model"])
+        q.Handler.eng.info.vision = 1
+        code, _, body = request(port, "GET", "/stats", auth)
+        check("an arch with its own encoder in at load reads true on the snapshot too",
+              code == 200 and json.loads(body)["model"]["vision"] is True,
+              "got %r" % json.loads(body)["model"])
+        q.Handler.eng.info.vision = 0
         check("the run label is the trace directory's name, and the field is `run`",
               d["run"] == "run-a2-qwen4-256k" and "arm" not in d, "got %r" % d.get("run"))
         check("the five newest traces, newest first",

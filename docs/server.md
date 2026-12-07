@@ -51,7 +51,7 @@ monitor read must never be the reason a generating model pauses.
 
 | Field | Notes |
 |:---|:---|
-| `model` | `id`, `arch`, `name`, `max_ctx`, `vision`, `dspine` |
+| `model` | `id`, `arch`, `name`, `max_ctx`, `vision`, `dspine`. `vision` is the **live** state: true when a `--mmproj` projector is attached, true as well for an arch that carries its own encoder in at load. The projector is attached **after** the model info was read, so the load-time info snapshot alone reads false on a server that does serve pictures — the field follows the server's own attach flag, not the snapshot, and a UI has no reason to guess the capability from the model's name |
 | `run`, `trace_dir`, `trace_files` | the run label: `QZ_RUN` when set, otherwise the `QZ_TRACE` directory's name — which run produced these traces — plus the directory and its five newest files |
 | `in_flight`, `queued` | requests the engine is generating for. `queued` is `null`: the queue depth is not visible from Python and would want a scheduler accessor the server does not expose — it is answered null, not guessed |
 | `live` | streams held, streams decoding, decode tok/s summed, per stream, and `progress_streams` (the `--progress` printer's own count). The counters are fed from the **emit callback**: `Progress` is only fed when `--progress` is on, and it is off by default — a monitor built on it alone watches an idling engine during a full run. A prefill is in no decode window, so `prefill_tps` and `tokens_per_round` are the **last request's** values and say so |

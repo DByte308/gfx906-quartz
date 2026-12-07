@@ -815,7 +815,12 @@ def stats_json():
                  "arch": getattr(eng, "arch", None),
                  "name": eng.info.name.decode(errors="replace") if getattr(eng, "info", None) else None,
                  "max_ctx": getattr(eng, "max_ctx", None),
-                 "vision": bool(getattr(eng, "info", None) and eng.info.vision),
+                 # `vision` is the live state: main() attaches the projector after the model
+                 # info was read, so the info snapshot taken at load says false for a server
+                 # that serves pictures. The attach flag decides; the model's own rail stays
+                 # as the fallback for an arch that carries its encoder at load.
+                 "vision": bool(getattr(eng, "vision", False)
+                                or (getattr(eng, "info", None) and eng.info.vision)),
                  "dspine": bool(getattr(eng, "info", None) and eng.info.dspine)}
     live = live_numbers()
     with STATS["mu"]:
