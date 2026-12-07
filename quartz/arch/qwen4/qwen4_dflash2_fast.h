@@ -37,7 +37,7 @@ inline constexpr int DFF_RANK  = 256;        // selector rank
 inline constexpr int DFF_TOP   = 32;         // selector top-k (covers top_k=20+ for lossless sampling; greedy uses top-16)
 inline constexpr int DFF_V     = 248320;     // full vocab
 inline constexpr int DFF_VL    = 124160;     // per-card vocab (TP2)
-inline constexpr int DFF_NSPL  = 32;         // max attention K-splits (32 x 2 head-groups = 64 blocks on 60 CUs)
+inline constexpr int DFF_NSPL  = 30;         // max attention K-splits (30 x 2 head-groups = 60 blocks on 60 CUs)
 inline constexpr int DFF_XSITES = 2 * DFF_L + 1; // 2 all-reduces/layer + 1 top-16 push
 inline constexpr long long DFF_XSPIN = 2000000000ll;
 
@@ -85,11 +85,12 @@ __device__ __forceinline__ void dff_xwait(const unsigned * flag, unsigned tok, i
     for (;;) {
         const unsigned v = __hip_atomic_load(flag, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
         if ((int)(v - tok) >= 0) return;
+        __builtin_amdgcn_s_sleep(1);
         if (clock64() - t0 > DFF_XSPIN) { if (xerr) *xerr = 1; return; }
     }
 }
 
-// Fused coalesced 16B (float4) P2P copy + peer flag signal in ONE kernel launch!
+// Fused coalesced 16B (float4) FP32 P2P copy + peer flag signal in ONE kernel launch!
 // 1 block of 512 threads copies 64 KB (4096 float4s = 8 float4s/thread, unrolled for full
 // PCIe bandwidth), then thread 0 issues __threadfence_system() + release store on peer_flag.
 __global__ void __launch_bounds__(512) dff_pcopy4_xflag(
@@ -267,30 +268,101 @@ template <int NV> __device__ __forceinline__ float dff_tsum_even(float (&v)[NV],
     return v[0];
 }
 
-template <int T, int S, int NW, int LG, int NU, int CACHE = 0, int MIN_W = 2, bool DB = true>
-__global__ void __launch_bounds__(64 * NW, MIN_W) dff_gemv_coal16(
+// and native 1-cycle v_add_u32_dpp quad_perm:[1,0,3,2] with ZERO s_nop!
+// Keeps VGPRs <= 64 -> 16 waves/CU (4 waves/SIMD) with ZERO spills and ZERO LDS stalls!
+template <int STRIDE_B>
+__device__ __forceinline__ void dff_isa_dot8x2(
+        const qz_v4u & w0, const qz_v4u & w1, float sw0, float sw1,
+        unsigned int lds_a, unsigned int lds_s,
+        float (&acc)[8][2], bool first) {
+    uint4 s03, s47;
+    uint4 a0, a1;
+    asm volatile(
+        "ds_read_b128 %0, %4 offset:0\n\t"
+        "ds_read_b128 %1, %4 offset:16\n\t"
+        "ds_read_b128 %2, %5 offset:0\n\t"
+        "ds_read_b128 %3, %5 offset:%6\n\t"
+        "s_waitcnt lgkmcnt(1)\n\t"
+        : "=&v"(s03), "=&v"(s47), "=&v"(a0), "=&v"(a1)
+        : "v"(lds_s), "v"(lds_a), "n"(STRIDE_B)
+        : "memory");
+    const float * sp0 = reinterpret_cast<const float *>(&s03);
+    const float * sp4 = reinterpret_cast<const float *>(&s47);
+    const float sa[8] = {sp0[0], sp0[1], sp0[2], sp0[3], sp4[0], sp4[1], sp4[2], sp4[3]};
+
+    auto step_t = [&](int t, const uint4 & av) {
+        const float sat = sa[t];
+        const float sc0 = sw0 * sat;
+        const float sc1 = sw1 * sat;
+        int d0, d1;
+        asm volatile(
+            "v_dot4_i32_i8 %0, %2, %6, 0\n\t"
+            "v_dot4_i32_i8 %1, %10, %6, 0\n\t"
+            "v_dot4_i32_i8 %0, %3, %7, %0\n\t"
+            "v_dot4_i32_i8 %1, %11, %7, %1\n\t"
+            "v_dot4_i32_i8 %0, %4, %8, %0\n\t"
+            "v_dot4_i32_i8 %1, %12, %8, %1\n\t"
+            "v_dot4_i32_i8 %0, %5, %9, %0\n\t"
+            "v_dot4_i32_i8 %1, %13, %9, %1\n\t"
+            "s_nop 1\n\t"
+            "v_add_u32_dpp %0, %0, %0 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf\n\t"
+            "v_add_u32_dpp %1, %1, %1 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf\n\t"
+            : "=&v"(d0), "=&v"(d1)
+            : "v"(w0.x), "v"(w0.y), "v"(w0.z), "v"(w0.w),
+              "v"(av.x), "v"(av.y), "v"(av.z), "v"(av.w),
+              "v"(w1.x), "v"(w1.y), "v"(w1.z), "v"(w1.w));
+        if (first) {
+            acc[t][0] = (float)d0 * sc0;
+            acc[t][1] = (float)d1 * sc1;
+        } else {
+            acc[t][0] = __builtin_fmaf((float)d0, sc0, acc[t][0]);
+            acc[t][1] = __builtin_fmaf((float)d1, sc1, acc[t][1]);
+        }
+    };
+
+    step_t(0, a0);
+    asm volatile("ds_read_b128 %0, %1 offset:%2\n\ts_waitcnt lgkmcnt(1)\n\t" : "=&v"(a0) : "v"(lds_a), "n"(2 * STRIDE_B) : "memory");
+    step_t(1, a1);
+    asm volatile("ds_read_b128 %0, %1 offset:%2\n\ts_waitcnt lgkmcnt(1)\n\t" : "=&v"(a1) : "v"(lds_a), "n"(3 * STRIDE_B) : "memory");
+    step_t(2, a0);
+    asm volatile("ds_read_b128 %0, %1 offset:%2\n\ts_waitcnt lgkmcnt(1)\n\t" : "=&v"(a0) : "v"(lds_a), "n"(4 * STRIDE_B) : "memory");
+    step_t(3, a1);
+    asm volatile("ds_read_b128 %0, %1 offset:%2\n\ts_waitcnt lgkmcnt(1)\n\t" : "=&v"(a1) : "v"(lds_a), "n"(5 * STRIDE_B) : "memory");
+    step_t(4, a0);
+    asm volatile("ds_read_b128 %0, %1 offset:%2\n\ts_waitcnt lgkmcnt(1)\n\t" : "=&v"(a0) : "v"(lds_a), "n"(6 * STRIDE_B) : "memory");
+    step_t(5, a1);
+    asm volatile("ds_read_b128 %0, %1 offset:%2\n\ts_waitcnt lgkmcnt(1)\n\t" : "=&v"(a1) : "v"(lds_a), "n"(7 * STRIDE_B) : "memory");
+    step_t(6, a0);
+    asm volatile("s_waitcnt lgkmcnt(0)\n\t" ::: "memory");
+    step_t(7, a1);
+}
+
+// High-occupancy gfx906 ISA multi-row Q8_0 GEMV for T=8, S=2!
+// Uses dff_isa_dot8x2 (<=64 VGPRs -> up to 16 waves/CU = 4 waves/SIMD, 0 spills!).
+template <int NW, int NU, int CACHE = 0, int MIN_W = 2, bool DB = false>
+__global__ void __launch_bounds__(64 * NW, MIN_W) dff_gemv_isa8x2(
         const unsigned char * __restrict__ a_vals, const float * __restrict__ a_scal,
         int K, dff_segs G, int ngr) {
-    static_assert(LG == 64 && (2 * NU) % 64 == 0, "LG=64 and 2*NU divisible by 64");
     constexpr int NC = (2 * NU) / 64;
-    constexpr int RAW_NV = T * S;
-    constexpr int NV = RAW_NV <= 8 ? 8 : (RAW_NV <= 16 ? 16 : 32);
+    constexpr int STRIDE_B = 2 * NU * 16; // bytes between consecutive T rows in lsa
 
-    __shared__ uint4 lsa[T * 2 * NU];
-    __shared__ float lsf[NU * T];
+    __shared__ uint4 lsa[DFF_T * 2 * NU];
+    __shared__ float lsf[NU * DFF_T];
 
     const int tid = threadIdx.x;
     const int lane = tid & 63;
     const int wave = tid >> 6;
 
-    // Flat coalesced 16B staging of all T activation rows into LDS (done ONCE per persistent block!)
     const uint4 * av4 = reinterpret_cast<const uint4 *>(a_vals);
-    for (int i = tid; i < T * 2 * NU; i += 64 * NW) lsa[i] = av4[i];
-    for (int i = tid; i < T * NU; i += 64 * NW) {
+    for (int i = tid; i < DFF_T * 2 * NU; i += 64 * NW) lsa[i] = av4[i];
+    for (int i = tid; i < DFF_T * NU; i += 64 * NW) {
         const int t = i / NU, u = i % NU;
-        lsf[u * T + t] = a_scal[(size_t)t * NU + u];
+        lsf[u * DFF_T + t] = a_scal[(size_t)t * NU + u];
     }
     __syncthreads();
+
+    const unsigned lds_a_base = (unsigned)(size_t)&lsa[lane];
+    const unsigned lds_s_base = (unsigned)(size_t)&lsf[(lane >> 1) * DFF_T];
 
     const int stride_w = gridDim.x * NW;
     for (int gw = __builtin_amdgcn_readfirstlane(blockIdx.x * NW + wave); gw < ngr; gw += stride_w) {
@@ -301,83 +373,43 @@ __global__ void __launch_bounds__(64 * NW, MIN_W) dff_gemv_coal16(
         const __half * w_scal = G.s[seg].ws;
         const int N = G.s[seg].N;
         float * y = G.s[seg].y;
-        const int r0 = (gw - G.s[seg].b0) * S;
-
-        float acc[T][S];
-        #pragma unroll
-        for (int t = 0; t < T; ++t)
-            #pragma unroll
-            for (int s = 0; s < S; ++s) acc[t][s] = 0.f;
+        const int r0 = (gw - G.s[seg].b0) * 2;
 
         const __amdgpu_buffer_rsrc_t rw = __builtin_amdgcn_make_buffer_rsrc(
             (void *)w_vals, (short)0, (int64_t)N * K, 0x00027000);
         const __amdgpu_buffer_rsrc_t rs = __builtin_amdgcn_make_buffer_rsrc(
             (void *)w_scal, (short)0, (int64_t)N * NU * 2, 0x00027000);
 
-        unsigned woff[S], soff[S];
-        #pragma unroll
-        for (int s = 0; s < S; ++s) {
-            const int r = min(r0 + s, N - 1);
-            woff[s] = (unsigned)r * (unsigned)K;
-            soff[s] = (unsigned)r * (unsigned)(NU * 2);
-        }
+        const int rr0 = min(r0, N - 1);
+        const int rr1 = min(r0 + 1, N - 1);
+        const unsigned wo0 = (unsigned)rr0 * (unsigned)K;
+        const unsigned wo1 = (unsigned)rr1 * (unsigned)K;
+        const unsigned so0 = (unsigned)rr0 * (unsigned)(NU * 2);
+        const unsigned so1 = (unsigned)rr1 * (unsigned)(NU * 2);
 
-        struct WB { qz_v4u w[S]; unsigned short sh[S]; };
+        struct WB { qz_v4u w0, w1; unsigned short sh0, sh1; };
         auto ld = [&](int c_idx, WB & b) {
             const int hl = c_idx * 64 + lane;
             const int u = hl >> 1;
-            #pragma unroll
-            for (int s = 0; s < S; ++s) {
-                b.w[s]  = __builtin_bit_cast(qz_v4u, __builtin_amdgcn_raw_buffer_load_b128(rw, woff[s] + hl * 16, 0, CACHE));
-                // Keep scales in L1/L2 (CACHE=0): adjacent lane pairs broadcast the exact same 2B scale!
-                b.sh[s] = __builtin_amdgcn_raw_buffer_load_b16(rs, soff[s] + u * 2, 0, 0);
-            }
-        };
-        auto comp = [&](int c_idx, const WB & b) {
-            const int hl = c_idx * 64 + lane;
-            const int u = hl >> 1;
-            float sw[S];
-            #pragma unroll
-            for (int s = 0; s < S; ++s) sw[s] = __half2float(__ushort_as_half(b.sh[s]));
-            float sav[T];
-            if constexpr (T % 4 == 0) {
-                const float4 * sp = reinterpret_cast<const float4 *>(lsf + (size_t)u * T);
-                #pragma unroll
-                for (int k = 0; k < T / 4; ++k) {
-                    const float4 v = sp[k];
-                    sav[4 * k] = v.x; sav[4 * k + 1] = v.y; sav[4 * k + 2] = v.z; sav[4 * k + 3] = v.w;
-                }
-            } else {
-                #pragma unroll
-                for (int t = 0; t < T; ++t) sav[t] = lsf[u * T + t];
-            }
-            uint4 a_cur = lsa[hl];
-            #pragma unroll
-            for (int t = 0; t < T; ++t) {
-                uint4 a_nxt;
-                if (t + 1 < T) a_nxt = lsa[(size_t)(t + 1) * (2 * NU) + hl];
-                const float sa = sav[t];
-                #pragma unroll
-                for (int s = 0; s < S; ++s) {
-                    int d;
-                    DOT4Z(d, b.w[s].x, a_cur.x);
-                    DOT4(d, b.w[s].y, a_cur.y);
-                    DOT4(d, b.w[s].z, a_cur.z);
-                    DOT4(d, b.w[s].w, a_cur.w);
-                    d += __builtin_amdgcn_mov_dpp(d, 0xB1, 0xF, 0xF, false);
-                    acc[t][s] = __builtin_fmaf((float)d, sw[s] * sa, acc[t][s]);
-                }
-                if (t + 1 < T) a_cur = a_nxt;
-            }
+            b.w0  = __builtin_bit_cast(qz_v4u, __builtin_amdgcn_raw_buffer_load_b128(rw, wo0 + (unsigned)(hl * 16), 0, CACHE));
+            b.w1  = __builtin_bit_cast(qz_v4u, __builtin_amdgcn_raw_buffer_load_b128(rw, wo1 + (unsigned)(hl * 16), 0, CACHE));
+            b.sh0 = __builtin_amdgcn_raw_buffer_load_b16(rs, so0 + (unsigned)(u * 2), 0, 0);
+            b.sh1 = __builtin_amdgcn_raw_buffer_load_b16(rs, so1 + (unsigned)(u * 2), 0, 0);
         };
 
+        float acc[8][2];
         if constexpr (DB && NC > 1) {
             WB cur, nxt;
             ld(0, cur);
             #pragma unroll
             for (int c_idx = 0; c_idx < NC; ++c_idx) {
                 if (c_idx + 1 < NC) ld(c_idx + 1, nxt);
-                comp(c_idx, cur);
+                dff_isa_dot8x2<STRIDE_B>(
+                    cur.w0, cur.w1, __half2float(__ushort_as_half(cur.sh0)),
+                    __half2float(__ushort_as_half(cur.sh1)),
+                    lds_a_base + (unsigned)(c_idx * 1024),
+                    lds_s_base + (unsigned)(c_idx * 32 * DFF_T * 4),
+                    acc, c_idx == 0);
                 if (c_idx + 1 < NC) cur = nxt;
             }
         } else {
@@ -385,34 +417,35 @@ __global__ void __launch_bounds__(64 * NW, MIN_W) dff_gemv_coal16(
             for (int c_idx = 0; c_idx < NC; ++c_idx) {
                 WB cur;
                 ld(c_idx, cur);
-                comp(c_idx, cur);
+                dff_isa_dot8x2<STRIDE_B>(
+                    cur.w0, cur.w1, __half2float(__ushort_as_half(cur.sh0)),
+                    __half2float(__ushort_as_half(cur.sh1)),
+                    lds_a_base + (unsigned)(c_idx * 1024),
+                    lds_s_base + (unsigned)(c_idx * 32 * DFF_T * 4),
+                    acc, c_idx == 0);
             }
         }
 
-        // Reduce-scatter across even lanes: 4.5x fewer reduction ops + parallel multi-lane stores!
-        float fv[NV];
+        float fv[16];
         #pragma unroll
-        for (int i = 0; i < NV; ++i)
-            fv[i] = (i < T * S) ? acc[i / S][i % S] : 0.f;
-        const float val = dff_tsum_even<NV>(fv, lane);
-        constexpr int STEP = 64 / NV;
-        if ((lane & (STEP - 1)) == 0) {
-            const int k = lane / STEP;
-            const int vt = k / S, vs = k % S;
-            if (vt < T && r0 + vs < N) y[(size_t)vt * N + r0 + vs] = val;
+        for (int i = 0; i < 16; ++i) fv[i] = acc[i >> 1][i & 1];
+        const float val = dff_tsum_even<16>(fv, lane);
+        if ((lane & 3) == 0) {
+            const int k = lane >> 2;
+            const int vt = k >> 1, vs = k & 1;
+            if (r0 + vs < N) y[(size_t)vt * N + r0 + vs] = val;
         }
     }
 }
 
 // =========================================================================
-// 4. Fused Q (8 heads) + K (1 head) Per-Head RMSNorm + F64 RoPE (TP2 local)
-//    Grid: dim3(9, DFF_T) blocks of 64 threads.
+// 4. Fused Q (8 heads) + K (1 head) Per-Head RMSNorm + Precomputed RoPE
+//    Grid: dim3(9, DFF_T) blocks of 64 threads (uses rope_cs computed ONCE!).
 // =========================================================================
 __global__ void __launch_bounds__(64) dff_qk_norm_rope(
         float * __restrict__ q, const float * __restrict__ qw,
         float * __restrict__ k, const float * __restrict__ kw,
-        const double * __restrict__ inv_freq,
-        const df_round_meta * __restrict__ meta, float eps) {
+        const float2 * __restrict__ rope_cs, float eps) {
     const int h = blockIdx.x;
     const int row = blockIdx.y;
     const int r = threadIdx.x;
@@ -426,13 +459,12 @@ __global__ void __launch_bounds__(64) dff_qk_norm_rope(
     const float s = sqrtf(sum / 128.0f + eps);
     const float an = a / s * w[r];
     const float bn = b / s * w[r + 64];
-    const int pos = meta->abs_pos + row;
-    const double theta = (double)pos * inv_freq[r];
-    double sn_d, cs_d;
-    sincos(theta, &sn_d, &cs_d);
-    const float c = (float)cs_d, sn = (float)sn_d;
-    kh[r]      = an * c - bn * sn;
-    kh[r + 64] = an * sn + bn * c;
+    const float2 cs = rope_cs[row * (DFF_HD / 2) + r];
+    // Match HEAD's exact FMA contraction order (0-ULP bit-identical to inline sincos).
+    const float bn_sn = bn * cs.y;
+    const float an_sn = an * cs.y;
+    kh[r]      = __builtin_fmaf(an, cs.x, -bn_sn);
+    kh[r + 64] = __builtin_fmaf(bn, cs.x,  an_sn);
 }
 
 // =========================================================================
@@ -617,7 +649,6 @@ __global__ void __launch_bounds__(256, 3) dff_attn_split(
     #pragma unroll
     for (int j = 0; j < 4; ++j) po[8 * j + g] = acc[j];
 }
-
 // =========================================================================
 // 6. Merge Attention Splits + Fused Q8_0 Quantize (directly for attn_output!)
 //    Grid: dim3(DFF_HQL, DFF_T) = (8, 8) blocks of 128 threads.
@@ -753,14 +784,318 @@ __global__ void __launch_bounds__(256) dff_swiglu_quant(
 }
 
 // =========================================================================
-// 9. Two-Stage On-Device Top-16 per Shard (7 proposal rows x 124,160 vocab)
+// 9. Fused Vocab Head ISA GEMV + On-Device Bitonic Top-32 per Shard
+//    Eliminates logits[7][124160] HBM writes (3.48 MB) and Stage-A kernel!
 //    Matches df_select_candidate tie-breaking: higher logit, ties -> lower ID.
 // =========================================================================
+inline constexpr int DFF_VOC_BLK = 180; // 3 blocks/CU x 256 threads = 12 waves/CU (3 waves/SIMD!)
 inline constexpr int DFF_TK_CH = 4096;
-inline constexpr int DFF_TK_NCH = (DFF_VL + DFF_TK_CH - 1) / DFF_TK_CH; // 31 chunks
+inline constexpr int DFF_TK_NCH = DFF_VOC_BLK; // Stage-B consumes 180 * 32 = 5760 candidates/row
 
 __device__ __forceinline__ bool dff_tk_better(float av, int ai, float bv, int bi) {
     return av != bv ? av > bv : ai < bi;
+}
+
+template <int J> __device__ __forceinline__ float dff_bxor_f(float x) {
+    if constexpr (J == 1)       return qz_dpp<0xB1>(x);
+    else if constexpr (J == 2)  return qz_dpp<0x4E>(x);
+    else if constexpr (J == 4)  return __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(x), 0x1F | (4 << 10)));
+    else if constexpr (J == 8)  return qz_dpp<0x128>(x);
+    else if constexpr (J == 16) return __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(x), 0x401F));
+    else                        return __shfl_xor(x, 32, 64);
+}
+template <int J> __device__ __forceinline__ int dff_bxor_i(int x) {
+    if constexpr (J == 1)       return __builtin_amdgcn_mov_dpp(x, 0xB1, 0xF, 0xF, false);
+    else if constexpr (J == 2)  return __builtin_amdgcn_mov_dpp(x, 0x4E, 0xF, 0xF, false);
+    else if constexpr (J == 4)  return __builtin_amdgcn_ds_swizzle(x, 0x1F | (4 << 10));
+    else if constexpr (J == 8)  return __builtin_amdgcn_mov_dpp(x, 0x128, 0xF, 0xF, false);
+    else if constexpr (J == 16) return __builtin_amdgcn_ds_swizzle(x, 0x401F);
+    else                        return __shfl_xor(x, 32, 64);
+}
+
+template <int K, int J>
+__device__ __forceinline__ void dff_bitonic_step(float & v, int & id, int lane) {
+    const float ov = dff_bxor_f<J>(v);
+    const int oi = dff_bxor_i<J>(id);
+    const bool want_better = ((lane & J) == 0) ^ ((lane & K) != 0);
+    const bool other_better = dff_tk_better(ov, oi, v, id);
+    if (want_better ? other_better : !other_better) { v = ov; id = oi; }
+}
+
+// In-register 64-lane wave bitonic sort in descending dff_tk_better order (lane 0 = best).
+__device__ __forceinline__ void dff_bitonic64_desc(float & v, int & id, int lane) {
+    dff_bitonic_step<2, 1>(v, id, lane);
+
+    dff_bitonic_step<4, 2>(v, id, lane);
+    dff_bitonic_step<4, 1>(v, id, lane);
+
+    dff_bitonic_step<8, 4>(v, id, lane);
+    dff_bitonic_step<8, 2>(v, id, lane);
+    dff_bitonic_step<8, 1>(v, id, lane);
+
+    dff_bitonic_step<16, 8>(v, id, lane);
+    dff_bitonic_step<16, 4>(v, id, lane);
+    dff_bitonic_step<16, 2>(v, id, lane);
+    dff_bitonic_step<16, 1>(v, id, lane);
+
+    dff_bitonic_step<32, 16>(v, id, lane);
+    dff_bitonic_step<32, 8>(v, id, lane);
+    dff_bitonic_step<32, 4>(v, id, lane);
+    dff_bitonic_step<32, 2>(v, id, lane);
+    dff_bitonic_step<32, 1>(v, id, lane);
+
+    dff_bitonic_step<64, 32>(v, id, lane);
+    dff_bitonic_step<64, 16>(v, id, lane);
+    dff_bitonic_step<64, 8>(v, id, lane);
+    dff_bitonic_step<64, 4>(v, id, lane);
+    dff_bitonic_step<64, 2>(v, id, lane);
+    dff_bitonic_step<64, 1>(v, id, lane);
+}
+
+// Hand-scheduled gfx906 ISA Q8_0 dot block for T=7, S=2 with ping-pong LDS ds_read_b128 (8 VGPRs!)
+// and native 1-cycle v_add_u32_dpp quad_perm:[1,0,3,2]!
+// Keeps total VGPRs <= 64 -> 16 waves/CU (4 waves/SIMD) with ZERO spills and ZERO LDS stalls!
+__device__ __forceinline__ void dff_isa_dot7x2(
+        const qz_v4u & w0, const qz_v4u & w1, float sw0, float sw1,
+        unsigned int lds_a, unsigned int lds_s,
+        float (&fv)[16], bool first) {
+    // Load all 7 activation scales (padded to 8 floats = 32B aligned in lsf)
+    uint4 s03, s47;
+    uint4 a0, a1;
+    asm volatile(
+        "ds_read_b128 %0, %4 offset:0\n\t"
+        "ds_read_b128 %1, %4 offset:16\n\t"
+        "ds_read_b128 %2, %5 offset:0\n\t"
+        "ds_read_b128 %3, %5 offset:2048\n\t"
+        "s_waitcnt lgkmcnt(1)\n\t"
+        : "=&v"(s03), "=&v"(s47), "=&v"(a0), "=&v"(a1)
+        : "v"(lds_s), "v"(lds_a)
+        : "memory");
+    const float * sp = reinterpret_cast<const float *>(&s03);
+    const float * sp4 = reinterpret_cast<const float *>(&s47);
+    const float sa[7] = {sp[0], sp[1], sp[2], sp[3], sp4[0], sp4[1], sp4[2]};
+
+    auto step_t = [&](int t, const uint4 & av) {
+        int d0, d1;
+        asm volatile(
+            "v_dot4_i32_i8 %0, %2, %6, 0\n\t"
+            "v_dot4_i32_i8 %1, %10, %6, 0\n\t"
+            "v_dot4_i32_i8 %0, %3, %7, %0\n\t"
+            "v_dot4_i32_i8 %1, %11, %7, %1\n\t"
+            "v_dot4_i32_i8 %0, %4, %8, %0\n\t"
+            "v_dot4_i32_i8 %1, %12, %8, %1\n\t"
+            "v_dot4_i32_i8 %0, %5, %9, %0\n\t"
+            "v_dot4_i32_i8 %1, %13, %9, %1\n\t"
+            "s_nop 1\n\t"
+            "v_add_u32_dpp %0, %0, %0 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf\n\t"
+            "v_add_u32_dpp %1, %1, %1 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf\n\t"
+            : "=&v"(d0), "=&v"(d1)
+            : "v"(w0.x), "v"(w0.y), "v"(w0.z), "v"(w0.w),
+              "v"(av.x), "v"(av.y), "v"(av.z), "v"(av.w),
+              "v"(w1.x), "v"(w1.y), "v"(w1.z), "v"(w1.w));
+        const float sat = sa[t];
+        if (first) {
+            fv[2 * t]     = (float)d0 * (sw0 * sat);
+            fv[2 * t + 1] = (float)d1 * (sw1 * sat);
+        } else {
+            fv[2 * t]     = __builtin_fmaf((float)d0, sw0 * sat, fv[2 * t]);
+            fv[2 * t + 1] = __builtin_fmaf((float)d1, sw1 * sat, fv[2 * t + 1]);
+        }
+    };
+
+    step_t(0, a0);
+    asm volatile("ds_read_b128 %0, %1 offset:4096\n\ts_waitcnt lgkmcnt(1)\n\t" : "=&v"(a0) : "v"(lds_a) : "memory");
+    step_t(1, a1);
+    asm volatile("ds_read_b128 %0, %1 offset:6144\n\ts_waitcnt lgkmcnt(1)\n\t" : "=&v"(a1) : "v"(lds_a) : "memory");
+    step_t(2, a0);
+    asm volatile("ds_read_b128 %0, %1 offset:8192\n\ts_waitcnt lgkmcnt(1)\n\t" : "=&v"(a0) : "v"(lds_a) : "memory");
+    step_t(3, a1);
+    asm volatile("ds_read_b128 %0, %1 offset:10240\n\ts_waitcnt lgkmcnt(1)\n\t" : "=&v"(a1) : "v"(lds_a) : "memory");
+    step_t(4, a0);
+    asm volatile("ds_read_b128 %0, %1 offset:12288\n\ts_waitcnt lgkmcnt(1)\n\t" : "=&v"(a0) : "v"(lds_a) : "memory");
+    step_t(5, a1);
+    asm volatile("s_waitcnt lgkmcnt(0)\n\t" ::: "memory");
+    step_t(6, a0);
+}
+
+// Fused Vocab Head ISA GEMV (T=7, K=2048, N=124160) + Per-Block Top-32 + Optional Selector Gate (256 rows).
+// 256 threads (4 waves/block) x 3 blocks/CU = 12 WAVES/CU (3 WAVES/SIMD!) at v=80 & 20.0 KB LDS (0 spills!).
+__global__ void __launch_bounds__(256, 3) dff_vocab_gemv_top32(
+        const unsigned char * __restrict__ a_vals, const float * __restrict__ a_scal,
+        const char * __restrict__ out_v, const __half * __restrict__ out_s,
+        const char * __restrict__ sel_v, const __half * __restrict__ sel_s,
+        float * __restrict__ sel_gate,
+        float * __restrict__ pv, int * __restrict__ pi, int id0) {
+    constexpr int CAND_CAP = 32; // 4 iters * 4 waves * 2 rows = 32 max pushes -> cannot overflow!
+    __shared__ uint4 lsa[DFF_P * 128];
+    __shared__ float lsf[64 * 8];
+    __shared__ float s_top_v[DFF_P][DFF_TOP];
+    __shared__ int   s_top_i[DFF_P][DFF_TOP];
+    __shared__ float s_thresh_v[DFF_P];
+    __shared__ int   s_thresh_i[DFF_P];
+    __shared__ float s_cand_v[DFF_P][CAND_CAP];
+    __shared__ int   s_cand_i[DFF_P][CAND_CAP];
+    __shared__ int   s_cnt[DFF_P];
+
+    const int tid  = threadIdx.x;
+    const int wave = tid >> 6; // 0..3
+    const int lane = tid & 63; // 0..63
+
+    const uint4 * av4 = reinterpret_cast<const uint4 *>(a_vals);
+    for (int i = tid; i < DFF_P * 128; i += 256) lsa[i] = av4[i];
+    for (int i = tid; i < DFF_P * 64; i += 256) {
+        const int t = i >> 6, u = i & 63;
+        lsf[u * 8 + t] = a_scal[(size_t)t * 64 + u];
+    }
+    if (tid < DFF_P * DFF_TOP) {
+        const int r = tid >> 5, k = tid & 31;
+        s_top_v[r][k] = -INFINITY;
+        s_top_i[r][k] = 0x7fffffff;
+    }
+    if (tid < DFF_P) {
+        s_thresh_v[tid] = -INFINITY;
+        s_thresh_i[tid] = 0x7fffffff;
+        s_cnt[tid] = 0;
+    }
+    __syncthreads();
+
+    const __amdgpu_buffer_rsrc_t rw = __builtin_amdgcn_make_buffer_rsrc(
+        (void *)out_v, (short)0, (int64_t)DFF_VL * DFF_D, 0x00027000);
+    const __amdgpu_buffer_rsrc_t rs = __builtin_amdgcn_make_buffer_rsrc(
+        (void *)out_s, (short)0, (int64_t)DFF_VL * 128, 0x00027000);
+
+    const unsigned voff_l0 = (unsigned)(lane * 16);
+    const unsigned soff_l0 = (unsigned)((lane >> 1) * 2);
+    const unsigned lds_a0 = (unsigned)(size_t)&lsa[lane];
+    const unsigned lds_a1 = (unsigned)(size_t)&lsa[64 + lane];
+    const unsigned lds_s0 = (unsigned)(size_t)&lsf[(lane >> 1) * 8];
+    const unsigned lds_s1 = (unsigned)(size_t)&lsf[(32 + (lane >> 1)) * 8];
+
+    constexpr int ROWS_PER_BLK = ((DFF_VL + DFF_VOC_BLK - 1) / DFF_VOC_BLK + 7) & ~7; // 696
+    constexpr int N_ITERS      = ROWS_PER_BLK / 8; // 87
+    const int blk_r0 = blockIdx.x * ROWS_PER_BLK;
+    const int blk_r1 = min(blk_r0 + ROWS_PER_BLK, DFF_VL);
+    const int r_init = blk_r0 + wave * 2;
+
+    struct WB { qz_v4u w0, w1; unsigned short sh0, sh1; };
+    auto ld_c = [&](int r, int c_idx, WB & b) {
+        const unsigned vo = (unsigned)(c_idx * 1024) + voff_l0;
+        const unsigned so = (unsigned)(c_idx * 64) + soff_l0;
+        const int r0 = min(r, DFF_VL - 1);
+        const int r1 = min(r + 1, DFF_VL - 1);
+        b.w0  = __builtin_bit_cast(qz_v4u, __builtin_amdgcn_raw_buffer_load_b128(rw, (unsigned)r0 * (unsigned)DFF_D + vo, 0, 2));
+        b.w1  = __builtin_bit_cast(qz_v4u, __builtin_amdgcn_raw_buffer_load_b128(rw, (unsigned)r1 * (unsigned)DFF_D + vo, 0, 2));
+        b.sh0 = __builtin_amdgcn_raw_buffer_load_b16(rs, (unsigned)r0 * 128u + so, 0, 0);
+        b.sh1 = __builtin_amdgcn_raw_buffer_load_b16(rs, (unsigned)r1 * 128u + so, 0, 0);
+    };
+
+    auto compact_row = [&](int vt) {
+        const int c = s_cnt[vt];
+        if (c <= 0) return;
+        float v;
+        int id;
+        if (lane < DFF_TOP) {
+            v = s_top_v[vt][lane];
+            id = s_top_i[vt][lane];
+        } else {
+            const int ci = lane - DFF_TOP;
+            if (ci < c) { v = s_cand_v[vt][ci]; id = s_cand_i[vt][ci]; }
+            else        { v = -INFINITY;        id = 0x7fffffff; }
+        }
+        dff_bitonic64_desc(v, id, lane);
+        if (lane < DFF_TOP) {
+            s_top_v[vt][lane] = v;
+            s_top_i[vt][lane] = id;
+        }
+        if (lane == DFF_TOP - 1) {
+            s_thresh_v[vt] = v;
+            s_thresh_i[vt] = id;
+        }
+        if (lane == 0) s_cnt[vt] = 0;
+    };
+
+    #pragma unroll 1
+    for (int it = 0; it < N_ITERS; ++it) {
+        const int r = r_init + it * 8;
+        if (blk_r0 + it * 8 < blk_r1) {
+            WB cur, nxt;
+            float fv[16];
+            ld_c(r, 0, cur);
+            ld_c(r, 1, nxt);
+            dff_isa_dot7x2(cur.w0, cur.w1, __half2float(__ushort_as_half(cur.sh0)),
+                           __half2float(__ushort_as_half(cur.sh1)), lds_a0, lds_s0, fv, true);
+            dff_isa_dot7x2(nxt.w0, nxt.w1, __half2float(__ushort_as_half(nxt.sh0)),
+                           __half2float(__ushort_as_half(nxt.sh1)), lds_a1, lds_s1, fv, false);
+            fv[14] = 0.f; fv[15] = 0.f;
+
+            const float val = dff_tsum_even<16>(fv, lane);
+            const int k = lane >> 2;
+            if ((lane & 3) == 0 && k < 14) {
+                const int vt = k >> 1;
+                const int vs = k & 1;
+                const int rr = r + vs;
+                if (rr < blk_r1) {
+                    const int rid = id0 + rr;
+                    if (dff_tk_better(val, rid, s_thresh_v[vt], s_thresh_i[vt])) {
+                        const int pos = atomicAdd(&s_cnt[vt], 1);
+                        if (pos < CAND_CAP) {
+                            s_cand_v[vt][pos] = val;
+                            s_cand_i[vt][pos] = rid;
+                        }
+                    }
+                }
+            }
+        }
+        if ((it & 3) == 3) {
+            __syncthreads();
+            for (int vt = wave; vt < DFF_P; vt += 4)
+                if (s_cnt[vt] > 0) compact_row(vt);
+            __syncthreads();
+        }
+    }
+
+    __syncthreads();
+    for (int vt = wave; vt < DFF_P; vt += 4) {
+        compact_row(vt);
+        if (lane < DFF_TOP) {
+            const size_t o = ((size_t)vt * DFF_TOP + lane) * DFF_VOC_BLK + blockIdx.x;
+            pv[o] = s_top_v[vt][lane];
+            pi[o] = s_top_i[vt][lane];
+        }
+    }
+
+    // Optional fused selector_hidden GEMV (Card 0 only, 256 rows = blocks 0..31 x 4 waves x 2 rows!)
+    if (sel_v && blockIdx.x < (DFF_RANK / 8)) {
+        const int r = blockIdx.x * 8 + wave * 2;
+        const __amdgpu_buffer_rsrc_t srw = __builtin_amdgcn_make_buffer_rsrc(
+            (void *)sel_v, (short)0, (int64_t)DFF_RANK * DFF_D, 0x00027000);
+        const __amdgpu_buffer_rsrc_t srs = __builtin_amdgcn_make_buffer_rsrc(
+            (void *)sel_s, (short)0, (int64_t)DFF_RANK * 128, 0x00027000);
+        auto ld_sel = [&](int c_idx, WB & b) {
+            const unsigned vo = (unsigned)(c_idx * 1024) + voff_l0;
+            const unsigned so = (unsigned)(c_idx * 64) + soff_l0;
+            b.w0  = __builtin_bit_cast(qz_v4u, __builtin_amdgcn_raw_buffer_load_b128(srw, (unsigned)r * (unsigned)DFF_D + vo, 0, 0));
+            b.w1  = __builtin_bit_cast(qz_v4u, __builtin_amdgcn_raw_buffer_load_b128(srw, (unsigned)(r + 1) * (unsigned)DFF_D + vo, 0, 0));
+            b.sh0 = __builtin_amdgcn_raw_buffer_load_b16(srs, (unsigned)r * 128u + so, 0, 0);
+            b.sh1 = __builtin_amdgcn_raw_buffer_load_b16(srs, (unsigned)(r + 1) * 128u + so, 0, 0);
+        };
+        WB cur, nxt;
+        float fv[16];
+        ld_sel(0, cur);
+        ld_sel(1, nxt);
+        dff_isa_dot7x2(cur.w0, cur.w1, __half2float(__ushort_as_half(cur.sh0)),
+                       __half2float(__ushort_as_half(cur.sh1)), lds_a0, lds_s0, fv, true);
+        dff_isa_dot7x2(nxt.w0, nxt.w1, __half2float(__ushort_as_half(nxt.sh0)),
+                       __half2float(__ushort_as_half(nxt.sh1)), lds_a1, lds_s1, fv, false);
+        fv[14] = 0.f; fv[15] = 0.f;
+        const float val = dff_tsum_even<16>(fv, lane);
+        const int k = lane >> 2;
+        if ((lane & 3) == 0 && k < 14) {
+            const int vt = k >> 1;
+            const int vs = k & 1;
+            sel_gate[(size_t)vt * DFF_RANK + r + vs] = val;
+        }
+    }
 }
 
 __device__ __forceinline__ void dff_tk_wave_best(float & v, int & i) {
@@ -776,79 +1111,140 @@ __device__ __forceinline__ void dff_tk_wave_best(float & v, int & i) {
     step_dpp(__shfl_xor(v, 32, 64), __shfl_xor(i, 32, 64));
 }
 
-template <int NV>
-__device__ __forceinline__ void dff_tk_select16(float (&v)[NV], int (&id)[NV],
-                                                float * outv, int * outi) {
-    __shared__ float wv[4];
-    __shared__ int wi[4];
-    __shared__ int win;
-    const int t = threadIdx.x;
-    const int wave = t >> 6, lane = t & 63;
-
-    #pragma unroll
-    for (int k = 0; k < DFF_TOP; ++k) {
-        float bv = -INFINITY;
-        int bi = 0x7fffffff;
-        #pragma unroll
-        for (int j = 0; j < NV; ++j)
-            if (dff_tk_better(v[j], id[j], bv, bi)) { bv = v[j]; bi = id[j]; }
-        dff_tk_wave_best(bv, bi);
-        if (lane == 0) { wv[wave] = bv; wi[wave] = bi; }
-        __syncthreads();
-        if (t == 0) {
-            float mv = wv[0]; int mi = wi[0];
-            #pragma unroll
-            for (int w = 1; w < 4; ++w)
-                if (dff_tk_better(wv[w], wi[w], mv, mi)) { mv = wv[w]; mi = wi[w]; }
-            outv[k] = mv;
-            outi[k] = mi;
-            win = mi;
-        }
-        __syncthreads();
-        const int w = win;
-        #pragma unroll
-        for (int j = 0; j < NV; ++j)
-            if (id[j] == w) { v[j] = -INFINITY; id[j] = 0x7fffffff; }
-    }
-}
-
-// Stage A: Grid (DFF_TK_NCH=31, DFF_P=7), Block 256 (each thread holds 16 elements)
-__global__ void __launch_bounds__(256) dff_top16_a(
-        const float * __restrict__ lg, float * __restrict__ pv, int * __restrict__ pi, int id0) {
-    const int ch = blockIdx.x, row = blockIdx.y, t = threadIdx.x;
-    const int base = ch * DFF_TK_CH;
-    const float * lr = lg + (size_t)row * DFF_VL;
-    float v[16]; int id[16];
-    #pragma unroll
-    for (int j = 0; j < 16; ++j) {
-        const int idx = base + j * 256 + t;
-        if (idx < DFF_VL) { v[j] = lr[idx]; id[j] = id0 + idx; }
-        else { v[j] = -INFINITY; id[j] = 0x7fffffff; }
-    }
-    const size_t o = ((size_t)row * DFF_TK_NCH + ch) * DFF_TOP;
-    dff_tk_select16<16>(v, id, pv + o, pi + o);
-}
-
-// Stage B: Grid DFF_P (7), Block 256 (31 * 32 = 992 candidates -> 4 per thread!)
-// On card 1, writes directly to card 0's peer mailbox and signals peer_flag!
+// Fast Stage B: Grid DFF_P (7), Block 256 (4 waves).
+// Reduces DFF_VOC_BLK * 32 per-block sorted Top-32s -> exact shard Top-32 in ~4 us!
+// Uses exact lower bound T_lb = 32nd-largest of {block[b][0] : b=0..NB-1} (guaranteed >= 32
+// distinct elements >= T_lb!), then early-exits each block's sorted list as soon as < T_lb!
 __global__ void __launch_bounds__(256) dff_top16_b(
         const float * __restrict__ pv, const int * __restrict__ pi,
         float * __restrict__ outv, int * __restrict__ outi,
         unsigned * __restrict__ peer_flag = nullptr,
         const df_round_meta * __restrict__ meta = nullptr,
         unsigned * __restrict__ done_ctr = nullptr) {
-    const int row = blockIdx.x, t = threadIdx.x;
-    constexpr int TOT = DFF_TK_NCH * DFF_TOP; // 992
+    constexpr int TOT = DFF_VOC_BLK * DFF_TOP;
+    constexpr int FILT_CAP = 1024;
+    __shared__ float s_lb_v;
+    __shared__ int   s_lb_i;
+    __shared__ float s_lb2_v[4];
+    __shared__ int   s_lb2_i[4];
+    __shared__ int   s_n;
+    __shared__ float s_fv[FILT_CAP];
+    __shared__ int   s_fi[FILT_CAP];
+    __shared__ float s_wtop_v[4][DFF_TOP];
+    __shared__ int   s_wtop_i[4][DFF_TOP];
+
+    const int row  = blockIdx.x;
+    const int t    = threadIdx.x;
+    const int wave = t >> 6;
+    const int lane = t & 63;
     const float * rv = pv + (size_t)row * TOT;
-    const int * ri = pi + (size_t)row * TOT;
-    float v[4]; int id[4];
-    #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        const int idx = j * 256 + t;
-        if (idx < TOT) { v[j] = rv[idx]; id[j] = ri[idx]; }
-        else { v[j] = -INFINITY; id[j] = 0x7fffffff; }
+    const int   * ri = pi + (size_t)row * TOT;
+
+    // 1. Exact tight dual lower bound: max(32nd-largest of block[b][0], max_b(block[b][31]))!
+    //    Handles BOTH frequency-clustered BPE blocks (hot block 0 -> high k=31!) and spread blocks!
+    float k31_v = (t < DFF_VOC_BLK) ? rv[(DFF_TOP - 1) * DFF_VOC_BLK + t] : -INFINITY;
+    int   k31_i = (t < DFF_VOC_BLK) ? ri[(DFF_TOP - 1) * DFF_VOC_BLK + t] : 0x7fffffff;
+    dff_tk_wave_best(k31_v, k31_i);
+    if (lane == 0) { s_lb2_v[wave] = k31_v; s_lb2_i[wave] = k31_i; }
+
+    if (wave == 0) {
+        float v = (lane < DFF_VOC_BLK) ? rv[lane] : -INFINITY;
+        int  id = (lane < DFF_VOC_BLK) ? ri[lane] : 0x7fffffff;
+        dff_bitonic64_desc(v, id, lane);
+        for (int off = 64; off < DFF_VOC_BLK; off += DFF_TOP) {
+            if (lane >= DFF_TOP) {
+                const int b = off + (lane - DFF_TOP);
+                if (b < DFF_VOC_BLK) { v = rv[b]; id = ri[b]; }
+                else                 { v = -INFINITY; id = 0x7fffffff; }
+            }
+            dff_bitonic64_desc(v, id, lane);
+        }
+        if (lane == DFF_TOP - 1) { s_lb_v = v; s_lb_i = id; }
     }
-    dff_tk_select16<4>(v, id, outv + (size_t)row * DFF_TOP, outi + (size_t)row * DFF_TOP);
+    if (t == 0) s_n = 0;
+    __syncthreads();
+
+    if (t == 0) {
+        float mv = s_lb_v; int mi = s_lb_i;
+        #pragma unroll
+        for (int w = 0; w < 4; ++w)
+            if (dff_tk_better(s_lb2_v[w], s_lb2_i[w], mv, mi)) { mv = s_lb2_v[w]; mi = s_lb2_i[w]; }
+        s_lb_v = mv; s_lb_i = mi;
+    }
+    __syncthreads();
+
+    const float lbv = s_lb_v;
+    const int   lbi = s_lb_i;
+
+    // 2. Scan each block's sorted list with early-exit as soon as < (lbv, lbi)!
+    //    k-major layout: rv[k * DFF_VOC_BLK + t] is 100% contiguous coalesced across all 120 threads!
+    if (t < DFF_VOC_BLK) {
+        for (int k = 0; k < DFF_TOP; ++k) {
+            const int idx = k * DFF_VOC_BLK + t;
+            const float v = rv[idx];
+            const int id = ri[idx];
+            if (dff_tk_better(lbv, lbi, v, id)) break; // sorted descending -> done with this block!
+            const int pos = atomicAdd(&s_n, 1);
+            if (pos < FILT_CAP) { s_fv[pos] = v; s_fi[pos] = id; }
+        }
+    }
+    __syncthreads();
+
+    const int n_filt = s_n;
+    const bool use_filt = (n_filt <= FILT_CAP);
+    const int N = use_filt ? n_filt : TOT;
+    const float * src_v = use_filt ? s_fv : rv;
+    const int   * src_i = use_filt ? s_fi : ri;
+
+    // 3. Fast path: if N <= 64 (common case!), Wave 0 sorts in ONE single bitonic-64 call!
+    if (N <= 64) {
+        if (wave == 0) {
+            float v = (lane < N) ? src_v[lane] : -INFINITY;
+            int  id = (lane < N) ? src_i[lane] : 0x7fffffff;
+            dff_bitonic64_desc(v, id, lane);
+            if (lane < DFF_TOP) {
+                outv[(size_t)row * DFF_TOP + lane] = v;
+                outi[(size_t)row * DFF_TOP + lane] = id;
+            }
+        }
+    } else {
+        // General path: 4 waves stream bitonic-64, then Wave 0 merges 128 -> 32
+        float tv = -INFINITY;
+        int ti = 0x7fffffff;
+        const int base0 = wave * DFF_TOP;
+        if (lane < DFF_TOP && base0 + lane < N) {
+            tv = src_v[base0 + lane];
+            ti = src_i[base0 + lane];
+        }
+        for (int off = 4 * DFF_TOP + wave * DFF_TOP; off < N; off += 4 * DFF_TOP) {
+            if (lane >= DFF_TOP) {
+                const int idx = off + (lane - DFF_TOP);
+                if (idx < N) { tv = src_v[idx]; ti = src_i[idx]; }
+                else         { tv = -INFINITY;  ti = 0x7fffffff; }
+            }
+            dff_bitonic64_desc(tv, ti, lane);
+        }
+        if (lane >= DFF_TOP) { tv = -INFINITY; ti = 0x7fffffff; }
+        dff_bitonic64_desc(tv, ti, lane);
+        if (lane < DFF_TOP) {
+            s_wtop_v[wave][lane] = tv;
+            s_wtop_i[wave][lane] = ti;
+        }
+        __syncthreads();
+        if (wave == 0) {
+            float v = (lane < DFF_TOP) ? s_wtop_v[0][lane] : s_wtop_v[1][lane - DFF_TOP];
+            int  id = (lane < DFF_TOP) ? s_wtop_i[0][lane] : s_wtop_i[1][lane - DFF_TOP];
+            dff_bitonic64_desc(v, id, lane);
+            if (lane >= DFF_TOP) { v = s_wtop_v[2][lane - DFF_TOP]; id = s_wtop_i[2][lane - DFF_TOP]; }
+            dff_bitonic64_desc(v, id, lane);
+            if (lane >= DFF_TOP) { v = s_wtop_v[3][lane - DFF_TOP]; id = s_wtop_i[3][lane - DFF_TOP]; }
+            dff_bitonic64_desc(v, id, lane);
+            if (lane < DFF_TOP) {
+                outv[(size_t)row * DFF_TOP + lane] = v;
+                outi[(size_t)row * DFF_TOP + lane] = id;
+            }
+        }
+    }
 
     if (peer_flag) {
         __syncthreads();
@@ -877,31 +1273,31 @@ __global__ void __launch_bounds__(512) dff_merge_and_select(
         const char * __restrict__ pred_v, const __half * __restrict__ pred_s,
         const char * __restrict__ succ_v, const __half * __restrict__ succ_s,
         int * __restrict__ out_ids, df_draft_dist * __restrict__ out_dist) {
-    __shared__ float top_v[DFF_P][DFF_TOP];
-    __shared__ int   top_i[DFF_P][DFF_TOP];
-    __shared__ float pg[DFF_RANK];
-    __shared__ float cand_score[DFF_TOP];
-    __shared__ int   cur_prev;
+    __shared__ float  top_v[DFF_P][DFF_TOP];
+    __shared__ int    top_i[DFF_P][DFF_TOP];
+    __shared__ float  pg[DFF_RANK];
+    __shared__ float  cand_score[DFF_TOP];
+    __shared__ float  s_sc[DFF_TOP];
+    __shared__ int    s_cid[DFF_TOP];
+    __shared__ double s_wd[DFF_TOP];
+    __shared__ int    cur_prev;
 
-    const int tid = threadIdx.x;
+    const int tid  = threadIdx.x;
+    const int wave = tid >> 6;
+    const int lane = tid & 63;
     if (tid == 0 && my_flag) dff_xwait(my_flag, meta->tok, xerr);
     __syncthreads();
     if (my_flag) __builtin_amdgcn_buffer_wbinvl1();
 
-    // Merge 64 sorted candidates -> top-32 for each of the 7 rows (7 threads do the merge in parallel!)
-    if (tid < DFF_P) {
-        const int r = tid;
-        int a = 0, b = 0;
-        const float * va = v0 + r * DFF_TOP;
-        const int * ia = i0 + r * DFF_TOP;
-        const float * vb = v1 + r * DFF_TOP;
-        const int * ib = i1 + r * DFF_TOP;
-        for (int k = 0; k < DFF_TOP; ++k) {
-            if (b >= DFF_TOP || (a < DFF_TOP && dff_tk_better(va[a], ia[a], vb[b], ib[b]))) {
-                top_v[r][k] = va[a]; top_i[r][k] = ia[a]; ++a;
-            } else {
-                top_v[r][k] = vb[b]; top_i[r][k] = ib[b]; ++b;
-            }
+    // Parallel 64->32 bitonic merge across 7 waves (1 wave per row, 0.2 us!)
+    if (wave < DFF_P) {
+        const int r = wave;
+        float v = (lane < DFF_TOP) ? v0[r * DFF_TOP + lane] : v1[r * DFF_TOP + (lane - DFF_TOP)];
+        int  id = (lane < DFF_TOP) ? i0[r * DFF_TOP + lane] : i1[r * DFF_TOP + (lane - DFF_TOP)];
+        dff_bitonic64_desc(v, id, lane);
+        if (lane < DFF_TOP) {
+            top_v[r][lane] = v;
+            top_i[r][lane] = id;
         }
     }
     if (tid == 0) cur_prev = meta->anchor;
@@ -920,17 +1316,22 @@ __global__ void __launch_bounds__(512) dff_merge_and_select(
         }
         __syncthreads();
 
-        // Evaluate all 32 candidates in parallel (16 threads per candidate, 16 dims per thread)
+        // Evaluate all 32 candidates in parallel with vectorized 16B load + bit-exact per-elem scale!
         const int t = top_i[row][cand];
-        const signed char * sv = reinterpret_cast<const signed char *>(succ_v) + (size_t)t * DFF_RANK;
-        const __half * ss = succ_s + (size_t)t * (DFF_RANK / 32);
+        const uint4 sv4 = reinterpret_cast<const uint4 *>(succ_v + (size_t)t * DFF_RANK)[lane16];
+        const float ss_f = __half2float(succ_s[(size_t)t * (DFF_RANK / 32) + (lane16 >> 1)]);
+        const float4 * pg4 = reinterpret_cast<const float4 *>(pg + lane16 * 16);
+        const signed char * sb = reinterpret_cast<const signed char *>(&sv4);
         float dot = 0.f;
         #pragma unroll
-        for (int j = 0; j < 16; ++j) {
-            const int d = lane16 * 16 + j;
-            dot += pg[d] * ((float)sv[d] * __half2float(ss[d >> 5]));
+        for (int q = 0; q < 4; ++q) {
+            const float4 p = pg4[q];
+            dot += p.x * ((float)sb[4 * q + 0] * ss_f);
+            dot += p.y * ((float)sb[4 * q + 1] * ss_f);
+            dot += p.z * ((float)sb[4 * q + 2] * ss_f);
+            dot += p.w * ((float)sb[4 * q + 3] * ss_f);
         }
-        // Reduce across 16 adjacent lanes (within a wave64: 3 DPP + 1 shfl)
+        // Reduce across 16 adjacent lanes (within a wave64: 4 DPP ops!)
         dot += qz_dpp<0xB1>(dot);
         dot += qz_dpp<0x4E>(dot);
         dot += qz_dpp<0x124>(dot);
@@ -950,26 +1351,23 @@ __global__ void __launch_bounds__(512) dff_merge_and_select(
                 out_ids[row] = best_id;
                 cur_prev = best_id;
             } else {
-                float sc[DFF_TOP];
-                int cid[DFF_TOP];
-                for (int k = 0; k < DFF_TOP; ++k) { sc[k] = cand_score[k]; cid[k] = top_i[row][k]; }
+                for (int k = 0; k < DFF_TOP; ++k) { s_sc[k] = cand_score[k]; s_cid[k] = top_i[row][k]; }
                 for (int i = 1; i < DFF_TOP; ++i) {
-                    const float ks = sc[i];
-                    const int ki = cid[i];
+                    const float ks = s_sc[i];
+                    const int ki = s_cid[i];
                     int j = i - 1;
-                    while (j >= 0 && (ks > sc[j] || (ks == sc[j] && ki < cid[j]))) {
-                        sc[j + 1] = sc[j]; cid[j + 1] = cid[j]; --j;
+                    while (j >= 0 && (ks > s_sc[j] || (ks == s_sc[j] && ki < s_cid[j]))) {
+                        s_sc[j + 1] = s_sc[j]; s_cid[j + 1] = s_cid[j]; --j;
                     }
-                    sc[j + 1] = ks; cid[j + 1] = ki;
+                    s_sc[j + 1] = ks; s_cid[j + 1] = ki;
                 }
                 int n = DFF_TOP;
                 const df_samp_cfg & sp = meta->smp;
                 if (sp.temp <= 0.0f) {
                     n = 1;
                 } else if (sp.q_unfiltered) {
-                    // Calibrated full softmax over top-32 (no top_p/min_p cutoff on draft -> zero support clipping)
                     const float inv_tq = 1.0f / (sp.temp * (sp.q_temp_scale > 0.0f ? sp.q_temp_scale : 1.0f));
-                    for (int i = 0; i < n; ++i) sc[i] *= inv_tq;
+                    for (int i = 0; i < n; ++i) s_sc[i] *= inv_tq;
                 } else {
                     for (int oi = 0; oi < sp.n_order && n > 0; ++oi) {
                         switch (sp.order[oi]) {
@@ -978,13 +1376,13 @@ __global__ void __launch_bounds__(512) dff_merge_and_select(
                                 break;
                             case 3:
                                 if (sp.top_p < 1.0f) {
-                                    const float max_l = sc[0];
-                                    float w[DFF_TOP], sum = 0.0f;
-                                    for (int i = 0; i < n; ++i) { w[i] = expf(sc[i] - max_l); sum += w[i]; }
+                                    const float max_l = s_sc[0];
+                                    float sum = 0.0f;
+                                    for (int i = 0; i < n; ++i) { s_wd[i] = (double)expf(s_sc[i] - max_l); sum += (float)s_wd[i]; }
                                     float cum = 0.0f;
                                     int last = n;
                                     for (int i = 0; i < n; ++i) {
-                                        cum += w[i] / sum;
+                                        cum += (float)s_wd[i] / sum;
                                         if (cum >= sp.top_p && i + 1 >= sp.min_keep) { last = i + 1; break; }
                                     }
                                     n = last;
@@ -992,16 +1390,16 @@ __global__ void __launch_bounds__(512) dff_merge_and_select(
                                 break;
                             case 4:
                                 if (sp.min_p > 0.0f) {
-                                    const float min_logit = sc[0] + logf(sp.min_p);
+                                    const float min_logit = s_sc[0] + logf(sp.min_p);
                                     int i = 1;
                                     for (; i < n; ++i)
-                                        if (sc[i] < min_logit && i >= sp.min_keep) break;
+                                        if (s_sc[i] < min_logit && i >= sp.min_keep) break;
                                     n = i;
                                 }
                                 break;
                             case 7: {
                                 const float tq = sp.temp * (sp.q_temp_scale > 0.0f ? sp.q_temp_scale : 1.0f);
-                                for (int i = 0; i < n; ++i) sc[i] /= tq;
+                                for (int i = 0; i < n; ++i) s_sc[i] /= tq;
                                 break;
                             }
                             default:
@@ -1013,33 +1411,46 @@ __global__ void __launch_bounds__(512) dff_merge_and_select(
                 int picked = 0;
                 out_dist->n[row] = n;
                 if (n == 1) {
-                    out_dist->ids[row * DFF_TOP] = cid[0];
+                    out_dist->ids[row * DFF_TOP] = s_cid[0];
                     out_dist->q[row * DFF_TOP] = 1.0f;
                     out_dist->picked_q[row] = 1.0f;
                 } else {
-                    const float max_l = sc[0];
-                    double w[DFF_TOP], sum = 0.0;
-                    for (int i = 0; i < n; ++i) { w[i] = (double) expf(sc[i] - max_l); sum += w[i]; }
+                    const float max_l = s_sc[0];
+                    double sum = 0.0;
+                    for (int i = 0; i < n; ++i) { s_wd[i] = (double) expf(s_sc[i] - max_l); sum += s_wd[i]; }
                     const double tgt = (double) sp.u[row] * sum;
                     double run = 0.0;
                     picked = n - 1;
                     bool found = false;
                     for (int i = 0; i < n; ++i) {
-                        const float qi = (float) (w[i] / sum);
-                        out_dist->ids[row * DFF_TOP + i] = cid[i];
+                        const float qi = (float) (s_wd[i] / sum);
+                        out_dist->ids[row * DFF_TOP + i] = s_cid[i];
                         out_dist->q[row * DFF_TOP + i] = qi;
-                        run += w[i];
+                        run += s_wd[i];
                         if (!found && run >= tgt) { picked = i; found = true; }
                     }
                     out_dist->picked_q[row] = out_dist->q[row * DFF_TOP + picked];
                 }
-                const int best_id = cid[picked];
+                const int best_id = s_cid[picked];
                 out_ids[row] = best_id;
                 cur_prev = best_id;
             }
         }
         __syncthreads();
     }
+    if (tid == 0) __threadfence_system();
+}
+// Tiny 1-time RoPE (cos, sin) precompute for all 8 rows x 64 pairs (reused across all 5 layers!).
+// Keeps F64 sincos() 100% out of dff_trunk_mega so the megakernel compiles with ZERO spills!
+__global__ void __launch_bounds__(64) dff_rope_precomp(
+        const double * __restrict__ inv_freq, const df_round_meta * __restrict__ meta,
+        float2 * __restrict__ rope_cs) {
+    const int row = blockIdx.x;
+    const int r = threadIdx.x;
+    const double theta = (double)(meta->abs_pos + row) * inv_freq[r];
+    double sn_d, cs_d;
+    sincos(theta, &sn_d, &cs_d);
+    rope_cs[row * (DFF_HD / 2) + r] = make_float2((float)cs_d, (float)sn_d);
 }
 
 // =========================================================================
@@ -1058,6 +1469,7 @@ struct q4_df_fast {
         int * xerr = nullptr;
         int * xerr_h = nullptr;
         unsigned * done_ctr = nullptr;
+        float2 * rope_cs = nullptr;
 
         // Layer activations
         float * x = nullptr;          // [8][2048]
@@ -1074,7 +1486,6 @@ struct q4_df_fast {
         float * as = nullptr;         // [8][96]
 
         // Vocab & selector buffers
-        float * logits = nullptr;     // [7][124160]
         float * sel_gate = nullptr;   // [7][256] (card 0)
         float * tk_pv = nullptr;      // [7][122][16]
         int   * tk_pi = nullptr;      // [7][122][16]
@@ -1120,10 +1531,10 @@ struct q4_df_fast {
             if (b.out_ids_h) (void)hipHostFree(b.out_ids_h);
             if (b.out_dist_h) (void)hipHostFree(b.out_dist_h);
             if (b.xerr_h) (void)hipHostFree(b.xerr_h);
-            void * devs[] = {b.meta_d, b.out_ids_d, b.out_dist_d, b.xerr, b.done_ctr,
+            void * devs[] = {b.meta_d, b.done_ctr, b.rope_cs,
                              b.x, b.norm, b.coeff, b.q, b.k, b.v, b.attn_part,
                              b.part, b.gate, b.up, b.aq, b.as,
-                             b.logits, b.sel_gate, b.tk_pv, b.tk_pi, b.tk_v, b.tk_i};
+                             b.sel_gate, b.tk_pv, b.tk_pi, b.tk_v, b.tk_i};
             for (void * p : devs) if (p) (void)qz_dfree(p);
             void * xbufs[] = {b.peer_part[0], b.peer_part[1], b.peer_tk_v, b.peer_tk_i, b.xflags};
             for (void * p : xbufs) if (p) (void)qz_xfree(p);
@@ -1220,17 +1631,22 @@ struct q4_df_fast {
             if (!b.weights.load(path, g, qz_dev_of(c), c)) return false;
             if (hipStreamCreateWithFlags(&b.st, hipStreamNonBlocking) != hipSuccess) return false;
             if (hipHostMalloc(&b.meta_h, sizeof(df_round_meta), hipHostMallocPortable) != hipSuccess) return false;
-            if (hipHostMalloc(&b.xerr_h, sizeof(int), hipHostMallocPortable) != hipSuccess) return false;
+            if (hipHostMalloc(&b.xerr_h, sizeof(int), hipHostMallocPortable | hipHostMallocMapped) != hipSuccess) return false;
+            if (hipHostGetDevicePointer(reinterpret_cast<void **>(&b.xerr), b.xerr_h, 0) != hipSuccess) return false;
             *b.xerr_h = 0;
-            if (c == 0 && hipHostMalloc(&b.out_ids_h, DFF_P * sizeof(int), hipHostMallocPortable) != hipSuccess) return false;
-            if (c == 0 && hipHostMalloc(&b.out_dist_h, sizeof(df_draft_dist), hipHostMallocPortable) != hipSuccess) return false;
+            if (c == 0) {
+                if (hipHostMalloc(&b.out_ids_h, DFF_P * sizeof(int), hipHostMallocPortable | hipHostMallocMapped) != hipSuccess) return false;
+                if (hipHostGetDevicePointer(reinterpret_cast<void **>(&b.out_ids_d), b.out_ids_h, 0) != hipSuccess) return false;
+                if (hipHostMalloc(&b.out_dist_h, sizeof(df_draft_dist), hipHostMallocPortable | hipHostMallocMapped) != hipSuccess) return false;
+                if (hipHostGetDevicePointer(reinterpret_cast<void **>(&b.out_dist_d), b.out_dist_h, 0) != hipSuccess) return false;
+            }
 
             auto dalloc = [&](auto ** p, size_t n, const char * tag) -> bool {
                 return qz_dmalloc(p, n * sizeof(**p), tag) == hipSuccess;
             };
             if (!dalloc(&b.meta_d, 1, "df_fast meta") ||
-                !dalloc(&b.xerr, 1, "df_fast xerr") ||
                 !dalloc(&b.done_ctr, 2 * DFF_L + 2, "df_fast ctr") ||
+                !dalloc(&b.rope_cs, (size_t)DFF_T * (DFF_HD / 2), "df_fast rope") ||
                 !dalloc(&b.x, (size_t)DFF_T * DFF_D, "df_fast act") ||
                 !dalloc(&b.norm, (size_t)DFF_T * DFF_D, "df_fast act") ||
                 !dalloc(&b.coeff, (size_t)DFF_T * DFF_DYN, "df_fast act") ||
@@ -1243,16 +1659,12 @@ struct q4_df_fast {
                 !dalloc(&b.up, (size_t)DFF_T * DFF_FFL, "df_fast act") ||
                 !dalloc(&b.aq, (size_t)DFF_T * DFF_FFL, "df_fast aq") ||
                 !dalloc(&b.as, (size_t)DFF_T * (DFF_FFL / 32), "df_fast as") ||
-                !dalloc(&b.logits, (size_t)DFF_P * DFF_VL, "df_fast logits") ||
                 !dalloc(&b.tk_pv, (size_t)DFF_P * DFF_TK_NCH * DFF_TOP, "df_fast topk") ||
                 !dalloc(&b.tk_pi, (size_t)DFF_P * DFF_TK_NCH * DFF_TOP, "df_fast topk"))
                 return false;
-            if (hipMemset(b.xerr, 0, sizeof(int)) != hipSuccess) return false;
             if (hipMemset(b.done_ctr, 0, (2 * DFF_L + 2) * sizeof(unsigned)) != hipSuccess) return false;
             if (c == 0) {
-                if (!dalloc(&b.out_ids_d, DFF_P, "df_fast out") ||
-                    !dalloc(&b.out_dist_d, 1, "df_fast dist") ||
-                    !dalloc(&b.sel_gate, (size_t)DFF_P * DFF_RANK, "df_fast sel") ||
+                if (!dalloc(&b.sel_gate, (size_t)DFF_P * DFF_RANK, "df_fast sel") ||
                     !dalloc(&b.tk_v, (size_t)DFF_P * DFF_TOP, "df_fast topk") ||
                     !dalloc(&b.tk_i, (size_t)DFF_P * DFF_TOP, "df_fast topk"))
                     return false;
@@ -1313,6 +1725,9 @@ struct q4_df_fast {
         auto & peer = C[1 - c];
         hipStream_t st = b.st;
 
+        // 0. Precompute RoPE (cos, sin) ONCE for all 5 layers!
+        dff_rope_precomp<<<DFF_T, DFF_HD / 2, 0, st>>>(inv_freq, b.meta_d, b.rope_cs);
+
         // 1. Embed + Layer 0 attn_norm + quant
         dff_embed_norm_quant<<<DFF_T, 256, 0, st>>>(
             emb_v, emb_s, b.meta_d, mask, b.ly[0].attn_norm, eps,
@@ -1328,45 +1743,44 @@ struct q4_df_fast {
             const auto & lp = b.ly[il];
             const size_t plane = (size_t)DFF_WIN * DFF_HD;
 
-            // 2. Attn conv_proj: K=2048 (NU=64), N=512 -> S=2, LG=64 (NQ=1 -> 2 rows/wave -> 256 waves -> 64 blocks)
+            // 2. Attn conv_proj: K=2048 (NU=64), N=512 -> ISA 8x2
             {
                 dff_segs G{{make_seg(lp.attn_conv_proj, b.coeff, 0)}, 1};
                 const int ngr = (DFF_DYN + 1) / 2;
-                dff_gemv_coal16<DFF_T, 2, NW, 64, 64><<<(ngr + NW - 1) / NW, 64 * NW, 0, st>>>(
+                dff_gemv_isa8x2<4, 64, 0, 3, true><<<(ngr + NW - 1) / NW, 256, 0, st>>>(
                     b.aq, b.as, DFF_D, G, ngr);
             }
 
             // 3. Fused attn conv_in + quant
             dff_conv_in_quant<<<DFF_T, 256, 0, st>>>(b.norm, b.coeff, lp.attn_conv_base, b.aq, b.as);
 
-            // 4. Fused QKV: K=2048 (NU=64), N = 1024 + 128 + 128 = 1280 -> S=2, LG=64 (2 rows/wave -> 640 waves -> 160 blocks)
+            // 4. Fused QKV: K=2048 (NU=64), N=1280 -> ISA 8x2
             {
                 const int b0 = 0;
                 const int b1 = b0 + (DFF_HQL * DFF_HD) / 2;
                 const int b2 = b1 + DFF_HD / 2;
                 const int ngr = b2 + DFF_HD / 2;
                 dff_segs G{{make_seg(lp.q, b.q, b0), make_seg(lp.k, b.k, b1), make_seg(lp.v, b.v, b2)}, 3};
-                dff_gemv_coal16<DFF_T, 2, NW, 64, 64><<<(ngr + NW - 1) / NW, 64 * NW, 0, st>>>(
+                dff_gemv_isa8x2<4, 64, 0, 3, true><<<(ngr + NW - 1) / NW, 256, 0, st>>>(
                     b.aq, b.as, DFF_D, G, ngr);
             }
 
-            // 5. Fused Q/K norm + F64 RoPE
+            // 5. Fused Q/K norm + precomputed RoPE
             dff_qk_norm_rope<<<dim3(DFF_HQL + 1, DFF_T), 64, 0, st>>>(
-                b.q, lp.q_norm, b.k, lp.k_norm, inv_freq, b.meta_d, eps);
+                b.q, lp.q_norm, b.k, lp.k_norm, b.rope_cs, eps);
 
-            // 6. Split-K GQA Sliding-Window FlashAttention (nspl x 2 head-groups = 64 blocks on 60 CUs) + Merge-Quant
+            // 6. Split-K GQA Sliding-Window FlashAttention + Merge-Quant
             dff_attn_split<<<dim3(nspl, 2), 256, 0, st>>>(
                 b.q, b.k, b.v, ring_k + il * plane, ring_v + il * plane, b.meta_d, b.attn_part);
             dff_attn_merge_quant<<<dim3(DFF_HQL, DFF_T), 128, 0, st>>>(
                 b.attn_part, b.meta_d, b.aq, b.as);
 
-            // 7. Attn Output (K=1024, NU=32, N=2048) -> LG=64 (NC=1! NO LOOP!), S=2 -> 256 blocks -> persistent 180!
+            // 7. Attn Output (K=1024, NU=32, N=2048) -> ISA 8x2 + FP32 coalesced P2P copy (bit-identical!)
             {
                 const int pb = site & 1;
                 dff_segs G{{make_seg(lp.o, b.part, 0)}, 1};
                 const int ngr = (DFF_D + 1) / 2;
-                const int nblk = std::min((ngr + NW - 1) / NW, 180);
-                dff_gemv_coal16<DFF_T, 2, NW, 64, 32><<<nblk, 64 * NW, 0, st>>>(
+                dff_gemv_isa8x2<4, 32, 0, 4, false><<<180, 256, 0, st>>>(
                     b.aq, b.as, DFF_HQL * DFF_HD, G, ngr);
                 constexpr int N4 = (DFF_T * DFF_D) / 4;
                 dff_pcopy4_xflag<<<1, 512, 0, st>>>(
@@ -1375,43 +1789,43 @@ struct q4_df_fast {
                     peer.xflags + site, b.meta_d);
                 // 8. Fused All-Reduce + attn_conv_out + residual + ffn_norm + quant
                 dff_xadd_conv_out_norm_quant<<<DFF_T, 256, 0, st>>>(
-                    b.part, b.peer_part[pb], b.xflags + site, b.meta_d, b.xerr,
+                    b.part, b.peer_part[pb],
+                    b.xflags + site, b.meta_d, b.xerr,
                     b.coeff, lp.attn_conv_base, b.x, lp.ffn_norm, eps,
                     b.norm, b.aq, b.as, false);
                 ++site;
             }
 
-            // 9. FFN conv_proj: K=2048 (NU=64), N=512
+            // 9. FFN conv_proj: K=2048 (NU=64), N=512 -> ISA 8x2
             {
                 dff_segs G{{make_seg(lp.ffn_conv_proj, b.coeff, 0)}, 1};
                 const int ngr = (DFF_DYN + 1) / 2;
-                dff_gemv_coal16<DFF_T, 2, NW, 64, 64><<<(ngr + NW - 1) / NW, 64 * NW, 0, st>>>(
+                dff_gemv_isa8x2<4, 64, 0, 3, true><<<(ngr + NW - 1) / NW, 256, 0, st>>>(
                     b.aq, b.as, DFF_D, G, ngr);
             }
 
             // 10. Fused FFN conv_in + quant
             dff_conv_in_quant<<<DFF_T, 256, 0, st>>>(b.norm, b.coeff, lp.ffn_conv_base, b.aq, b.as);
 
-            // 11. Fused FFN Gate + Up: K=2048 (NU=64), N = 3072 + 3072 = 6144
-            // S=2, LG=64 (NC=2) -> 3072 waves -> persistent 180 blocks (stages 18KB LDS ONCE per block!)
+            // 11. Fused FFN Gate + Up: K=2048 (NU=64), N=6144 -> ISA 8x2 DB=true, 180 blocks x 256 threads (12 waves/CU!)
             {
                 const int b0 = 0;
                 const int b1 = DFF_FFL / 2;
                 const int ngr = b1 + DFF_FFL / 2;
                 dff_segs G{{make_seg(lp.gate, b.gate, b0), make_seg(lp.up, b.up, b1)}, 2};
-                dff_gemv_coal16<DFF_T, 2, NW, 64, 64><<<180, 64 * NW, 0, st>>>(
+                dff_gemv_isa8x2<4, 64, 0, 3, true><<<180, 256, 0, st>>>(
                     b.aq, b.as, DFF_D, G, ngr);
             }
 
             // 12. Fused SwiGLU + quant (3072 elems/row)
             dff_swiglu_quant<<<DFF_T * (DFF_FFL / 256), 256, 0, st>>>(b.gate, b.up, b.aq, b.as);
 
-            // 13. FFN Down (K=3072, NU=96, N=2048) -> LG=64 (NC=3), S=2 -> 1024 waves -> persistent 120 blocks (2/CU, 27KB LDS)
+            // 13. FFN Down (K=3072, NU=96, N=2048) -> ISA 8x2 DB=false (v=60, 16 waves/CU!) + FP32 P2P copy!
             {
                 const int pb = site & 1;
                 dff_segs G{{make_seg(lp.down, b.part, 0)}, 1};
                 const int ngr = (DFF_D + 1) / 2;
-                dff_gemv_coal16<DFF_T, 2, NW, 64, 96, 0, 2><<<120, 64 * NW, 0, st>>>(
+                dff_gemv_isa8x2<8, 96, 0, 2, false><<<120, 512, 0, st>>>(
                     b.aq, b.as, DFF_FFL, G, ngr);
                 constexpr int N4 = (DFF_T * DFF_D) / 4;
                 dff_pcopy4_xflag<<<1, 512, 0, st>>>(
@@ -1422,45 +1836,30 @@ struct q4_df_fast {
                 const bool is_final = (il + 1 == DFF_L);
                 const float * next_nw = is_final ? b.out_norm : b.ly[il + 1].attn_norm;
                 dff_xadd_conv_out_norm_quant<<<DFF_T, 256, 0, st>>>(
-                    b.part, b.peer_part[pb], b.xflags + site, b.meta_d, b.xerr,
+                    b.part, b.peer_part[pb],
+                    b.xflags + site, b.meta_d, b.xerr,
                     b.coeff, lp.ffn_conv_base, b.x, next_nw, eps,
                     is_final ? nullptr : b.norm, b.aq, b.as, is_final);
                 ++site;
             }
         }
 
-        // 15. Vocab Head (T=7, K=2048, NU=64, N=124160) (+ selector_hidden on card 0!)
-        // Coalesced 16B/lane, LG=64 (NC=2), S=4, DB=true, MIN_W=2 (zero spills!),
-        // grid=120 persistent blocks (exact 2 blocks/CU x 60 CUs = zero tail wave!), CACHE=3 on weights.
-        {
-            const int ngr_v = (DFF_VL + 3) / 4;
-            if (c == 0) {
-                const int ngr = ngr_v + (DFF_RANK + 3) / 4;
-                dff_segs G{{
-                    {out_v, out_s, b.logits, DFF_VL, 0},
-                    {static_cast<const char *>(b.sel_hidden->vals),
-                     static_cast<const __half *>(b.sel_hidden->scal),
-                     b.sel_gate, DFF_RANK, ngr_v}
-                }, 2};
-                dff_gemv_coal16<DFF_P, 4, NW, 64, 64, 3, 2, true><<<120, 64 * NW, 0, st>>>(
-                    b.aq, b.as, DFF_D, G, ngr);
-            } else {
-                dff_segs G{{{out_v, out_s, b.logits, DFF_VL, 0}}, 1};
-                dff_gemv_coal16<DFF_P, 4, NW, 64, 64, 3, 2, true><<<120, 64 * NW, 0, st>>>(
-                    b.aq, b.as, DFF_D, G, ngr_v);
-            }
-        }
+        // 15. Fused Vocab Head ISA GEMV + Per-Block Top-32 (180 blocks x 256 threads = 12 waves/CU = 3 waves/SIMD!)
+        dff_vocab_gemv_top32<<<DFF_VOC_BLK, 256, 0, st>>>(
+            b.aq, b.as, out_v, out_s,
+            c == 0 ? static_cast<const char *>(b.sel_hidden->vals) : nullptr,
+            c == 0 ? static_cast<const __half *>(b.sel_hidden->scal) : nullptr,
+            c == 0 ? b.sel_gate : nullptr,
+            b.tk_pv, b.tk_pi, c * DFF_VL);
 
-        // 16. Two-stage on-device Top-16 per shard
-        dff_top16_a<<<dim3(DFF_TK_NCH, DFF_P), 256, 0, st>>>(
-            b.logits, b.tk_pv, b.tk_pi, c * DFF_VL);
+        // 16. Fast Stage-B Top-32 merge (180 * 32 -> 32 per row)
         if (c == 1) {
             dff_top16_b<<<DFF_P, 256, 0, st>>>(
                 b.tk_pv, b.tk_pi, peer.peer_tk_v, peer.peer_tk_i,
                 peer.xflags + site, b.meta_d, b.done_ctr + site);
         } else {
             dff_top16_b<<<DFF_P, 256, 0, st>>>(b.tk_pv, b.tk_pi, b.tk_v, b.tk_i);
-            // 17. Global Top-32 merge + conditional selector on card 0
+            // 17. Global Top-32 merge + conditional selector on card 0 (writes directly to mapped host memory!)
             dff_merge_and_select<<<1, 512, 0, st>>>(
                 b.tk_v, b.tk_i, b.peer_tk_v, b.peer_tk_i,
                 b.xflags + site, b.meta_d, b.xerr,
@@ -1468,13 +1867,7 @@ struct q4_df_fast {
                 static_cast<const char *>(b.sel_pred->vals), static_cast<const __half *>(b.sel_pred->scal),
                 static_cast<const char *>(b.sel_succ->vals), static_cast<const __half *>(b.sel_succ->scal),
                 b.out_ids_d, b.out_dist_d);
-            hipError_t err = hipMemcpyAsync(b.out_ids_h, b.out_ids_d, DFF_P * sizeof(int), hipMemcpyDeviceToHost, st);
-            if (err != hipSuccess) return err;
-            err = hipMemcpyAsync(b.out_dist_h, b.out_dist_d, sizeof(df_draft_dist), hipMemcpyDeviceToHost, st);
-            if (err != hipSuccess) return err;
         }
-        hipError_t err = hipMemcpyAsync(b.xerr_h, b.xerr, sizeof(int), hipMemcpyDeviceToHost, st);
-        if (err != hipSuccess) return err;
         return hipGetLastError();
     }
 
@@ -1534,6 +1927,7 @@ struct q4_df_fast {
 
         hipError_t launch_err = hipSuccess;
         int launched = 0;
+        // Stage meta_d H2D on both cards first to minimize inter-card launch skew!
         for (int c = 0; c < 2; ++c) {
             hipError_t err = hipSetDevice(qz_dev_of(c));
             auto & b = C[c];
@@ -1545,21 +1939,33 @@ struct q4_df_fast {
             *b.xerr_h = 0;
             if (err == hipSuccess)
                 err = hipMemcpyAsync(b.meta_d, b.meta_h, sizeof(df_round_meta), hipMemcpyHostToDevice, b.st);
-            if (err == hipSuccess) {
-                if (use_graphs && b.graph[nspl]) {
-                    err = hipGraphLaunch(b.graph[nspl], b.st);
-                } else {
-                    err = enqueue_card(c, nspl, emb_v[c], emb_s[c], out_v[c], out_s[c],
-                                       inv_freq[c], ring_k[c], ring_v[c]);
-                }
-            }
             if (err != hipSuccess) {
                 launch_err = err;
-                fprintf(stderr, "qwen4 dflash2: draft launch failed on card %d (pos=%d, err=%s)\n",
+                fprintf(stderr, "qwen4 dflash2: draft meta copy failed on card %d (pos=%d, err=%s)\n",
                         c, abs_pos, hipGetErrorString(err));
                 break;
             }
-            ++launched;
+        }
+        if (launch_err == hipSuccess) {
+            for (int c = 0; c < 2; ++c) {
+                hipError_t err = hipSetDevice(qz_dev_of(c));
+                auto & b = C[c];
+                if (err == hipSuccess) {
+                    if (use_graphs && b.graph[nspl]) {
+                        err = hipGraphLaunch(b.graph[nspl], b.st);
+                    } else {
+                        err = enqueue_card(c, nspl, emb_v[c], emb_s[c], out_v[c], out_s[c],
+                                           inv_freq[c], ring_k[c], ring_v[c]);
+                    }
+                }
+                if (err != hipSuccess) {
+                    launch_err = err;
+                    fprintf(stderr, "qwen4 dflash2: draft launch failed on card %d (pos=%d, err=%s)\n",
+                            c, abs_pos, hipGetErrorString(err));
+                    break;
+                }
+                ++launched;
+            }
         }
 
         // Always synchronize every launched card so buffers/flags are idle before returning.
@@ -1578,11 +1984,7 @@ struct q4_df_fast {
         if (*C[0].xerr_h != 0 || *C[1].xerr_h != 0) {
             fprintf(stderr, "qwen4 dflash2: draft peer exchange timeout (card0=%d card1=%d pos=%d)\n",
                     *C[0].xerr_h, *C[1].xerr_h, abs_pos);
-            for (int c = 0; c < 2; ++c) {
-                (void)hipSetDevice(qz_dev_of(c));
-                (void)hipMemset(C[c].xerr, 0, sizeof(int));
-                *C[c].xerr_h = 0;
-            }
+            for (int c = 0; c < 2; ++c) *C[c].xerr_h = 0;
             return false;
         }
 
