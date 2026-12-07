@@ -419,7 +419,9 @@ public:
                 st.dspine = 3;
                 const bool log = qz_env_on("QZ_RLOG");
                 const int max_t = qz_env_int("QZ_QWEN4_DFLASH2_T", 8);
+                const bool dyn_t = qz_env_int("QZ_QWEN4_DFLASH2_DYN", 1) != 0;
                 int proposals = 0, accepted = 0;
+                int n_t2 = 0, n_t3 = 0, n_t4 = 0, n_t8 = 0;
                 const char * emb_v[2] = {reinterpret_cast<const char *>(engine.C[0].emb_v),
                                          reinterpret_cast<const char *>(engine.C[1].emb_v)};
                 const __half * emb_s[2] = {engine.C[0].emb_s, engine.C[1].emb_s};
@@ -462,25 +464,33 @@ public:
                             throw qr_error{};
                     } else {
                         if (!fast_draft->propose_checked(anchor, pos, emb_v, emb_s, out_v, out_s,
-                                                         inv_freq, ring_k, ring_v, draft))
+                                                         inv_freq, ring_k, ring_v, draft, nullptr, &dist))
                             throw qr_error{};
                     }
                     if (aborted) { why = 2; break; }
                     int T = max_fit_T;
-                    if (smp && sampling.temp > 0.0f && max_fit_T > 2) {
-                        double s = 1.0, e2 = 1.0, e4 = 1.0, e8 = 1.0;
+                    if (dyn_t && max_fit_T > 2) {
+                        // Expected accepted tokens E[acc](T) = 1 + sum_{j=0}^{T-2} prod_{k<=j} p_k
+                        // Pick T in {2, 3, 4, 8} maximizing E[acc](T) / round_latency_ms(T).
+                        double s = 1.0, e2 = 1.0, e3 = 1.0, e4 = 1.0, e8 = 1.0;
                         for (int k = 0; k < DFF_P; ++k) {
                             s *= (double) std::clamp(dist.picked_q[k], 0.05f, 0.98f);
                             if (k < 1) e2 += s;
+                            if (k < 2) e3 += s;
                             if (k < 3) e4 += s;
                             e8 += s;
                         }
                         int best_T = 2;
-                        double best_rate = e2 / 11.0;
-                        if (max_fit_T >= 4 && e4 / 14.5 > best_rate) { best_T = 4; best_rate = e4 / 14.5; }
+                        double best_rate = e2 / 10.0;
+                        if (max_fit_T >= 3 && e3 / 11.5 > best_rate) { best_T = 3; best_rate = e3 / 11.5; }
+                        if (max_fit_T >= 4 && e4 / 13.0 > best_rate) { best_T = 4; best_rate = e4 / 13.0; }
                         if (max_fit_T >= 8 && e8 / 16.5 > best_rate) { best_T = 8; }
                         T = best_T;
                     }
+                    if (T == 2) ++n_t2;
+                    else if (T == 3) ++n_t3;
+                    else if (T == 4) ++n_t4;
+                    else ++n_t8;
                     const int n_draft = T - 1;
                     int vtoks[Q4_TMAX] = {};
                     int vbest[Q4_TMAX] = {};
@@ -558,9 +568,10 @@ public:
                     if (!why) why = callback_stop;
                 }
                 if (log)
-                    fprintf(stderr, "qwen4 dflash2: T<=%d accepted %d/%d proposals (%d cycles, %.2f tok/cycle)\n",
-                            max_t, accepted, proposals, st.decode_cycles,
-                            st.decode_cycles ? (double) st.n_gen / st.decode_cycles : 0.0);
+                    fprintf(stderr, "qwen4 dflash2: T<=%d dyn=%d accepted %d/%d proposals (%d cycles, %.2f tok/cycle | T2=%d T3=%d T4=%d T8=%d)\n",
+                            max_t, (int) dyn_t, accepted, proposals, st.decode_cycles,
+                            st.decode_cycles ? (double) st.n_gen / st.decode_cycles : 0.0,
+                            n_t2, n_t3, n_t4, n_t8);
             } else if (engine.use_mtp && (max_new > 1 || rr_live)) {
                 per_round = true;
                 mtp_ran = true;
