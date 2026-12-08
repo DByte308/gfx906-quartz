@@ -1,4 +1,5 @@
 // host only: hparams from the GGUF. Shared headers first, then the arch in namespace q35.
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
