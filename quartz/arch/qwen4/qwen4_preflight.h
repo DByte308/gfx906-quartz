@@ -62,7 +62,7 @@ inline double q40_round_bytes() {
     constexpr int Q40_ROUND_ROWS = 2;   // Q4_TMAX - 1, qwen4_cycle.h
     const int nrecr = q4_stage_recr(0);
     const double gdn = (double) nrecr * Q40_ROUND_ROWS * (2 * (CCH / 2) + 2 * (HV / 2)) * 4;
-    return gdn + (double) (Q40_ROUND_ROWS + 3) * HCD * 4 + 64;
+    return gdn + (double) (Q40_ROUND_ROWS + 3) * HCD * 4 + 128;
 }
 inline bool q40_batched_prefill() {
     const char * mode = qz_env_str("QWEN4_PREFILL");

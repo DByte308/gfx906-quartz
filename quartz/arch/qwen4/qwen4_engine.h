@@ -12,6 +12,7 @@ struct q4c_card {
     q4c_args h{}, rows[Q4_TMAX];
     q4c_args draft_h[Q4_MTP_TMAX];   // host copies of the draft args, for set_mm's re-upload
     q4c_args * d = nullptr, * verify = nullptr, * draft = nullptr;
+    float * draft_R = nullptr, * draft_R_tmp = nullptr;
     q4c_args * batch_verify = nullptr;
     q4c_args batch_rows[Q4_BMAX]{};
     float * slot_recr[Q4_BMAX] = {};
@@ -342,6 +343,7 @@ struct q4c_engine : qr_engine {
             const auto & K = C[c];
             bind(M.L[0], K, MTP);
             M.R = alloc<float>(HCD, false);
+            Q.draft_R = M.R;
             M.head_norm = K.mtp_head_norm;
             M.head_down = K.mtp_head_down;
             M.head_up = K.mtp_head_up;
@@ -354,6 +356,7 @@ struct q4c_engine : qr_engine {
             for (int t = 1; t < Q4_MTP_TMAX; ++t) {
                 q4c_args M_cu = M;
                 M_cu.R = alloc<float>(HCD, false);
+                if (t == 1) Q.draft_R_tmp = M_cu.R;
                 M_cu.inv = alloc<float>(HC, false);
                 M_cu.li = alloc<float>(HCR + HC, false);
                 M_cu.mixed = alloc<float>(D, false);
@@ -418,6 +421,14 @@ struct q4c_engine : qr_engine {
             on(c);
             QR_CHECK(hipDeviceSynchronize());
             qz_xerr_check(c, Y[c].h.xerr, (long long) pos);
+        }
+    }
+
+    void copy_draft_R() {
+        for (int lc = 0; lc < 2; ++lc) {
+            const int c = Q4_HEAD0 + lc;
+            on(c);
+            QR_CHECK(hipMemcpy(Y[c].draft_R_tmp, Y[c].draft_R, HCD * sizeof(float), hipMemcpyDeviceToDevice));
         }
     }
 
