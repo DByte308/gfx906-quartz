@@ -130,7 +130,7 @@ struct ink2_ctx : qz_ctx {
         const int nt = inkling2v::qz_vision_encode(vis, bytes, n, &gx, &gy);
         ICHECK(hipSetDevice(qz_dev_of(0)));
         if (nt <= 0) return -1;
-        if ((int) imgs.size() >= 8) imgs.erase(std::min_element(imgs.begin(), imgs.end(), [](const img & a, const img & b) { return a.use < b.use; }));
+        if ((int) imgs.size() >= qz_img_cache_cap()) imgs.erase(std::min_element(imgs.begin(), imgs.end(), [](const img & a, const img & b) { return a.use < b.use; }));
         img im;
         im.hash = h; im.id = img_next++; im.nx = gx; im.ny = gy; im.use = ++img_clock;
         im.rows.resize((size_t) nt * D);

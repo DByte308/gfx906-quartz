@@ -127,9 +127,9 @@ server log, not a dropped connection.
   half-written call stays in `content`. Each architecture parses its own format
   (`quartz/server/dialects.py`).
 - Images must be base64 `data:` URLs and need `--mmproj`; otherwise HTTP 400. A
-  request carries at most 8 images, the size of the engine's image cache. Its
-  encode and its generate hold the image lock together: another request's
-  encode cannot evict them, and more than 8 in one request is a 400. Text-only
+  request carries at most `QZ_IMG_CACHE` images (default 128), the size of the
+  engine's image cache. Its encode and its generate hold the image lock together:
+  another request's encode cannot evict them, and more than that in one request is a 400. Text-only
   requests do not wait on it. An image request is never sliced or batched.
 - `timings` follows llama-server: tokens from the prefix cache, prompt and
   decode counts, times and speeds.

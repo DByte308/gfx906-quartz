@@ -139,7 +139,7 @@ class QzSampling(ctypes.Structure):
 class QzInfo(ctypes.Structure):
     _fields_ = [("arch", ctypes.c_char * 32), ("name", ctypes.c_char * 128), ("n_vocab", ctypes.c_int),
                 ("max_ctx", ctypes.c_int), ("img_pad", ctypes.c_int), ("vision", ctypes.c_int),
-                ("dspine", ctypes.c_int)]
+                ("dspine", ctypes.c_int), ("img_cache", ctypes.c_int)]
 
 
 
@@ -163,7 +163,7 @@ class QzReqC(ctypes.Structure):
 SEND_TIMEOUT = 60
 WATCH_POLL = 0.2        # s between the disconnect watcher's looks at the request socket
 MAX_BODY = 64 << 20     # largest POST body: images travel base64 in it
-IMAGE_CACHE = 8         # images the engine keeps per arch (capi.h: the 8-entry LRU)
+IMAGE_CACHE = 8         # the engine's image cache when its library predates qz_model_info.img_cache
 
 
 class ClientWatch:
@@ -267,10 +267,11 @@ class Engine:
             r"(<\|[^<>|\s]+\|>|" + "|".join(map(re.escape, tags)) + ")"
         ) if tags else _SPECIAL_RE
         self.img_pad = self.info.img_pad
+        self.img_cache = self.info.img_cache or IMAGE_CACHE   # QZ_IMG_CACHE, default 128
         # Requests run one at a time on the engine's queue, so text-only generates need
         # no lock here. Images keep one: a request with images holds it from its encode
         # to the end of its generate, so another request's encode cannot evict those
-        # images from the 8-entry LRU cache.
+        # images from the LRU cache.
         self.img_lock = threading.RLock()
         self.template = self._load_template()
 
@@ -1564,9 +1565,9 @@ class Handler(BaseHTTPRequestHandler):
                 blobs = extract_images(req.get("messages"))
                 if blobs and not self.eng.vision:
                     return self._err(400, "image input needs the server started with --mmproj")
-                if len(blobs) > IMAGE_CACHE:
+                if len(blobs) > self.eng.img_cache:
                     return self._err(400, "a request can carry at most %d images, the size of the engine's image cache"
-                                     % IMAGE_CACHE)
+                                     " (QZ_IMG_CACHE)" % self.eng.img_cache)
                 kw, no_think = self._template_kwargs(req)
                 tags = self.eng.dialect.template_tags
                 text = self.eng.render(escape_specials(normalize_messages(req.get("messages", [])), tags),
@@ -1587,7 +1588,7 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:                   # a template that refuses the request, mostly
             return self._err(400, "prompt: %s" % e)
         # An image request keeps the image lock from its encode to the end of its generate:
-        # another request's encode in between could evict these images from the 8-entry
+        # another request's encode in between could evict these images from the
         # cache. Text-only requests never take it.
         if blobs:
             with self.eng.img_lock:

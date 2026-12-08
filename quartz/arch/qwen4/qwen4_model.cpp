@@ -2068,7 +2068,7 @@ int q4_ctx::image_add(const void * bytes, size_t n, int * nx, int * ny) {
     int gx = 0, gy = 0;
     const int nt = qwen3vl::qz_vision_encode(vis, bytes, n, &gx, &gy);
     if (nt <= 0) return -1;
-    const int cap = 8;
+    const int cap = qz_img_cache_cap();
     if ((int) imgs.size() >= cap) {
         auto lru = std::min_element(imgs.begin(), imgs.end(),
                                     [](const q4_ctx::img & a, const q4_ctx::img & b) { return a.use < b.use; });

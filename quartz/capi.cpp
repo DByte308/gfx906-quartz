@@ -59,6 +59,7 @@ int qz_model_info_get(const qz_ctx * c, qz_model_info * out) {
     if (!c || !out) return -1;
     memset(out, 0, sizeof(*out));
     out->img_pad = -1;
+    out->img_cache = qz_img_cache_cap();
     c->info(out);
     return 0;
 }

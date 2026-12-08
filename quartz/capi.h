@@ -84,12 +84,14 @@ typedef struct qz_model_info {
     int img_pad;            // image placeholder token, -1 when the arch takes no images
     int vision;             // 1: a projector is attached (qz_vision_attach)
     int dspine;             // 1: decodes on the DSpine block drafter
+    int img_cache;          // images the encoded-image cache holds: the most a request can carry
 } qz_model_info;
 int      qz_model_info_get(const qz_ctx * c, qz_model_info * out);   // 0 ok
 
 // images (projector GGUF, e.g. qwen3vl_merger for qwen35)
 int      qz_vision_attach(qz_ctx * c, const char * mmproj);   // 0 ok
-// encodes an image (jpg / png / bmp / gif) into the 8-entry LRU cache and returns
+// encodes an image (jpg / png / bmp / gif) into the LRU cache (QZ_IMG_CACHE entries,
+// default 128: qz_model_info.img_cache) and returns
 // its id, or -1. nx * ny is the number of <|image_pad|> tokens the prompt needs.
 int      qz_image_add(qz_ctx * c, const void * bytes, size_t n, int * nx, int * ny);
 double   qz_image_last_ms(const qz_ctx * c);                  // last encode, 0 on a hit
