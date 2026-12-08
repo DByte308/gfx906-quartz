@@ -128,6 +128,9 @@ struct qr_card {
     float * gdn_hist[NL] = {}, * gdn_state[NL] = {};
     __half * kc[NLA] = {}, * vc[NLA] = {};
     float * recurrent = nullptr, * ple_hist = nullptr;
+    int pool_pages = 0;            // physical 64-row pages (last page is unmapped sink)
+    int * ptab_d = nullptr;        // device page table [n_logical]
+    std::vector<int> ptab_h;       // host mirror of ptab_d
 };
 
 static qw qr_q8(const qz_loader & L, const std::string & name) {
@@ -230,6 +233,13 @@ struct qr_engine {
             // copy per card. The layer kernels still use their individual views.
             K.recurrent = alloc<float>(QR_RECURRENT);
             float * recurrent = K.recurrent;
+            const int n_logical = (capacity + 63) / 64;
+            K.pool_pages = n_logical + 1;   // +1 unmapped sink page
+            const size_t pool_rows = (size_t) K.pool_pages * 64;
+            K.ptab_h.resize(n_logical);
+            for (int p = 0; p < n_logical; ++p) K.ptab_h[p] = p;
+            K.ptab_d = alloc<int>(n_logical, false);
+            QR_CHECK(hipMemcpy(K.ptab_d, K.ptab_h.data(), (size_t) n_logical * sizeof(int), hipMemcpyHostToDevice));
             auto bn = [](int il, const char * s) { return "blk." + std::to_string(il) + "." + s; };
             for (int il = 0; il < (use_mtp ? NLA : NL); il++) {
                 if (!q4_owns_layer(c, il)) continue;
@@ -260,8 +270,8 @@ struct qr_engine {
                     l.wo = qr_q8(L, bn(il, "attn_output.weight"));
                     l.qn = qr_f32(L, bn(il, "attn_q_norm.weight"));
                     l.kn = qr_f32(L, bn(il, "attn_k_norm.weight"));
-                    K.kc[il] = alloc<__half>((size_t) capacity * HD);
-                    K.vc[il] = alloc<__half>((size_t) capacity * HD);
+                    K.kc[il] = alloc<__half>(pool_rows * HD);
+                    K.vc[il] = alloc<__half>(pool_rows * HD);
                     if (sparse_attention) {
                         auto weight = [&](const char * name, int rows, const uint16_t *& raw_out) {
                             const int n = rows * D;
@@ -276,8 +286,8 @@ struct qr_engine {
                         l.index.wk = weight("indexer.k_proj.weight", IDXD, l.index.wk_bf16);
                         l.index.qnorm = qr_f32(L, bn(il, "indexer.q_norm.weight"));
                         l.index.knorm = qr_f32(L, bn(il, "indexer.k_norm.weight"));
-                        l.index.raw = alloc<__half>((size_t) capacity * IDXD, false);
-                        l.index.pooled = alloc<__half>((size_t) (capacity / CRATIO) * IDXD, false);
+                        l.index.raw = alloc<__half>(pool_rows * IDXD, false);
+                        l.index.pooled = alloc<__half>((pool_rows / CRATIO) * IDXD, false);
                     }
                 }
                 l.router = qr_f32(L, bn(il, "ffn_gate_inp.weight"));

@@ -6,6 +6,14 @@ constexpr int QSA_POOLS = QSA_SHORT_POOLS;
 constexpr int QSA_KEEP = IDX_TOPK / CRATIO;
 constexpr int QSA_PF_THREADS = 256;
 
+// 64-row VRAM page indirection (ptab == nullptr -> identity mapping)
+__device__ __forceinline__ int q4_phys_row(const int * __restrict__ ptab, int pos) {
+    return ptab ? ((ptab[pos >> 6] << 6) | (pos & 63)) : pos;
+}
+__device__ __forceinline__ int q4_phys_pool(const int * __restrict__ ptab, int pool) {
+    return ptab ? ((ptab[pool >> 4] << 4) | (pool & 15)) : pool;
+}
+
 struct qsa_layer {
     const float * wq = nullptr;
     const float * wk = nullptr;
@@ -43,9 +51,11 @@ __device__ __forceinline__ float2 qsa_norm_rope(float lo, float hi, const float 
 }
 
 __device__ __forceinline__ void qsa_pool(const qsa_layer & layer, int pool,
-                                         int pt, int py, int px, float base, float eps) {
+                                         int pt, int py, int px, float base, float eps,
+                                         const int * ptab = nullptr) {
     const int lane = threadIdx.x & 63;
-    const __half * raw = layer.raw + (size_t) pool * CRATIO * IDXD;
+    const int pp = q4_phys_pool(ptab, pool);
+    const __half * raw = layer.raw + (size_t) pp * CRATIO * IDXD;
     float lo = 0.f, hi = 0.f;
     #pragma unroll
     for (int j = 0; j < CRATIO; ++j) {
@@ -55,7 +65,7 @@ __device__ __forceinline__ void qsa_pool(const qsa_layer & layer, int pool,
     // a pooled key is rotated to the M-RoPE position of its first member, as llama.cpp's
     // new_pool_pos does
     const float2 key = qsa_norm_rope(lo / CRATIO, hi / CRATIO, layer.knorm, pt, py, px, base, eps);
-    __half * dst = layer.pooled + (size_t) pool * IDXD;
+    __half * dst = layer.pooled + (size_t) pp * IDXD;
     dst[lane] = __float2half(key.x);
     dst[lane + 64] = __float2half(key.y);
 }
@@ -69,7 +79,8 @@ __device__ __forceinline__ void qsa_query(float * q, const float * norm,
 }
 
 __device__ __forceinline__ void qsa_scores(const __half * pooled, const float * q, float * scores,
-                                           int complete, int worker, int workers) {
+                                           int complete, int worker, int workers,
+                                           const int * ptab = nullptr) {
     const int lane = threadIdx.x & 63;
     float lo[NIDX], hi[NIDX];
     #pragma unroll
@@ -78,7 +89,7 @@ __device__ __forceinline__ void qsa_scores(const __half * pooled, const float * 
         hi[h] = q[h * IDXD + lane + 64];
     }
     for (int p = worker; p < complete; p += workers) {
-        const __half * key = pooled + (size_t) p * IDXD;
+        const __half * key = pooled + (size_t) q4_phys_pool(ptab, p) * IDXD;
         const float k0 = __half2float(key[lane]), k1 = __half2float(key[lane + 64]);
         float sum = 0.f;
         #pragma unroll
@@ -560,13 +571,13 @@ __device__ __forceinline__ void qsa_compact(const uint8_t * keep, int complete, 
 }
 
 __global__ void qsa_score_tiles(const __half * pooled, const float * q, float * scores,
-                                int first_pos, int stride) {
+                                int first_pos, int stride, const int * ptab = nullptr) {
     const int row = blockIdx.y;
     const int first = blockIdx.x * QSA_SCORE_TILE;
     const int end = min(first + QSA_SCORE_TILE, (first_pos + row + 1) / CRATIO);
     if (first >= end) return;
     qsa_scores(pooled, q + (size_t) row * NIDX * IDXD, scores + (size_t) row * stride,
-               end, first + (threadIdx.x >> 6), QSA_PF_THREADS / 64);
+               end, first + (threadIdx.x >> 6), QSA_PF_THREADS / 64, ptab);
 }
 
 // The prefill scores for a tile of rows at once. qsa_score_tiles spends one wave-wide sum per
@@ -578,7 +589,8 @@ __global__ void qsa_score_tiles(const __half * pooled, const float * q, float * 
 // One query row per wave keeps two waves resident per SIMD on gfx906.
 constexpr int QSG_ROWS = 1, QSG_WAVES = 4, QSG_SUB = 64, QSG_PAD = 24;
 __global__ void __launch_bounds__(256) qsa_score_gemm(const __half * __restrict__ pooled, const float * __restrict__ q,
-                                                      float * __restrict__ scores, int first_pos, int stride, int nrows) {
+                                                      float * __restrict__ scores, int first_pos, int stride, int nrows,
+                                                      const int * __restrict__ ptab = nullptr) {
     __shared__ __attribute__((aligned(16))) __half ks[QSG_SUB][8][QSG_PAD];   // [pool][c][lo m 0..7 | hi m 0..7]
     const int t = threadIdx.x, w = t >> 6, lane = t & 63, c = lane & 7, slot = lane >> 3;
     const int rb = blockIdx.y * QSG_ROWS * QSG_WAVES, row0 = rb + w * QSG_ROWS;
@@ -607,7 +619,7 @@ __global__ void __launch_bounds__(256) qsa_score_gemm(const __half * __restrict_
         for (int i = t; i < QSG_SUB * (IDXD / 8); i += 256) {
             const int pl = i / (IDXD / 8), e0 = (i % (IDXD / 8)) * 8, pp = base + pl;
             uint4 v = make_uint4(0, 0, 0, 0);
-            if (pp < end) v = *(const uint4 *) (pooled + (size_t) pp * IDXD + e0);
+            if (pp < end) v = *(const uint4 *) (pooled + (size_t) q4_phys_pool(ptab, pp) * IDXD + e0);
             const __half * hv = (const __half *) &v;
             const int m = (e0 & 63) >> 3, off = e0 >= 64 ? 8 : 0;
             #pragma unroll
@@ -661,15 +673,21 @@ __global__ void qsa_mask_large(const float * scores, uint8_t * keep, int first_p
                                       (first_pos + row + 1) / CRATIO, work);
 }
 
-__global__ void qsa_store_raw(const float * from, __half * raw, int count) {
+__global__ void qsa_store_raw(const float * from, __half * raw, int count,
+                              int first_pos = 0, const int * ptab = nullptr) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < count) raw[i] = __float2half(from[i]);
+    if (i < count) {
+        const int row = i / IDXD, col = i % IDXD;
+        const int pr = q4_phys_row(ptab, first_pos + row);
+        raw[(size_t) pr * IDXD + col] = __float2half(from[i]);
+    }
 }
 
-__global__ void qsa_pool_rows(qsa_layer layer, int first, const int * rope3, float base, float eps) {
+__global__ void qsa_pool_rows(qsa_layer layer, int first, const int * rope3, float base, float eps,
+                              const int * ptab = nullptr) {
     const int pool = first + blockIdx.x, j = pool * CRATIO;
-    if (rope3) qsa_pool(layer, pool, rope3[3 * j], rope3[3 * j + 1], rope3[3 * j + 2], base, eps);
-    else qsa_pool(layer, pool, j, j, j, base, eps);
+    if (rope3) qsa_pool(layer, pool, rope3[3 * j], rope3[3 * j + 1], rope3[3 * j + 2], base, eps, ptab);
+    else qsa_pool(layer, pool, j, j, j, base, eps, ptab);
 }
 
 __global__ void qsa_query_rows(float * query, const float * norm, int first_pos, const int * rope3, float base, float eps) {
@@ -679,11 +697,11 @@ __global__ void qsa_query_rows(float * query, const float * norm, int first_pos,
 }
 
 __global__ void qsa_mask_rows(const __half * pooled, const float * q, uint8_t * keep,
-                              int first_pos, int stride) {
+                              int first_pos, int stride, const int * ptab = nullptr) {
     __shared__ float scores[QSA_POOLS];
     __shared__ qsa_sort<QSA_PF_THREADS>::storage_type sorting;
     const int row = blockIdx.x, complete = (first_pos + row + 1) / CRATIO;
-    qsa_scores(pooled, q + (size_t) row * NIDX * IDXD, scores, complete, threadIdx.x >> 6, QSA_PF_THREADS / 64);
+    qsa_scores(pooled, q + (size_t) row * NIDX * IDXD, scores, complete, threadIdx.x >> 6, QSA_PF_THREADS / 64, ptab);
     __syncthreads();
     qsa_select<QSA_PF_THREADS>(scores, keep + (size_t) row * stride, complete, sorting);
 }

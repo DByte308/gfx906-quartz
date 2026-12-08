@@ -1,6 +1,7 @@
 // Qwen4-35B-A3B (qwen4exp): the TP2 text engine and its GGUF shape probe.
 #include "qwen4_prelude.h"
 
+#include "core/batch.h"
 #include "core/spec_accept.h"
 #include "core/switch.h"
 #include "qwen4_dflash2_context_kernels.h"
@@ -243,6 +244,12 @@ struct q4_round_hdr {
     int cu_pos[Q4_MTP_TMAX - 1] = {};
 };
 
+struct q4_bstream;
+struct q4_bslot {
+    bool on = false;
+    std::vector<int> tab;
+};
+
 class q4_ctx final : public qz_ctx {
 public:
     q4p_engine engine;
@@ -291,6 +298,19 @@ public:
     // batched prefill's chunk boundaries end the generate with stop 5, a decode-end
     // snapshot taken; without it requests run to completion (today's behaviour)
     bool supports_yield() const override { return q40_yield_enabled(); }
+    int max_batch() const override {
+        return (q40_yield_enabled() && engine.use_batch && seq.npg > 0 && !fast_draft && !prefix.slots.empty()) ? Q4_BMAX : 1;
+    }
+    bool batchable(const qz_req & r) const override {
+        if (max_batch() < 2 || r.n_images || r.max_new < 1 || r.n_prompt < 1 || r.n_prompt + 1 >= engine.capacity) return false;
+        qz_sampling m;
+        return r.greedy || qz_sampling_from_c(&r.smp, m);
+    }
+    void decode_batch(qz_req * const * rs, int n) override;   // qwen4_batch.h
+    void take_slot(int sl, int end);
+    bool grow_slot(int sl, int upto);
+    void clear_slot(int sl, bool upload = true);
+    void flush_slot_mtp(q4_bstream & b);
 
     ~q4_ctx() override {
         for (int c = 0; c < QZ_NC; ++c) {
@@ -361,6 +381,7 @@ public:
     bool load(const char * model, const qz_gguf & gguf, const char * draft, const qz_gguf & dg) {
         engine.use_mtp = q40_mtp_enabled();
         engine.use_verify = (draft != nullptr) || (engine.use_mtp && pl_max_t_cfg() > Q4_MTP_TMAX);
+        engine.use_batch = !draft && q40_yield_enabled() && qz_env_int("QZ_KV_POOL", 1) != 0 && qz_env_int("QZ_SCHED_BATCH", 1) != 0;
         if (!engine.load(model, gguf) || !engine.pf_alloc()) return false;
         if (draft) {
             engine.df_cache = std::make_unique<q4_df_cache>();
@@ -575,7 +596,7 @@ public:
             for (int q = 0; q < n_prompt; q++)
                 keys[q] = irow.empty() || irow[q] < 0 ? (uint64_t) (uint32_t) prompt[q] : row_hash[irow[q]];
             seq.live_rows = (int) prefix.keys.size();
-            win.init(n_prompt, max_new, Q4_TMAX - 1, max_ctx());
+            win.init(n_prompt, batch_cap >= 0 ? 0 : max_new, batch_cap >= 0 ? 0 : Q4_TMAX - 1, max_ctx());
             int next = prefill(prompt, n_prompt, keys, st, mm.n_pos ? &mm : nullptr);
             const auto decode = clock::now();
             st.prefill_ms = std::chrono::duration<double, std::milli>(decode - start).count();
@@ -584,6 +605,7 @@ public:
                 res.yielded = yl;   // a yield mid-prefill: the chunks done are its progress
                 return finish(aborted ? 2 : yl ? 5 : -1);
             }
+            if (batch_cap >= 0) return finish(0);
             // the prefill/decode hand-over: what the prompt cost, and the drafter decode
             // starts on (the switch mode starts on MTP)
             if (max_new > 1) {
@@ -1540,6 +1562,9 @@ private:
     qz_pcache prefix;
     std::vector<uint64_t> df_keys;   // the DFlash2 path's row keys of the last prompt
     int message_start = -1;
+    int batch_cap = -1;
+    bool batch_resident = false;
+    q4_bslot bs[Q4_BMAX];
 
     // the store's positional arrays in the gathered page block, per card
     struct seq_buf { char * dev; size_t off, slice; };
@@ -1681,6 +1706,24 @@ private:
                 j += n;
             }
         };
+        sh.page_dup = [this](int i, int src, int dst, hipStream_t stm) {
+            QR_CHECK(hipSetDevice(qz_dev_of(i)));
+            for (const auto & b : seq_bufs[i])
+                QR_CHECK(hipMemcpyAsync(b.dev + (size_t) dst * b.slice, b.dev + (size_t) src * b.slice,
+                                        b.slice, hipMemcpyDeviceToDevice, stm));
+        };
+        sh.bind = [this](const std::vector<int> & tab) {
+            const int n_logical = (int) engine.C[0].ptab_h.size();
+            const int trash = engine.C[0].pool_pages - 1;
+            for (int c = 0; c < QZ_NC; ++c) {
+                engine.on(c);
+                QR_CHECK(hipDeviceSynchronize());
+                auto & ph = engine.C[c].ptab_h;
+                for (int p = 0; p < n_logical; ++p)
+                    ph[p] = (p < (int) tab.size() && tab[p] >= 0) ? tab[p] : trash;
+                QR_CHECK(hipMemcpy(engine.C[c].ptab_d, ph.data(), (size_t) n_logical * sizeof(int), hipMemcpyHostToDevice));
+            }
+        };
         sh.blob_bytes = [this](int) { return seq_blob_bytes; };
         sh.blob_copy = [this](int i, void * host, int dir, hipStream_t stm) {   // recurrent, mtp_hidden, the round
             QR_CHECK(hipSetDevice(qz_dev_of(i)));
@@ -1720,6 +1763,13 @@ private:
         if (!seq.init(sh, QZ_NC, streams)) {
             fprintf(stderr, "qwen4: sequence store off (no host staging or QZ_KV_STORE=0)\n");
             return;
+        }
+        if (qz_env_int("QZ_KV_POOL", 1) != 0 && !engine.df_cache) {
+            const int n = engine.C[0].pool_pages - 1;
+            const int cap = qz_env_int("QZ_KV_POOL_PAGES", n);
+            seq.init_pool(std::max(1, std::min(n, cap)), n);
+            seq.live_keys = &prefix.keys;
+            fprintf(stderr, "qwen4: VRAM KV page pool on: %d pages (%d rows)\n", seq.npg, seq.npg * 64);
         }
     }
 
@@ -1848,7 +1898,14 @@ private:
         // resident snapshots (qz_seq_enter), so pc.prefill's match finds both.
         const int end = n - 1;
         const std::atomic<int> * yfl = (!req_img && q40_yield_enabled()) ? &yield_flag : nullptr;
-        qz_seq_begin(seq, prefix, swap_hk, res, k, req_id);
+        if (batch_resident) {
+            batch_resident = false;
+            res.live_ok = false;
+            res.yielded = false;
+            res.req = req_id;
+        } else {
+            qz_seq_begin(seq, prefix, swap_hk, res, k, req_id);
+        }
         qz_seq_enter(seq, prefix, swap_hk, k, n, owner_req);
         if (!q40_yield_enabled())   // today's owner rule (0 without a session id): slot
             prefix.owner = owner_req.empty() ? 0 : qz_pcache::owner_hash(owner_req.data(), owner_req.size());
@@ -1907,7 +1964,43 @@ private:
             // pc.prefill restored it; any other depth would be a bug, refused.
             if (start != end) { prefix.drop(); return -1; }
             sync_prefill();
+            if (batch_cap >= 0) {
+                const int k = std::min(rr_hdr.prev_n_acc, std::max(0, end - 1 - rr_hdr.last_pos));
+                if (k > 0) {
+                    if (engine.use_mtp && rr_hdr.cu_pos[0] < end) {
+                        if (!seq.ensure(rr_hdr.cu_pos[0], end - 1)) {
+                            prefix.drop();
+                            return -1;
+                        }
+                        seq.commit();
+                    }
+                    engine.commit_pending(end, k);
+                    if (engine.use_mtp) {
+                        for (int r = 0; r < k; ++r) {
+                            const float * hid[2] = { engine.Y[Q4_HEAD0].rows[r].R, engine.Y[Q4_HEAD0 + 1].rows[r].R };
+                            engine.mtp_fill(&rr_hdr.cu_tok[r], rr_hdr.cu_pos[r], 1, hid);
+                        }
+                    }
+                }
+                if (engine.use_mtp && rr_hdr.last_pos >= 0) {
+                    for (int lc = 0; lc < 2; ++lc) {
+                        const int c = Q4_HEAD0 + lc;
+                        engine.on(c);
+                        QR_CHECK(hipMemcpyAsync(engine.C[c].mtp_hidden, engine.Y[c].rows[k].R,
+                                                HCD * sizeof(float), hipMemcpyDeviceToDevice, engine.P[c].st));
+                    }
+                }
+                sync_prefill();
+                rr_live = false;
+                take_slot(batch_cap, end);
+                return 0;
+            }
             return prompt[end];
+        }
+        if (batch_cap >= 0) {
+            sync_prefill();
+            take_slot(batch_cap, end);
+            return 0;
         }
         return prefill_tail(prompt, end, st, mm);
     }
@@ -2085,6 +2178,8 @@ int q4_ctx::image_add(const void * bytes, size_t n, int * nx, int * ny) {
 }
 
 double q4_ctx::image_last_ms() const { return vis ? qwen3vl::qz_vision_last_ms(vis) : 0.0; }
+
+#include "qwen4_batch.h"
 
 static qz_ctx * create(const char * model, const qz_create_opts & o) try {
     qz_gguf g;

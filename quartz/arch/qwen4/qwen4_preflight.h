@@ -115,6 +115,9 @@ inline bool q40_ledger(const qz_gguf & g, int ctx, q40_plan & p, const double * 
     p.fixed = q40_state_bytes() + Q40_PF_FIXED + Q40_PF_HEADROOM;
     if (q40_mtp_enabled())
         p.fixed += q40_state_bytes() + (double) P4_M * HCD * sizeof(float) + 32e6;
+    if (qz_env_on("QZ_QWEN4_YIELD") && !q40_dflash2_enabled() &&
+        qz_env_int("QZ_KV_POOL", 1) != 0 && qz_env_int("QZ_SCHED_BATCH", 1) != 0)
+        p.fixed += 4.0 * q40_state_bytes() + (q40_mtp_enabled() ? 4.0 * 256.0 * HCD * sizeof(float) : 0.0);
     char vterm[48] = "";
     if (p.vision > 0) snprintf(vterm, sizeof vterm, " + vision %.2f", p.vision / 1e9);
     fprintf(stderr, "qwen4: memory per card: weights %.2f + context/indexer %.2f (ctx %d) + state and buffers %.2f%s = %.2f GB",

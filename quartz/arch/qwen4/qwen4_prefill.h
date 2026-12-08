@@ -865,7 +865,8 @@ __global__ void __launch_bounds__(HD) k4_attn_prep(const float * __restrict__ qg
                                                    const float * __restrict__ vr, const float * __restrict__ qnw,
                                                    const float * __restrict__ knw, __half * __restrict__ q16,
                                                    __half * __restrict__ kc, __half * __restrict__ vc,
-                                                   int p0, float base, float eps, const int * rope3 = nullptr) {
+                                                   int p0, float base, float eps, const int * rope3 = nullptr,
+                                                   const int * __restrict__ ptab = nullptr) {
     __shared__ float sx[HD], red[HD / 64];
     constexpr int heads = KV_ONLY ? 1 : QR_HQL + 1;
     const int row = blockIdx.x / heads, h = KV_ONLY ? QR_HQL : blockIdx.x % heads;
@@ -892,7 +893,7 @@ __global__ void __launch_bounds__(HD) k4_attn_prep(const float * __restrict__ qg
         o = t < ROPE / 2 ? sx[i] * c - sx[i + ROPE / 2] * sn : sx[i] * sn + sx[i + ROPE / 2] * c;
     }
     if (h < QR_HQL) q16[((size_t) row * QR_HQL + h) * HD + t] = __float2half(o);
-    else { kc[(size_t) pos * HD + t] = __float2half(o); vc[(size_t) pos * HD + t] = __float2half(vr[(size_t) row * HD + t]); }
+    else { const int pr = q4_phys_row(ptab, pos); kc[(size_t) pr * HD + t] = __float2half(o); vc[(size_t) pr * HD + t] = __float2half(vr[(size_t) row * HD + t]); }
 }
 
 typedef _Float16 p4_h2 __attribute__((ext_vector_type(2)));
@@ -945,7 +946,8 @@ __global__ void __launch_bounds__(512, 1) p4_flash2(
         const __half * __restrict__ q16, const __half * __restrict__ kv_k, const __half * __restrict__ kv_v,
         const float * __restrict__ qg, int p0, int n, float * __restrict__ out,
         const uint8_t * keep, int first_sparse, int index_stride,
-        const int * __restrict__ tiles, const int * __restrict__ tcount, int tstride) {
+        const int * __restrict__ tiles, const int * __restrict__ tcount, int tstride,
+        const int * __restrict__ ptab = nullptr) {
     constexpr int KT = 16, KS = 264, NW = 8, NT = 512, DW = 256 / NW, QB = 64, QL = 2, KG = 2, KL = KT / KG;
     __shared__ __attribute__((aligned(16))) __half Ks[KT * KS], Vs[KT * KS];
     __shared__ __attribute__((aligned(16))) float Sp[NW][QB][KT];
@@ -983,13 +985,13 @@ __global__ void __launch_bounds__(512, 1) p4_flash2(
         for (int u = 0; u < LPT; u++) {
             const int idx = t + u * NT, kp = kt + (idx >> 5), lc = (idx & 31) * 8;
             nk[u] = make_uint4(0, 0, 0, 0);
-            if (kp <= kmax) nk[u] = *(const uint4 *) (kv_k + (size_t) kp * HD + lc);
+            if (kp <= kmax) nk[u] = *(const uint4 *) (kv_k + (size_t) q4_phys_row(ptab, kp) * HD + lc);
         }
         {
             const int ke = kt + 2 * w, dd = lane * 4;
             ve = vo = make_uint2(0, 0);
-            if (ke <= kmax)     ve = *(const uint2 *) (kv_v + (size_t) ke * HD + dd);
-            if (ke + 1 <= kmax) vo = *(const uint2 *) (kv_v + (size_t) (ke + 1) * HD + dd);
+            if (ke <= kmax)     ve = *(const uint2 *) (kv_v + (size_t) q4_phys_row(ptab, ke) * HD + dd);
+            if (ke + 1 <= kmax) vo = *(const uint2 *) (kv_v + (size_t) q4_phys_row(ptab, ke + 1) * HD + dd);
         }
     };
     auto storeK = [&]() {
@@ -1138,7 +1140,7 @@ __global__ void __launch_bounds__(256) k4_qsa_compact_rows(
 __global__ void __launch_bounds__(512, 1) p4_flash_gather(
         const __half * __restrict__ q16, const __half * __restrict__ kv_k, const __half * __restrict__ kv_v,
         const float * __restrict__ qg, int p0, int first_sparse, const int * __restrict__ glist_all,
-        float * __restrict__ out) {
+        float * __restrict__ out, const int * __restrict__ ptab = nullptr) {
     __shared__ __attribute__((aligned(16))) __half buf[Q4_FL_TP * HD];
     __shared__ __attribute__((aligned(16))) __half pw[QR_HQL * Q4_FL_TP];
     __builtin_amdgcn_s_dcache_inv();
@@ -1161,7 +1163,7 @@ __global__ void __launch_bounds__(512, 1) p4_flash_gather(
         const int vk = tid >> 4, vc = tid & 15;
         cy_v4 rk0, rk1, rk2, rk3, rv0, rv1, rv2, rv3;
 #define PF_LOAD_K(tl_) do { \
-            const __half * src_ = kv_k + (size_t) PF_GPOS(min((tl_) * Q4_FL_TP + kp, npv - 1)) * HD + kc * 8; \
+            const __half * src_ = kv_k + (size_t) q4_phys_row(ptab, PF_GPOS(min((tl_) * Q4_FL_TP + kp, npv - 1))) * HD + kc * 8; \
             rk0 = *(const cy_v4 *) (src_); rk1 = *(const cy_v4 *) (src_ + 64); \
             rk2 = *(const cy_v4 *) (src_ + 128); rk3 = *(const cy_v4 *) (src_ + 192); } while (0)
 #define PF_STORE_K() do { \
@@ -1170,8 +1172,8 @@ __global__ void __launch_bounds__(512, 1) p4_flash_gather(
             *(cy_v4 *) (dst_ + (((kc + 16) ^ x_) * 8)) = rk2; *(cy_v4 *) (dst_ + (((kc + 24) ^ x_) * 8)) = rk3; } while (0)
 #define PF_LOAD_V(tl_) do { \
             const int p_ = (tl_) * Q4_FL_TP + 2 * vk; \
-            const __half * s0_ = kv_v + (size_t) PF_GPOS(min(p_, npv - 1)) * HD + vc * 8; \
-            const __half * s1_ = kv_v + (size_t) PF_GPOS(min(p_ + 1, npv - 1)) * HD + vc * 8; \
+            const __half * s0_ = kv_v + (size_t) q4_phys_row(ptab, PF_GPOS(min(p_, npv - 1))) * HD + vc * 8; \
+            const __half * s1_ = kv_v + (size_t) q4_phys_row(ptab, PF_GPOS(min(p_ + 1, npv - 1))) * HD + vc * 8; \
             rv0 = *(const cy_v4 *) (s0_); rv1 = *(const cy_v4 *) (s1_); \
             rv2 = *(const cy_v4 *) (s0_ + 128); rv3 = *(const cy_v4 *) (s1_ + 128); } while (0)
 #define PF_STORE_V(tl_) do { \
@@ -2119,7 +2121,7 @@ struct q4p_engine : q4c_engine {
     }
 
     void prefill_index(p4_card & b, const qsa_layer & layer, int p0, int m, int first_sparse, hipStream_t st = nullptr,
-                       const int * rope3 = nullptr) {
+                       const int * rope3 = nullptr, const int * ptab = nullptr) {
         hipStream_t s = st ? st : b.st;
         index_blas_check(rocblas_set_stream(b.index_blas, s));
         // Both projections always run over the buffers' full P4_M rows: rocBLAS picks its
@@ -2133,9 +2135,9 @@ struct q4p_engine : q4c_engine {
                                            width, P4_M, D, &alpha, weights, D, b.MIX, D, &beta, output, width));
         };
         project(layer.wk, b.index_raw, IDXD);
-        qsa_store_raw<<<(m * IDXD + 255) / 256, 256, 0, s>>>(b.index_raw, layer.raw + (size_t) p0 * IDXD, m * IDXD);
+        qsa_store_raw<<<(m * IDXD + 255) / 256, 256, 0, s>>>(b.index_raw, layer.raw, m * IDXD, p0, ptab);
         const int pooled = (p0 + m) / CRATIO - p0 / CRATIO;
-        if (pooled > 0) qsa_pool_rows<<<pooled, 64, 0, s>>>(layer, p0 / CRATIO, rope3, hp.rope_base, hp.eps);
+        if (pooled > 0) qsa_pool_rows<<<pooled, 64, 0, s>>>(layer, p0 / CRATIO, rope3, hp.rope_base, hp.eps, ptab);
         const int sparse_rows = p0 + m - first_sparse;
         if (sparse_rows > 0) {
             project(layer.wq, b.index_q, NIDX * IDXD);
@@ -2144,17 +2146,17 @@ struct q4p_engine : q4c_engine {
             const int stride = capacity / CRATIO;
             const int complete = (p0 + m) / CRATIO;
             if (!b.index_scores) {
-                qsa_mask_rows<<<sparse_rows, QSA_PF_THREADS, 0, s>>>(layer.pooled, iq, b.index_keep, first_sparse, stride);
+                qsa_mask_rows<<<sparse_rows, QSA_PF_THREADS, 0, s>>>(layer.pooled, iq, b.index_keep, first_sparse, stride, ptab);
             } else {
                 const int tiles = (complete + QSA_SCORE_TILE - 1) / QSA_SCORE_TILE;
                 static const bool score_gemm = qz_env_int("QZ_QWEN4_SCOREGEMM", 1) != 0;
                 if (score_gemm)
                     qsa_score_gemm<<<dim3(tiles, (sparse_rows + QSG_ROWS * QSG_WAVES - 1) / (QSG_ROWS * QSG_WAVES)), 256, 0, s>>>(
-                        layer.pooled, iq, b.index_scores, first_sparse, stride, sparse_rows);
+                        layer.pooled, iq, b.index_scores, first_sparse, stride, sparse_rows, ptab);
                 else
-                    qsa_score_tiles<<<dim3(tiles, sparse_rows), QSA_PF_THREADS, 0, s>>>(layer.pooled, iq, b.index_scores, first_sparse, stride);
+                    qsa_score_tiles<<<dim3(tiles, sparse_rows), QSA_PF_THREADS, 0, s>>>(layer.pooled, iq, b.index_scores, first_sparse, stride, ptab);
                 if (b.index_chk) {
-                    qsa_score_tiles<<<dim3(tiles, sparse_rows), QSA_PF_THREADS, 0, s>>>(layer.pooled, iq, b.index_chk, first_sparse, stride);
+                    qsa_score_tiles<<<dim3(tiles, sparse_rows), QSA_PF_THREADS, 0, s>>>(layer.pooled, iq, b.index_chk, first_sparse, stride, ptab);
                     (void) hipMemsetAsync(b.index_bad, 0, sizeof(unsigned int), s);
                     qsa_score_cmp<<<sparse_rows, 256, 0, s>>>(b.index_scores, b.index_chk, first_sparse, stride, b.index_bad);
                     unsigned int bad = 0;
@@ -2276,7 +2278,7 @@ struct q4p_engine : q4c_engine {
     // Fill only the draft K/V and indexer cache for known tokens. The FFN and
     // vocabulary projection are needed for a proposal, never for catch-up.
     void mtp_fill(const int32_t * tokens, int p0, int m, const float * const * input = nullptr,
-                  const q4_mm_view * mm = nullptr) {
+                  const q4_mm_view * mm = nullptr, const int * const * ptab_override = nullptr) {
         const int Mp = (m + PF_MT - 1) / PF_MT * PF_MT;
         for (int lc = 0; lc < 2; ++lc) {
             const int c = Q4_HEAD0 + lc;
@@ -2284,6 +2286,7 @@ struct q4p_engine : q4c_engine {
             auto & b = P[c];
             const auto & K = C[c];
             const auto & l = K.ly[MTP];
+            const int * pt = ptab_override ? ptab_override[lc] : K.ptab_d;
             const int * irow = mm ? mm->irow[lc] : nullptr;
             const float * imgr = mm ? mm->rows[lc] : nullptr;
             if (input || Q4_PP == 2)   // two stages: the head pair never ran the chunk's embed
@@ -2302,8 +2305,8 @@ struct q4p_engine : q4c_engine {
             gemm(c, b.P2K, l.wk, b.KR, HD, HD, m, Mp);
             gemm(c, b.P2K, l.wv, b.VR, HD, HD, m, Mp);
             k4_attn_prep<true><<<m, HD, 0, b.st>>>(nullptr, b.KR, b.VR, nullptr, l.kn, nullptr,
-                K.kc[MTP], K.vc[MTP], p0, hp.rope_base, hp.eps, mm ? mm->rope3[lc] : nullptr);
-            if (sparse_attention) prefill_index(b, l.index, p0, m, p0 + m, nullptr, mm ? mm->rope3[lc] : nullptr);
+                K.kc[MTP], K.vc[MTP], p0, hp.rope_base, hp.eps, mm ? mm->rope3[lc] : nullptr, pt);
+            if (sparse_attention) prefill_index(b, l.index, p0, m, p0 + m, nullptr, mm ? mm->rope3[lc] : nullptr, pt);
             if (!input)
                 QR_CHECK(hipMemcpyAsync(K.mtp_hidden, b.R + (size_t) (m - 1) * HCD,
                                          HCD * sizeof(float), hipMemcpyDeviceToDevice, b.st));
@@ -2350,8 +2353,8 @@ struct q4p_engine : q4c_engine {
                     gemm(c, b.P2K, l.wk, b.KR, HD, HD, m, Mp);
                     gemm(c, b.P2K, l.wv, b.VR, HD, HD, m, Mp);
                     k4_attn_prep<true><<<m, HD, 0, b.st>>>(nullptr, b.KR, b.VR, nullptr, l.kn, nullptr,
-                        K.kc[il], K.vc[il], p0, hp.rope_base, hp.eps);
-                    if (sparse_attention) prefill_index(b, l.index, p0, m, p0 + m);
+                        K.kc[il], K.vc[il], p0, hp.rope_base, hp.eps, mm ? mm->rope3[lc] : nullptr, K.ptab_d);
+                    if (sparse_attention) prefill_index(b, l.index, p0, m, p0 + m, nullptr, mm ? mm->rope3[lc] : nullptr, K.ptab_d);
                 }
                 break;
             }
@@ -2378,13 +2381,13 @@ struct q4p_engine : q4c_engine {
                     if (sparse_attention) {
                         QR_CHECK(hipEventRecord(b.ev_sh0, b.st));
                         QR_CHECK(hipStreamWaitEvent(b.aux, b.ev_sh0, 0));
-                        prefill_index(b, l.index, p0, m, first_sparse, b.aux, mm ? mm->rope3[lc] : nullptr);
+                        prefill_index(b, l.index, p0, m, first_sparse, b.aux, mm ? mm->rope3[lc] : nullptr, K.ptab_d);
                         QR_CHECK(hipEventRecord(b.ev_sh1, b.aux));
                     }
                     gemm(c, b.P2K, l.wq, b.QG, QR_HQL * 2 * HD, QR_HQL * 2 * HD, m, Mp);
                     gemm(c, b.P2K, l.wk, b.KR, HD, HD, m, Mp);
                     gemm(c, b.P2K, l.wv, b.VR, HD, HD, m, Mp);
-                    k4_attn_prep<><<<m * (QR_HQL + 1), HD, 0, b.st>>>(b.QG, b.KR, b.VR, l.qn, l.kn, b.Q16, K.kc[il], K.vc[il], p0, hp.rope_base, hp.eps, mm ? mm->rope3[lc] : nullptr);
+                    k4_attn_prep<><<<m * (QR_HQL + 1), HD, 0, b.st>>>(b.QG, b.KR, b.VR, l.qn, l.kn, b.Q16, K.kc[il], K.vc[il], p0, hp.rope_base, hp.eps, mm ? mm->rope3[lc] : nullptr, K.ptab_d);
                     if (sparse_attention) QR_CHECK(hipStreamWaitEvent(b.st, b.ev_sh1, 0));
                     const bool masked = sparse_attention && p0 + m > first_sparse;
                     static const bool tile_skip = qz_env_int("QZ_QWEN4_TILESKIP", 1) != 0;
@@ -2394,7 +2397,7 @@ struct q4p_engine : q4c_engine {
                         k4_qsa_compact_rows<<<sparse_rows, 256, 0, b.st>>>(
                             b.index_keep, first_sparse, capacity / CRATIO, b.glist);
                         p4_flash_gather<<<sparse_rows, 512, 0, b.st>>>(
-                            b.Q16, K.kc[il], K.vc[il], b.QG, p0, first_sparse, b.glist, b.AO);
+                            b.Q16, K.kc[il], K.vc[il], b.QG, p0, first_sparse, b.glist, b.AO, K.ptab_d);
                     } else {
                         if (skip)
                             p4_tile_list<<<(m + P4_QB - 1) / P4_QB, 256, 0, b.st>>>(
@@ -2402,7 +2405,7 @@ struct q4p_engine : q4c_engine {
                         p4_flash2<<<dim3((m + 63) / 64, QR_HQL), 512, 0, b.st>>>(
                             b.Q16, K.kc[il], K.vc[il], b.QG, p0, m, b.AO,
                             masked ? b.index_keep : nullptr, first_sparse, capacity / CRATIO,
-                            skip ? b.tile_list : nullptr, b.tile_count, capacity / P4_KT + 1);
+                            skip ? b.tile_list : nullptr, b.tile_count, capacity / P4_KT + 1, K.ptab_d);
                     }
                     pf_quant<<<m, 256, 0, b.st>>>(b.AO, QR_HQL * HD, QR_HQL * HD, b.PA.q, b.PA.s, Mp, 0);
                     gemm_part(c, b.PA, l.wo, m, Mp);
