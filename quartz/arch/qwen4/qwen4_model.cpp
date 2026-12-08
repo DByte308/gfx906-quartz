@@ -1538,6 +1538,7 @@ private:
     float2 * topk[2] = {};
 
     qz_pcache prefix;
+    std::vector<uint64_t> df_keys;   // the DFlash2 path's row keys of the last prompt
     int message_start = -1;
 
     // the store's positional arrays in the gathered page block, per card
@@ -1770,24 +1771,29 @@ private:
         if (engine.df_cache) {
             // DFlash2 prefix reuse: only restore a snapshot when the draft KV ring
             // still holds every row needed for the new prompt's sliding window.
-            // Image requests never restore: the draft rings and the snapshots were
-            // built from rows whose hidden states depend on the images, and two
-            // prompts of identical image tokens but different images mismatch nowhere.
+            // The match runs on the row keys, not the token ids: every image row has
+            // the same token id, so two prompts with different images behind the same
+            // text would match everywhere. df_keys holds the keys of the last prompt's
+            // rows (an image row: its image's content hash mixed with the row); rows
+            // past it are the decode's tokens, text rows by construction.
             const int end = n - 1;
             const int draft_floor = std::max(0, n - DF_KV_WINDOW);
-            const int common = (int) (std::mismatch(engine.toks.begin(), engine.toks.end(),
-                                                    prompt, prompt + n).second - prompt);
+            const int lim = std::min((int) engine.toks.size(), n);
+            int common = 0;
+            while (common < lim && engine.toks[common] == prompt[common] &&
+                   (common < (int) df_keys.size() ? df_keys[common] == k[common]
+                                                  : k[common] == (uint64_t) (uint32_t) prompt[common]))
+                ++common;
             qz_pcache::slot * use = nullptr;
-            if (!mm) {
-                for (auto & slot : prefix.slots) {
-                    const int pos = slot.pos;
-                    if (pos <= 0 || pos > common || pos > end) continue;
-                    if (pos != end && pos % P4_M != 0 && prompt[pos] != message_start) continue;
-                    if (!engine.can_restore_df(pos, draft_floor)) continue;
-                    if (!use || pos > use->pos) use = &slot;
-                }
+            for (auto & slot : prefix.slots) {
+                const int pos = slot.pos;
+                if (pos <= 0 || pos > common || pos > end) continue;
+                if (pos != end && pos % P4_M != 0 && prompt[pos] != message_start) continue;
+                if (!engine.can_restore_df(pos, draft_floor)) continue;
+                if (!use || pos > use->pos) use = &slot;
             }
             const int start = use ? use->pos : 0;
+            df_keys = k;   // rows below start match it; the chunks below write the rest
             engine.restore_df(start, draft_floor);
             prefix.forget_past(start);
             if (use) {
