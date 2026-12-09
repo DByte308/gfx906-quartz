@@ -72,6 +72,7 @@ struct q4c_args {
     const float * mtp_enorm, * mtp_hnorm, * mtp_hidden;
     float * recurrent, * rollback;
     float * df_taps;
+    const int * ptab;
     // exchange
     float * xin_mine, * xin_px;
     unsigned int * xflag_mine, * xflag_px, * xseq;
@@ -96,6 +97,7 @@ struct q4c_args {
 struct q4c_rows { int r[PLE_HEADS]; };
 struct q4c_batch {
     int tok[Q4_TMAX];
+    int pos[Q4_TMAX];
     q4c_rows rows[Q4_TMAX];
 };
 
@@ -108,8 +110,8 @@ __device__ __forceinline__ void cy_qsa_query(const q4c_args & A, const qsa_layer
 }
 __device__ __forceinline__ void cy_qsa_pool(const q4c_args & A, const qsa_layer & L, int pool) {
     const int j = pool * CRATIO;
-    if (A.rope3 && j < A.rope3_n) qsa_pool(L, pool, A.rope3[3 * j], A.rope3[3 * j + 1], A.rope3[3 * j + 2], A.rope_base, A.eps);
-    else { const int r = j + A.rope_shift; qsa_pool(L, pool, r, r, r, A.rope_base, A.eps); }
+    if (A.rope3 && j < A.rope3_n) qsa_pool(L, pool, A.rope3[3 * j], A.rope3[3 * j + 1], A.rope3[3 * j + 2], A.rope_base, A.eps, A.ptab);
+    else { const int r = j + A.rope_shift; qsa_pool(L, pool, r, r, r, A.rope_base, A.eps, A.ptab); }
 }
 struct q4c_mtp_cu {
     int tok[Q4_MTP_TMAX - 1];
@@ -695,7 +697,8 @@ __device__ __forceinline__ void cy_fl_pair(cy_v4 a, cy_v4 b, __half * dst) {
 __device__ __forceinline__ void cy_fl_flash(
         const __half * __restrict__ kv_k, const __half * __restrict__ kv_v, const __half * __restrict__ q16,
         float * __restrict__ pm, float * __restrict__ pl, float * __restrict__ pacc,
-        int pos, __half * buf, __half * pw, int tid, int ns, const uint8_t * keep, const int * glist = nullptr) {
+        int pos, __half * buf, __half * pw, int tid, int ns, const uint8_t * keep, const int * glist = nullptr,
+        const int * ptab = nullptr) {
     const int sp = blockIdx.x;
     if (sp >= ns) return;
     __builtin_amdgcn_s_dcache_inv();
@@ -719,7 +722,7 @@ __device__ __forceinline__ void cy_fl_flash(
         const int vk = tid >> 4, vc = tid & 15;
         cy_v4 rk0, rk1, rk2, rk3, rv0, rv1, rv2, rv3;
 #define CY_LOAD_K(tl_) do { \
-            const __half * src_ = kv_k + (size_t) CY_GPOS(min((tl_) * Q4_FL_TP + kp, npv - 1)) * HD + kc * 8; \
+            const __half * src_ = kv_k + (size_t) q4_phys_row(ptab, CY_GPOS(min((tl_) * Q4_FL_TP + kp, npv - 1))) * HD + kc * 8; \
             rk0 = *(const cy_v4 *) (src_); rk1 = *(const cy_v4 *) (src_ + 64); \
             rk2 = *(const cy_v4 *) (src_ + 128); rk3 = *(const cy_v4 *) (src_ + 192); } while (0)
 #define CY_STORE_K() do { \
@@ -728,8 +731,8 @@ __device__ __forceinline__ void cy_fl_flash(
             *(cy_v4 *) (dst_ + (((kc + 16) ^ x_) * 8)) = rk2; *(cy_v4 *) (dst_ + (((kc + 24) ^ x_) * 8)) = rk3; } while (0)
 #define CY_LOAD_V(tl_) do { \
             const int p_ = (tl_) * Q4_FL_TP + 2 * vk; \
-            const __half * s0_ = kv_v + (size_t) CY_GPOS(min(p_, npv - 1)) * HD + vc * 8; \
-            const __half * s1_ = kv_v + (size_t) CY_GPOS(min(p_ + 1, npv - 1)) * HD + vc * 8; \
+            const __half * s0_ = kv_v + (size_t) q4_phys_row(ptab, CY_GPOS(min(p_, npv - 1))) * HD + vc * 8; \
+            const __half * s1_ = kv_v + (size_t) q4_phys_row(ptab, CY_GPOS(min(p_ + 1, npv - 1))) * HD + vc * 8; \
             rv0 = *(const cy_v4 *) (s0_); rv1 = *(const cy_v4 *) (s1_); \
             rv2 = *(const cy_v4 *) (s0_ + 128); rv3 = *(const cy_v4 *) (s1_ + 128); } while (0)
 #define CY_STORE_V(tl_) do { \
@@ -899,6 +902,81 @@ __device__ __forceinline__ void cy_gdn_step(
     }
 }
 
+// Multi-stream independent 1-row GDN step across T concurrent streams (each stream owns its own gdn_state).
+template <int T>
+__device__ __forceinline__ void cy_gdn_step_batch(
+        const q4c_args * Ap, int il, float eps, cy_gdn_sm * g, int tid, int nb) {
+    constexpr int NQ = QR_CCHL + QR_HVL * SS;
+    const int wave = tid >> 6, lane = tid & 63;
+    const int total = T * 2 * QR_HVL;
+    for (int u = blockIdx.x; u < total; u += nb) {
+        const int t = u / (2 * QR_HVL), b = u % (2 * QR_HVL);
+        const int j = b >> 1, half = b & 1, kh = j % QR_HKL;
+        const int col = half * 64 + lane;
+        const q4c_layer & L = Ap[t].L[il];
+        const float * conv = Ap[t].conv;
+        const float * y = Ap[t].y;
+        float s[16];
+        float * st = L.gdn_state + (size_t) j * SS * SS + (size_t) wave * 16 * SS + col;
+        #pragma unroll
+        for (int i = 0; i < 16; i++) s[i] = __builtin_nontemporal_load(st + i * SS);
+        if (wave == 0) {
+            const float q0 = conv[kh * SS + lane], q1 = conv[kh * SS + 64 + lane];
+            const float qi = 1.f / sqrtf(qr_wsum(q0 * q0 + q1 * q1) + eps);
+            g->q[lane] = q0 * qi; g->q[64 + lane] = q1 * qi;
+        } else if (wave == 1) {
+            const float k0 = conv[QR_HKL * SS + kh * SS + lane], k1 = conv[QR_HKL * SS + kh * SS + 64 + lane];
+            const float ki = 1.f / sqrtf(qr_wsum(k0 * k0 + k1 * k1) + eps);
+            g->k[lane] = k0 * ki; g->k[64 + lane] = k1 * ki;
+        } else if (wave == 2 && lane == 0) {
+            g->beta = qr_sigm(y[NQ + j]);
+            const float a = y[NQ + QR_HVL + j] + L.dt[j];
+            const float sp = a > 20.f ? a : log1pf(expf(a));
+            g->dec = expf(sp * L.a[j]);
+        } else if (wave == 3) {
+            g->v[lane] = conv[2 * QR_HKL * SS + j * SS + col];
+        }
+        __syncthreads();
+        {
+            const float dec = g->dec;
+            float sk = 0.f;
+            #pragma unroll
+            for (int i = 0; i < 16; i++) {
+                s[i] *= dec;
+                sk = __builtin_fmaf(s[i], g->k[wave * 16 + i], sk);
+            }
+            g->part[wave][lane] = sk;
+        }
+        __syncthreads();
+        if (wave == 0) {
+            float sk = 0.f;
+            #pragma unroll
+            for (int w = 0; w < CY_W; w++) sk += g->part[w][lane];
+            g->dl[lane] = (g->v[lane] - sk) * g->beta;
+        }
+        __syncthreads();
+        {
+            const float dl = g->dl[lane];
+            float o = 0.f;
+            #pragma unroll
+            for (int i = 0; i < 16; i++) {
+                s[i] = __builtin_fmaf(g->k[wave * 16 + i], dl, s[i]);
+                o = __builtin_fmaf(s[i], g->q[wave * 16 + i], o);
+                __builtin_nontemporal_store(s[i], st + i * SS);
+            }
+            g->part[wave][lane] = o;
+        }
+        __syncthreads();
+        if (wave == 0) {
+            float o = 0.f;
+            #pragma unroll
+            for (int w = 0; w < CY_W; w++) o += g->part[w][lane];
+            Ap[t].fo[j * SS + col] = o * (1.f / sqrtf((float) SS));
+        }
+        if (u + nb < total) __syncthreads();
+    }
+}
+
 // Multi-row split-K flash-decoding (T >= 2): loads each 64-pos K and V tile ONCE for all T rows.
 template <int T>
 __device__ __forceinline__ void cy_fl_flash_t(
@@ -932,11 +1010,12 @@ __device__ __forceinline__ void cy_fl_flash_t(
         ac[t][0] = 0.f; ac[t][1] = 0.f; ac[t][2] = 0.f; ac[t][3] = 0.f;
     }
     if (tl0 < tl1) {
+        const int * ptab = Ap[0].ptab;
         const int kp = tid >> 3, kc = tid & 7;
         const int vk = tid >> 4, vc = tid & 15;
         cy_v4 rk0, rk1, rk2, rk3, rv0, rv1, rv2, rv3;
 #define CY_LOAD_K(tl_) do { \
-            const __half * src_ = kv_k + (size_t) CY_GPOS(min((tl_) * Q4_FL_TP + kp, npv - 1)) * HD + kc * 8; \
+            const __half * src_ = kv_k + (size_t) q4_phys_row(ptab, CY_GPOS(min((tl_) * Q4_FL_TP + kp, npv - 1))) * HD + kc * 8; \
             rk0 = *(const cy_v4 *) (src_); rk1 = *(const cy_v4 *) (src_ + 64); \
             rk2 = *(const cy_v4 *) (src_ + 128); rk3 = *(const cy_v4 *) (src_ + 192); } while (0)
 #define CY_STORE_K() do { \
@@ -945,8 +1024,8 @@ __device__ __forceinline__ void cy_fl_flash_t(
             *(cy_v4 *) (dst_ + (((kc + 16) ^ x_) * 8)) = rk2; *(cy_v4 *) (dst_ + (((kc + 24) ^ x_) * 8)) = rk3; } while (0)
 #define CY_LOAD_V(tl_) do { \
             const int p_ = (tl_) * Q4_FL_TP + 2 * vk; \
-            const __half * s0_ = kv_v + (size_t) CY_GPOS(min(p_, npv - 1)) * HD + vc * 8; \
-            const __half * s1_ = kv_v + (size_t) CY_GPOS(min(p_ + 1, npv - 1)) * HD + vc * 8; \
+            const __half * s0_ = kv_v + (size_t) q4_phys_row(ptab, CY_GPOS(min(p_, npv - 1))) * HD + vc * 8; \
+            const __half * s1_ = kv_v + (size_t) q4_phys_row(ptab, CY_GPOS(min(p_ + 1, npv - 1))) * HD + vc * 8; \
             rv0 = *(const cy_v4 *) (s0_); rv1 = *(const cy_v4 *) (s1_); \
             rv2 = *(const cy_v4 *) (s0_ + 128); rv3 = *(const cy_v4 *) (s1_ + 128); } while (0)
 #define CY_STORE_V(tl_) do { \
@@ -1816,7 +1895,7 @@ __global__ void __launch_bounds__(CY_T) q4_cycle(qz_barrier_state * bst, const q
                         float acc[1];
                         cy_bf16_dot_2k<1>(key ? L.index.wk_bf16 : L.index.wq_bf16, key ? r : (r - IDXD), s_mix, 1, lane, acc);
                         if (lane == 0) {
-                            if (key) L.index.raw[(size_t) pos * IDXD + r] = __float2half(acc[0]);
+                            if (key) L.index.raw[(size_t) q4_phys_row(A.ptab, pos) * IDXD + r] = __float2half(acc[0]);
                             else A.index_q[r - IDXD] = acc[0];
                         }
                     }
@@ -1839,7 +1918,7 @@ __global__ void __launch_bounds__(CY_T) q4_cycle(qz_barrier_state * bst, const q
                         o = tid < ROPE / 2 ? sm.w.x[i] * c - sm.w.x[i + ROPE / 2] * sn : sm.w.x[i] * sn + sm.w.x[i + ROPE / 2] * c;
                     }
                     if (h < QR_HQL) A.q16[h * HD + tid] = __float2half(o);
-                    else { L.kc[(size_t) pos * HD + tid] = __float2half(o); L.vc[(size_t) pos * HD + tid] = __float2half(A.vr[tid]); }
+                    else { const int pr = q4_phys_row(A.ptab, pos); L.kc[(size_t) pr * HD + tid] = __float2half(o); L.vc[(size_t) pr * HD + tid] = __float2half(A.vr[tid]); }
                 }
                 __syncthreads();
             }
@@ -1853,7 +1932,7 @@ __global__ void __launch_bounds__(CY_T) q4_cycle(qz_barrier_state * bst, const q
             bar();
             if (sparse) {
                 qsa_scores(L.index.pooled, A.index_q, A.index_scores, complete,
-                           wave * nb + blockIdx.x, nb * CY_W);
+                           wave * nb + blockIdx.x, nb * CY_W, A.ptab);
                 bar();
                 if (blockIdx.x == 0) {
                     if (complete <= QSA_SHORT_POOLS)
@@ -1871,7 +1950,7 @@ __global__ void __launch_bounds__(CY_T) q4_cycle(qz_barrier_state * bst, const q
             const int ns = nb < Q4_FL_NS ? nb : Q4_FL_NS;
             const bool gather = sparse && A.index_gather;
             cy_fl_flash(L.kc, L.vc, A.q16, A.fl_pm, A.fl_pl, A.fl_pacc, pos, sm.fl.buf, sm.fl.pw, tid, ns,
-                        sparse ? A.index_keep : nullptr, gather ? A.index_list : nullptr);
+                        sparse ? A.index_keep : nullptr, gather ? A.index_list : nullptr, A.ptab);
             bar();
             // Reduce splits for each of the 8 Q heads (8 blocks, 256 threads)
             const int npv = gather ? A.index_list[0] * CRATIO + (pos + 1) % CRATIO : pos + 1;
@@ -2214,7 +2293,7 @@ __global__ void __launch_bounds__(CY_T) q4_cycle(qz_barrier_state * bst, const q
 // lm_head), batches TP2 P2P exchanges (80 instead of 160), shares KV cache loads in flash-decoding,
 // and uses lazy 1-row GDN & PLE replay (1 load + 1 store of gdn_state, zero rollback copies).
 // Multi-row bit-exact verify megakernel for T = 2, 3, 4 (T = 8 uses qwen4_verify_graph.h).
-template <int T, bool SPARSE = false>
+template <int T, bool SPARSE = false, bool BATCH = false>
 __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const q4c_args * Ap,
                                                   const q4c_batch * batch_p, int pos0, int n_rep,
                                                   int * out_best) {
@@ -2224,13 +2303,14 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
             int8_t aq[T * (CY_ACT > D ? CY_ACT : D)];
             float as[T * (CY_ACT / 32)];
             union {
-                float mix[T <= 3 ? T * D : 1];
+                float mix[T <= 4 ? T * D : 1];
                 float down[CY_W * 8 * T * NE_USED];
             };
             float x[HD];
             float ws[65];
         } w;
         cy_gdn_sm_t<T> gdn;
+        cy_gdn_sm gdn_b;
         struct {
             __half buf[Q4_FL_TP * HD];
             __half pw[T * QR_HQL * Q4_FL_TP];
@@ -2530,7 +2610,7 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
         #pragma unroll
         for (int t = 0; t < T; ++t) {
             const float4 v = ((const float4 *) Ap[t].mixed)[tid];
-            if constexpr (T <= 3) {
+            if constexpr (T <= 4) {
                 if (need_smix) ((float4 *) (s_mix + t * D))[tid] = v;
             }
             float am = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
@@ -2626,9 +2706,11 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
         if (!is_head && slot == 0 && il == PLE_LAYER) {
             constexpr int DIL = NGRAM, HIST = 3 * DIL;
             // Commit pending PLE rows from previous accepted round (0 .. n_rep - 1)
-            for (int r = 0; r < n_rep; ++r) {
-                for (int c = cy_gt(); c < HCD; c += nb * CY_T)
-                    A0.ple_hist[(size_t) ((pos0 - n_rep + r) % HIST) * HCD + c] = A0.ple_pending[(size_t) r * HCD + c];
+            if constexpr (!BATCH) {
+                for (int r = 0; r < n_rep; ++r) {
+                    for (int c = cy_gt(); c < HCD; c += nb * CY_T)
+                        A0.ple_hist[(size_t) ((pos0 - n_rep + r) % HIST) * HCD + c] = A0.ple_pending[(size_t) r * HCD + c];
+                }
             }
             // E1: gather T * 16 table rows in parallel
             for (int u = blockIdx.x; u < T * PLE_HEADS; u += nb) {
@@ -2672,20 +2754,24 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
                 const int s = c / D;
                 #pragma unroll
                 for (int t = 0; t < T; ++t) {
-                    const int pos = pos0 + t;
+                    const int pos = BATCH ? batch_p->pos[t] : (pos0 + t);
                     const float gated = Ap[t].val[c % D] * s_g[t][s];
                     const float xn = gated * s_inv[t][s] * A0.pnc[c];
                     float o = __half2float(A0.pconv[(size_t) c * 4 + 3]) * xn;
                     #pragma unroll
                     for (int k = 0; k < 3; k++) {
                         const int back = (3 - k) * DIL;
-                        const float xh = pos < back ? 0.f
-                                       : (t > back ? A0.ple_pending[(size_t) (t - back - 1) * HCD + c]
-                                                   : A0.ple_hist[(size_t) ((pos - back) % HIST) * HCD + c]);
+                        float xh = 0.f;
+                        if (pos >= back) {
+                            if constexpr (BATCH) xh = Ap[t].ple_hist[(size_t) ((pos - back) % HIST) * HCD + c];
+                            else xh = (t > back ? A0.ple_pending[(size_t) (t - back - 1) * HCD + c]
+                                                : A0.ple_hist[(size_t) ((pos - back) % HIST) * HCD + c]);
+                        }
                         o += __half2float(A0.pconv[(size_t) c * 4 + k]) * xh;
                     }
-                    if (t == 0) A0.ple_hist[(size_t) (pos % HIST) * HCD + c] = xn;
-                    else        A0.ple_pending[(size_t) (t - 1) * HCD + c] = xn;
+                    if constexpr (BATCH) Ap[t].ple_hist[(size_t) (pos % HIST) * HCD + c] = xn;
+                    else if (t == 0)     A0.ple_hist[(size_t) (pos % HIST) * HCD + c] = xn;
+                    else                 A0.ple_pending[(size_t) (t - 1) * HCD + c] = xn;
                     Ap[t].R[c] += gated + qr_silu(o);
                 }
             }
@@ -2728,41 +2814,60 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
                     }
                 }
                 bar();
-                // Fused conv1d with lazy n_rep replay + anchor commit + draft staging
-                for (int c = cy_gt(); c < QR_CCHL; c += nb * CY_T) {
-                    float * h = L.gdn_hist;
-                    float h0 = h[c], h1 = h[QR_CCHL + c], h2 = h[2 * QR_CCHL + c];
-                    for (int r = 0; r < n_rep; ++r) {
-                        h0 = h1; h1 = h2; h2 = L.gdn_rep_y[(size_t) r * QR_CCHL + c];
+                if constexpr (BATCH) {
+                    // Independent 1-row conv1d + GDN update per concurrent stream
+                    for (int c = cy_gt(); c < QR_CCHL; c += nb * CY_T) {
+                        const float * wc = L.conv + (size_t) c * 4;
+                        #pragma unroll
+                        for (int t = 0; t < T; ++t) {
+                            float * h = Ap[t].L[il].gdn_hist;
+                            const float h0 = h[c], h1 = h[QR_CCHL + c], h2 = h[2 * QR_CCHL + c];
+                            const float xt = Ap[t].y[c];
+                            const float ot = wc[0] * h0 + wc[1] * h1 + wc[2] * h2 + wc[3] * xt;
+                            h[c] = h1; h[QR_CCHL + c] = h2; h[2 * QR_CCHL + c] = xt;
+                            Ap[t].conv[c] = qr_silu(ot);
+                        }
                     }
-                    const float * wc = L.conv + (size_t) c * 4;
-                    const float x0 = Ap[0].y[c];
-                    const float o0 = wc[0] * h0 + wc[1] * h1 + wc[2] * h2 + wc[3] * x0;
-                    h[c] = h1; h[QR_CCHL + c] = h2; h[2 * QR_CCHL + c] = x0;
-                    Ap[0].conv[c] = qr_silu(o0);
-                    h0 = h1; h1 = h2; h2 = x0;
-                    #pragma unroll
-                    for (int t = 1; t < T; ++t) {
-                        const float xt = Ap[t].y[c];
-                        const float ot = wc[0] * h0 + wc[1] * h1 + wc[2] * h2 + wc[3] * xt;
-                        Ap[t].conv[c] = qr_silu(ot);
-                        L.gdn_rep_y[(size_t) (t - 1) * QR_CCHL + c] = xt;
-                        h0 = h1; h1 = h2; h2 = xt;
+                    bar();
+                    cy_gdn_step_batch<T>(Ap, il, eps, &sm.gdn_b, tid, nb);
+                    bar();
+                } else {
+                    // Fused conv1d with lazy n_rep replay + anchor commit + draft staging
+                    for (int c = cy_gt(); c < QR_CCHL; c += nb * CY_T) {
+                        float * h = L.gdn_hist;
+                        float h0 = h[c], h1 = h[QR_CCHL + c], h2 = h[2 * QR_CCHL + c];
+                        for (int r = 0; r < n_rep; ++r) {
+                            h0 = h1; h1 = h2; h2 = L.gdn_rep_y[(size_t) r * QR_CCHL + c];
+                        }
+                        const float * wc = L.conv + (size_t) c * 4;
+                        const float x0 = Ap[0].y[c];
+                        const float o0 = wc[0] * h0 + wc[1] * h1 + wc[2] * h2 + wc[3] * x0;
+                        h[c] = h1; h[QR_CCHL + c] = h2; h[2 * QR_CCHL + c] = x0;
+                        Ap[0].conv[c] = qr_silu(o0);
+                        h0 = h1; h1 = h2; h2 = x0;
+                        #pragma unroll
+                        for (int t = 1; t < T; ++t) {
+                            const float xt = Ap[t].y[c];
+                            const float ot = wc[0] * h0 + wc[1] * h1 + wc[2] * h2 + wc[3] * xt;
+                            Ap[t].conv[c] = qr_silu(ot);
+                            L.gdn_rep_y[(size_t) (t - 1) * QR_CCHL + c] = xt;
+                            h0 = h1; h1 = h2; h2 = xt;
+                        }
                     }
-                }
-                bar();
-                cy_gdn_step_t<T>(L, Ap, n_rep, eps, &sm.gdn, tid);
-                bar();
-                // Stage rows 1..T-1 conv and ba for next round's lazy replay
-                for (int c = cy_gt(); c < QR_CCHL; c += nb * CY_T) {
-                    #pragma unroll
-                    for (int t = 1; t < T; ++t)
-                        L.gdn_rep_conv[(size_t) (t - 1) * QR_CCHL + c] = Ap[t].conv[c];
-                }
-                for (int j = cy_gt(); j < 2 * QR_HVL; j += nb * CY_T) {
-                    #pragma unroll
-                    for (int t = 1; t < T; ++t)
-                        L.gdn_rep_ba[(size_t) (t - 1) * 2 * QR_HVL + j] = Ap[t].y[NQ + j];
+                    bar();
+                    cy_gdn_step_t<T>(L, Ap, n_rep, eps, &sm.gdn, tid);
+                    bar();
+                    // Stage rows 1..T-1 conv and ba for next round's lazy replay
+                    for (int c = cy_gt(); c < QR_CCHL; c += nb * CY_T) {
+                        #pragma unroll
+                        for (int t = 1; t < T; ++t)
+                            L.gdn_rep_conv[(size_t) (t - 1) * QR_CCHL + c] = Ap[t].conv[c];
+                    }
+                    for (int j = cy_gt(); j < 2 * QR_HVL; j += nb * CY_T) {
+                        #pragma unroll
+                        for (int t = 1; t < T; ++t)
+                            L.gdn_rep_ba[(size_t) (t - 1) * 2 * QR_HVL + j] = Ap[t].y[NQ + j];
+                    }
                 }
                 // Quantize Ap[0..T-1].fo -> s_aq/s_as
                 #pragma unroll
@@ -2797,7 +2902,16 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
                 __syncthreads();
                 cy_gemv_2k_paired_t<T>(L.ssm_out, D, s_aq, s_as, [&](int t, int r, float v) { push_t(t, r, v); });
             } else {
-                const bool sparse_any = index && (pos0 + T - 1) >= QSA_FIRST;
+                bool sparse_any = false;
+                if constexpr (BATCH) {
+                    if (index) {
+                        #pragma unroll
+                        for (int t = 0; t < T; ++t)
+                            if (batch_p->pos[t] >= QSA_FIRST) sparse_any = true;
+                    }
+                } else {
+                    sparse_any = index && (pos0 + T - 1) >= QSA_FIRST;
+                }
                 {
                     constexpr int NQ_A = QR_HQL * 2 * HD;
                     cy_gemv_2k_paired_t<T>(L.wq, NQ_A, s_aq, s_as, [&](int t, int r, float v) { Ap[t].qg[r] = v; });
@@ -2819,7 +2933,7 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
                         for (int r = gw; r < rows; r += nw) {
                             const bool key = r < IDXD;
                             float acc[T];
-                            if constexpr (T <= 3) {
+                            if constexpr (T <= 4) {
                                 cy_bf16_dot_2k<T>(key ? L.index.wk_bf16 : L.index.wq_bf16, key ? r : (r - IDXD), s_mix, T, lane, acc);
                             } else {
                                 const float * weight = key ? L.index.wk + (size_t) r * D :
@@ -2837,7 +2951,9 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
                             #pragma unroll
                             for (int t = 0; t < T; ++t) {
                                 if (lane == 0) {
-                                    if (key) L.index.raw[(size_t) (pos0 + t) * IDXD + r] = __float2half(acc[t]);
+                                    const int pos_t = BATCH ? batch_p->pos[t] : (pos0 + t);
+                                    const int * pt_t = BATCH ? Ap[t].ptab : A0.ptab;
+                                    if (key) L.index.raw[(size_t) q4_phys_row(pt_t, pos_t) * IDXD + r] = __float2half(acc[t]);
                                     else     Ap[t].index_q[r - IDXD] = acc[t];
                                 }
                             }
@@ -2849,7 +2965,8 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
                 constexpr int QK_UNITS = T * (QR_HQL + 1);
                 for (int u = blockIdx.x; u < QK_UNITS; u += nb) {
                     const int t = u / (QR_HQL + 1), h = u % (QR_HQL + 1);
-                    const int pos = pos0 + t;
+                    const int pos = BATCH ? batch_p->pos[t] : (pos0 + t);
+                    const int * pt_t = BATCH ? Ap[t].ptab : A0.ptab;
                     const bool act = tid < HD;
                     const float * src = h < QR_HQL ? Ap[t].qg + (size_t) h * 2 * HD : nullptr;
                     const float xv = act ? (h < QR_HQL ? src[tid] : Ap[t].kr[tid]) : 0.f;
@@ -2865,18 +2982,18 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
                             o = tid < ROPE / 2 ? sm.w.x[i] * c - sm.w.x[i + ROPE / 2] * sn : sm.w.x[i] * sn + sm.w.x[i + ROPE / 2] * c;
                         }
                         if (h < QR_HQL) Ap[t].q16[h * HD + tid] = __float2half(o);
-                        else { L.kc[(size_t) pos * HD + tid] = __float2half(o); L.vc[(size_t) pos * HD + tid] = __float2half(Ap[t].vr[tid]); }
+                        else { const int pr = q4_phys_row(pt_t, pos); L.kc[(size_t) pr * HD + tid] = __float2half(o); L.vc[(size_t) pr * HD + tid] = __float2half(Ap[t].vr[tid]); }
                     }
                     __syncthreads();
                 }
                 // Wrap the QSA work onto resident blocks at wider verify widths.
                 for (int t = (blockIdx.x + nb - QK_UNITS % nb) % nb; index && t < T; t += nb) {
-                    const int pos = pos0 + t;
+                    const int pos = BATCH ? batch_p->pos[t] : (pos0 + t);
                     const int complete = (pos + 1) / CRATIO;
                     if (wave < NIDX && pos >= QSA_FIRST)
                         cy_qsa_query(Ap[t], L.index, Ap[t].index_q + wave * IDXD, pos);
                     if (wave == NIDX && (pos + 1) % CRATIO == 0)
-                        cy_qsa_pool(A0, L.index, complete - 1);
+                        cy_qsa_pool(BATCH ? Ap[t] : A0, L.index, complete - 1);
                 }
                 bar();
                 const uint8_t * keep[T];
@@ -2884,85 +3001,112 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
                 for (int t = 0; t < T; ++t) keep[t] = nullptr;
                 if constexpr (SPARSE) {
                     if (sparse_any) {
-                        // Share each pooled key load across tiles of up to 4 verify rows
-                        // to keep VGPR usage bounded at T=8.
-                        const int first = max(0, QSA_FIRST - pos0);
-                        #pragma unroll
-                        for (int t = 0; t < T; ++t)
-                            if (t >= first) keep[t] = Ap[t].index_keep;
-                        constexpr int QS_V = T;
-                        #pragma unroll 1
-                        for (int t0 = 0; t0 < T; t0 += QS_V) {
-                            if (t0 + QS_V <= first) continue;
-                            float lo[QS_V][NIDX], hi[QS_V][NIDX];
+                        if constexpr (BATCH) {
                             #pragma unroll
-                            for (int dt = 0; dt < QS_V; ++dt) {
-                                const int t = t0 + dt;
-                                if (t < first) continue;
-                                const float * q = Ap[t].index_q;
-                                #pragma unroll
-                                for (int h = 0; h < NIDX; ++h) {
-                                    lo[dt][h] = q[h * IDXD + lane];
-                                    hi[dt][h] = q[h * IDXD + lane + 64];
+                            for (int t = 0; t < T; ++t) {
+                                const int pos_t = batch_p->pos[t];
+                                if (pos_t >= QSA_FIRST) {
+                                    keep[t] = Ap[t].index_keep;
+                                    qsa_scores(L.index.pooled, Ap[t].index_q, Ap[t].index_scores,
+                                               (pos_t + 1) / CRATIO, wave * nb + blockIdx.x, nb * CY_W, Ap[t].ptab);
                                 }
                             }
-                            const int last_complete = (pos0 + t0 + QS_V) / CRATIO;
-                            for (int p = wave * nb + blockIdx.x; p < last_complete; p += nb * CY_W) {
-                                const __half * key = L.index.pooled + (size_t) p * IDXD;
-                                const float k0 = __half2float(key[lane]), k1 = __half2float(key[lane + 64]);
+                            bar();
+                            for (int t = blockIdx.x; t < T; t += nb) {
+                                const int pos_t = batch_p->pos[t];
+                                if (pos_t < QSA_FIRST) continue;
+                                const int complete = (pos_t + 1) / CRATIO;
+                                if (complete <= QSA_SHORT_POOLS)
+                                    qsa_select<CY_T>(Ap[t].index_scores, Ap[t].index_keep, complete, sm.index_sort);
+                                else
+                                    qsa_select_large<CY_T>(Ap[t].index_scores, Ap[t].index_keep, complete, sm.index_radix);
+                                if (Ap[0].index_gather) {
+                                    __syncthreads();
+                                    qsa_compact<CY_T>(Ap[t].index_keep, complete, Ap[t].index_list);
+                                }
+                            }
+                            bar();
+                        } else {
+                            // Share each pooled key load across tiles of up to 4 verify rows
+                            // to keep VGPR usage bounded at T=8.
+                            const int first = max(0, QSA_FIRST - pos0);
+                            #pragma unroll
+                            for (int t = 0; t < T; ++t)
+                                if (t >= first) keep[t] = Ap[t].index_keep;
+                            constexpr int QS_V = T;
+                            #pragma unroll 1
+                            for (int t0 = 0; t0 < T; t0 += QS_V) {
+                                if (t0 + QS_V <= first) continue;
+                                float lo[QS_V][NIDX], hi[QS_V][NIDX];
                                 #pragma unroll
                                 for (int dt = 0; dt < QS_V; ++dt) {
                                     const int t = t0 + dt;
-                                    if (t < first || p >= (pos0 + t + 1) / CRATIO) continue;
-                                    float term[NIDX];
+                                    if (t < first) continue;
+                                    const float * q = Ap[t].index_q;
                                     #pragma unroll
-                                    for (int h = 0; h < NIDX; ++h)
-                                        term[h] = k0 * lo[dt][h] + k1 * hi[dt][h];
-                                    cy_wsum_even32_batch(term);
-                                    float score = 0.f;
+                                    for (int h = 0; h < NIDX; ++h) {
+                                        lo[dt][h] = q[h * IDXD + lane];
+                                        hi[dt][h] = q[h * IDXD + lane + 64];
+                                    }
+                                }
+                                const int last_complete = (pos0 + t0 + QS_V) / CRATIO;
+                                for (int p = wave * nb + blockIdx.x; p < last_complete; p += nb * CY_W) {
+                                    const __half * key = L.index.pooled + (size_t) q4_phys_pool(A0.ptab, p) * IDXD;
+                                    const float k0 = __half2float(key[lane]), k1 = __half2float(key[lane + 64]);
                                     #pragma unroll
-                                    for (int h = 0; h < NIDX; ++h)
-                                        score += fmaxf(0.f, term[h] + qz_dpp<0xB1>(term[h]));
-                                    if (lane == 0) Ap[t].index_scores[p] = score;
+                                    for (int dt = 0; dt < QS_V; ++dt) {
+                                        const int t = t0 + dt;
+                                        if (t < first || p >= (pos0 + t + 1) / CRATIO) continue;
+                                        float term[NIDX];
+                                        #pragma unroll
+                                        for (int h = 0; h < NIDX; ++h)
+                                            term[h] = k0 * lo[dt][h] + k1 * hi[dt][h];
+                                        cy_wsum_even32_batch(term);
+                                        float score = 0.f;
+                                        #pragma unroll
+                                        for (int h = 0; h < NIDX; ++h)
+                                            score += fmaxf(0.f, term[h] + qz_dpp<0xB1>(term[h]));
+                                        if (lane == 0) Ap[t].index_scores[p] = score;
+                                    }
                                 }
                             }
-                        }
-                        bar();
-                        for (int t = blockIdx.x; t < T; t += nb) {
-                            const int pos = pos0 + t;
-                            if (pos < QSA_FIRST) continue;
-                            const int complete = (pos + 1) / CRATIO;
-                            // step's select variant (the score-only cutoff takes the same
-                            // set, but the full-key radix is the code the solo path runs)
-                            if (complete <= QSA_SHORT_POOLS)
-                                qsa_select<CY_T>(Ap[t].index_scores, Ap[t].index_keep, complete, sm.index_sort);
-                            else
-                                qsa_select_large<CY_T>(Ap[t].index_scores, Ap[t].index_keep, complete, sm.index_radix);
-                            if (Ap[0].index_gather) {
-                                __syncthreads();
-                                qsa_compact<CY_T>(Ap[t].index_keep, complete, Ap[t].index_list);
+                            bar();
+                            for (int t = blockIdx.x; t < T; t += nb) {
+                                const int pos = pos0 + t;
+                                if (pos < QSA_FIRST) continue;
+                                const int complete = (pos + 1) / CRATIO;
+                                // step's select variant (the score-only cutoff takes the same
+                                // set, but the full-key radix is the code the solo path runs)
+                                if (complete <= QSA_SHORT_POOLS)
+                                    qsa_select<CY_T>(Ap[t].index_scores, Ap[t].index_keep, complete, sm.index_sort);
+                                else
+                                    qsa_select_large<CY_T>(Ap[t].index_scores, Ap[t].index_keep, complete, sm.index_radix);
+                                if (Ap[0].index_gather) {
+                                    __syncthreads();
+                                    qsa_compact<CY_T>(Ap[t].index_keep, complete, Ap[t].index_list);
+                                }
                             }
+                            bar();
                         }
-                        bar();
                     }
                 }
                 const int ns = nb < Q4_FL_NS ? nb : Q4_FL_NS;
-                const bool sflash = SPARSE && sparse_any;
+                const bool sflash = BATCH || (SPARSE && sparse_any);
                 {
                     // Dense rounds keep the shared flash (extra splits carry exact zeros);
-                    // sparse rounds flash each row over its own list with the solo row's
-                    // splits (its partial sums in the plain step's order, so MTP stays
-                    // bit-equal to plain), the rows back to back in each block: their
-                    // partials are per row, so one grid barrier covers them all.
+                    // sparse / batched rounds flash each row over its own list/ptab with the
+                    // solo row's splits (exact same partial-sum order as plain step), back to
+                    // back in each block with a single grid barrier.
                     if (sflash) {
                         #pragma unroll
                         for (int t = 0; t < T; ++t) {
-                            const int pos = pos0 + t;
-                            const bool g = Ap[0].index_gather && pos >= QSA_FIRST;
+                            const int pos = BATCH ? batch_p->pos[t] : (pos0 + t);
+                            const int * pt_t = BATCH ? Ap[t].ptab : A0.ptab;
+                            const bool g = SPARSE && sparse_any && Ap[0].index_gather && pos >= QSA_FIRST;
                             if (t) __syncthreads();   // the block's LDS tile buffers, reused
                             cy_fl_flash(L.kc, L.vc, Ap[t].q16, Ap[t].fl_pm, Ap[t].fl_pl, Ap[t].fl_pacc, pos,
                                         sm.fl.buf, sm.fl.pw, tid, ns, keep[t],
-                                        g ? Ap[t].index_list : nullptr);
+                                        g ? Ap[t].index_list : nullptr, pt_t);
                         }
                         bar();
                     } else {
@@ -2973,10 +3117,10 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
                 // Parallel split-K reduction across T * QR_HQL blocks
                 for (int u = blockIdx.x; u < T * QR_HQL; u += nb) {
                     const int t = u / QR_HQL, h = u % QR_HQL;
-                    const int pos = pos0 + t;
+                    const int pos = BATCH ? batch_p->pos[t] : (pos0 + t);
                     const bool row_g = SPARSE && sparse_any && Ap[0].index_gather && pos >= QSA_FIRST;
                     const int npv = row_g ? Ap[t].index_list[0] * CRATIO + (pos + 1) % CRATIO
-                                          : (SPARSE && sparse_any ? pos + 1 : pos0 + T);
+                                          : (sflash ? pos + 1 : pos0 + T);
                     const int ntile = (npv + Q4_FL_TP - 1) / Q4_FL_TP;
                     const int ns_act = ntile < ns ? ntile : ns;
                     const size_t base = (size_t) h * ns;
@@ -2991,7 +3135,8 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
                     __syncthreads();
                     if (tid < HD) {
                         float os = 0.f;
-                        for (int s = 0; s < ns_act; s++) os += sm.w.ws[s] * Ap[t].fl_pacc[(base + s) * HD + tid];
+                        for (int s = 0; s < ns_act; s++)
+                            if (sm.w.ws[s] > 0.f) os += sm.w.ws[s] * Ap[t].fl_pacc[(base + s) * HD + tid];
                         os *= sm.w.ws[64];
                         const float g = Ap[t].qg[(size_t) h * 2 * HD + HD + tid];
                         Ap[t].ao[h * HD + tid] = os * qr_sigm(g);
@@ -3046,7 +3191,7 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
                             asm volatile ("" : "+v"(w0.x) : "v"(w1.w));
                             #pragma unroll
                             for (int t = 0; t < T; ++t) {
-                                const float4 * xm = (const float4 *) ((T <= 3) ? (s_mix + t * D) : Ap[t].mixed);
+                                const float4 * xm = (const float4 *) ((T <= 4) ? (s_mix + t * D) : Ap[t].mixed);
                                 const float4 x0 = xm[k + lane], x1 = xm[k + 64 + lane];
                                 acc[t] = __builtin_fmaf(w0.x, x0.x, acc[t]); acc[t] = __builtin_fmaf(w0.y, x0.y, acc[t]);
                                 acc[t] = __builtin_fmaf(w0.z, x0.z, acc[t]); acc[t] = __builtin_fmaf(w0.w, x0.w, acc[t]);
@@ -3067,7 +3212,7 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
             if (blockIdx.x == nb - 1) {
                 #pragma unroll
                 for (int t = 0; t < T; ++t) {
-                    const float * mx = (T <= 3) ? (s_mix + t * D) : Ap[t].mixed;
+                    const float * mx = (T <= 4) ? (s_mix + t * D) : Ap[t].mixed;
                     float s = 0.f;
                     for (int i = tid; i < D; i += CY_T) s += L.sgw[i] * mx[i];
                     s = cy_bsum(s, s_red);
@@ -3877,7 +4022,7 @@ __global__ void __launch_bounds__(CY_T) q4_mtp_cycle(
                     if (lane == 0) {
                         if (key) {
                             const int p = (k == 0) ? cur_pos : cu.pos[k - 1];
-                            L.index.raw[(size_t) p * IDXD + r] = __float2half(acc[k]);
+                            L.index.raw[(size_t) q4_phys_row(A.ptab, p) * IDXD + r] = __float2half(acc[k]);
                         } else {
                             A.index_q[r - IDXD] = acc[0];
                         }
@@ -3910,7 +4055,7 @@ __global__ void __launch_bounds__(CY_T) q4_mtp_cycle(
                     o = tid < ROPE / 2 ? sm.w.x[i] * c - sm.w.x[i + ROPE / 2] * sn : sm.w.x[i] * sn + sm.w.x[i + ROPE / 2] * c;
                 }
                 if (is_q) A.q16[u * HD + tid] = __float2half(o);
-                else { L.kc[(size_t) pos * HD + tid] = __float2half(o); L.vc[(size_t) pos * HD + tid] = __float2half(Mp[k_row].vr[tid]); }
+                else { const int pr = q4_phys_row(A.ptab, pos); L.kc[(size_t) pr * HD + tid] = __float2half(o); L.vc[(size_t) pr * HD + tid] = __float2half(Mp[k_row].vr[tid]); }
             }
             __syncthreads();
         }
@@ -3930,7 +4075,7 @@ __global__ void __launch_bounds__(CY_T) q4_mtp_cycle(
     if (sparse) {
         const int complete = (cur_pos + 1) / CRATIO;
         qsa_scores(L.index.pooled, A.index_q, A.index_scores, complete,
-                   wave * nb + blockIdx.x, nb * CY_W);
+                   wave * nb + blockIdx.x, nb * CY_W, A.ptab);
         bar();
         if (blockIdx.x == 0) {
             if (complete <= QSA_SHORT_POOLS)
@@ -3949,7 +4094,7 @@ __global__ void __launch_bounds__(CY_T) q4_mtp_cycle(
     const int ns = nb < Q4_FL_NS ? nb : Q4_FL_NS;
     const bool gather = sparse && A.index_gather;
     cy_fl_flash(L.kc, L.vc, A.q16, A.fl_pm, A.fl_pl, A.fl_pacc, cur_pos, sm.fl.buf, sm.fl.pw, tid, ns,
-                sparse ? A.index_keep : nullptr, gather ? A.index_list : nullptr);
+                sparse ? A.index_keep : nullptr, gather ? A.index_list : nullptr, A.ptab);
     bar();
     const int npv = gather ? A.index_list[0] * CRATIO + (cur_pos + 1) % CRATIO : cur_pos + 1;
     const int ntile = (npv + Q4_FL_TP - 1) / Q4_FL_TP;

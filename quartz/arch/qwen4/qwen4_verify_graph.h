@@ -779,7 +779,7 @@ __global__ void __launch_bounds__(256) k_v8_wkv_idx(const q4c_args * Ap, const q
             for (int t = 0; t < VT; ++t) {
                 acc[t] = qz_wsum_dpp(acc[t]);
                 if (lane == 0) {
-                    if (is_key) L.index.raw[(size_t) (pos0 + t) * IDXD + r] = __float2half(acc[t]);
+                    if (is_key) L.index.raw[(size_t) q4_phys_row(Ap[0].ptab, pos0 + t) * IDXD + r] = __float2half(acc[t]);
                     else        Ap[t].index_q[r - IDXD] = acc[t];
                 }
             }
@@ -811,7 +811,7 @@ __global__ void __launch_bounds__(512) k_v8_qknorm_rope(const q4c_args * Ap, con
             o = tid < ROPE / 2 ? s_x[i] * c - s_x[i + ROPE / 2] * sn : s_x[i] * sn + s_x[i + ROPE / 2] * c;
         }
         if (h < QR_HQL) Ap[t].q16[h * HD + tid] = __float2half(o);
-        else { L.kc[(size_t) pos * HD + tid] = __float2half(o); L.vc[(size_t) pos * HD + tid] = __float2half(Ap[t].vr[tid]); }
+        else { const int pr = q4_phys_row(Ap[0].ptab, pos); L.kc[(size_t) pr * HD + tid] = __float2half(o); L.vc[(size_t) pr * HD + tid] = __float2half(Ap[t].vr[tid]); }
     }
 }
 
@@ -863,7 +863,7 @@ __global__ void __launch_bounds__(VT * 64) k_v8_qsa_score(const q4c_args * Ap, c
         for (int i = tid; i < QSG_SUB * (IDXD / 8); i += VT * 64) {
             const int pl = i / (IDXD / 8), e0 = (i % (IDXD / 8)) * 8, pp = base + pl;
             uint4 v = make_uint4(0, 0, 0, 0);
-            if (pp < last_complete) v = *(const uint4 *) (pooled + (size_t) pp * IDXD + e0);
+            if (pp < last_complete) v = *(const uint4 *) (pooled + (size_t) q4_phys_pool(Ap[0].ptab, pp) * IDXD + e0);
             const __half * hv = (const __half *) &v;
             const int m = (e0 & 63) >> 3, off = e0 >= 64 ? 8 : 0;
             #pragma unroll
@@ -942,7 +942,7 @@ __global__ void __launch_bounds__(512) k_v8_flash_sparse(const q4c_args * Ap, co
     const uint8_t * keep_t = use_sp ? Ap[t].index_keep : nullptr;
     const int * list_t = (use_sp && Ap[0].index_gather) ? Ap[t].index_list : nullptr;
     cy_fl_flash(L.kc, L.vc, Ap[t].q16, Ap[t].fl_pm, Ap[t].fl_pl, Ap[t].fl_pacc, pos,
-                s_buf, s_pw, threadIdx.x, ns, keep_t, list_t);
+                s_buf, s_pw, threadIdx.x, ns, keep_t, list_t, Ap[0].ptab);
 }
 
 // All VT*QR_HQL (t, h) blocks in parallel -> ZERO tail!
@@ -974,7 +974,8 @@ __global__ void __launch_bounds__(256) k_v8_flash_reduce(const q4c_args * Ap, co
     __syncthreads();
     if (tid < HD) {
         float os = 0.f;
-        for (int s = 0; s < ns_act; s++) os += s_ws[s] * Ap[t].fl_pacc[(base + s) * HD + tid];
+        for (int s = 0; s < ns_act; s++)
+            if (s_ws[s] > 0.f) os += s_ws[s] * Ap[t].fl_pacc[(base + s) * HD + tid];
         os *= s_ws[64];
         const float g = Ap[t].qg[(size_t) h * 2 * HD + HD + tid];
         Ap[t].ao[h * HD + tid] = os * qr_sigm(g);
