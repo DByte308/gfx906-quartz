@@ -480,6 +480,15 @@ void q4_ctx::mschk(int anchor, int pos) {
             snprintf(b, sizeof b, " T%d %.2f", T, timed([&] { E.verify(T, vt, pos, 0, best); }));
             tline += b;
         }
+        if (E.use_mtp) {   // one MTP draft (no catch-up rows), as the solo loop launches it
+            const q4c_mtp_cu cu[2] = {};
+            const float * dh[2] = {E.Y[H].h.R, E.Y[H + 1].h.R};
+            int dr[2];
+            snprintf(b, sizeof b, " D1 %.2f", timed([&] { E.launch_mtp(0, cu, anchor, pos, dh, 1, dr); }));
+            tline += b;
+            snprintf(b, sizeof b, " D2 %.2f", timed([&] { E.launch_mtp(0, cu, anchor, pos, dh, 2, dr); }));
+            tline += b;
+        }
         if (E.use_batch) {
             const int p1 = E.toks[n - 1], p2 = E.toks[n - 2];
             for (int S = 2; S <= Q4_BMAX; ++S) {
@@ -513,13 +522,25 @@ void q4_ctx::mschk(int anchor, int pos) {
             QR_CHECK(hipMemcpyFromSymbol(&nk, HIP_SYMBOL(q4_prof_n), sizeof nk));
             std::vector<unsigned long long> t(nk + 1);
             std::vector<int> sc(nk + 1);
+            const int nbk = E.Y[H].ncu;
+            std::vector<unsigned long long> arr((size_t) 1024 * 64);
+            QR_CHECK(hipMemcpyFromSymbol(arr.data(), HIP_SYMBOL(q4_prof_arr), arr.size() * sizeof(unsigned long long)));
             QR_CHECK(hipMemcpyFromSymbol(t.data(), HIP_SYMBOL(q4_prof_t), (nk + 1) * sizeof(unsigned long long)));
             QR_CHECK(hipMemcpyFromSymbol(sc.data(), HIP_SYMBOL(q4_prof_s), (nk + 1) * sizeof(int)));
             // kinds: embed, ple, down (norm + hc_down), up (hc_up mix), exch, head, moe, and
             // the GDN / attention ops by segment between grid barriers (g0.., a0..)
-            std::map<std::string, double> k;
+            std::map<std::string, double> k, kcrit, kmean, kbar;
+            std::map<std::string, std::map<int, int>> kslow;   // which block is the slowest, how often
             for (int b = 1; b <= nk; ++b) {
                 const double d = (double) (t[b] - t[b - 1]) / khz;   // ms
+                double amax = 0, asum = 0;
+                int bmax = 0;
+                if (b < 1024)
+                    for (int x = 0; x < nbk; ++x) {
+                        const double a = (double) ((long long) (arr[(size_t) b * 64 + x] - t[b - 1])) / khz;
+                        asum += a;
+                        if (a > amax) { amax = a; bmax = x; }
+                    }
                 const int x = sc[b];
                 std::string kd;
                 if (x < 0) kd = "embed";
@@ -534,14 +555,28 @@ void q4_ctx::mschk(int anchor, int pos) {
                     else kd = std::string(E.Y[H].h.L[il].recr ? "g" : "a") + std::to_string(ph == 2 ? 0 : ph - 8);
                 }
                 k[kd] += d;
+                kcrit[kd] += amax; kmean[kd] += asum / nbk; kbar[kd] += d - amax;
+                kslow[kd][bmax]++;
             }
             std::string o = std::string(" ") + nm + ":";
             char b[48];
             for (const auto & kv : k) { snprintf(b, sizeof b, " %s %.2f", kv.first.c_str(), kv.second); o += b; }
+            // the split: critical block's work / mean block's work / barrier, and the usual slowest block
+            std::string o2;
+            for (const auto & kv : k) {
+                int sb = -1, sn = 0, tot = 0;
+                for (const auto & q : kslow[kv.first]) { tot += q.second; if (q.second > sn) { sn = q.second; sb = q.first; } }
+                char c2[96];
+                snprintf(c2, sizeof c2, " %s %.2f/%.2f/%.2f(b%d %d%%)", kv.first.c_str(), kcrit[kv.first], kmean[kv.first],
+                         kbar[kv.first], sb, tot ? 100 * sn / tot : 0);
+                o2 += c2;
+            }
             snprintf(b, sizeof b, " = %.2f", (double) (t[nk] - t[0]) / khz);
             o += b;
             qz_stamp(stderr);
             fprintf(stderr, "q4 mschk #%d pos %d prof%s\n", req_id, pos, o.c_str());
+            qz_stamp(stderr);
+            fprintf(stderr, "q4 mschk #%d pos %d split %s crit/mean/bar:%s\n", req_id, pos, nm, o2.c_str());
         };
         int best[Q4_TMAX];
         for (int T = 2; T <= 3; ++T) {
@@ -562,6 +597,24 @@ void q4_ctx::mschk(int anchor, int pos) {
             batch_resident = false;
             E.batch_bound_S = 0;
         }
+    }
+    if (mschk_mode == 5) {   // QZ_Q4_MSCHK=5: T = 3 five times from the same state, then T = 2 (row 0 / 1 hashes)
+        int best[Q4_TMAX];
+        std::string o;
+        for (int rep = 0; rep < 5; ++rep) {
+            restore(); E.verify(3, vt, pos, 0, best);
+            char b[64];
+            snprintf(b, sizeof b, " %016llx/%016llx", (unsigned long long) rhash(E.Y[H].rows[0].R),
+                     (unsigned long long) rhash(E.Y[H].rows[1].R));
+            o += b;
+        }
+        restore(); E.verify(2, vt, pos, 0, best);
+        char b[64];
+        snprintf(b, sizeof b, " | T2 %016llx/%016llx", (unsigned long long) rhash(E.Y[H].rows[0].R),
+                 (unsigned long long) rhash(E.Y[H].rows[1].R));
+        o += b;
+        qz_stamp(stderr);
+        fprintf(stderr, "q4 mschk #%d pos %d T3 reps:%s\n", req_id, pos, o.c_str());
     }
     restore();
     for (int c = 0; c < QZ_NC; ++c) {

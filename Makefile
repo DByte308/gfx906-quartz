@@ -40,6 +40,12 @@ $(CONFIG):
 	@mkdir -p $(@D)
 	@$(write_config) > $@.tmp && mv -f $@.tmp $@
 
+# The Qwen4 decode kernels read and write the same buffers through different types (int8
+# activations as uint4 / unsigned int, floats as float4): with strict aliasing the optimizer
+# may reorder those accesses, and q4_verify<3, sparse> computed wrong rows in some layouts
+# (deterministic, layout dependent: QZ_Q4_MSCHK T3 differed from T2).
+$(BIN)/obj/quartz/arch/qwen4/%.o: CXXFLAGS += -fno-strict-aliasing
+
 $(BIN)/obj/%.o: %.cpp $(CONFIG) Makefile
 	@mkdir -p $(@D)
 	$(HIPCC) $(CXXFLAGS) -fPIC $(INC) -MMD -MP -MF $(@:.o=.d) -MT $@ -c $< -o $@

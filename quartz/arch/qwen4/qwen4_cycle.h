@@ -2332,6 +2332,8 @@ static __device__ unsigned long long q4_prof_t[4096];
 static __device__ int q4_prof_s[4096];
 static __device__ int q4_prof_n;
 static __device__ int q4_prof_on;
+// per block: when it reached grid barrier kb (its work done, stores drained), [kb][block]
+static __device__ unsigned long long q4_prof_arr[1024 * 64];
 
 template <int T, bool SPARSE = false, bool BATCH = false>
 __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const q4c_args * Ap,
@@ -2379,6 +2381,11 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
     const bool prof = q4_prof_on != 0;
     if (prof && blockIdx.x == 0 && tid_k == 0) { q4_prof_t[0] = __builtin_amdgcn_s_memrealtime(); q4_prof_s[0] = -1; }
     auto bar = [&]() {
+        if (prof && kb + 1 < 1024) {
+            asm volatile("s_waitcnt vmcnt(0) lgkmcnt(0)" ::: "memory");
+            __syncthreads();
+            if (tid_k == 0) q4_prof_arr[(kb + 1) * 64 + blockIdx.x] = __builtin_amdgcn_s_memrealtime();
+        }
         qz_grid_barrier(bst, ++kb);
         if (prof && blockIdx.x == 0 && tid_k == 0 && kb < 4096) {
             q4_prof_t[kb] = __builtin_amdgcn_s_memrealtime(); q4_prof_s[kb] = sec; q4_prof_n = kb;
@@ -2388,6 +2395,15 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
     };
     unsigned int xs = *(volatile unsigned int *) Ap[0].xseq;
     const float eps = Ap[0].eps;
+    // the rows' GEMV output pointers, read once per launch: a store through Ap[t].<buf>
+    // reloads the pointer from the row's args (30 KB apart) on every stored value
+    __shared__ float * s_py[T], * s_ppart[T], * s_pqg[T], * s_pkey[T], * s_pval[T], * s_pg[T], * s_pu[T];
+    if (tid_k < T) {
+        s_py[tid_k] = Ap[tid_k].y; s_ppart[tid_k] = Ap[tid_k].part; s_pqg[tid_k] = Ap[tid_k].qg;
+        s_pkey[tid_k] = Ap[tid_k].key; s_pval[tid_k] = Ap[tid_k].val;
+        s_pg[tid_k] = Ap[tid_k].g; s_pu[tid_k] = Ap[tid_k].u;
+    }
+    __syncthreads();
 #if QZ_NC == 4
     const int stage = Ap[0].stage;
     unsigned int pps = *(volatile unsigned int *) Ap[0].pp_seq + 1u;
@@ -2703,7 +2719,7 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
     };
 
     auto push_t = [&](int t, int d, float v) {
-        Ap[t].part[d] = v;
+        s_ppart[t][d] = v;
     };
 
     // Batched TP2 exchange for ALL T rows in ONE coalesced float4 P2P push + wait + T*HC parallel combine blocks!
@@ -2801,8 +2817,8 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
             #pragma unroll
             for (int t = 0; t < T; ++t)
                 cy_quant(PLE_HEADS * PLE_DIM, s_aq + t * D, s_as + t * (D / 32), [&](int i) { return Ap[t].emb[i]; });
-            cy_gemv_2k_paired_t<T>(A0.ple_key, HCD, s_aq, s_as, [&](int t, int r, float v) { Ap[t].key[r] = v; });
-            cy_gemv_2k_paired_t<T>(A0.ple_value, D, s_aq, s_as, [&](int t, int r, float v) { Ap[t].val[r] = v; });
+            cy_gemv_2k_paired_t<T>(A0.ple_key, HCD, s_aq, s_as, [&](int t, int r, float v) { s_pkey[t][r] = v; });
+            cy_gemv_2k_paired_t<T>(A0.ple_value, D, s_aq, s_as, [&](int t, int r, float v) { s_pval[t][r] = v; });
             bar();
             // E3: gates for all T rows, then conv + R update (row 0 commits to ple_hist, rows 1..T-1 stage in ple_pending!)
             #pragma unroll
@@ -2879,7 +2895,7 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
         if (slot == 0) {
             if (L.recr) {
                 constexpr int NQ = QR_CCHL + QR_HVL * SS;
-                cy_gemv_2k_paired_t<T>(L.qkvz, NQ, s_aq, s_as, [&](int t, int r, float v) { Ap[t].y[r] = v; });
+                cy_gemv_2k_paired_t<T>(L.qkvz, NQ, s_aq, s_as, [&](int t, int r, float v) { s_py[t][r] = v; });
                 {
                     const int gw = wave * nb + blockIdx.x;
                     if (gw < 2 * QR_HVL) {
@@ -2992,7 +3008,7 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
                 }
                 {
                     constexpr int NQ_A = QR_HQL * 2 * HD;
-                    cy_gemv_2k_paired_t<T>(L.wq, NQ_A, s_aq, s_as, [&](int t, int r, float v) { Ap[t].qg[r] = v; });
+                    cy_gemv_2k_paired_t<T>(L.wq, NQ_A, s_aq, s_as, [&](int t, int r, float v) { s_pqg[t][r] = v; });
                     const int gw = wave * nb + blockIdx.x, nw = nb * CY_W;
                     for (int r = gw; r < 2 * HD; r += nw) {
                         const bool is_k = r < HD;
@@ -3249,8 +3265,8 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
                             if (lane == 0) {
                                 #pragma unroll
                                 for (int t = 0; t < T; ++t) {
-                                    Ap[t].g[NE_USED * FL + r] = g_v[t];
-                                    Ap[t].u[NE_USED * FL + r] = u_v[t];
+                                    s_pg[t][NE_USED * FL + r] = g_v[t];
+                                    s_pu[t][NE_USED * FL + r] = u_v[t];
                                 }
                             }
                         }
@@ -3417,8 +3433,8 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
                                 const int t = __ffs(m) - 1;
                                 m &= m - 1;
                                 const int sl = s_uslot[k][t];
-                                Ap[t].g[sl * FL + c] = g_v[t];
-                                Ap[t].u[sl * FL + c] = u_v[t];
+                                s_pg[t][sl * FL + c] = g_v[t];
+                                s_pu[t][sl * FL + c] = u_v[t];
                             }
                         }
                     }
