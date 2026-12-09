@@ -110,7 +110,7 @@ The forward pass quartz implements is in [docs/inkling2.md](docs/inkling2.md).
 | **Context** | Default 262,144 tokens (engine supports up to 1M as VRAM allows) |
 | **Images** | With `--mmproj`: the qwen3vl_merger encoder, images in chat as on Qwen3.8 (8..4096 tokens each) |
 | **Four cards** | Experimental (`make tp4`): two TP2 pairs in a pipeline, plain or MTP only; not yet validated on four physical GPUs |
-| **Not supported** | Concurrent batching (time slicing is behind `QZ_QWEN4_YIELD=1`) |
+| **Concurrent serving** | With `QZ_QWEN4_YIELD=1`: time slicing, a sequence store, and batched decode of up to 8 greedy requests (one row each, bit-identical to solo); a new request joins a running batch between rounds. 1 / 4 / 6 / 8 streams: about 200 / 322 / 348 / 376 tok/s in total ([concurrent serving](docs/concurrent-serving.md)) |
 
 <img src="docs/images/bench/qwen4-35b-a3b.jpg" alt="Qwen4-35B-A3B Q8_0 on 2x MI50: session prompt processing, token generation, and context up to 264K tokens" width="880">
 
@@ -123,6 +123,25 @@ Measured on two MI50s with P2P:
 | Prefill from empty, tok/s | ~2,800 (2K prompt) | 2,000 | 1,680 |
 | Decode, plain, tok/s | ~150 | 120 | 110 |
 | Decode, MTP, tok/s | ~170 | 141 | 125 |
+
+Speculative and batched decoding on the three models:
+
+| | Qwen3.8 | Inkling | Qwen4 |
+|:---|:---|:---|:---|
+| Streams per batch | 2-3 | up to 8 | up to 8 |
+| Rows per stream | 4 (the anchor and 3 drafts) | 1-8, set by each stream's acceptance | 1 (the anchor, no drafts) |
+| Rows per round | 8-12 | up to 8 exact, up to 48 in the wide verify | up to 8 |
+| Drafter in the batch | MTP (DSpine drafts only for a request decoding alone) | DSpark, each stream with its own context | none |
+| Batched drafting | one kernel for the greedy streams | one DSpark pass for all streams | - |
+| Accept | greedy on the GPU, sampled on the host (p / q) | greedy and sampled, the solo rules per stream | greedy |
+| Sampled requests batch | yes | yes | no |
+| Spare rows go to drafts | no (fixed width) | yes, the row budget split by expected tokens per round | no |
+| New request joins a running batch | no (a solo slice first) | no | yes, between rounds |
+| Batched greedy equals solo | yes (the DSpine path) | yes in rounds of up to 8 rows | yes, every batch size |
+
+A batched Qwen4 stream gets one token per round, where a request alone gets about 1.8
+with MTP. MTP drafts in the batch, with the spare rows going to drafts as on Inkling, are
+the next step.
 
 The forward pass is described in [docs/architecture.md](docs/architecture.md#qwen4-35b-a3b).
 
@@ -174,7 +193,7 @@ set an access key (`QZ_API_KEY_FILE`; [server](docs/server.md)). It also serves 
 web UI (chat and a monitor) at `/`, and the monitor's numbers at `GET /stats`. Concurrent
 requests take turns in time slices and decode together in batches
 ([concurrent serving](docs/concurrent-serving.md)); on Qwen4 they run one at a time
-unless `QZ_QWEN4_YIELD=1` turns on time slicing.
+unless `QZ_QWEN4_YIELD=1` turns on time slicing and batches.
 
 If it does not start, see [Troubleshooting](docs/troubleshooting.md).
 
