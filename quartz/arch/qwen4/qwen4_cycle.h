@@ -193,10 +193,12 @@ __device__ __forceinline__ void cy_dot_2k_pair(
         const qw & W1, const qw & W2, int64_t prow, const int8_t * aq, const float * as, int lane, float & out1, float & out2) {
     const int64_t rb = (int64_t) __builtin_amdgcn_readfirstlane((unsigned int) prow) |
                        ((int64_t) __builtin_amdgcn_readfirstlane((unsigned int) ((uint64_t) prow >> 32)) << 32);
+    const int64_t ldv1 = (int64_t) __builtin_amdgcn_readfirstlane((unsigned int) W1.ldv);
+    const int64_t ldv2 = (int64_t) __builtin_amdgcn_readfirstlane((unsigned int) W2.ldv);
     const int k32 = lane >> 1;
-    const __amdgpu_buffer_rsrc_t rv1 = __builtin_amdgcn_make_buffer_rsrc((void *) (qz_sptr((const char *) W1.v) + rb * W1.ldv), (short) 0, 2048, 0x00027000);
+    const __amdgpu_buffer_rsrc_t rv1 = __builtin_amdgcn_make_buffer_rsrc((void *) (qz_sptr((const char *) W1.v) + rb * ldv1), (short) 0, 2048, 0x00027000);
     const __amdgpu_buffer_rsrc_t rs1 = __builtin_amdgcn_make_buffer_rsrc((void *) (qz_sptr(W1.s) + rb * 64), (short) 0, 128, 0x00027000);
-    const __amdgpu_buffer_rsrc_t rv2 = __builtin_amdgcn_make_buffer_rsrc((void *) (qz_sptr((const char *) W2.v) + rb * W2.ldv), (short) 0, 2048, 0x00027000);
+    const __amdgpu_buffer_rsrc_t rv2 = __builtin_amdgcn_make_buffer_rsrc((void *) (qz_sptr((const char *) W2.v) + rb * ldv2), (short) 0, 2048, 0x00027000);
     const __amdgpu_buffer_rsrc_t rs2 = __builtin_amdgcn_make_buffer_rsrc((void *) (qz_sptr(W2.s) + rb * 64), (short) 0, 128, 0x00027000);
     qz_v4u w1[2], w2[2];
     unsigned short sh1[2], sh2[2];
@@ -235,12 +237,13 @@ __device__ __forceinline__ void cy_dot_2k_2row(
                         ((int64_t) __builtin_amdgcn_readfirstlane((unsigned int) ((uint64_t) r0 >> 32)) << 32);
     const int64_t rb1 = (int64_t) __builtin_amdgcn_readfirstlane((unsigned int) r1) |
                         ((int64_t) __builtin_amdgcn_readfirstlane((unsigned int) ((uint64_t) r1 >> 32)) << 32);
+    const int64_t ldv = (int64_t) __builtin_amdgcn_readfirstlane((unsigned int) W.ldv);
     const int k32 = lane >> 1;
     const char * vb = qz_sptr((const char *) W.v);
     const __half * sb = qz_sptr(W.s);
-    const __amdgpu_buffer_rsrc_t rv1 = __builtin_amdgcn_make_buffer_rsrc((void *) (vb + rb0 * W.ldv), (short) 0, 2048, 0x00027000);
+    const __amdgpu_buffer_rsrc_t rv1 = __builtin_amdgcn_make_buffer_rsrc((void *) (vb + rb0 * ldv), (short) 0, 2048, 0x00027000);
     const __amdgpu_buffer_rsrc_t rs1 = __builtin_amdgcn_make_buffer_rsrc((void *) (sb + rb0 * 64), (short) 0, 128, 0x00027000);
-    const __amdgpu_buffer_rsrc_t rv2 = __builtin_amdgcn_make_buffer_rsrc((void *) (vb + rb1 * W.ldv), (short) 0, 2048, 0x00027000);
+    const __amdgpu_buffer_rsrc_t rv2 = __builtin_amdgcn_make_buffer_rsrc((void *) (vb + rb1 * ldv), (short) 0, 2048, 0x00027000);
     const __amdgpu_buffer_rsrc_t rs2 = __builtin_amdgcn_make_buffer_rsrc((void *) (sb + rb1 * 64), (short) 0, 128, 0x00027000);
     qz_v4u w1[2], w2[2];
     unsigned short sh1[2], sh2[2];
@@ -838,39 +841,47 @@ __device__ __forceinline__ void cy_gdn_step(
     const int wave = tid >> 6, lane = tid & 63;
     const int j = blockIdx.x >> 1, half = blockIdx.x & 1, kh = j % QR_HKL;
     const int col = half * 64 + lane;
+    const float * __restrict__ h_g = qz_gp(L.gdn_hist);
+    const float * __restrict__ w_g = qz_gp(L.conv);
+    const float * __restrict__ y_g = qz_gp(y);
+    float * __restrict__ fo_g = qz_gp(fo);
     auto conv_ch = [&](int c) -> float {
-        const float * h = L.gdn_hist;
-        const float * wc = L.conv + (size_t) c * 4;
-        return qr_silu(wc[0] * h[c] + wc[1] * h[QR_CCHL + c] + wc[2] * h[2 * QR_CCHL + c] + wc[3] * y[c]);
+        const float * wc = w_g + (size_t) c * 4;
+        return qr_silu(wc[0] * h_g[c] + wc[1] * h_g[QR_CCHL + c] + wc[2] * h_g[2 * QR_CCHL + c] + wc[3] * y_g[c]);
     };
     float s[16];
-    float * st = L.gdn_state + (size_t) j * SS * SS + (size_t) wave * 16 * SS + col;
+    float * __restrict__ st = qz_gp(L.gdn_state) + (size_t) j * SS * SS + (size_t) wave * 16 * SS + col;
     #pragma unroll
     for (int i = 0; i < 16; i++) s[i] = __builtin_nontemporal_load(st + i * SS);
     if (wave == 0) {
         const float q0 = conv_ch(kh * SS + lane), q1 = conv_ch(kh * SS + 64 + lane);
-        const float qi = 1.f / sqrtf(qr_wsum(q0 * q0 + q1 * q1) + eps);
+        const float qi = 1.f / sqrtf(qz_wsum_dpp(q0 * q0 + q1 * q1) + eps);
         g->q[lane] = q0 * qi; g->q[64 + lane] = q1 * qi;
     } else if (wave == 1) {
         const float k0 = conv_ch(QR_HKL * SS + kh * SS + lane), k1 = conv_ch(QR_HKL * SS + kh * SS + 64 + lane);
-        const float ki = 1.f / sqrtf(qr_wsum(k0 * k0 + k1 * k1) + eps);
+        const float ki = 1.f / sqrtf(qz_wsum_dpp(k0 * k0 + k1 * k1) + eps);
         g->k[lane] = k0 * ki; g->k[64 + lane] = k1 * ki;
     } else if (wave == 2 && lane == 0) {
-        g->beta = qr_sigm(y[NQ + j]);
-        const float a = y[NQ + QR_HVL + j] + L.dt[j];
+        g->beta = qr_sigm(y_g[NQ + j]);
+        const float a = y_g[NQ + QR_HVL + j] + L.dt[j];
         const float sp = a > 20.f ? a : log1pf(expf(a));
         g->dec = expf(sp * L.a[j]);
     } else if (wave == 3) {
         g->v[lane] = conv_ch(2 * QR_HKL * SS + j * SS + col);
     }
     __syncthreads();
+    const float * kr = g->k + wave * 16;
+    const float * qr = g->q + wave * 16;
+    float kreg[16], qreg[16];
+    #pragma unroll
+    for (int i = 0; i < 16; i++) { kreg[i] = kr[i]; qreg[i] = qr[i]; }
     {
         const float dec = g->dec;
         float sk = 0.f;
         #pragma unroll
         for (int i = 0; i < 16; i++) {
             s[i] *= dec;
-            sk = __builtin_fmaf(s[i], g->k[wave * 16 + i], sk);
+            sk = __builtin_fmaf(s[i], kreg[i], sk);
         }
         g->part[wave][lane] = sk;
     }
@@ -887,8 +898,8 @@ __device__ __forceinline__ void cy_gdn_step(
         float o = 0.f;
         #pragma unroll
         for (int i = 0; i < 16; i++) {
-            s[i] = __builtin_fmaf(g->k[wave * 16 + i], dl, s[i]);
-            o = __builtin_fmaf(s[i], g->q[wave * 16 + i], o);
+            s[i] = __builtin_fmaf(kreg[i], dl, s[i]);
+            o = __builtin_fmaf(s[i], qreg[i], o);
             __builtin_nontemporal_store(s[i], st + i * SS);
         }
         g->part[wave][lane] = o;
@@ -898,7 +909,7 @@ __device__ __forceinline__ void cy_gdn_step(
         float o = 0.f;
         #pragma unroll
         for (int w = 0; w < CY_W; w++) o += g->part[w][lane];
-        fo[j * SS + col] = o * (1.f / sqrtf((float) SS));
+        fo_g[j * SS + col] = o * (1.f / sqrtf((float) SS));
     }
 }
 
@@ -1983,16 +1994,21 @@ __global__ void __launch_bounds__(CY_T) q4_cycle(qz_barrier_state * bst, const q
         } else {
             // ---- MoE FFN
             constexpr int FL = FFE / 2, FSL = FFS / 2;
-            // F1: merged shared gate+up (256 paired rows!) + AUX=3 float4 router (256 rows) = 512 wave-tasks -> 1.07 rounds!
+            // F1: balanced single-pass 384-task schedule (<= 480 waves): 128 x 2-row gs/us + 256 router!
             {
                 const int gw = wave * nb + blockIdx.x, nw = nb * CY_W;
-                for (int r = gw; r < FSL + NE; r += nw) {
-                    if (r < FSL) {
-                        float g_v, u_v;
-                        cy_dot_2k_pair(L.gs, L.us, r, s_aq, s_as, lane, g_v, u_v);
-                        if (lane == 0) { A.g[NE_USED * FL + r] = g_v; A.u[NE_USED * FL + r] = u_v; }
+                for (int task = gw; task < FSL / 2 + NE; task += nw) {
+                    if (task < FSL / 2) {
+                        const int r0 = task * 2;
+                        float g0, u0, g1, u1;
+                        cy_dot_2k_pair(L.gs, L.us, r0,     s_aq, s_as, lane, g0, u0);
+                        cy_dot_2k_pair(L.gs, L.us, r0 + 1, s_aq, s_as, lane, g1, u1);
+                        if (lane == 0) {
+                            A.g[NE_USED * FL + r0]     = g0; A.u[NE_USED * FL + r0]     = u0;
+                            A.g[NE_USED * FL + r0 + 1] = g1; A.u[NE_USED * FL + r0 + 1] = u1;
+                        }
                     } else {
-                        const int rr = r - FSL;
+                        const int rr = task - FSL / 2;
                         const int64_t rb = (int64_t) __builtin_amdgcn_readfirstlane((unsigned int) rr);
                         const __amdgpu_buffer_rsrc_t rbuf = __builtin_amdgcn_make_buffer_rsrc(
                                 (void *) (qz_sptr((const char *) L.router) + rb * (D * 4)), (short) 0, D * 4, 0x00027000);
@@ -2232,7 +2248,7 @@ __global__ void __launch_bounds__(CY_T) q4_cycle(qz_barrier_state * bst, const q
         if (v > bv[row] || (v == bv[row] && r < bi[row])) { bv[row] = v; bi[row] = r; }
     };
     if constexpr (T == 1) {
-        cy_gemv_2k_paired(Ap[0].out_w, Ap[0].nvl, s_aq, s_as, [&](int r, float v) { put(0, r, v); });
+        cy_vocab_gemv<1>(Ap[0].out_w, Ap[0].nvl, s_aq, s_as, [&](int, int r, float v) { put(0, r, v); });
     } else {
         for (int row = 0; row < T; ++row) {
             for (int i = tid; i < D; i += CY_T) s_aq[row * D + i] = Ap[row].aq8k[i];
@@ -3524,7 +3540,7 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
     }
 #endif
 
-    constexpr int V = T;
+    constexpr int V = T >= 4 ? 2 : T;
     __shared__ float s_bv[CY_W];
     __shared__ int s_bi[CY_W];
     #pragma unroll 1
