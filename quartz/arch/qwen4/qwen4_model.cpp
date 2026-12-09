@@ -219,6 +219,11 @@ static bool test_load(const char * model, const qz_gguf & g, const q40_plan & p)
     return ok;
 }
 
+// engine.toks holds exactly prompt[0 .. n)
+static bool q40_toks_are(const std::vector<int32_t> & toks, const int32_t * prompt, int n) {
+    return (int) toks.size() == n && std::equal(toks.begin(), toks.end(), prompt);
+}
+
 // the yield opt-in, read once: time slicing (stop 5) and the decode-end snapshots only
 // with QZ_QWEN4_YIELD=1
 static bool q40_yield_enabled() {
@@ -1928,7 +1933,9 @@ private:
         h.chunk = [&](int a, int b, int) {
             if (aborted || (yfl && yfl->load())) return -1;   // 0b: an abort or a yield keeps the cache
             if (!win.map(seq, mapped, a)) return -1;
-            if ((int) engine.toks.size() != a) engine.toks.assign(prompt, prompt + a);
+            // the history the chunk extends is this prompt's: a toks of the same length can
+            // be another request's (the previous resident's), so the contents are compared
+            if (!q40_toks_are(engine.toks, prompt, a)) engine.toks.assign(prompt, prompt + a);
             engine.chunk(prompt + a, a, b - a, 0, mm);
             ++st.prefill_cycles;
             return 0;
@@ -1957,8 +1964,11 @@ private:
         }
         // The new suffix can replace every positional row after start, including raw QSA
         // keys in a partially filled group; engine.toks follows the ledger (a swap-in
-        // restored rows the live toks do not hold).
-        if ((int) engine.toks.size() != end) engine.toks.assign(prompt, prompt + end);
+        // restored rows the live toks do not hold). The length alone does not say it: the
+        // request that ran before can have left a history of the same length (a time-sliced
+        // stream resuming at the row another one yielded at), and the PLE rows and the
+        // prompt lookup read it.
+        if (!q40_toks_are(engine.toks, prompt, end)) engine.toks.assign(prompt, prompt + end);
         if (!win.map(seq, mapped, end)) {   // the whole prompt cached: the decode writes from end on
             prefix.drop();
             return -1;
