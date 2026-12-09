@@ -103,6 +103,7 @@ struct qz_sched {
         quantum_ms = qz_env_int("QZ_SCHED_QUANTUM_MS", 2000);
         q_rounds = qz_env_int("QZ_SCHED_QUANTUM_ROUNDS", 0);   // test knob, 0 = off
         batch_on = qz_env_int("QZ_SCHED_BATCH", 1);            // 0 = off
+        cont_on = qz_env_on("QZ_SCHED_CONT");                  // continuous batching, opt-in
         slog = qz_env_on("QZ_SCHED_LOG");
     }
     ~qz_sched() { stop(); }        // backstop: qz_destroy stops and joins first
@@ -252,6 +253,11 @@ private:
     int quantum_ms = 2000;                  // QZ_SCHED_QUANTUM_MS
     int q_rounds = 0;                        // QZ_SCHED_QUANTUM_ROUNDS, 0 = off
     bool batch_on = true;                    // QZ_SCHED_BATCH
+    // QZ_SCHED_CONT: continuous batching. A new request may batch at once (its prefill runs
+    // in its enter), queued batchable requests join a running batch between its rounds
+    // while it has free slots, the quantum only counts the waiters that cannot join, and
+    // a solo request yields at its next round when a request it can batch with arrives.
+    bool cont_on = false;
     bool slog = false;                       // QZ_SCHED_LOG
     bool started = false, stopping = false;
     int next_id = 1;
@@ -271,9 +277,14 @@ private:
                 std::lock_guard<std::mutex> lk(mu);
                 if (stopping) return;
                 const bool run = cur || !curb.empty();   // a batch slice runs under the same quantum
-                if (run && quantum_ms > 0 && !queue.empty() && can_yield_ctx && can_yield_ctx() &&
+                if (run && quantum_ms > 0 && waiting_locked() && can_yield_ctx && can_yield_ctx() &&
                     std::chrono::steady_clock::now() - slice_t0 > std::chrono::milliseconds(quantum_ms))
                     if (yield_ctx) yield_ctx();
+                // continuous batching: a solo request that could batch with a queued one
+                // yields now, so the two decode together instead of after its quantum
+                if (cont_on && cur && cur->yld && batchable_req(*cur) && batchable_queued_locked() &&
+                    can_yield_ctx && can_yield_ctx() && yield_ctx)
+                    yield_ctx();
             }
         });
     }
@@ -394,9 +405,60 @@ private:
     // tokens emitted), so every request runs its prefill on a solo slice first and a
     // short prompt keeps its short TTFT. nb: the arch refused the batch once.
     bool batchable_req(const qz_req & r) const {
-        return batch_on && r.slice > 0 && !r.emitted.empty() && !r.nb &&
+        return batch_on && (cont_on || (r.slice > 0 && !r.emitted.empty())) && !r.nb &&
                batchable_ctx && batchable_ctx(r);
     }
+    // under mu: a queued request the running batch or solo request could batch with
+    bool batchable_queued_locked() const {
+        for (const auto & q : queue) if (batchable_req(*q)) return true;
+        return false;
+    }
+    // under mu: a queued request the quantum must make room for. Without continuous
+    // batching every queued one; with it, a request that can join the running batch
+    // (batchable, a slot free for it) is not waiting on the quantum.
+    bool waiting_locked() const {
+        if (!cont_on || curb.empty()) return !queue.empty();
+        int room = (max_batch_ctx ? max_batch_ctx() : 1) - (int) curb.size();
+        for (const auto & q : queue) {
+            if (!batchable_req(*q) || room <= 0) return true;
+            room--;
+        }
+        return false;
+    }
+
+public:
+    // the batch driver between rounds (engine thread): up to `room` queued batchable
+    // requests move into the running batch, wrapped as the batch members are. Empty
+    // without continuous batching.
+    std::vector<qz_req *> take_joiners(int room) {
+        std::vector<qz_req *> out;
+        std::lock_guard<std::mutex> lk(mu);
+        if (!cont_on || room <= 0) return out;
+        for (auto it = queue.begin(); it != queue.end() && (int) out.size() < room;) {
+            if (!batchable_req(**it)) { ++it; continue; }
+            const std::shared_ptr<qz_req> b = *it;
+            it = queue.erase(it);
+            b->state = qz_req::RUNNING;
+            curb.push_back(b);
+            b->yld = can_yield_ctx ? can_yield_ctx() : false;
+            b->n_cb = 0;
+            b->q_rearm = false;
+            b->cb0 = b->cb;
+            b->user0 = b->user;
+            b->ew_sched = this;
+            b->cb = &qz_sched::ew_cb;
+            b->user = b.get();
+            b->bend = false;
+            out.push_back(b.get());
+            if (slog) {
+                qz_stamp(stderr);
+                fprintf(stderr, "qz_sched: join id %d slice %d into a batch of %d\n", b->id, b->slice, (int) curb.size() - 1);
+            }
+        }
+        return out;
+    }
+
+private:
 
     void loop() {
         // HIP's current device is thread local: the engine thread starts where the
@@ -489,8 +551,10 @@ private:
                 for (const auto & b : batch) rs.push_back(b.get());
                 decode_batch_ctx(rs.data(), (int) rs.size());
                 std::lock_guard<std::mutex> lk(mu);
+                // the members that did not leave through batch_left (joiners included)
+                const std::vector<std::shared_ptr<qz_req>> rest = curb;
                 curb.clear();
-                for (const auto & b : batch)
+                for (const auto & b : rest)
                     if (!b->bend) { b->cb = b->cb0; b->user = b->user0; end_slice_locked(b, b->rc); }
                 continue;
             }

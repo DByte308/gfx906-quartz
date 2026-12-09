@@ -268,6 +268,7 @@ void q4_ctx::decode_batch(qz_req * const * rs, int n) {
     ops.restore = [&] { sync_prefill(); };
 
     std::vector<q4_bstream> B;
+    ops.can_join = true;   // QZ_SCHED_CONT: an enter between rounds into a free slot (b.set)
     ops.tag = [&] {
         int nsmp = 0;
         for (const q4_bstream & b : B) nsmp += b.smp;
@@ -283,6 +284,8 @@ void q4_ctx::decode_batch(qz_req * const * rs, int n) {
         failed = true;
         for (int sl = 0; sl < Q4_BMAX; ++sl)
             if (bs[sl].on) clear_slot(sl, false);
+        for (q4_bstream & b : B)   // the slice's requests, joiners included
+            if (b.r && !b.r->bend) { b.r->rc = -1; b.r->st.stop = -1; }
         for (int k = 0; k < n; ++k) {
             if (!rs[k]->bend) { rs[k]->rc = -1; rs[k]->st.stop = -1; }
         }

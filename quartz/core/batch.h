@@ -15,6 +15,7 @@
 #include "arch.h"
 #include "core/env.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -79,6 +80,9 @@ template <class S> struct qz_batch_ops {
     std::function<void(int a, int b)> swap;            // slots a and b trade their state
     std::function<void()> restore;                     // the engine as the solo path left it
     std::function<std::string()> tag;                  // the log line's kind ("mtp, 1 sampled")
+    // continuous batching (QZ_SCHED_CONT): the arch can enter a request between rounds,
+    // into the free batch slot b.set, after begin() already ran (begin runs again after it)
+    bool can_join = false;
 };
 
 // one batch slice: B holds a default stream per request
@@ -89,8 +93,12 @@ void qz_batch_run(qz_ctx * c, qz_req * const * rs, int n, std::vector<S> & B, co
     const auto ms = [](clk::time_point a, clk::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
     const auto t0 = clk::now();
     for (int k = 0; k < n; k++) { memset(&rs[k]->st, 0, sizeof(qz_stats)); rs[k]->rc = 0; }
+    const int mb = std::max(n, c->max_batch());
+    B.clear();
+    B.reserve(mb + 64);   // joiners append: L keeps pointers into B, so no reallocation
     B.assign(n, S{});
     std::vector<S *> L;   // the running streams, L[j] in slot j
+    int joined = 0;
     // ENTER
     for (int k = 0; k < n; k++) {
         S & b = B[k];
@@ -137,6 +145,37 @@ void qz_batch_run(qz_ctx * c, qz_req * const * rs, int n, std::vector<S> & B, co
         }
         lv_ms += ms(a, clk::now());
     };
+    // between rounds: queued batchable requests join while slots are free (continuous
+    // batching). A joiner takes a batch index no running stream uses; one whose enter
+    // fails (a prefill abort or yield) ends its slice at once.
+    auto join = [&] {
+        if (!ops.can_join || (int) L.size() >= mb || B.size() + mb > B.capacity()) return;
+        const std::vector<qz_req *> J = c->sched.take_joiners(mb - (int) L.size());
+        if (J.empty()) return;
+        for (qz_req * rp : J) {
+            memset(&rp->st, 0, sizeof(qz_stats));
+            rp->rc = 0;
+            B.emplace_back();
+            S & b = B.back();
+            b.r = rp;
+            int set = 0;
+            for (bool used = true; used; ) {
+                used = false;
+                for (S * x : L) if (x->set == set) { used = true; set++; break; }
+            }
+            b.set = set;
+            if (rp->abort || !ops.enter(b, (int) L.size())) {
+                b.set = -1;
+                if (rp->abort) { rp->st.stop = 2; rp->rc = 0; }
+                c->sched.batch_left(rp);
+                continue;
+            }
+            b.slot = (int) L.size();
+            L.push_back(&b);
+            joined++;
+        }
+        if (ops.begin) ops.begin();
+    };
     // RUN
     int rounds = 0;
     for (;;) {
@@ -148,6 +187,7 @@ void qz_batch_run(qz_ctx * c, qz_req * const * rs, int n, std::vector<S> & B, co
             else if (yl || !ops.room(*b)) { b->end = true; b->stop = 5; }
         }
         drop_ended();
+        if (!ab && !(rounds > 0 && c->yield_flag.load() != 0)) join();
         if (L.size() < 2) break;
         ops.round(L);
         rounds++;
@@ -162,7 +202,9 @@ void qz_batch_run(qz_ctx * c, qz_req * const * rs, int n, std::vector<S> & B, co
     for (S & b : B)   // the joined ones were filled and ended at their leave
         if (b.set >= 0) ntok += (int) b.gen.size();
     if (qz_batch_log()) {
-        fprintf(stderr, "qz_sched: batch S=%d (%s) ids", n, ops.tag ? ops.tag().c_str() : "");
+        fprintf(stderr, "qz_sched: batch S=%d%s (%s) ids", n,
+                joined ? (std::string("+") + std::to_string(joined) + " joined").c_str() : "",
+                ops.tag ? ops.tag().c_str() : "");
         for (S & b : B) fprintf(stderr, " %d", b.r->id);
         fprintf(stderr, ": enter %.1f ms, %d rounds, tokens", ms(t0, t1), rounds);
         for (S & b : B) fprintf(stderr, " %d(%.2f/rnd, stop %d)", (int) b.gen.size(),
