@@ -70,6 +70,7 @@ struct qz_req {
     std::vector<int32_t> emitted;
     qz_stats acc{};
     int n_cb = 0;                   // emit callbacks this slice (the rounds knob)
+    bool q_rearm = false;           // a resume: the quantum restarts at its first emit
     bool yld = false;               // the arch yields this request (supports_yield)
     bool nb = false;                // the arch refused the batch once, decode solo
     bool bend = false;              // its batch slice already ended (batch_left)
@@ -319,6 +320,16 @@ private:
         qz_req * r = (qz_req *) u;
         qz_sched * s = (qz_sched *) r->ew_sched;
         for (int i = 0; i < n; i++) r->emitted.push_back(t[i]);
+        // a resumed slice's quantum counts from its first emit: the swap before it (the
+        // previous sequence saved, this one restored) is not the request's decode time,
+        // and a slow swap used to spend the whole quantum, so the resume yielded after
+        // one token while the other request waited for the next slow swap
+        if (r->q_rearm) {
+            r->q_rearm = false;
+            std::lock_guard<std::mutex> lk(s->mu);
+            s->slice_t0 = std::chrono::steady_clock::now();
+            if (s->q_rounds <= 0 && s->clear_yield_ctx) s->clear_yield_ctx();
+        }
         if (s->q_rounds > 0 && r->yld && ++r->n_cb >= s->q_rounds) {
             r->n_cb = 0;
             if (s->yield_ctx) s->yield_ctx();
@@ -424,6 +435,7 @@ private:
                         for (const auto & b : batch) {
                             b->yld = can_yield_ctx ? can_yield_ctx() : false;
                             b->n_cb = 0;
+                            b->q_rearm = b->slice > 0;
                         }
                         slice_t0 = std::chrono::steady_clock::now();
                         if (slog) {
@@ -440,6 +452,7 @@ private:
                         if (clear_yield_ctx) clear_yield_ctx();   // the same rule
                         r->yld = can_yield_ctx ? can_yield_ctx() : false;
                         r->n_cb = 0;
+                        r->q_rearm = r->slice > 0;
                         slice_t0 = std::chrono::steady_clock::now();
                         if (r->slice > 0 && slog) {        // a resume: the request was out since its yield
                             qz_stamp(stderr);

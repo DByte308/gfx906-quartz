@@ -31,15 +31,13 @@
 #include <exception>
 #include <functional>
 #include <list>
+#include <unordered_map>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include <sys/mman.h>
 
-// Host pool: one mmap chunk per allocation that the free list cannot serve, so the
-// process only touches pages an entry actually uses.
-static constexpr size_t qz_seq_chunk = (size_t) 64 << 20;
 
 class qz_seq_store {
 public:
@@ -509,27 +507,29 @@ private:
         return (double) b / 1e6;
     }
 
-    // ---- host pool: mmap chunks, first-fit free blocks ----
-    struct blk { void * p; size_t n; };
-    std::vector<blk> frees;
+    // ---- host pool: one mmap per block, munmap on free ----
+    // A free list without coalescing and without giving pages back kept every freed
+    // block resident: a growing sequence's next save is a few MB larger than its old
+    // block, so each save mapped a fresh one, and RSS grew past the budget without
+    // bound (103 GB anonymous on a 16 GB pool, saves then stalled for minutes in page
+    // reclaim). Each block now owns its mapping, so RSS follows `live`. The mapped
+    // length is kept per block: munmap never trusts the caller's size.
+    std::unordered_map<void *, size_t> maps;
     void * pool_alloc(size_t n) {
-        for (size_t i = 0; i < frees.size(); i++)
-            if (frees[i].n >= n) {
-                void * p = frees[i].p;
-                if (frees[i].n - n < (size_t) 1 << 20) { n = frees[i].n; frees.erase(frees.begin() + i); }
-                else { frees[i].p = (char *) frees[i].p + n; frees[i].n -= n; }
-                return p;
-            }
-        const size_t cn = std::max(n, qz_seq_chunk);
+        const size_t hp = (size_t) 2 << 20;
+        const size_t cn = (std::max<size_t>(n, 1) + hp - 1) / hp * hp;
         void * p = mmap(nullptr, cn, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
         if (p == MAP_FAILED) return nullptr;
         madvise(p, cn, MADV_HUGEPAGE);
-        if (cn > n) { frees.push_back({ (char *) p + n, cn - n }); }
+        maps[p] = cn;
         return p;
     }
     void pool_free(void * p, size_t n) {
+        auto it = maps.find(p);
+        if (it == maps.end()) return;   // not a live block: the accounting stays as it is
         live -= n;
-        frees.push_back({ p, n });
+        munmap(p, it->second);
+        maps.erase(it);
     }
 
     // Build the entry in `held` (host memory first, so a failed allocation leaves
