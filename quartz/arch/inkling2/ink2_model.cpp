@@ -229,6 +229,7 @@ struct ink2_ctx : qz_ctx {
     int max_batch() const override { return seq.npg && E.nslot >= 2 ? std::min(E.nslot, rows_cap()) : 1; }
     bool batchable(const qz_req & r) const override {
         if (r.n_images || !seq.npg) return false;
+        if (r.slice == 0 || r.emitted.empty()) return false;   // resumed only: a new request's solo slice carries its prefill
         if (std::find(r.prompt.begin(), r.prompt.end(), IMG_PAD) != r.prompt.end()) return false;
         qz_sampling m;
         return r.greedy || qz_sampling_from_c(&r.smp, m);

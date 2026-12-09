@@ -80,9 +80,6 @@ template <class S> struct qz_batch_ops {
     std::function<void(int a, int b)> swap;            // slots a and b trade their state
     std::function<void()> restore;                     // the engine as the solo path left it
     std::function<std::string()> tag;                  // the log line's kind ("mtp, 1 sampled")
-    // continuous batching (QZ_SCHED_CONT): the arch can enter a request between rounds,
-    // into the free batch slot b.set, after begin() already ran (begin runs again after it)
-    bool can_join = false;
     std::function<std::string()> prof;                 // QZ_SCHED_LOG: the arch's round breakdown (optional)
 };
 
@@ -150,7 +147,7 @@ void qz_batch_run(qz_ctx * c, qz_req * const * rs, int n, std::vector<S> & B, co
     // batching). A joiner takes a batch index no running stream uses; one whose enter
     // fails (a prefill abort or yield) ends its slice at once.
     auto join = [&] {
-        if (!ops.can_join || (int) L.size() >= mb || B.size() + mb > B.capacity()) return;
+        if (!c->batch_joins() || (int) L.size() >= mb || B.size() + mb > B.capacity()) return;
         const std::vector<qz_req *> J = c->sched.take_joiners(mb - (int) L.size());
         if (J.empty()) return;
         for (qz_req * rp : J) {

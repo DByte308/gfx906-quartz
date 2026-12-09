@@ -1,15 +1,16 @@
 # Concurrent serving
 
 An agent and its subagents send several requests at once. quartz serves them together
-on Qwen3.8 and Inkling. Qwen4 runs requests one at a time, in order, unless
-`QZ_QWEN4_YIELD=1` turns on its time slicing and sequence store (no batched decode yet):
+on Qwen3.8, Inkling and Qwen4 (Qwen4 with `QZ_QWEN4_YIELD=1`, which turns on its time
+slicing, sequence store and batched decode):
 
 - **Time slicing.** Requests take turns in 2 s slices, so one long prefill or answer does
   not hold the others for its whole length.
 - **Sequence store.** Each conversation keeps its KV pages and recurrent state between
   turns and between slices, so a resumed request does not prefill again.
 - **Batched decode.** When several requests are decoding, they share one verify round:
-  2-3 on Qwen3.8, up to 8 on Inkling.
+  2-3 on Qwen3.8, up to 8 on Inkling, up to 4 on Qwen4. On Qwen4 a new request joins a
+  running batch between its rounds.
 
 ## The queue
 
@@ -91,7 +92,11 @@ The scheduler hands 2 or more requests (up to the arch's `max_batch()`) to the a
 **batch slice**. The slice's driver is model agnostic (`core/batch.h`): each request enters
 through the arch's own generate, which restores its sequence and stops before decoding;
 rounds run while 2 or more streams remain; a stream that ends leaves at once, parked, and
-its request completes; the last one standing yields and resumes solo. Each stream emits
+its request completes; the last one standing yields and resumes solo. A model whose batch
+takes joiners (Qwen4) also enters queued requests between rounds while it has free slots,
+new ones included (the prefill runs in the enter); the time slice then only counts the
+requests that cannot join, and a request decoding alone yields at its next round when one
+it can batch with arrives. Each stream emits
 with the solo rules (`max_tokens`, stop ids, a refused callback). The arch supplies the
 round and the moves into and out of its batch slots.
 
@@ -247,5 +252,5 @@ finished request ([configuration](configuration.md#log)).
 - Qwen's verify gives each stream 4 rows. A stream in a long run of accepted drafts would go
   faster alone on DSpine.
 - Inkling's sampled streams draft one at a time.
-- Requests that finish within their first 2 s slice never batch: a new request always
-  decodes alone first.
+- On Qwen3.8 and Inkling, requests that finish within their first 2 s slice never batch:
+  a new request decodes alone first.

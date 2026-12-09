@@ -59,6 +59,7 @@ struct qz_ctx {
         sched.max_batch_ctx = [this] { return max_batch(); };
         sched.batchable_ctx = [this](const qz_req & r) { return batchable(r); };
         sched.decode_batch_ctx = [this](qz_req * const * rs, int n) { decode_batch(rs, n); };
+        sched.joins_ctx = [this] { return batch_joins(); };
     }
     virtual ~qz_ctx() { sched.stop(); }   // backstop: qz_destroy stops and joins first
     virtual void info(qz_model_info * out) const = 0;
@@ -74,8 +75,9 @@ struct qz_ctx {
     // request runs to completion.
     virtual bool supports_yield() const { return false; }
     // batched decode: how many requests share one decode quantum, and which
-    // requests may join. max_batch() > 1 is what enables batching at all; the scheduler
-    // only groups requests past their prefill (a resumed continuation). decode_batch
+    // requests may be in a batch. max_batch() > 1 is what enables batching at all;
+    // batchable() is the whole rule (an arch whose batch entry cannot run a prefill
+    // takes only resumed requests, slice > 0). decode_batch
     // runs one batch slice of n in [2, max_batch()] requests: it restores each stream
     // and decodes them together, emitting per stream through its callback (the solo
     // semantics: max_new, stop ids, a refused callback), honouring the ctx yield flag
@@ -84,6 +86,9 @@ struct qz_ctx {
     virtual int  max_batch() const { return 1; }
     virtual bool batchable(const qz_req &) const { return false; }
     virtual void decode_batch(qz_req * const *, int) {}
+    // whether decode_batch takes joiners: a queued batchable request enters between rounds
+    // into a free slot (its prefill runs in its enter, after begin() already ran)
+    virtual bool batch_joins() const { return false; }
     virtual int    vision_attach(const char *) { return -1; }
     virtual int    image_add(const void *, size_t, int *, int *) { return -1; }
     virtual double image_last_ms() const { return 0.0; }

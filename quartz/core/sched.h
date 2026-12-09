@@ -10,13 +10,15 @@
 // leaves supports_yield() false never sees stop 5: its requests run to completion. State
 // transitions happen under `mu` and the waiters wait on the request's cv with it, so an
 // abort can never land on a request other than its target.
-// Batched decode: when the head of the queue is batchable (the arch says so
-// and the request is past its prefill: slice > 0 with tokens emitted, so a new request
-// always gets its solo slice first) and at least one other queued request is batchable,
-// up to max_batch() of them run as ONE batch slice through the arch's decode_batch (the
-// quantum and the yield flag apply to the batch as a whole). Afterwards each request is
-// finished exactly like a solo slice (fold, stop 5 -> continuation). A per-request abort
-// only ends that stream; QZ_SCHED_BATCH=0 turns batching off.
+// Batched decode: when the head of the queue is batchable (the arch's batchable()) and at
+// least one other queued request is, up to max_batch() of them run as ONE batch slice
+// through the arch's decode_batch (the quantum and the yield flag apply to the batch as a
+// whole). An arch whose batch takes joiners (batch_joins()) also gets queued batchable
+// requests between its rounds while it has free slots; the quantum then only counts the
+// waiters that cannot join. A solo request that could batch with a queued one yields at
+// its next round, so the two decode together. Afterwards each request is finished exactly
+// like a solo slice (fold, stop 5 -> continuation). A per-request abort only ends that
+// stream; QZ_SCHED_BATCH=0 turns batching off.
 #pragma once
 #include "capi.h"
 #include "core/devices.h"
@@ -98,12 +100,12 @@ struct qz_sched {
     std::function<int()> max_batch_ctx;
     std::function<bool(const qz_req &)> batchable_ctx;
     std::function<void(qz_req * const *, int)> decode_batch_ctx;
+    std::function<bool()> joins_ctx;
 
     qz_sched() {
         quantum_ms = qz_env_int("QZ_SCHED_QUANTUM_MS", 2000);
         q_rounds = qz_env_int("QZ_SCHED_QUANTUM_ROUNDS", 0);   // test knob, 0 = off
         batch_on = qz_env_int("QZ_SCHED_BATCH", 1);            // 0 = off
-        cont_on = qz_env_on("QZ_SCHED_CONT");                  // continuous batching, opt-in
         slog = qz_env_on("QZ_SCHED_LOG");
     }
     ~qz_sched() { stop(); }        // backstop: qz_destroy stops and joins first
@@ -253,11 +255,6 @@ private:
     int quantum_ms = 2000;                  // QZ_SCHED_QUANTUM_MS
     int q_rounds = 0;                        // QZ_SCHED_QUANTUM_ROUNDS, 0 = off
     bool batch_on = true;                    // QZ_SCHED_BATCH
-    // QZ_SCHED_CONT: continuous batching. A new request may batch at once (its prefill runs
-    // in its enter), queued batchable requests join a running batch between its rounds
-    // while it has free slots, the quantum only counts the waiters that cannot join, and
-    // a solo request yields at its next round when a request it can batch with arrives.
-    bool cont_on = false;
     bool slog = false;                       // QZ_SCHED_LOG
     bool started = false, stopping = false;
     int next_id = 1;
@@ -280,9 +277,9 @@ private:
                 if (run && quantum_ms > 0 && waiting_locked() && can_yield_ctx && can_yield_ctx() &&
                     std::chrono::steady_clock::now() - slice_t0 > std::chrono::milliseconds(quantum_ms))
                     if (yield_ctx) yield_ctx();
-                // continuous batching: a solo request that could batch with a queued one
-                // yields now, so the two decode together instead of after its quantum
-                if (cont_on && cur && cur->yld && batchable_req(*cur) && batchable_queued_locked() &&
+                // a solo request that could batch with a queued one yields now, so the
+                // two decode together instead of after its quantum
+                if (cur && cur->yld && batchable_req(*cur) && batchable_queued_locked() &&
                     can_yield_ctx && can_yield_ctx() && yield_ctx)
                     yield_ctx();
             }
@@ -400,24 +397,21 @@ private:
         r->cv.notify_all();
     }
 
-    // whether the request may join a batch slice. The arch's batchable() plus
-    // the core's own rule: a request that already decoded a slice (slice > 0 with
-    // tokens emitted), so every request runs its prefill on a solo slice first and a
-    // short prompt keeps its short TTFT. nb: the arch refused the batch once.
+    // whether the request may be in a batch slice: the arch's batchable(). nb: the arch
+    // refused the batch once.
     bool batchable_req(const qz_req & r) const {
-        return batch_on && (cont_on || (r.slice > 0 && !r.emitted.empty())) && !r.nb &&
-               batchable_ctx && batchable_ctx(r);
+        return batch_on && !r.nb && batchable_ctx && batchable_ctx(r);
     }
+    bool joins() const { return batch_on && joins_ctx && joins_ctx(); }
     // under mu: a queued request the running batch or solo request could batch with
     bool batchable_queued_locked() const {
         for (const auto & q : queue) if (batchable_req(*q)) return true;
         return false;
     }
-    // under mu: a queued request the quantum must make room for. Without continuous
-    // batching every queued one; with it, a request that can join the running batch
-    // (batchable, a slot free for it) is not waiting on the quantum.
+    // under mu: a queued request the quantum must make room for: every queued one, except
+    // the ones that can join the running batch (batchable, a slot free for it)
     bool waiting_locked() const {
-        if (!cont_on || curb.empty()) return !queue.empty();
+        if (!joins() || curb.empty()) return !queue.empty();
         int room = (max_batch_ctx ? max_batch_ctx() : 1) - (int) curb.size();
         for (const auto & q : queue) {
             if (!batchable_req(*q) || room <= 0) return true;
@@ -428,12 +422,12 @@ private:
 
 public:
     // the batch driver between rounds (engine thread): up to `room` queued batchable
-    // requests move into the running batch, wrapped as the batch members are. Empty
-    // without continuous batching.
+    // requests move into the running batch, wrapped as the batch members are. Empty when
+    // the arch's batch takes no joiners.
     std::vector<qz_req *> take_joiners(int room) {
         std::vector<qz_req *> out;
         std::lock_guard<std::mutex> lk(mu);
-        if (!cont_on || room <= 0) return out;
+        if (!joins() || room <= 0) return out;
         for (auto it = queue.begin(); it != queue.end() && (int) out.size() < room;) {
             if (!batchable_req(**it)) { ++it; continue; }
             const std::shared_ptr<qz_req> b = *it;

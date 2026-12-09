@@ -279,7 +279,6 @@ void q4_ctx::decode_batch(qz_req * const * rs, int n) {
         return std::string(b);
     };
     std::vector<q4_bstream> B;
-    ops.can_join = true;   // QZ_SCHED_CONT: an enter between rounds into a free slot (b.set)
     ops.tag = [&] {
         int nsmp = 0;
         for (const q4_bstream & b : B) nsmp += b.smp;

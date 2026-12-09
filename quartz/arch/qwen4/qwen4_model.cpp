@@ -312,6 +312,7 @@ public:
         return r.greedy || qz_sampling_from_c(&r.smp, m);
     }
     void decode_batch(qz_req * const * rs, int n) override;   // qwen4_batch.h
+    bool batch_joins() const override { return true; }      // an enter between rounds (its prefill included)
     void take_slot(int sl, int end);
     bool grow_slot(int sl, int upto);
     void clear_slot(int sl, bool upload = true);

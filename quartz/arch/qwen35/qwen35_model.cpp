@@ -124,8 +124,9 @@ struct q35_ctx : qz_ctx {
     bool batchable(const qz_req & r) const override {
         // a prompt the batched prefill takes (the capture never runs the engine's own path)
         // greedy, or a sampler chain the host sampler takes (the batch accepts its rows on the host)
+        // resumed only: a new request gets a solo slice first, which carries its prefill
         qz_sampling ms;
-        return mvb_ok() && pf_ok && (r.greedy || qz_sampling_from_c(&r.smp, ms)) && r.images.empty() && r.n_prompt >= 32;
+        return r.slice > 0 && !r.emitted.empty() && mvb_ok() && pf_ok && (r.greedy || qz_sampling_from_c(&r.smp, ms)) && r.images.empty() && r.n_prompt >= 32;
     }
     void decode_batch(qz_req * const * rs, int n) override;   // mvs_batch.h
     int    vision_attach(const char * mmproj) override;
