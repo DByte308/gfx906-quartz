@@ -1316,6 +1316,23 @@ __device__ __forceinline__ void cy_bf16_dot_2k(
 // one thread's slice of a D-wide vector: global thread index
 __device__ __forceinline__ int cy_gt() { return blockIdx.x * CY_T + threadIdx.x; }
 
+// the wait on one exchange flag word (cy_wait_flag: word 0; q4_verify's rows: 1 + t)
+__device__ __forceinline__ void cy_wait_flag_at(const q4c_args & A, const unsigned int * flag, unsigned int xs) {
+    const long long t0 = clock64();
+    for (unsigned int spin = 0;; ++spin) {
+        const unsigned int v = __hip_atomic_load(flag, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+        if ((int) (v - xs) >= 0) return;
+        if ((spin & 63u) == 63u) {
+            if (__hip_atomic_load(&A.xerr[1], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT)) return;
+            if (clock64() - t0 > QZ_XSPIN) {
+                if (atomicCAS(&A.xerr[1], 0, 1) == 0) { A.xerr[2] = 1; A.xerr[3] = (int) xs; A.xerr[4] = (int) v; }
+                return;
+            }
+        }
+        __builtin_amdgcn_s_sleep(1);
+    }
+}
+
 __device__ __forceinline__ void cy_wait_flag(const q4c_args & A, unsigned int xs) {
     const long long t0 = clock64();
     for (unsigned int spin = 0;; ++spin) {
@@ -2366,6 +2383,8 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
         if (prof && blockIdx.x == 0 && tid_k == 0 && kb < 4096) {
             q4_prof_t[kb] = __builtin_amdgcn_s_memrealtime(); q4_prof_s[kb] = sec; q4_prof_n = kb;
         }
+        // the op's segments number themselves: 2, then 9, 10, ...
+        if (sec >= 0 && ((sec & 15) == 2 || (sec & 15) >= 9)) sec = (sec & ~15) | min((sec & 15) == 2 ? 9 : (sec & 15) + 1, 15);
     };
     unsigned int xs = *(volatile unsigned int *) Ap[0].xseq;
     const float eps = Ap[0].eps;
@@ -2542,7 +2561,7 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
             }
         }
         bar();
-        if (sec >= 0) sec = (sec & ~7) | 4;
+        if (sec >= 0) sec = (sec & ~15) | 4;
         // Parallel T-wave float4+DPP quant of HCR=256 (wave t handles row t!)
         if (wave < T) {
             const int t = wave;
@@ -2690,21 +2709,21 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
     // Batched TP2 exchange for ALL T rows in ONE coalesced float4 P2P push + wait + T*HC parallel combine blocks!
     auto exch_sum_t = [&](const float * next_nw) {
         bar();
-        sec = (sec & ~7) | 3;
-        if (blockIdx.x == 0) {
-            #pragma unroll
-            for (int t = 0; t < T; ++t) {
-                ((float4 *) (Ap[0].xin_px + (size_t) ((xs & 1) * T + t) * D))[tid] = ((const float4 *) Ap[t].part)[tid];
-            }
+        sec = (sec & ~15) | 3;
+        // row t goes to the peer from block t, with its own flag word (1 + t): the rows'
+        // pushes run in parallel and a row's combine waits only for its own row
+        if (blockIdx.x < T) {
+            const int t = blockIdx.x;
+            ((float4 *) (Ap[0].xin_px + (size_t) ((xs & 1) * T + t) * D))[tid] = ((const float4 *) Ap[t].part)[tid];
             __syncthreads();
             if (tid == 0) {
                 __threadfence_system();
-                __hip_atomic_store(Ap[0].xflag_px, xs, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+                __hip_atomic_store(Ap[0].xflag_px + 1 + t, xs, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
             }
         }
         if (blockIdx.x < T * HC) {
             const int t = blockIdx.x / HC, s = blockIdx.x % HC;
-            if (tid == 0) cy_wait_flag(Ap[0], xs);
+            if (tid == 0) cy_wait_flag_at(Ap[0], Ap[0].xflag_mine + 1 + t, xs);
             __syncthreads();
             __builtin_amdgcn_buffer_wbinvl1();
             const auto & A = Ap[t];
@@ -2758,7 +2777,7 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
         const bool is_head = (sub_i == 2 * NL);
         const int il = sub_i >> 1, slot = sub_i & 1;
         const auto & A0 = Ap[0];
-        sec = sub_i * 8;
+        sec = sub_i * 16;
 
         if (!is_head && slot == 0 && il == PLE_LAYER) {
             constexpr int DIL = NGRAM, HIST = 3 * DIL;
@@ -2835,7 +2854,7 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
             bar();
         }
 
-        sec = sub_i * 8 + 1;
+        sec = sub_i * 16 + 1;
         const q4c_layer & L = A0.L[is_head ? 0 : il];
         const bool pre_q = sub_i > sub_begin && sub_i != 2 * PLE_LAYER;
         mix12_t(is_head ? A0.head_norm : L.hc_norm[slot],
@@ -2853,7 +2872,7 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
                 }
             }
         }
-        sec = sub_i * 8 + 2;
+        sec = sub_i * 16 + 2;
         if (is_head) break;
 
         xs++;

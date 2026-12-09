@@ -1,3 +1,4 @@
+#include <map>
 // Continuous batched decode for 2 .. Q4_BMAX (4) concurrent Qwen4 requests on the core
 // driver (core/batch.h), included at the end of qwen4_model.cpp.
 // Each stream owns a batch slot (0 .. Q4_BMAX-1) holding its per-stream recurrent state
@@ -514,30 +515,29 @@ void q4_ctx::mschk(int anchor, int pos) {
             std::vector<int> sc(nk + 1);
             QR_CHECK(hipMemcpyFromSymbol(t.data(), HIP_SYMBOL(q4_prof_t), (nk + 1) * sizeof(unsigned long long)));
             QR_CHECK(hipMemcpyFromSymbol(sc.data(), HIP_SYMBOL(q4_prof_s), (nk + 1) * sizeof(int)));
-            // kinds: 0 embed, 1 ple, 2 norm + hc_down, 3 gdn, 4 attn, 5 moe, 6 exchange, 7 head, 8 hc_up mix
-            static const char * kn[9] = {"embed", "ple", "down", "gdn", "attn", "moe", "exch", "head", "up"};
-            double k[9] = {};
-            int nb[9] = {};
+            // kinds: embed, ple, down (norm + hc_down), up (hc_up mix), exch, head, moe, and
+            // the GDN / attention ops by segment between grid barriers (g0.., a0..)
+            std::map<std::string, double> k;
             for (int b = 1; b <= nk; ++b) {
                 const double d = (double) (t[b] - t[b - 1]) / khz;   // ms
                 const int x = sc[b];
-                int kd;
-                if (x < 0) kd = 0;
+                std::string kd;
+                if (x < 0) kd = "embed";
                 else {
-                    const int sub = x >> 3, ph = x & 7, il = sub >> 1;
-                    if (sub == 2 * NL) kd = 7;
-                    else if (ph == 4) kd = 8;
-                    else if (ph == 0) kd = 1;
-                    else if (ph == 1) kd = 2;
-                    else if (ph == 3) kd = 6;
-                    else if (sub & 1) kd = 5;
-                    else kd = E.Y[H].h.L[il].recr ? 3 : 4;
+                    const int sub = x >> 4, ph = x & 15, il = sub >> 1;
+                    if (sub == 2 * NL) kd = "head";
+                    else if (ph == 0) kd = "ple";
+                    else if (ph == 1) kd = "down";
+                    else if (ph == 4) kd = "up";
+                    else if (ph == 3) kd = "exch";
+                    else if (sub & 1) kd = "moe" + std::to_string(ph == 2 ? 0 : ph - 8);
+                    else kd = std::string(E.Y[H].h.L[il].recr ? "g" : "a") + std::to_string(ph == 2 ? 0 : ph - 8);
                 }
-                k[kd] += d; nb[kd]++;
+                k[kd] += d;
             }
-            std::string o = std::string(" ") + nm + " " + std::to_string(nk) + " bars:";
+            std::string o = std::string(" ") + nm + ":";
             char b[48];
-            for (int i = 0; i < 9; ++i) { snprintf(b, sizeof b, " %s %.2f", kn[i], k[i]); o += b; }
+            for (const auto & kv : k) { snprintf(b, sizeof b, " %s %.2f", kv.first.c_str(), kv.second); o += b; }
             snprintf(b, sizeof b, " = %.2f", (double) (t[nk] - t[0]) / khz);
             o += b;
             qz_stamp(stderr);
