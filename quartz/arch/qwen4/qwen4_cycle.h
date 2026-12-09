@@ -588,10 +588,10 @@ __device__ __forceinline__ void cy_dot_2k_2row_t_raw(
     for (int t = 0; t < T; t++) { out0[t] = acc[t]; out1[t] = acc[T + t]; }
 }
 
-// the transposed wave sum of 16 values (verify_graph's v8_tsum_even): each step pairs
-// the lanes at distance 32, 16, 8, 4, 2 as cy_wsum_even32_batch does and halves the values
-// a lane carries, so value k ends whole on the lanes with (lane & 3) == 0, k = lane >> 2,
-// with the bits of the per-value reduction
+// The transposed wave sum of N values (verify_graph's v8_tsum_even, N = 16): each step
+// pairs the lanes at distance 32, 16, 8, 4, 2 as cy_wsum_even32_batch does and halves the
+// values a lane carries, so value k ends whole on the lanes with lane % (64 / N) == 0,
+// k = lane / (64 / N), with the bits of the per-value reduction. N in {8, 16, 32}.
 template <int O> __device__ __forceinline__ float cy_vxor(float x) {
     if constexpr (O == 32) return __shfl_xor(x, 32, 64);
     else if constexpr (O == 16) return __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(x), 0x401F));
@@ -613,9 +613,7 @@ template <int O, int n, int N> __device__ __forceinline__ void cy_tsum_n(float (
     }
     if constexpr (O > 2) cy_tsum_n<O / 2, (n > 1 ? n / 2 : 1), N>(v, lane);
 }
-// N in {8, 16, 32} values: value k ends whole on the lanes with lane % (64 / N) == 0, k = lane / (64 / N)
 template <int N> __device__ __forceinline__ void cy_tsum(float (&v)[N], int lane) { cy_tsum_n<32, N, N>(v, lane); }
-template <int O, int n> __device__ __forceinline__ void cy_tsum_r(float (&v)[16], int lane) { cy_tsum_n<O, n, 16>(v, lane); }
 
 template <int T, class OUT>
 __device__ __forceinline__ void cy_gemv_2k_paired_t(const qw & W, int n, const int8_t * aq, const float * as, OUT out) {
@@ -666,7 +664,7 @@ __device__ __forceinline__ void cy_gemv_2k_paired_t(const qw & W, int n, const i
                 if (c == 0) { fv[2 * t] = t0; fv[2 * t + 1] = t1; } else { fv[2 * t] += t0; fv[2 * t + 1] += t1; }
             }
         }
-        cy_tsum_r<32, 16>(fv, lane);
+        cy_tsum<16>(fv, lane);
         if ((lane & 3) == 0) {
             const int k = lane >> 2, t = k >> 1, i = k & 1;
             if (t < T) out(t, r + i * nw, fv[0]);
@@ -827,7 +825,7 @@ __device__ __forceinline__ void cy_vocab_gemv_lds(const qw & W, int n, const int
                 fv[2 * t + i] = (0.f + lo) + (0.f + hi);   // cy_vocab_gemv's T > 1 form
             }
         }
-        cy_tsum_r<32, 16>(fv, lane);
+        cy_tsum<16>(fv, lane);
         if ((lane & 3) == 0) {
             const int k = lane >> 2, t = k >> 1, i = k & 1;
             if (t < T) out(t, r + i * stride, fv[0]);
@@ -2533,7 +2531,8 @@ __global__ void __launch_bounds__(CY_T) q4_cycle(qz_barrier_state * bst, const q
 // and uses lazy 1-row GDN & PLE replay (1 load + 1 store of gdn_state, zero rollback copies).
 // Multi-row bit-exact verify megakernel for T = 2, 3, 4 (T = 8 uses qwen4_verify_graph.h).
 // QZ_Q4_MSCHK=3 profile: block 0 stamps every grid barrier of q4_verify with the section
-// that just ended (sub-layer * 8 + 0 PLE, 1 norm + hc_down, 4 hc_up mix, 2 op, 3 TP exchange)
+// that just ended: sub-layer * 16 + 0 PLE, 1 norm + hc_down, 4 hc_up mix, 2 op (its later
+// segments 9 .. 15, one per grid barrier inside it), 3 TP exchange; -1 the embedding
 static __device__ unsigned long long q4_prof_t[4096];
 static __device__ int q4_prof_s[4096];
 static __device__ int q4_prof_n;
@@ -2892,8 +2891,8 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
         }
         __syncthreads();
         if constexpr (T >= 4) {
-            // hc_up + mix3 for 4 .. 8 rows (fewer rows keep the form below, faster there). Each 8-lane group (one output d) makes
-            // the 2 x 8 sums of a channel pair (row t, channel c0 + c at v[2 t + c]) and
+            // hc_up + mix3 for 4 .. 8 rows (2 and 3 rows keep the form below, faster there).
+            // Each 8-lane group (one output d) makes the 2 x 8 sums of a channel pair (row t, channel c0 + c at v[2 t + c]) and
             // spreads them over its even lanes with the same lane pairs as the T <= 4 form
             // (distance 2, then 4: the same bits); even lane li then owns rows tA, tA + 1
             // and runs their gate and residual products, in the same channel order.

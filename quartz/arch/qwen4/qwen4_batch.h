@@ -604,24 +604,6 @@ void q4_ctx::mschk(int anchor, int pos) {
             E.batch_bound_S = 0;
         }
     }
-    if (mschk_mode == 5) {   // QZ_Q4_MSCHK=5: T = 3 five times from the same state, then T = 2 (row 0 / 1 hashes)
-        int best[Q4_TMAX];
-        std::string o;
-        for (int rep = 0; rep < 5; ++rep) {
-            restore(); E.verify(3, vt, pos, 0, best);
-            char b[64];
-            snprintf(b, sizeof b, " %016llx/%016llx", (unsigned long long) rhash(E.Y[H].rows[0].R),
-                     (unsigned long long) rhash(E.Y[H].rows[1].R));
-            o += b;
-        }
-        restore(); E.verify(2, vt, pos, 0, best);
-        char b[64];
-        snprintf(b, sizeof b, " | T2 %016llx/%016llx", (unsigned long long) rhash(E.Y[H].rows[0].R),
-                 (unsigned long long) rhash(E.Y[H].rows[1].R));
-        o += b;
-        qz_stamp(stderr);
-        fprintf(stderr, "q4 mschk #%d pos %d T3 reps:%s\n", req_id, pos, o.c_str());
-    }
     restore();
     for (int c = 0; c < QZ_NC; ++c) {
         E.on(c);

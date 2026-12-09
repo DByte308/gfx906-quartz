@@ -135,7 +135,7 @@ struct q4c_engine : qr_engine {
         sparse_attention = capacity > QSA_FIRST;
         if (!qr_engine::load(model, g)) return false;
         const bool need_v = use_mtp || use_verify || use_batch;
-        const int verify_rows = use_verify ? Q4_TMAX : std::max(use_mtp ? Q4_MTP_TMAX : 1, use_batch ? Q4_BMAX : 1);
+        const int verify_rows = verify_row_count();
         for (int c = 0; c < QZ_NC; c++) {
             on(c);
             qr_card & K = C[c];
@@ -162,6 +162,14 @@ struct q4c_engine : qr_engine {
                 ks.push_back({(const void *) q4_verify<3, true,  true>, 0, "q4_batch3s"});
                 ks.push_back({(const void *) q4_verify<4, false, true>, 0, "q4_batch4"});
                 ks.push_back({(const void *) q4_verify<4, true,  true>, 0, "q4_batch4s"});
+                ks.push_back({(const void *) q4_verify<5, false, true>, 0, "q4_batch5"});
+                ks.push_back({(const void *) q4_verify<5, true,  true>, 0, "q4_batch5s"});
+                ks.push_back({(const void *) q4_verify<6, false, true>, 0, "q4_batch6"});
+                ks.push_back({(const void *) q4_verify<6, true,  true>, 0, "q4_batch6s"});
+                ks.push_back({(const void *) q4_verify<7, false, true>, 0, "q4_batch7"});
+                ks.push_back({(const void *) q4_verify<7, true,  true>, 0, "q4_batch7s"});
+                ks.push_back({(const void *) q4_verify<8, false, true>, 0, "q4_batch8"});
+                ks.push_back({(const void *) q4_verify<8, true,  true>, 0, "q4_batch8s"});
             }
             if (use_mtp && q4_owns_head(c)) {
                 ks.push_back({(const void *) q4_mtp_cycle<2>, 0, "q4_mtp2"});
@@ -365,7 +373,7 @@ struct q4c_engine : qr_engine {
     // QSA indexer's pools of prompt rows rope at rope3's (t, y, x) (rope3_n prompt rows;
     // null rope3 and shift 0 is the text-only behaviour). Set per request, reset after.
     void set_mm(int shift, const int * rope3_0, const int * rope3_1, int rope3_n) {
-        const int vrows = use_verify ? Q4_TMAX : std::max(use_mtp ? Q4_MTP_TMAX : 1, use_batch ? Q4_BMAX : 1);
+        const int vrows = verify_row_count();
         const int * rope3[2] = {rope3_0, rope3_1};
         for (int c = 0; c < 2; c++) {
             on(c);
@@ -591,6 +599,12 @@ struct q4c_engine : qr_engine {
             on(Q4_HEAD0);
             QR_CHECK(hipMemcpy(best_out, Y[Q4_HEAD0].out_drafts, (size_t) T * sizeof(int), hipMemcpyDeviceToHost));
         }
+    }
+
+    // the rows a verify launch can carry: the T = 8 verifier's, else the MTP round's or the
+    // batch's (one row a stream)
+    int verify_row_count() const {
+        return use_verify ? Q4_TMAX : std::max(use_mtp ? Q4_MTP_TMAX : 1, use_batch ? Q4_BMAX : 1);
     }
 
     void set_slot_table(int sl) {

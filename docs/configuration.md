@@ -82,7 +82,7 @@ Qwen4 runs one request at a time and keeps prefix checkpoints for the resident s
 | `QZ_KV_POOL` | `1` | Parked sequences keep their KV pages in VRAM (a refcounted page pool) until the space is needed. `0` moves every parked sequence to host memory and turns off batched decode |
 | `QZ_KV_HOST_GB` | `16` | Host memory for sequences paged out of VRAM; when it is full, stored entries are dropped to make room. `0` turns the sequence store off |
 | `QZ_SCHED_QUANTUM_MS` | `2000` | Time slice. A running request that used its quantum while another waits ends its slice at the next decode round or prefill chunk and goes to the back of the queue; it resumes from where it stopped, invisibly to the client. `0` runs every request to completion |
-| `QZ_SCHED_BATCH` | `1` | Requests that are decoding share one verify round (Qwen 2-3, Inkling up to 8 requests in rounds of up to `QZ_INK_WMAX` rows). `0` turns batching off (time slicing only) |
+| `QZ_SCHED_BATCH` | `1` | Requests that are decoding share one verify round (Qwen 2-3, Inkling up to 8 requests in rounds of up to `QZ_INK_WMAX` rows, Qwen4 up to 8 requests of one row each with `QZ_QWEN4_YIELD=1`, joining between rounds). `0` turns batching off (time slicing only) |
 | `QZ_INK_SLOTS` | `8` | Inkling: batch slots allocated at start (2048-row SWA rings, 160 MB per slot and card), the most requests one batch takes; the start-up memory check counts them. `0` or `1`: no batching, and that memory left to the context |
 
 ### Testing and logs
@@ -98,6 +98,7 @@ Qwen4 runs one request at a time and keeps prefix checkpoints for the resident s
 | `QZ_QWEN4_SCOREGEMM` | on | Qwen4 prefill scores the QSA indexer for four rows per block (`qsa_score_gemm`). `0` uses the bit-identical per-row kernel (`qsa_score_tiles`) |
 | `QZ_QWEN4_SCORECHK` | off | Qwen4 prefill: run both indexer scoring kernels and print how many scores differ bitwise (`qwen4 scorechk:` lines). Slow; a unit test |
 | `QZ_RLOG` | off | Qwen4: one line per request with the drafts proposed and accepted (MTP, prompt lookup, DFlash2 widths) |
+| `QZ_Q4_MSCHK` | off | Qwen4: the batched and verify kernels' unit test. Each request's first decode row also runs through every verify shape (T1..T4, T8, batches of 2..8 streams, mixed batches) from the same state and prints whether every row is bit-equal to the solo step (`q4 mschk` lines). `2` adds each shape's median ms (`Bd` rows: a different token per stream); `3` adds the per-section profile of the 2..8-stream rounds. Slow; a test, not for serving |
 | `QZ_QWEN4_V4_MEGA` | off | Qwen4: a 4-row verify runs the per-row persistent kernel (`q4_verify<4>`) instead of the 4-row HIP-graph verifier. Same tokens; for A/B timing |
 | `QZ_QWEN4_PLAN` | off | Qwen4: stop after the load plan and its memory ledger, before any GPU call |
 | `QZ_QWEN4_LOAD` | off | Qwen4: load every card's weights, report, free them and stop: a load test without a run |
