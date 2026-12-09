@@ -2309,6 +2309,13 @@ __global__ void __launch_bounds__(CY_T) q4_cycle(qz_barrier_state * bst, const q
 // lm_head), batches TP2 P2P exchanges (80 instead of 160), shares KV cache loads in flash-decoding,
 // and uses lazy 1-row GDN & PLE replay (1 load + 1 store of gdn_state, zero rollback copies).
 // Multi-row bit-exact verify megakernel for T = 2, 3, 4 (T = 8 uses qwen4_verify_graph.h).
+// QZ_Q4_MSCHK=3 profile: block 0 stamps every grid barrier of q4_verify with the section
+// that just ended (sub-layer * 8 + 0 PLE, 1 norm + hc_down, 4 hc_up mix, 2 op, 3 TP exchange)
+static __device__ unsigned long long q4_prof_t[4096];
+static __device__ int q4_prof_s[4096];
+static __device__ int q4_prof_n;
+static __device__ int q4_prof_on;
+
 template <int T, bool SPARSE = false, bool BATCH = false>
 __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const q4c_args * Ap,
                                                   const q4c_batch * batch_p, int pos0, int n_rep,
@@ -2351,7 +2358,15 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
     int tid = tid_k;
     int wave = tid >> 6, lane = tid & 63;
     int kb = 0;
-    auto bar = [&]() { qz_grid_barrier(bst, ++kb); };
+    int sec = -1;
+    const bool prof = q4_prof_on != 0;
+    if (prof && blockIdx.x == 0 && tid_k == 0) { q4_prof_t[0] = __builtin_amdgcn_s_memrealtime(); q4_prof_s[0] = -1; }
+    auto bar = [&]() {
+        qz_grid_barrier(bst, ++kb);
+        if (prof && blockIdx.x == 0 && tid_k == 0 && kb < 4096) {
+            q4_prof_t[kb] = __builtin_amdgcn_s_memrealtime(); q4_prof_s[kb] = sec; q4_prof_n = kb;
+        }
+    };
     unsigned int xs = *(volatile unsigned int *) Ap[0].xseq;
     const float eps = Ap[0].eps;
 #if QZ_NC == 4
@@ -2460,16 +2475,24 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
                     w4  = __builtin_bit_cast(qz_v4u, __builtin_amdgcn_raw_buffer_load_b128(rv, voff, 0, 3));
                     sh4 = __builtin_amdgcn_raw_buffer_load_b16(rs, soff, 0, 3);
                 }
+                // every row's activations in flight with the weights (not one row at a time)
+                uint4 qa[T];
+                float sa[T];
+                #pragma unroll
+                for (int t = 0; t < T; ++t) {
+                    qa[t] = *(const uint4 *) (Ap[t].aq8k + base);
+                    sa[t] = Ap[t].as8k[wave * 32 + k32];
+                }
                 asm volatile ("" : "+v"(w[0].x) : "v"(w[3].w), "v"(sh[3]));
                 const float sw0 = __half2float(__ushort_as_half(sh[0]));
                 const float sw1 = __half2float(__ushort_as_half(sh[1]));
                 const float sw2 = __half2float(__ushort_as_half(sh[2]));
                 const float sw3 = __half2float(__ushort_as_half(sh[3]));
                 const float sw4 = r4 < di.N ? __half2float(__ushort_as_half(sh4)) : 0.f;
-                #pragma unroll 1
+                #pragma unroll
                 for (int t = 0; t < T; ++t) {
-                    const uint4 qat = *(const uint4 *) (Ap[t].aq8k + base);
-                    const float sat = Ap[t].as8k[wave * 32 + k32];
+                    const uint4 qat = qa[t];
+                    const float sat = sa[t];
                     float acc[5];
                     #pragma unroll
                     for (int k = 0; k < 4; k++) {
@@ -2519,6 +2542,7 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
             }
         }
         bar();
+        if (sec >= 0) sec = (sec & ~7) | 4;
         // Parallel T-wave float4+DPP quant of HCR=256 (wave t handles row t!)
         if (wave < T) {
             const int t = wave;
@@ -2555,6 +2579,22 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
             for (int d0 = gw * 8; d0 < D; d0 += nw_g * 8) {
                 const int d = d0 + sub;
                 const int64_t db = (int64_t) __builtin_amdgcn_readfirstlane((unsigned int) d0);
+                // the rows' residuals and the norm weights, loaded before the up weights
+                float rr[T][HC], nwv[HC];
+                #pragma unroll
+                for (int c = 0; c < HC; ++c) {
+                    nwv[c] = 0.f;
+                    #pragma unroll
+                    for (int t = 0; t < T; ++t) rr[t][c] = 0.f;
+                }
+                if (li == 0 && d < D) {
+                    #pragma unroll
+                    for (int c = 0; c < HC; ++c) {
+                        nwv[c] = nw[(int64_t) c * D + d];
+                        #pragma unroll
+                        for (int t = 0; t < T; ++t) rr[t][c] = Ap[t].R[(int64_t) c * D + d];
+                    }
+                }
                 float acc_m[T];
                 #pragma unroll
                 for (int t = 0; t < T; ++t) acc_m[t] = 0.f;
@@ -2604,12 +2644,11 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
                     #pragma unroll
                     for (int t = 0; t < T; ++t) { sh_p0[t] = __shfl_xor(g0[t], 4, 8); sh_p1[t] = __shfl_xor(g1[t], 4, 8); }
                     if (li == 0 && d < D) {
-                        const int64_t pc0 = (int64_t) c0 * D + d, pc1 = (int64_t) (c0 + 1) * D + d;
-                        const float nw0 = nw[pc0], nw1 = nw[pc1];
+                        const float nw0 = nwv[c0], nw1 = nwv[c0 + 1];
                         #pragma unroll
                         for (int t = 0; t < T; ++t) {
-                            acc_m[t] += (Ap[t].R[pc0] * s_inv[t][c0] * nw0) * qr_sigm(g0[t] + sh_p0[t]);
-                            acc_m[t] += (Ap[t].R[pc1] * s_inv[t][c0 + 1] * nw1) * qr_sigm(g1[t] + sh_p1[t]);
+                            acc_m[t] += (rr[t][c0] * s_inv[t][c0] * nw0) * qr_sigm(g0[t] + sh_p0[t]);
+                            acc_m[t] += (rr[t][c0 + 1] * s_inv[t][c0 + 1] * nw1) * qr_sigm(g1[t] + sh_p1[t]);
                         }
                     }
                 }
@@ -2651,6 +2690,7 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
     // Batched TP2 exchange for ALL T rows in ONE coalesced float4 P2P push + wait + T*HC parallel combine blocks!
     auto exch_sum_t = [&](const float * next_nw) {
         bar();
+        sec = (sec & ~7) | 3;
         if (blockIdx.x == 0) {
             #pragma unroll
             for (int t = 0; t < T; ++t) {
@@ -2718,6 +2758,7 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
         const bool is_head = (sub_i == 2 * NL);
         const int il = sub_i >> 1, slot = sub_i & 1;
         const auto & A0 = Ap[0];
+        sec = sub_i * 8;
 
         if (!is_head && slot == 0 && il == PLE_LAYER) {
             constexpr int DIL = NGRAM, HIST = 3 * DIL;
@@ -2794,6 +2835,7 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
             bar();
         }
 
+        sec = sub_i * 8 + 1;
         const q4c_layer & L = A0.L[is_head ? 0 : il];
         const bool pre_q = sub_i > sub_begin && sub_i != 2 * PLE_LAYER;
         mix12_t(is_head ? A0.head_norm : L.hc_norm[slot],
@@ -2811,6 +2853,7 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
                 }
             }
         }
+        sec = sub_i * 8 + 2;
         if (is_head) break;
 
         xs++;
@@ -3540,7 +3583,7 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
     }
 #endif
 
-    constexpr int V = T >= 4 ? 2 : T;
+    constexpr int V = T;   // one pass over the vocab for every row (was 2 at a time from T = 4)
     __shared__ float s_bv[CY_W];
     __shared__ int s_bi[CY_W];
     #pragma unroll 1

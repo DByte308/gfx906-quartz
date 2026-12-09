@@ -83,6 +83,7 @@ template <class S> struct qz_batch_ops {
     // continuous batching (QZ_SCHED_CONT): the arch can enter a request between rounds,
     // into the free batch slot b.set, after begin() already ran (begin runs again after it)
     bool can_join = false;
+    std::function<std::string()> prof;                 // QZ_SCHED_LOG: the arch's round breakdown (optional)
 };
 
 // one batch slice: B holds a default stream per request
@@ -178,6 +179,7 @@ void qz_batch_run(qz_ctx * c, qz_req * const * rs, int n, std::vector<S> & B, co
     };
     // RUN
     int rounds = 0;
+    double rd_ms = 0;   // inside ops.round
     for (;;) {
         // a yield ends the slice after its first round at the earliest: a batch slice that
         // made no progress would come straight back (the members stay batchable)
@@ -189,7 +191,9 @@ void qz_batch_run(qz_ctx * c, qz_req * const * rs, int n, std::vector<S> & B, co
         drop_ended();
         if (!ab && !(rounds > 0 && c->yield_flag.load() != 0)) join();
         if (L.size() < 2) break;
+        const auto r0 = clk::now();
         ops.round(L);
+        rd_ms += ms(r0, clk::now());
         rounds++;
     }
     // the last stream (or none): a yield, the core resumes it solo
@@ -209,6 +213,8 @@ void qz_batch_run(qz_ctx * c, qz_req * const * rs, int n, std::vector<S> & B, co
         fprintf(stderr, ": enter %.1f ms, %d rounds, tokens", ms(t0, t1), rounds);
         for (S & b : B) fprintf(stderr, " %d(%.2f/rnd, stop %d)", (int) b.gen.size(),
                                 b.rounds ? (double) b.rows / b.rounds : 0.0, b.stop);
-        fprintf(stderr, ", run %.1f ms (%.1f t/s), leave %.1f ms\n", run_ms, run_ms > 0 ? ntok * 1000.0 / run_ms : 0.0, lv_ms);
+        fprintf(stderr, ", run %.1f ms (%.1f t/s; %.2f ms/rnd, %.2f in round%s), leave %.1f ms\n", run_ms,
+                run_ms > 0 ? ntok * 1000.0 / run_ms : 0.0, rounds ? run_ms / rounds : 0.0, rounds ? rd_ms / rounds : 0.0,
+                ops.prof ? ops.prof().c_str() : "", lv_ms);
     }
 }

@@ -111,6 +111,8 @@ void q4_ctx::flush_slot_mtp(q4_bstream & b) {
 void q4_ctx::decode_batch(qz_req * const * rs, int n) {
     q4_ctx * c = this;
     qz_batch_ops<q4_bstream> ops;
+    double pf_step = 0;   // QZ_SCHED_LOG: ms in batch_step, rounds
+    int pf_n = 0;
 
     ops.enter = [&](q4_bstream & b, int j) {
         (void) j;
@@ -189,7 +191,10 @@ void q4_ctx::decode_batch(qz_req * const * rs, int n) {
             }
         }
         int best_toks[Q4_BMAX] = {};
+        const auto pf0 = std::chrono::steady_clock::now();
         engine.batch_step(S, slots, vtoks, poses, prev1, prev2, any_smp ? nullptr : best_toks);
+        pf_step += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pf0).count();
+        pf_n++;
         if (engine.use_mtp) {
             for (int j = 0; j < S; ++j) {
                 const int sl = slots[j];
@@ -267,6 +272,11 @@ void q4_ctx::decode_batch(qz_req * const * rs, int n) {
 
     ops.restore = [&] { sync_prefill(); };
 
+    ops.prof = [&] {
+        char b[64];
+        snprintf(b, sizeof b, ", %.2f batch_step", pf_n ? pf_step / pf_n : 0.0);
+        return std::string(b);
+    };
     std::vector<q4_bstream> B;
     ops.can_join = true;   // QZ_SCHED_CONT: an enter between rounds into a free slot (b.set)
     ops.tag = [&] {
@@ -442,6 +452,117 @@ void q4_ctx::mschk(int anchor, int pos) {
         batch_resident = false;
         E.batch_bound_S = 0;
     }
+    // QZ_Q4_MSCHK=2: the median ms of each shape (state restored before every run, not timed)
+    static const int mschk_mode = qz_env_int("QZ_Q4_MSCHK", 0);
+    std::string tline;
+    if (mschk_mode >= 2) {
+        using clk = std::chrono::steady_clock;
+        const auto timed = [&](const std::function<void()> & f) {
+            std::vector<double> v;
+            for (int rep = 0; rep < 9; ++rep) {
+                restore();
+                const auto a = clk::now();
+                f();
+                for (int c = 0; c < QZ_NC; ++c) { E.on(c); QR_CHECK(hipDeviceSynchronize()); }
+                v.push_back(std::chrono::duration<double, std::milli>(clk::now() - a).count());
+            }
+            std::sort(v.begin(), v.end());
+            return v[v.size() / 2];
+        };
+        char b[64];
+        snprintf(b, sizeof b, " T1 %.2f", timed([&] { E.step(anchor, pos); E.toks.pop_back(); }));
+        tline += b;
+        for (int i = 0; i < 4; ++i) {
+            const int T = Ts[i];
+            if (!s[1 + i][0].on) continue;
+            int best[Q4_TMAX];
+            snprintf(b, sizeof b, " T%d %.2f", T, timed([&] { E.verify(T, vt, pos, 0, best); }));
+            tline += b;
+        }
+        if (E.use_batch) {
+            const int p1 = E.toks[n - 1], p2 = E.toks[n - 2];
+            for (int S = 2; S <= Q4_BMAX; ++S) {
+                int slots[Q4_BMAX], vtoks[Q4_BMAX], poses[Q4_BMAX], pr1[Q4_BMAX], pr2[Q4_BMAX], best[Q4_BMAX];
+                for (int j = 0; j < S; ++j) { take_slot(j, pos); slots[j] = j; vtoks[j] = anchor; poses[j] = pos; pr1[j] = p1; pr2[j] = p2; }
+                snprintf(b, sizeof b, " B%d %.2f", S, timed([&] { E.batch_step(S, slots, vtoks, poses, pr1, pr2, best); }));
+                tline += b;
+                for (int j = 0; j < S; ++j) clear_slot(j);
+            }
+            batch_resident = false;
+            E.batch_bound_S = 0;
+        }
+    }
+    // QZ_Q4_MSCHK=3: where q4_verify's time goes, per section kind, for T = 2, 3 (one
+    // stream) and S = 2..4 batched streams with distinct tokens (head card's grid barriers)
+    if (mschk_mode >= 3) {
+        int khz = 0;
+        E.on(H);
+        QR_CHECK(hipDeviceGetAttribute(&khz, hipDeviceAttributeWallClockRate, qz_dev_of(H)));
+        const auto prof = [&](const char * nm, const std::function<void()> & f) {
+            restore();
+            E.on(H);
+            int on = 1;
+            QR_CHECK(hipMemcpyToSymbol(HIP_SYMBOL(q4_prof_on), &on, sizeof on));
+            f();
+            for (int c = 0; c < QZ_NC; ++c) { E.on(c); QR_CHECK(hipDeviceSynchronize()); }
+            E.on(H);
+            on = 0;
+            QR_CHECK(hipMemcpyToSymbol(HIP_SYMBOL(q4_prof_on), &on, sizeof on));
+            int nk = 0;
+            QR_CHECK(hipMemcpyFromSymbol(&nk, HIP_SYMBOL(q4_prof_n), sizeof nk));
+            std::vector<unsigned long long> t(nk + 1);
+            std::vector<int> sc(nk + 1);
+            QR_CHECK(hipMemcpyFromSymbol(t.data(), HIP_SYMBOL(q4_prof_t), (nk + 1) * sizeof(unsigned long long)));
+            QR_CHECK(hipMemcpyFromSymbol(sc.data(), HIP_SYMBOL(q4_prof_s), (nk + 1) * sizeof(int)));
+            // kinds: 0 embed, 1 ple, 2 norm + hc_down, 3 gdn, 4 attn, 5 moe, 6 exchange, 7 head, 8 hc_up mix
+            static const char * kn[9] = {"embed", "ple", "down", "gdn", "attn", "moe", "exch", "head", "up"};
+            double k[9] = {};
+            int nb[9] = {};
+            for (int b = 1; b <= nk; ++b) {
+                const double d = (double) (t[b] - t[b - 1]) / khz;   // ms
+                const int x = sc[b];
+                int kd;
+                if (x < 0) kd = 0;
+                else {
+                    const int sub = x >> 3, ph = x & 7, il = sub >> 1;
+                    if (sub == 2 * NL) kd = 7;
+                    else if (ph == 4) kd = 8;
+                    else if (ph == 0) kd = 1;
+                    else if (ph == 1) kd = 2;
+                    else if (ph == 3) kd = 6;
+                    else if (sub & 1) kd = 5;
+                    else kd = E.Y[H].h.L[il].recr ? 3 : 4;
+                }
+                k[kd] += d; nb[kd]++;
+            }
+            std::string o = std::string(" ") + nm + " " + std::to_string(nk) + " bars:";
+            char b[48];
+            for (int i = 0; i < 9; ++i) { snprintf(b, sizeof b, " %s %.2f", kn[i], k[i]); o += b; }
+            snprintf(b, sizeof b, " = %.2f", (double) (t[nk] - t[0]) / khz);
+            o += b;
+            qz_stamp(stderr);
+            fprintf(stderr, "q4 mschk #%d pos %d prof%s\n", req_id, pos, o.c_str());
+        };
+        int best[Q4_TMAX];
+        for (int T = 2; T <= 3; ++T) {
+            char nm[8]; snprintf(nm, sizeof nm, "T%d", T);
+            prof(nm, [&] { E.verify(T, vt, pos, 0, best); });
+        }
+        if (E.use_batch) {
+            for (int S = 2; S <= Q4_BMAX; ++S) {
+                int slots[Q4_BMAX], vtoks[Q4_BMAX], poses[Q4_BMAX], pr1[Q4_BMAX], pr2[Q4_BMAX];
+                for (int j = 0; j < S; ++j) {
+                    take_slot(j, pos);
+                    slots[j] = j; vtoks[j] = vt[j]; poses[j] = pos; pr1[j] = E.toks[n - 1]; pr2[j] = E.toks[n - 2];
+                }
+                char nm[8]; snprintf(nm, sizeof nm, "B%d", S);
+                prof(nm, [&] { E.batch_step(S, slots, vtoks, poses, pr1, pr2, best); });
+                for (int j = 0; j < S; ++j) clear_slot(j);
+            }
+            batch_resident = false;
+            E.batch_bound_S = 0;
+        }
+    }
     restore();
     for (int c = 0; c < QZ_NC; ++c) {
         E.on(c);
@@ -489,4 +610,5 @@ void q4_ctx::mschk(int anchor, int pos) {
     fprintf(stderr, "q4 mschk #%d pos %d%s: %s%s (tok %d, top %.6f)\n", req_id, pos,
             (E.sparse_attention && pos >= QSA_FIRST) ? " sparse" : "", bad ? "DIFF" : "ok",
             line.c_str(), ref0.tok, ref0.v);
+    if (!tline.empty()) { qz_stamp(stderr); fprintf(stderr, "q4 mschk #%d pos %d ms:%s\n", req_id, pos, tline.c_str()); }
 }
