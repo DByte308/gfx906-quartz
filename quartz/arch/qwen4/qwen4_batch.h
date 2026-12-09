@@ -1,5 +1,5 @@
 #include <map>
-// Continuous batched decode for 2 .. Q4_BMAX (4) concurrent Qwen4 requests on the core
+// Continuous batched decode for 2 .. Q4_BMAX (8) concurrent Qwen4 requests on the core
 // driver (core/batch.h), included at the end of qwen4_model.cpp.
 // Each stream owns a batch slot (0 .. Q4_BMAX-1) holding its per-stream recurrent state
 // (GDN state/conv + PLE history), device page table, and (when MTP is enabled) its
@@ -385,8 +385,11 @@ void q4_ctx::mschk(int anchor, int pos) {
     vt[0] = anchor;
     for (int k = 1; k < Q4_TMAX; ++k) vt[k] = E.toks[n - k];
 
-    const char * names[] = {"T1", "T2", "T3", "T4", "T8", "B2", "B3", "B4", "M2", "M3", "M4"};
-    sig s[11][Q4_TMAX];   // [shape][row]
+    // shapes: T1 T2 T3 T4 T8, then B2 .. B<Q4_BMAX> from QB, then M2 .. M<Q4_BMAX> from QM
+    constexpr int QB = 5, QM = QB + Q4_BMAX - 1, NSH = QM + Q4_BMAX - 1;
+    std::string names[NSH] = {"T1", "T2", "T3", "T4", "T8"};
+    for (int S = 2; S <= Q4_BMAX; ++S) { names[QB + S - 2] = "B" + std::to_string(S); names[QM + S - 2] = "M" + std::to_string(S); }
+    sig s[NSH][Q4_TMAX];   // [shape][row]
 
     // T1: the decode step (q4_cycle<1>)
     restore();
@@ -421,7 +424,7 @@ void q4_ctx::mschk(int anchor, int pos) {
             }
             E.batch_step(S, slots, vtoks, poses, pr1, pr2, best);
             for (int j = 0; j < S; ++j)
-                s[3 + S][j] = {rhash(E.Y[H].rows[j].R), card_best(j), best[j], true};
+                s[QB + S - 2][j] = {rhash(E.Y[H].rows[j].R), card_best(j), best[j], true};
             for (int j = 0; j < S; ++j) clear_slot(j);
         }
         // M2..M4: slot 0 is the live sequence at the anchor; the others run rows at shorter
@@ -446,7 +449,7 @@ void q4_ctx::mschk(int anchor, int pos) {
                 pr1[j] = E.toks[pj - 1]; pr2[j] = E.toks[pj - 2];
             }
             E.batch_step(S, slots, vtoks, poses, pr1, pr2, best);
-            s[6 + S][0] = {rhash(E.Y[H].rows[0].R), card_best(0), best[0], true};
+            s[QM + S - 2][0] = {rhash(E.Y[H].rows[0].R), card_best(0), best[0], true};
             for (int j = 0; j < S; ++j) clear_slot(j);
         }
         batch_resident = false;
@@ -494,6 +497,10 @@ void q4_ctx::mschk(int anchor, int pos) {
                 int slots[Q4_BMAX], vtoks[Q4_BMAX], poses[Q4_BMAX], pr1[Q4_BMAX], pr2[Q4_BMAX], best[Q4_BMAX];
                 for (int j = 0; j < S; ++j) { take_slot(j, pos); slots[j] = j; vtoks[j] = anchor; poses[j] = pos; pr1[j] = p1; pr2[j] = p2; }
                 snprintf(b, sizeof b, " B%d %.2f", S, timed([&] { E.batch_step(S, slots, vtoks, poses, pr1, pr2, best); }));
+                tline += b;
+                // the same with a different token per stream (the experts of distinct rows, as in serving)
+                for (int j = 0; j < S; ++j) vtoks[j] = vt[j];
+                snprintf(b, sizeof b, " Bd%d %.2f", S, timed([&] { E.batch_step(S, slots, vtoks, poses, pr1, pr2, best); }));
                 tline += b;
                 for (int j = 0; j < S; ++j) clear_slot(j);
             }
@@ -635,11 +642,11 @@ void q4_ctx::mschk(int anchor, int pos) {
     };
     std::string line;
     int bad = 0;
-    for (int k = 0; k < 11; ++k) {
+    for (int k = 0; k < NSH; ++k) {
         if (!s[k][0].on) continue;
         line += " "; line += names[k]; line += ":";
-        if (k >= 5 && k < 8) {   // batch: every row is the anchor
-            for (int j = 0; j < k - 3; ++j) {
+        if (k >= QB && k < QM) {   // batch: every row is the anchor
+            for (int j = 0; j < k - QB + 2; ++j) {
                 const std::string c = cmp(s[k][j], ref0);
                 if (c != "=") ++bad;
                 line += (j ? "," : "") + c;

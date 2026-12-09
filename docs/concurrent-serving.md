@@ -9,7 +9,7 @@ slicing, sequence store and batched decode):
 - **Sequence store.** Each conversation keeps its KV pages and recurrent state between
   turns and between slices, so a resumed request does not prefill again.
 - **Batched decode.** When several requests are decoding, they share one verify round:
-  2-3 on Qwen3.8, up to 8 on Inkling, up to 4 on Qwen4. On Qwen4 a new request joins a
+  2-3 on Qwen3.8, up to 8 on Inkling, up to 8 on Qwen4. On Qwen4 a new request joins a
   running batch between its rounds.
 
 ## The queue

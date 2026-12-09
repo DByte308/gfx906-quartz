@@ -4,7 +4,7 @@
 #include "qwen4_cycle.h"
 #include "qwen4_verify_graph.h"
 
-constexpr int Q4_BMAX = 4;
+constexpr int Q4_BMAX = 8;
 constexpr int Q4_BRHIST = 256;
 
 // ---- host: the bring-up engine's weights and state, one cycle launch per card per token
@@ -36,7 +36,7 @@ struct q4c_engine : qr_engine {
     bool use_verify = false;
     bool use_batch = false;
     int batch_bound_S = 0;
-    int batch_bound_slots[Q4_BMAX] = {-1, -1, -1, -1};
+    int batch_bound_slots[Q4_BMAX] = {-1, -1, -1, -1, -1, -1, -1, -1};
     bool v8_use_graphs = false;
     bool v8_graph_init = false;
 
@@ -654,15 +654,19 @@ struct q4c_engine : qr_engine {
             int * ob = (best_out && q4_owns_head(c)) ? Q.out_drafts : nullptr;
             QR_CHECK(hipMemcpyAsync(Q.batch_d, &batch, sizeof(q4c_batch), hipMemcpyHostToDevice, 0));
             QR_CHECK(hipMemsetAsync(Q.bst, 0, sizeof(qz_barrier_state), 0));
-            if (S == 2) {
-                if (sp) hipLaunchKernelGGL((q4_verify<2, true,  true>), dim3(Q.ncu), dim3(CY_T), 0, 0, Q.bst, Q.batch_verify, Q.batch_d, 0, 0, ob);
-                else    hipLaunchKernelGGL((q4_verify<2, false, true>), dim3(Q.ncu), dim3(CY_T), 0, 0, Q.bst, Q.batch_verify, Q.batch_d, 0, 0, ob);
-            } else if (S == 3) {
-                if (sp) hipLaunchKernelGGL((q4_verify<3, true,  true>), dim3(Q.ncu), dim3(CY_T), 0, 0, Q.bst, Q.batch_verify, Q.batch_d, 0, 0, ob);
-                else    hipLaunchKernelGGL((q4_verify<3, false, true>), dim3(Q.ncu), dim3(CY_T), 0, 0, Q.bst, Q.batch_verify, Q.batch_d, 0, 0, ob);
-            } else {
-                if (sp) hipLaunchKernelGGL((q4_verify<4, true,  true>), dim3(Q.ncu), dim3(CY_T), 0, 0, Q.bst, Q.batch_verify, Q.batch_d, 0, 0, ob);
-                else    hipLaunchKernelGGL((q4_verify<4, false, true>), dim3(Q.ncu), dim3(CY_T), 0, 0, Q.bst, Q.batch_verify, Q.batch_d, 0, 0, ob);
+            auto go = [&](auto tc) {
+                constexpr int TT = decltype(tc)::value;
+                if (sp) hipLaunchKernelGGL((q4_verify<TT, true,  true>), dim3(Q.ncu), dim3(CY_T), 0, 0, Q.bst, Q.batch_verify, Q.batch_d, 0, 0, ob);
+                else    hipLaunchKernelGGL((q4_verify<TT, false, true>), dim3(Q.ncu), dim3(CY_T), 0, 0, Q.bst, Q.batch_verify, Q.batch_d, 0, 0, ob);
+            };
+            switch (S) {
+                case 2: go(std::integral_constant<int, 2>{}); break;
+                case 3: go(std::integral_constant<int, 3>{}); break;
+                case 4: go(std::integral_constant<int, 4>{}); break;
+                case 5: go(std::integral_constant<int, 5>{}); break;
+                case 6: go(std::integral_constant<int, 6>{}); break;
+                case 7: go(std::integral_constant<int, 7>{}); break;
+                default: go(std::integral_constant<int, 8>{}); break;
             }
             QR_CHECK(hipGetLastError());
         }
