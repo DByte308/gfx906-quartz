@@ -491,10 +491,9 @@ __device__ __forceinline__ void cy_dot_2k_pair_masked_raw(
     asm volatile ("" : "+v"(w1[0].x) : "v"(w2[1].w), "v"(sh2[1]));
     const float sw10 = __half2float(__ushort_as_half(sh1[0])), sw11 = __half2float(__ushort_as_half(sh1[1]));
     const float sw20 = __half2float(__ushort_as_half(sh2[0])), sw21 = __half2float(__ushort_as_half(sh2[1]));
-    unsigned int m = __builtin_amdgcn_readfirstlane(active_mask);
-    while (m) {
-        const int t = __ffs(m) - 1;
-        m &= m - 1;
+    const unsigned int m = __builtin_amdgcn_readfirstlane(active_mask);
+    // one row's two partial sums (gate, up) before the wave reduction
+    auto part = [&](int t, float & p1, float & p2) {
         const uint4 a0 = *(const uint4 *) (aq + t * D + lane * 16);
         const uint4 a1 = *(const uint4 *) (aq + t * D + 1024 + lane * 16);
         const float sa0 = as[t * (D / 32) + k32], sa1 = as[t * (D / 32) + 32 + k32];
@@ -507,13 +506,28 @@ __device__ __forceinline__ void cy_dot_2k_pair_masked_raw(
         d20 += __builtin_amdgcn_update_dpp(0, d20, 0xB1, 0xF, 0xF, true);
         d11 += __builtin_amdgcn_update_dpp(0, d11, 0xB1, 0xF, 0xF, true);
         d21 += __builtin_amdgcn_update_dpp(0, d21, 0xB1, 0xF, 0xF, true);
-        float acc[2] = {
-            (float) d10 * sw10 * sa0 + (float) d11 * sw11 * sa1,
-            (float) d20 * sw20 * sa0 + (float) d21 * sw21 * sa1
-        };
+        p1 = (float) d10 * sw10 * sa0 + (float) d11 * sw11 * sa1;
+        p2 = (float) d20 * sw20 * sa0 + (float) d21 * sw21 * sa1;
+    };
+    if (__popc(m) == 1) {   // one row: its own reduction
+        const int t = __ffs(m) - 1;
+        float acc[2];
+        part(t, acc[0], acc[1]);
         cy_wsum_even32_batch<2>(acc);
         out1[t] = acc[0]; out2[t] = acc[1];
+        return;
     }
+    // several rows: every row's partial sums, then one batched reduction (each value's
+    // reduction is the same butterfly, so the bits are the one-row path's)
+    float acc[2 * T];
+    #pragma unroll
+    for (int t = 0; t < T; ++t) {
+        acc[2 * t] = acc[2 * t + 1] = 0.f;
+        if (m & (1u << t)) part(t, acc[2 * t], acc[2 * t + 1]);
+    }
+    cy_wsum_even32_batch<2 * T>(acc);
+    #pragma unroll
+    for (int t = 0; t < T; ++t) { out1[t] = acc[2 * t]; out2[t] = acc[2 * t + 1]; }
 }
 
 // Loads 2 weight rows (r0, r1) of W (K=2048) ONCE, dots against T activation rows in LDS.
@@ -3346,16 +3360,15 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
                 }
             }
             // the shared expert's gate, exactly step's block-wide dot (all 512 threads,
-            // cy_bsum) so sg[0] holds step's bits for every row
-            if (blockIdx.x == nb - 1) {
-                #pragma unroll
-                for (int t = 0; t < T; ++t) {
-                    const float * mx = (T <= 4) ? (s_mix + t * D) : s_rp[t].mixed;
-                    float s = 0.f;
-                    for (int i = tid; i < D; i += CY_T) s += L.sgw[i] * mx[i];
-                    s = cy_bsum(s, s_red);
-                    if (tid == 0) s_rp[t].sg[0] = qr_sigm(s);
-                }
+            // cy_bsum) so sg[0] holds step's bits for every row; row t on block nb-1-t, so
+            // the rows run side by side instead of one after another on one block
+            if (blockIdx.x >= nb - T) {
+                const int t = nb - 1 - blockIdx.x;
+                const float * mx = (T <= 4) ? (s_mix + t * D) : s_rp[t].mixed;
+                float s = 0.f;
+                for (int i = tid; i < D; i += CY_T) s += L.sgw[i] * mx[i];
+                s = cy_bsum(s, s_red);
+                if (tid == 0) s_rp[t].sg[0] = qr_sigm(s);
             }
             bar();
             // Parallel T-wave softmax + top-8 (wave t handles row t!)
