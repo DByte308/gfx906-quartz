@@ -288,3 +288,202 @@ void q4_ctx::decode_batch(qz_req * const * rs, int n) {
         }
     }
 }
+
+// ---- QZ_Q4_MSCHK=1: row exactness across round shapes (batching plan, phase B) ----
+// At the decode hand-over (nothing pending, n_rep 0) the anchor row runs through every
+// shape the engine has: the 1-row cycle (step), the q4_verify megakernel at T = 2 and 3,
+// the graph verifier at T = 4 and 8, and the batched verify with S = 2, 3, 4 copies of
+// the live sequence. Each run starts from the same saved state. Per row it compares the
+// final residual R (all HCD floats, bitwise), the head pair's top logit (bitwise) and the
+// picked token, and prints one line: '=' equal to the reference, else which of R / v / t
+// differ. Row 0's reference is T=2 (the MTP round's verify); row k >= 1 is compared across
+// the verify widths that hold it with the same drafts. The real decode then starts from
+// the restored state: the check changes nothing but the time.
+void q4_ctx::mschk(int anchor, int pos) {
+    q4c_engine & E = engine;
+    const int H = Q4_HEAD0;
+    const int n = (int) E.toks.size();
+    if (n < 8 || pos + 8 >= E.capacity) return;
+    if (seq.npg && !seq.ensure(pos, pos + 7)) return;
+    seq.commit();
+    sync_prefill();
+    for (int c = 0; c < QZ_NC; ++c) { E.on(c); QR_CHECK(hipDeviceSynchronize()); }
+
+    // the state a round reads: recurrent (GDN + PLE history), row 0's residual (the MTP
+    // draft's input) and the MTP hidden
+    float * rec[QZ_NC] = {}, * hr[QZ_NC] = {}, * mh[QZ_NC] = {};
+    for (int c = 0; c < QZ_NC; ++c) {
+        E.on(c);
+        QR_CHECK(hipMalloc((void **) &rec[c], QR_RECURRENT * sizeof(float)));
+        QR_CHECK(hipMemcpy(rec[c], E.C[c].recurrent, QR_RECURRENT * sizeof(float), hipMemcpyDeviceToDevice));
+        QR_CHECK(hipMalloc((void **) &hr[c], HCD * sizeof(float)));
+        QR_CHECK(hipMemcpy(hr[c], E.Y[c].h.R, HCD * sizeof(float), hipMemcpyDeviceToDevice));
+        if (E.use_mtp && q4_owns_head(c) && E.C[c].mtp_hidden) {
+            QR_CHECK(hipMalloc((void **) &mh[c], HCD * sizeof(float)));
+            QR_CHECK(hipMemcpy(mh[c], E.C[c].mtp_hidden, HCD * sizeof(float), hipMemcpyDeviceToDevice));
+        }
+    }
+    const auto restore = [&]() {
+        for (int c = 0; c < QZ_NC; ++c) {
+            E.on(c);
+            QR_CHECK(hipMemcpy(E.C[c].recurrent, rec[c], QR_RECURRENT * sizeof(float), hipMemcpyDeviceToDevice));
+            QR_CHECK(hipMemcpy(E.Y[c].h.R, hr[c], HCD * sizeof(float), hipMemcpyDeviceToDevice));
+            if (mh[c]) QR_CHECK(hipMemcpy(E.C[c].mtp_hidden, mh[c], HCD * sizeof(float), hipMemcpyDeviceToDevice));
+            QR_CHECK(hipDeviceSynchronize());
+        }
+    };
+
+    struct sig { uint64_t h = 0; float v = 0; int tok = -1; bool on = false; };
+    const auto rhash = [&](const float * dR) {
+        std::vector<uint32_t> b(HCD);
+        E.on(H);
+        QR_CHECK(hipMemcpy(b.data(), dR, HCD * sizeof(float), hipMemcpyDeviceToHost));
+        uint64_t x = 1469598103934665603ull;
+        for (uint32_t w : b) { x ^= w; x *= 1099511628211ull; }
+        return x;
+    };
+    const auto card_best = [&](int row) {   // best_v[0] of both head cards for a row's args
+        float best = -INFINITY;
+        for (int lc = 0; lc < 2; ++lc) {
+            const int c = H + lc;
+            E.on(c);
+            float f;
+            QR_CHECK(hipMemcpy(&f, (row == 0 ? E.Y[c].h.best_v : E.Y[c].rows[row].best_v),
+                               sizeof(float), hipMemcpyDeviceToHost));
+            best = std::max(best, f);
+        }
+        return best;
+    };
+    const auto v8_best = [&](int row) {
+        float best = -INFINITY;
+        for (int lc = 0; lc < 2; ++lc) {
+            const int c = H + lc;
+            E.on(c);
+            float blk[V8_VOCAB_BLOCKS];
+            const char * base = (const char *) E.Y[c].v8_ws + offsetof(q4_v8_ws, best_v);
+            QR_CHECK(hipMemcpy(blk, base + (size_t) row * V8_VOCAB_BLOCKS * sizeof(float), sizeof(blk), hipMemcpyDeviceToHost));
+            for (float f : blk) best = std::max(best, f);
+        }
+        return best;
+    };
+
+    // the rows: the anchor, then fixed drafts from the history (valid ids, any values do)
+    int vt[Q4_TMAX];
+    vt[0] = anchor;
+    for (int k = 1; k < Q4_TMAX; ++k) vt[k] = E.toks[n - k];
+
+    const char * names[] = {"T1", "T2", "T3", "T4", "T8", "B2", "B3", "B4", "M2", "M3", "M4"};
+    sig s[11][Q4_TMAX];   // [shape][row]
+
+    // T1: the decode step (q4_cycle<1>)
+    restore();
+    {
+        const int t = E.step(anchor, pos);
+        E.toks.pop_back();
+        s[0][0] = {rhash(E.Y[H].h.R), card_best(0), t, true};
+    }
+    // T2, T3: q4_verify; T4, T8: the graph verifier when it is there
+    static const bool v4_mega = qz_env_on("QZ_QWEN4_V4_MEGA");
+    const int Ts[4] = {2, 3, 4, 8};
+    for (int i = 0; i < 4; ++i) {
+        const int T = Ts[i];
+        if (!E.Y[H].rows[T - 1].R) continue;                       // rows not allocated
+        const bool v8 = Q4_PP == 1 && (T == V8_T || (T == 4 && !v4_mega)) && E.Y[0].v8_ws && E.Y[1].v8_ws;
+        if (T == 8 && !v8) continue;
+        restore();
+        int best[Q4_TMAX] = {};
+        E.verify(T, vt, pos, 0, best);
+        for (int r = 0; r < T; ++r)
+            s[1 + i][r] = {rhash(E.Y[H].rows[r].R), v8 ? v8_best(r) : card_best(r), best[r], true};
+    }
+    // B2..B4: the batched verify, every slot a copy of the live sequence at the anchor
+    if (E.use_batch) {
+        const int p1 = E.toks[n - 1], p2 = E.toks[n - 2];
+        for (int S = 2; S <= Q4_BMAX; ++S) {
+            restore();
+            int slots[Q4_BMAX], vtoks[Q4_BMAX], poses[Q4_BMAX], pr1[Q4_BMAX], pr2[Q4_BMAX], best[Q4_BMAX] = {};
+            for (int j = 0; j < S; ++j) {
+                take_slot(j, pos);
+                slots[j] = j; vtoks[j] = anchor; poses[j] = pos; pr1[j] = p1; pr2[j] = p2;
+            }
+            E.batch_step(S, slots, vtoks, poses, pr1, pr2, best);
+            for (int j = 0; j < S; ++j)
+                s[3 + S][j] = {rhash(E.Y[H].rows[j].R), card_best(j), best[j], true};
+            for (int j = 0; j < S; ++j) clear_slot(j);
+        }
+        // M2..M4: slot 0 is the live sequence at the anchor; the others run rows at shorter
+        // positions of the same history (pos / (j + 1): other lengths, dense next to a sparse
+        // one). Their rows mean nothing; slot 0's must not move.
+        for (int S = 2; S <= Q4_BMAX; ++S) {
+            restore();
+            int slots[Q4_BMAX], vtoks[Q4_BMAX], poses[Q4_BMAX], pr1[Q4_BMAX], pr2[Q4_BMAX], best[Q4_BMAX] = {};
+            for (int j = 0; j < S; ++j) {
+                take_slot(j, pos);
+                const int pj = j == 0 ? pos : std::max(2, pos / (j + 1));
+                if (j > 0) {   // its row's page private: its write must not touch slot 0's history
+                    const int lp = pj >> 6, ph = seq.page_fresh();
+                    if (ph >= 0) {
+                        if (bs[j].tab[lp] >= 0) seq.page_drop(bs[j].tab[lp]);
+                        bs[j].tab[lp] = ph;
+                        for (int c = 0; c < QZ_NC; ++c) E.Y[c].slot_ptab_h[j][lp] = ph;
+                        E.set_slot_table(j);
+                    }
+                }
+                slots[j] = j; vtoks[j] = j == 0 ? anchor : E.toks[pj]; poses[j] = pj;
+                pr1[j] = E.toks[pj - 1]; pr2[j] = E.toks[pj - 2];
+            }
+            E.batch_step(S, slots, vtoks, poses, pr1, pr2, best);
+            s[6 + S][0] = {rhash(E.Y[H].rows[0].R), card_best(0), best[0], true};
+            for (int j = 0; j < S; ++j) clear_slot(j);
+        }
+        batch_resident = false;
+        E.batch_bound_S = 0;
+    }
+    restore();
+    for (int c = 0; c < QZ_NC; ++c) {
+        E.on(c);
+        QR_CHECK(hipFree(rec[c])); QR_CHECK(hipFree(hr[c]));
+        if (mh[c]) QR_CHECK(hipFree(mh[c]));
+    }
+    E.on(0);
+
+    // the report: row 0 of every shape (batch rows too) against T2's row 0, and rows
+    // k >= 1 against the narrowest verify that holds them
+    const sig & ref0 = s[1][0].on ? s[1][0] : s[0][0];
+    const auto cmp = [](const sig & a, const sig & b) {
+        std::string o;
+        if (a.h != b.h) o += 'R';
+        if (memcmp(&a.v, &b.v, sizeof(float))) o += 'v';
+        if (a.tok != b.tok) o += 't';
+        return o.empty() ? std::string("=") : o;
+    };
+    std::string line;
+    int bad = 0;
+    for (int k = 0; k < 11; ++k) {
+        if (!s[k][0].on) continue;
+        line += " "; line += names[k]; line += ":";
+        if (k >= 5 && k < 8) {   // batch: every row is the anchor
+            for (int j = 0; j < k - 3; ++j) {
+                const std::string c = cmp(s[k][j], ref0);
+                if (c != "=") ++bad;
+                line += (j ? "," : "") + c;
+            }
+        } else {
+            const std::string c = cmp(s[k][0], ref0);
+            if (c != "=") ++bad;
+            line += c;
+            for (int r = 1; r < Q4_TMAX && s[k][r].on; ++r) {   // later rows vs the narrowest width with them
+                int kr = -1;
+                for (int q = 1; q < k; ++q) if (s[q][r].on) { kr = q; break; }
+                if (kr < 0) continue;
+                const std::string cr = cmp(s[k][r], s[kr][r]);
+                if (cr != "=") ++bad;
+                line += "/r" + std::to_string(r) + cr;
+            }
+        }
+    }
+    qz_stamp(stderr);
+    fprintf(stderr, "q4 mschk #%d pos %d%s: %s%s (tok %d, top %.6f)\n", req_id, pos,
+            (E.sparse_attention && pos >= QSA_FIRST) ? " sparse" : "", bad ? "DIFF" : "ok",
+            line.c_str(), ref0.tok, ref0.v);
+}

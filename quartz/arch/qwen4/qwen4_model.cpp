@@ -310,6 +310,7 @@ public:
     void take_slot(int sl, int end);
     bool grow_slot(int sl, int upto);
     void clear_slot(int sl, bool upload = true);
+    void mschk(int anchor, int pos);   // QZ_Q4_MSCHK: one row through every verify shape (qwen4_batch.h)
     void flush_slot_mtp(q4_bstream & b);
 
     ~q4_ctx() override {
@@ -617,6 +618,10 @@ public:
                 fprintf(stderr, "#%d prompt %d, %d cached, %.1f s, %.0f t/s -> decode (%s)\n",
                         req_id, st.n_prompt, st.n_cached, st.prefill_ms / 1000.0,
                         st.prefill_ms > 0.0 ? 1000.0 * (st.n_prompt - st.n_cached) / st.prefill_ms : 0.0, dmode);
+            }
+            {   // QZ_Q4_MSCHK=1: the decode's first row through every round shape, compared
+                static const bool mschk_on = qz_env_on("QZ_Q4_MSCHK");
+                if (mschk_on && max_new > 1) mschk(next, (int) engine.toks.size());
             }
             // MTP hands a round's tokens to the callback together (the server's progress
             // lines count callbacks as rounds); plain decode hands each one at once
