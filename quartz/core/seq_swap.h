@@ -61,8 +61,16 @@ inline void qz_seq_swap_out(qz_seq_store & seq, qz_pcache & pc, const qz_seq_swa
     // sure, and a lost snapshot means its whole prefill again
     seq.min_rows = pf_yield ? 0 : res.yielded ? 1 : 256;
     if (!pf_yield && (int) pc.keys.size() - 1 - d < seq.min_rows) return;
-    for (const auto & e : seq.entries)
-        if (e.keys == pc.keys) return;          // an identical entry is already stored
+    // An identical history already stored is kept only when this request saved it. Another
+    // request's entry (a sibling with the same prompt, decoding greedily to the same row)
+    // does not resume this one exactly: binding it in place of the request's own state
+    // changed greedy output a few rounds after the resume. Replace it instead.
+    for (auto & e : seq.entries)
+        if (e.keys == pc.keys) {
+            if (e.req == res.req) return;
+            seq.evict(e);
+            break;
+        }
     // the saves below read pcache slots host to host: their snapshot copies must be done
     if (pc.settle() && qz_env_on("QZ_SCHED_LOG")) {
         qz_stamp(stderr);
