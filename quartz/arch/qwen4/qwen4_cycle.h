@@ -15,6 +15,13 @@
 constexpr int CY_T = 512, CY_W = CY_T / 64;
 constexpr int Q4_FL_NS = 60, Q4_FL_TP = 64;   // split-K flash-decoding: 60 splits (1/CU), 64 pos/tile
 constexpr int CY_ACT = NE_USED * FFE / 2 + FFS / 2;   // the experts' then the shared expert's activations
+// The cross-card mailbox: the one-row kernels (step, MTP) exchange in [0, 2 D), the verify
+// (q4_verify) past it. The fused MTP + verify pair runs back to back on each card with no
+// host sync between them, so a card ahead could start the verify's first exchange while the
+// other still reads the MTP's last one (the draft argmax at (xs & 1) * D): with shared
+// regions it overwrote that read, and the two cards verified different drafts (a rare greedy
+// divergence).
+constexpr size_t Q4_XV_OFF = 2 * (size_t) D;
 constexpr float Q4_FBIG = -1e30f;
 constexpr int Q4_TMAX = 8;   // verify rows: the host launches T = 2, 3, 4, and 8
 constexpr int Q4_MTP_TMAX = 3;
@@ -3118,7 +3125,7 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
         // pushes run in parallel and a row's combine waits only for its own row
         if (blockIdx.x < T) {
             const int t = blockIdx.x;
-            ((float4 *) (Ap[0].xin_px + (size_t) ((xs & 1) * T + t) * D))[tid] = ((const float4 *) s_rp[t].part)[tid];
+            ((float4 *) (Ap[0].xin_px + Q4_XV_OFF + (size_t) ((xs & 1) * T + t) * D))[tid] = ((const float4 *) s_rp[t].part)[tid];
             __syncthreads();
             if (tid == 0) {
                 __threadfence_system();
@@ -3133,7 +3140,7 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
             const auto & A = Ap[t];
             const float inj_s = 2.f * qr_sigm(A.inj[s]);
             const float4 own = ((const float4 *) A.part)[tid];
-            const float * px = Ap[0].xin_mine + (size_t) ((xs & 1) * T + t) * D + tid * 4;
+            const float * px = Ap[0].xin_mine + Q4_XV_OFF + (size_t) ((xs & 1) * T + t) * D + tid * 4;
             const float4 peer = __builtin_bit_cast(float4, __builtin_nontemporal_load((const qz_v4u *) px));
             const float4 v = A.card == 0
                     ? make_float4(__fadd_rn(own.x, peer.x), __fadd_rn(own.y, peer.y), __fadd_rn(own.z, peer.z), __fadd_rn(own.w, peer.w))
@@ -4048,7 +4055,7 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
             lv[row] = v; li[row] = gid;
         }
         if (out_best) {
-            float * px = Ap[0].xin_px + (size_t) (xs & 1) * T * D;
+            float * px = Ap[0].xin_px + Q4_XV_OFF + (size_t) (xs & 1) * T * D;
             for (int row = 0; row < T; ++row) {
                 px[2 * row] = lv[row];
                 px[2 * row + 1] = __int_as_float(li[row]);
@@ -4057,7 +4064,7 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
             __hip_atomic_store(Ap[0].xflag_px, xs, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
             cy_wait_flag(Ap[0], xs);
             __builtin_amdgcn_buffer_wbinvl1();
-            const float * pm = Ap[0].xin_mine + (size_t) (xs & 1) * T * D;
+            const float * pm = Ap[0].xin_mine + Q4_XV_OFF + (size_t) (xs & 1) * T * D;
             for (int row = 0; row < T; ++row) {
                 const float pv = __builtin_nontemporal_load(pm + 2 * row);
                 const int pi = __float_as_int(__builtin_nontemporal_load(pm + 2 * row + 1));

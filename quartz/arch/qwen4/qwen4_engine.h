@@ -210,7 +210,7 @@ struct q4c_engine : qr_engine {
             A.sg = K.sg; A.emb = K.emb; A.key = K.key; A.val = K.val; A.logits = K.logits;
             A.best_v = alloc<float>(Q.ncu + 1);
             A.best_i = alloc<int>(Q.ncu + 1, false);
-            A.xin_mine = mailbox<float>(2 * (need_v ? verify_rows : 1) * D * sizeof(float), c, "qwen4 xin");
+            A.xin_mine = mailbox<float>((Q4_XV_OFF + 2 * (size_t) (need_v ? verify_rows : 1) * D) * sizeof(float), c, "qwen4 xin");   // [0, 2 D) one-row kernels, then the verify's
             A.xflag_mine = mailbox<unsigned int>(64, c, "qwen4 xflag");
             A.xseq = alloc<unsigned int>(1);
             A.xerr = alloc<int>(8);
