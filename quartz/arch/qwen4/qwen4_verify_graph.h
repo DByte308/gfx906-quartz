@@ -1681,11 +1681,10 @@ __global__ void __launch_bounds__(512, 2) k_v8_moe_geue_wide(const q4c_args * Ap
     }
 }
 
-// High-occupancy 16-row MoE down: dim3(64, 2) x 512 threads (128 blocks <= 180 cap at 3 blocks/CU,
-// zero 2nd-wave tail), 19.25 KB LDS, <=40 VGPRs (6+ waves/SIMD = 3 blocks/CU),
-// and unconditional ping-pong 1-ahead HBM prefetch (vmcnt(2) overlaps HBM loads with dot4 + DPP).
+// Each row half spreads its output tiles across 60 blocks. The first 32
+// blocks get nine tiles and the rest get eight. Each tile takes one wave.
 template <int VT, class WS>
-__global__ void __launch_bounds__(512, 3) k_v8_moe_down_wide(const q4c_args * Ap, const WS * ws, int il, int nr) {
+__global__ void __launch_bounds__(576, 2) k_v8_moe_down_wide(const q4c_args * Ap, const WS * ws, int il, int nr) {
     constexpr int H = 8;
     constexpr int FL = FFE / 2;
     constexpr int ACT_E16 = NE_USED * (FL / 16);
@@ -1705,11 +1704,11 @@ __global__ void __launch_bounds__(512, 3) k_v8_moe_down_wide(const q4c_args * Ap
     const int tid = threadIdx.x, wave = tid >> 6, lane = tid & 63;
     const int nu_all = ws->nu;
     const uint4 * aq4 = reinterpret_cast<const uint4 *>(ws->aq);
-    for (int i = tid; i < nrem * ACT_E16; i += 512) {
+    for (int i = tid; i < nrem * ACT_E16; i += 576) {
         const int t = i / ACT_E16, j = i % ACT_E16;
         s_aq[i] = aq4[(t0 + t) * (CY_ACT / 16) + j];
     }
-    for (int i = tid; i < nrem * ACT_E32; i += 512) {
+    for (int i = tid; i < nrem * ACT_E32; i += 576) {
         const int t = i / ACT_E32, j = i % ACT_E32;
         s_as[i] = ws->as[(t0 + t) * (CY_ACT / 32) + j];
     }
@@ -1731,8 +1730,11 @@ __global__ void __launch_bounds__(512, 3) k_v8_moe_down_wide(const q4c_args * Ap
     }
     __syncthreads();
 
+    const int block = blockIdx.x;
+    const int extra = D / 4 - 60 * 8;
+    if (wave == 8 && block >= extra) return;
     const int sub = lane >> 4, li = lane & 15, k32 = li >> 1;
-    const int d0 = (blockIdx.x * 8 + wave) * 4;
+    const int d0 = (block * 8 + min(block, extra) + wave) * 4;
     const int d = d0 + sub;
     const int64_t db = (int64_t) __builtin_amdgcn_readfirstlane((unsigned int) d0);
 

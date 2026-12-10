@@ -1376,8 +1376,8 @@ void q4_ctx::mschk(int anchor, int pos) {
                     QR_CHECK(hipMemcpy(hw[0][t].ao, src, D * sizeof(float), hipMemcpyHostToDevice));
                 }
                 hipLaunchKernelGGL((k_w_gemv_2k<2>), dim3(120), dim3(512), 0, 0, W16[0], ws16[0], (const char *) L.wq.v, L.wq.s, NQ_A, nr);
-                if (sp) hipLaunchKernelGGL((k_w_wkv_idx<true>), dim3((wkv_rows + 3) / 4), dim3(256), 0, 0, W16[0], ws16[0], wm16[0], il_attn, nr);
-                else    hipLaunchKernelGGL((k_w_wkv_idx<false>), dim3((wkv_rows + 3) / 4), dim3(256), 0, 0, W16[0], ws16[0], wm16[0], il_attn, nr);
+                if (sp) hipLaunchKernelGGL((k_w_wkv_idx<true>), dim3((wkv_rows + 7) / 8), dim3(512), 0, 0, W16[0], ws16[0], wm16[0], il_attn, nr);
+                else    hipLaunchKernelGGL((k_w_wkv_idx<false>), dim3((wkv_rows + 7) / 8), dim3(512), 0, 0, W16[0], ws16[0], wm16[0], il_attn, nr);
                 hipLaunchKernelGGL((k_v8_quant_d<2, q4w_ws>), dim3(nr), dim3(512), 0, 0, W16[0], ws16[0], -1);
                 hipLaunchKernelGGL((k_w_gemv_2k<1>), dim3(120), dim3(512), 0, 0, W16[0], ws16[0], (const char *) L.wo.v, L.wo.s, D, nr);
                 QR_CHECK(hipDeviceSynchronize());
@@ -1583,7 +1583,7 @@ void q4_ctx::mschk(int anchor, int pos) {
                 }
                 for (int c = 0; c < QZ_NC; ++c) {
                     E.on(c);
-                    hipLaunchKernelGGL(k_w_vocab, dim3(120), dim3(512), 0, E.Y[c].v8_st, W16[c], ws16[c], wm16[c], nr);
+                    hipLaunchKernelGGL(k_w_vocab, dim3(60), dim3(1024), 0, E.Y[c].v8_st, W16[c], ws16[c], wm16[c], nr);
                     hipLaunchKernelGGL(k_w_argmax, dim3(1), dim3(QW_G * 64), 0, E.Y[c].v8_st, W16[c], ws16[c], wm16[c], ob16[c], nr, 60);
                 }
                 for (int c = 0; c < QZ_NC; ++c) { E.on(c); QR_CHECK(hipStreamSynchronize(E.Y[c].v8_st)); }
@@ -1700,8 +1700,8 @@ void q4_ctx::mschk(int anchor, int pos) {
                                 hipLaunchKernelGGL((k_v8_gemv_2k<8, 1>), dim3(120), dim3(512), 0, E.Y[0].v8_st, A8[0], E.Y[0].v8_ws, (const char *) L.wo.v, L.wo.s, D);
                             } else {
                                 hipLaunchKernelGGL((k_w_gemv_2k<2>), dim3(120), dim3(512), 0, E.Y[0].v8_st, W16[0], ws16[0], (const char *) L.wq.v, L.wq.s, NQ_A, 16);
-                                if (sp) hipLaunchKernelGGL((k_w_wkv_idx<true>), dim3((wkv_rows + 3) / 4), dim3(256), 0, E.Y[0].v8_st, W16[0], ws16[0], wm16[0], il, 16);
-                                else    hipLaunchKernelGGL((k_w_wkv_idx<false>), dim3((wkv_rows + 3) / 4), dim3(256), 0, E.Y[0].v8_st, W16[0], ws16[0], wm16[0], il, 16);
+                                if (sp) hipLaunchKernelGGL((k_w_wkv_idx<true>), dim3((wkv_rows + 7) / 8), dim3(512), 0, E.Y[0].v8_st, W16[0], ws16[0], wm16[0], il, 16);
+                                else    hipLaunchKernelGGL((k_w_wkv_idx<false>), dim3((wkv_rows + 7) / 8), dim3(512), 0, E.Y[0].v8_st, W16[0], ws16[0], wm16[0], il, 16);
                                 hipLaunchKernelGGL((k_v8_quant_d<2, q4w_ws>), dim3(16), dim3(512), 0, E.Y[0].v8_st, W16[0], ws16[0], -1);
                                 hipLaunchKernelGGL((k_w_gemv_2k<1>), dim3(120), dim3(512), 0, E.Y[0].v8_st, W16[0], ws16[0], (const char *) L.wo.v, L.wo.s, D, 16);
                             }
@@ -1751,7 +1751,7 @@ void q4_ctx::mschk(int anchor, int pos) {
                                     hipLaunchKernelGGL((k_v8_vocab<8>), dim3(V8_VOCAB_BLOCKS), dim3(512), 0, E.Y[c].v8_st, A8[c], E.Y[c].v8_ws);
                                     hipLaunchKernelGGL((k_v8_argmax<8>), dim3(1), dim3(8 * 64), 0, E.Y[c].v8_st, A8[c], E.Y[c].v8_ws, E.Y[c].out_drafts);
                                 } else {
-                                    hipLaunchKernelGGL(k_w_vocab, dim3(120), dim3(512), 0, E.Y[c].v8_st, W16[c], ws16[c], wm16[c], 16);
+                                    hipLaunchKernelGGL(k_w_vocab, dim3(60), dim3(1024), 0, E.Y[c].v8_st, W16[c], ws16[c], wm16[c], 16);
                                     hipLaunchKernelGGL(k_w_argmax, dim3(1), dim3(QW_G * 64), 0, E.Y[c].v8_st, W16[c], ws16[c], wm16[c], ob16[c], 16, 60);
                                 }
                             }
