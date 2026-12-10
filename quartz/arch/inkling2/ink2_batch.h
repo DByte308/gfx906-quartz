@@ -15,6 +15,7 @@
 
 struct ink_bstream : qz_bstream {
     bool gok = false;                 // its drafter g holds its last committed row (after its first round)
+    std::vector<uint64_t> keys;       // its prompt rows' keys (an image row: its content hash), for the park
     int since = 0;                    // rounds since it last drafted (the planner's probe)
     int qa[32] = {}, qt[32] = {}, qn = 0, qh = 0, sa = 0, st = 0;   // its last rounds' accepted / tested drafts
     double acc() const {              // its per-draft acceptance, a prior of 0.6 over 4 tests
@@ -99,6 +100,8 @@ void ink2_ctx::decode_batch(qz_req * const * rs, int n) {
             if (bs[b.set + 1].on) clear_slot(b.set + 1);
             return false;
         }
+        b.keys = std::move(cap_keys);
+        cap_keys.clear();
         b.pos = r.n_prompt - 1;
         b.anchor = r.prompt[r.n_prompt - 1];
         if (!r.greedy && qz_sampling_from_c(&r.smp, b.ms)) {   // batchable() checked the chain
@@ -331,7 +334,7 @@ void ink2_ctx::decode_batch(qz_req * const * rs, int n) {
                 ICHECK(hipMemcpyAsync(dst, E.hist_of(i, s), hist_bytes(), hipMemcpyDeviceToHost, E.C[i].st));
                 win_copy(i, f, (char *) dst + hist_bytes(), qz_seq_store::D2H, E.C[i].st, s);
                 ICHECK(hipStreamSynchronize(E.C[i].st));
-            });
+            }, &b.keys);
             if (!saved) {
                 qz_stamp(stderr);
                 fprintf(stderr, "qz_sched: batch id %d not parked (claim %d, pos %d): its resume recomputes\n", r.id, f, b.pos);

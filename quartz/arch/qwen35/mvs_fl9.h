@@ -3,7 +3,8 @@
 #pragma once
 #include "qwen35_flash9.h"
 #define MVS_MAX 4
-struct mvs_rows { int S, R; int pos[MVS_MAX]; const int * ptab[MVS_MAX]; int na[MVS_MAX]; };
+struct mvs_rows { int S, R; int pos[MVS_MAX]; const int * ptab[MVS_MAX]; int na[MVS_MAX];
+                  int sh[MVS_MAX]; };   // sh: the stream's rope shift (its prompt's images)
 #define MVS_PG(p_) ((size_t) ptab[(p_) >> 6])
 
 // mv_fl9_k per stream: grid (HKV * ns, S), one K/V pass per stream, R active waves

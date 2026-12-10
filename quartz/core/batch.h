@@ -78,6 +78,7 @@ template <class S> struct qz_batch_ops {
     std::function<void()> begin;                       // after the enters (optional)
     std::function<bool(S & b)> room;                   // its next round fits (pages, context); false: it yields
     std::function<void(std::vector<S *> & L)> round;   // one round of the running streams, L[j] in slot j
+    int min_round = 1;                                 // the fewest streams round() takes (a tick with fewer runs none)
     std::function<void(S & b)> leave;                  // commit, park, free its slot
     std::function<void(int a, int b)> swap;            // slots a and b trade their state
     std::function<void()> restore;                     // the engine as the solo path left it
@@ -132,7 +133,7 @@ void qz_batch_run(qz_ctx * c, qz_req * const * rs, int n, std::vector<S> & B, co
         }
         for (S * b : L)
             if (b->end && !b->done && b->stop != 5) { fill(*b); b->done = true; c->sched.batch_left(b->r, true); }
-        if (R.empty()) return false;
+        if (R.empty() || (int) R.size() < ops.min_round) return false;
         const auto r0 = clk::now();
         ops.round(R);
         rd_ms += ms(r0, clk::now());
@@ -148,12 +149,13 @@ void qz_batch_run(qz_ctx * c, qz_req * const * rs, int n, std::vector<S> & B, co
         c->batch_tick = nullptr;
         return ok;
     };
-    // ENTER: continuations first (a resume is cheap), then new requests, whose prefill
-    // then runs with the others already decoding (batch_tick)
+    // ENTER: requests that decode first (a resume is cheap), then those still in their
+    // prefill (new ones, or one that yielded before its first token), whose prefill then
+    // runs with the others already decoding (batch_tick)
     std::vector<int> order;
     for (int pass = 0; pass < 2; pass++)
         for (int k = 0; k < n; k++)
-            if ((rs[k]->slice > 0) == (pass == 0)) order.push_back(k);
+            if ((rs[k]->slice > 0 && !rs[k]->emitted.empty()) == (pass == 0)) order.push_back(k);
     for (int k : order) {
         S & b = B[k];
         qz_req & r = *rs[k];

@@ -100,10 +100,11 @@ struct q35_ctx : qz_ctx {
         bool last_ds = false;              // the drafter the answer ended on (commit_tail)
     } sw;
     // the batched decode's streams (mvs_batch.h): each taken after its prefill, for the multi-stream verify
-    struct mvs_slot { bool on = false; int pos = 0, anchor = 0; std::vector<int> pg;
+    struct mvs_slot { bool on = false; int pos = 0, anchor = 0, sh = 0; std::vector<int> pg;   // sh: its rope shift
                       std::vector<int> tab;   // host logical page -> physical (-1 unmapped)
                       int * ptab_d[QZ_NC] = {}; float * dn[QZ_NC] = {}, * cs[QZ_NC] = {}; } mvs[4];
     int mvs_cap = -1;   // >= 0: qz_run stops after the prefill and captures into this slot
+    std::vector<uint64_t> cap_keys;   // that capture's prompt row keys (an image row: its content hash), for the park
 
     ~q35_ctx() override;
     void info(qz_model_info * out) const override;
@@ -124,10 +125,12 @@ struct q35_ctx : qz_ctx {
     bool batchable(const qz_req & r) const override {
         // a prompt the batched prefill takes (the capture never runs the engine's own path)
         // greedy, or a sampler chain the host sampler takes (the batch accepts its rows on the host)
-        // resumed only: a new request gets a solo slice first, which carries its prefill
+        // new requests too (their prefill runs in the enter, in pieces between the batch's
+        // rounds), and image requests when the projector is loaded
         qz_sampling ms;
-        return r.slice > 0 && !r.emitted.empty() && mvb_ok() && pf_ok && (r.greedy || qz_sampling_from_c(&r.smp, ms)) && r.images.empty() && r.n_prompt >= 32;
+        return mvb_ok() && pf_ok && (r.greedy || qz_sampling_from_c(&r.smp, ms)) && (r.images.empty() || vis) && r.n_prompt >= 32;
     }
+    bool batch_joins() const override { return true; }   // an enter between rounds (its prefill included)
     void decode_batch(qz_req * const * rs, int n) override;   // mvs_batch.h
     int    vision_attach(const char * mmproj) override;
     int    image_add(const void * bytes, size_t n, int * nx, int * ny) override;
@@ -237,6 +240,7 @@ static void qz_pf_setup(q35_ctx * c) {
             // the swap policy's model pieces: the message boundary, and the entry blob
             // (dn then cs) into the pcache slot at the restore point, host to host
             c->swap_hk.boundary = QZ_IM_START;
+            c->swap_hk.images = true;   // image rows keyed by content; the resume rebuilds the image rows
             c->swap_hk.restore_blob = [c](int i, const char * b, int, qz_pcache::slot & sn) {
                 const size_t dn = qz_dn_bytes(c->eng), cs = qz_cs_bytes(c->eng);
                 memcpy(sn.host[i][0], b, dn);
@@ -587,10 +591,9 @@ static int qz_run(q35_ctx * c, const std::vector<int32_t> & p, int max_new, cons
                   const qz_mm_view * mm = nullptr, const std::vector<uint64_t> * row_hash = nullptr) {
     const int P = (int) p.size();
     c->last_cached = 0;
-    // this run yields where it reads the abort flag; image requests never do
-    // (their decode is MTP-only and the vision rows pin the prefill). A fresh request
-    // has no slice snapshot to supersede.
-    c->eng.yflag = mm ? nullptr : &c->yield_flag;
+    // this run yields where it reads the abort flag (image requests too: the resume
+    // rebuilds the image rows). A fresh request has no slice snapshot to supersede.
+    c->eng.yflag = &c->yield_flag;
     if (c->req_slice == 0) c->res.y_prev = -1;
     // generate() refused a request that does not fit the arena before this: no cache is
     // dropped for one, and nothing here may write past max_ctx()
@@ -660,14 +663,59 @@ static int qz_run(q35_ctx * c, const std::vector<int32_t> & p, int max_new, cons
         c->eng.sync2();
     };
     int first_row = -1;    // the first chunk's start: the rows the caches put back
+    // entering a running batch: while 2+ streams decode, a chunk runs in pieces of
+    // QZ_Q35_PF_SUB rows (a multiple of 64) with one batch round before each; the core's
+    // chunk ends (its snapshots) do not move. A round binds the streams' page tables,
+    // ctl and MTP state on the engine and decodes at rope shift 0 plus each stream's own:
+    // the request's are put back after it.
+    static const int sub = std::max(64, qz_env_int("QZ_Q35_PF_SUB", 1024) / 64 * 64);
+    const auto tick = [&] {
+        if (!c->batch_tick) return false;
+        qz_engine & e = c->eng;
+        e.sync2();
+        const int sh = mm ? mm->shift : 0;
+        const qz_sampling * smp0 = e.sam.smp;
+        float * hn0[QZ_NC];
+        int32_t ctl0[QZ_NC][8];
+        for (int i = 0; i < QZ_NC; i++) {
+            CHECK(hipSetDevice(qz_dev_of(i)));
+            hn0[i] = e.C[i].A.h_nextn;
+            CHECK(hipMemcpy(ctl0[i], e.C[i].ctl_d, 8 * 4, hipMemcpyDeviceToHost));
+        }
+        e.set_rope_shift(0);
+        if (c->ds.on) c->ds.set_rope_shift(0);
+        const bool ran = c->batch_tick();
+        e.sync2();
+        e.set_rope_shift(sh);
+        if (c->ds.on) c->ds.set_rope_shift(sh);
+        e.H_mtp = false; e.H.mtp_t = 0;
+        e.sam.smp = smp0;
+        const size_t tb = std::min(e.ptab_h.size(), (size_t) QZ_PTAB_MAX) * 4;
+        for (int i = 0; i < QZ_NC; i++) {
+            CHECK(hipSetDevice(qz_dev_of(i)));
+            e.C[i].A.h_nextn = hn0[i];
+            CHECK(hipMemcpy(e.C[i].ptab_d, e.ptab_h.data(), tb, hipMemcpyHostToDevice));
+            CHECK(hipMemcpy(e.C[i].ctl_d, ctl0[i], 8 * 4, hipMemcpyHostToDevice));
+        }
+        CHECK(hipSetDevice(qz_dev_of(0)));
+        return ran;
+    };
     h.chunk = [&](int a, int b, int mid) {
         if (first_row < 0) first_row = a;
         if (!win.map(ss, mapped, a)) return -1;
         float * md[QZ_NC] = {}, * mc[QZ_NC] = {};
         if (mid >= 0)
             for (int i = 0; i < QZ_NC; i++) { md[i] = c->sdn[i]; mc[i] = c->scs[i]; }
-        if (c->pf.run(c->eng, p.data() + a, a, b - a, p[b], mid, md, mc, mm)) return -1;
-        if (ds_on) { c->eng.sync2(); c->ds.fill_prefill(c->pf.feat, c->pf.Mmax, a, b - a); }
+        bool ticking = tick();
+        for (int x = a; x < b;) {
+            int y = ticking ? std::min(b, x + sub) : b;
+            if (mid > 0 && y == a + mid) y = std::min(b, y + 64);   // the snapshot row inside a piece
+            const int m = mid > 0 && a + mid > x && a + mid < y ? a + mid - x : -1;   // the staged snapshot's piece
+            if (c->pf.run(c->eng, p.data() + x, x, y - x, p[y], m, md, mc, mm)) return -1;
+            if (ds_on) { c->eng.sync2(); c->ds.fill_prefill(c->pf.feat, c->pf.Mmax, x, y - x); }
+            x = y;
+            if (ticking && x < b) ticking = tick();
+        }
         return 0;
     };
     h.sync = [&] { c->eng.sync2(); };
@@ -693,7 +741,7 @@ static int qz_run(q35_ctx * c, const std::vector<int32_t> & p, int max_new, cons
     if (!mapped && !win.map(ss, mapped, P - 1)) {   // the whole prompt was cached: the decode writes from P - 1 on
         c->pc.drop(); if (st) st->stop = -1; return -1;
     }
-    if (c->mvs_cap >= 0) { qz_mvs_take(c, p); if (st) st->stop = 0; return 0; }
+    if (c->mvs_cap >= 0) { qz_mvs_take(c, p); c->cap_keys = k; if (st) st->stop = 0; return 0; }
     const double pf_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     if (qz_rlog_on())
         qz_rlog_req("qwen35", c->plain ? "plain" : ds_on && c->sw.on ? "switch" : ds_on ? "dspine" : "mtp", p.data(), P);

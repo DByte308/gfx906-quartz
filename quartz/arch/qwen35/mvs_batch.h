@@ -30,6 +30,7 @@ static void qz_mvs_take(q35_ctx * c, const std::vector<int32_t> & p) {
     const int P = (int) p.size();
     e.sync2();
     m.pos = P - 1; m.anchor = p[P - 1];
+    m.sh = e.C[0].A.rope_shift;   // its prompt's images (qz_run set it)
     const int trash = e.C[0].pool_pages - 1;
     std::vector<int> tab(QZ_PTAB_MAX, trash * QZ_KV_SUB);
     m.tab.assign(QZ_PTAB_MAX, -1);
@@ -115,6 +116,7 @@ static void qz_mvb_rings(q35_ctx * c, int set) {
 
 // one batch stream
 struct mvb_stream : qz_bstream {
+    std::vector<uint64_t> keys;       // its prompt rows' keys (an image row: its content hash), for the park
     int nrep = 0, tpar = 0;           // replay rows of its last round, that round's ring parity
     int32_t dr[3] = {};               // MTP drafts for its next round (the first round has none)
     // sampled: the host accepts its rows from the verify's per-row top-K (qz_mvb_accept)
@@ -228,6 +230,7 @@ static void qz_mvb_mtp(q35_ctx * c, float * const * hn, int j, int pos, int32_t 
         CHECK(hipMemcpyAsync(K.ptab_d, c->mvs[j].ptab_d[i], tb, hipMemcpyDeviceToDevice, K.st));
         CHECK(hipMemcpyAsync(K.ctl_d, cin, 8 * 4, hipMemcpyHostToDevice, K.st));
         K.A.h_nextn = hn[i] + (size_t) j * 4 * QZ_D;   // the stream's rows 0 .. na - 1
+        K.A.rope_shift = c->mvs[j].sh;                  // back to 0 below
     }
     e.H.pos = pos;                  // the round's row 0, the catch-up starts at pos + 1
     e.H.verify = 1; e.H.cycle = 0; e.H.mtp_t = 0;
@@ -235,6 +238,7 @@ static void qz_mvb_mtp(q35_ctx * c, float * const * hn, int j, int pos, int32_t 
     for (int t = 1; t < QZ_TMAX; t++) e.H.toks[t] = t < na ? v[t - 1] : 0;   // the accepted drafts
     e.H_mtp = true;
     e.launch_mtp(4);
+    e.set_rope_shift(0);
     CHECK(hipMemcpyAsync(cout, e.C[0].ctl_d, 8 * 4, hipMemcpyDeviceToHost, e.C[0].st));
     CHECK(hipSetDevice(qz_dev_of(0)));
 }
@@ -284,6 +288,7 @@ static void qz_mvb_mtp_batch_launch(q35_ctx * c, float * const * hn, const int *
                 const int j = gidx[s];
                 M_c[i].pos[s] = pos[j] + 1;
                 M_c[i].ptab[s] = c->mvs[j].ptab_d[i];
+                M_c[i].sh[s] = c->mvs[j].sh;
                 M_c[i].na[s] = ctl[4 * j];
             }
         }
@@ -320,6 +325,7 @@ static void qz_mvb_mtp_batch_launch(q35_ctx * c, float * const * hn, const int *
             const int j = gidx[s];
             B.ptab[s] = c->mvs[j].ptab_d[i];
             B.pos[s] = pos[j] + ctl[4 * j];
+            B.sh[s] = c->mvs[j].sh;
         }
         B.h_in = g_mvb_mb[i].h;
         B.qv_in = g_mvb_mb[i].qv;
@@ -361,7 +367,7 @@ static void qz_mvb_setup(q35_ctx * c, CTX * mvc, CARD * kc, mvb_stream * const *
     for (int i = 0; i < QZ_NC; i++) {
         const qz_card & K = c->eng.C[i];
         kc[i].M.S = S; kc[i].M.R = 4;
-        for (int s = 0; s < S; s++) kc[i].M.ptab[s] = c->mvs[s].ptab_d[i];
+        for (int s = 0; s < S; s++) { kc[i].M.ptab[s] = c->mvs[s].ptab_d[i]; kc[i].M.sh[s] = c->mvs[s].sh; }
         for (int il = 0; il < nl; il++) {
             if (!mvc[i].wh[il].recr) continue;
             const size_t odn = mvc[i].wh[il].dn_state - K.dn_all, ocs = mvc[i].wh[il].conv_state - K.cs_all;
@@ -453,7 +459,7 @@ static bool qz_mvb_leave(q35_ctx * c, mvb_stream & b) {
                            (f >> 6) < (int) m.tab.size(), m.tab, [&](int i, void * dst) {
             CHECK(hipMemcpy(dst, m.dn[i], dnb, hipMemcpyDeviceToHost));
             CHECK(hipMemcpy((char *) dst + dnb, m.cs[i], csb, hipMemcpyDeviceToHost));
-        });
+        }, &b.keys);
         if (!saved) {
             qz_stamp(stderr);
             fprintf(stderr, "qz_sched: batch id %d not parked (claim %d): its resume recomputes\n", r.id, f);
@@ -485,6 +491,8 @@ void q35_ctx::decode_batch(qz_req * const * rs, int n) {
             return false;
         }
         qz_mvb_rings(c, b.set);
+        b.keys = std::move(c->cap_keys);
+        c->cap_keys.clear();
         b.pos = c->mvs[j].pos;
         b.anchor = c->mvs[j].anchor;
         if (!r.greedy && qz_sampling_from_c(&r.smp, b.ms)) {   // batchable() checked the chain
@@ -504,6 +512,7 @@ void q35_ctx::decode_batch(qz_req * const * rs, int n) {
         CHECK(hipSetDevice(qz_dev_of(0)));
     };
     ops.room = [&](mvb_stream & b) { return b.pos + 4 <= lim && qz_mvb_grow(c, b.slot, b.pos + 3); };
+    ops.min_round = 2;   // the verify takes 2 or 3 streams (8 or 12 rows)
     ops.leave = [&](mvb_stream & b) { (void) qz_mvb_leave(c, b); };
     ops.swap = [&](int a, int b) { std::swap(c->mvs[a], c->mvs[b]); };
     ops.round = [&](std::vector<mvb_stream *> & L) {

@@ -284,9 +284,9 @@ __global__ void __launch_bounds__(512) mvs_phase_rope(qz_trunk_args A, int il, m
     const int tid = threadIdx.x;
     for (int it = blockIdx.x; it < MV_T * Gm::HQ; it += gridDim.x) {
         const int t = it / Gm::HQ, h = it % Gm::HQ;
-        const int p = M.pos[t / MVS_R] + t % MVS_R;
+        const int s = t / MVS_R, p = M.pos[s] + t % MVS_R;
         qz_head_norm_rope(A.y_q + (size_t) t * Gm::AQ + (size_t) h * 2 * QZ_HD, W->q_norm_w,
-                          p + A.rope_shift, A.eps, aq, red, tid);
+                          p + A.rope_shift + M.sh[s], A.eps, aq, red, tid);
         if (tid < QZ_HD)
             A.q_f16[(size_t) t * Gm::HQ * QZ_HD + (size_t) h * QZ_HD + tid] = aq[tid];
         __syncthreads();
@@ -296,7 +296,7 @@ __global__ void __launch_bounds__(512) mvs_phase_rope(qz_trunk_args A, int il, m
         const int s = t / MVS_R, p = M.pos[s] + t % MVS_R;
         const size_t row = qz_kv_row_at((size_t) M.ptab[s][p >> 6], p, Gm::HKV, kh);
         qz_head_norm_rope(A.y_k + (size_t) t * Gm::AKV + (size_t) kh * QZ_HD, W->k_norm_w,
-                          p + A.rope_shift, A.eps, aq, red, tid);
+                          p + A.rope_shift + M.sh[s], A.eps, aq, red, tid);
         if (tid < QZ_HD) W->kv_k[row + tid] = aq[tid];
         if (tid < QZ_HD) W->kv_v[row + tid] = __float2half(A.y_v[(size_t) t * Gm::AKV + (size_t) kh * QZ_HD + tid]);
         __syncthreads();
@@ -524,7 +524,7 @@ __global__ void __launch_bounds__(512) mvs_mtp_rope_k(qz_trunk_args A, const flo
         if (tl < M.na[s]) {
             const int p = M.pos[s] + tl;
             qz_head_norm_rope(A.y_q + (size_t) t * Gm::AQ + (size_t) h * 2 * QZ_HD, q_nw,
-                              p + A.rope_shift, A.eps, aq, red, tid);
+                              p + A.rope_shift + M.sh[s], A.eps, aq, red, tid);
             if (tid < QZ_HD)
                 A.q_f16[(size_t) t * Gm::HQ * QZ_HD + (size_t) h * QZ_HD + tid] = aq[tid];
         }
@@ -537,7 +537,7 @@ __global__ void __launch_bounds__(512) mvs_mtp_rope_k(qz_trunk_args A, const flo
             const int p = M.pos[s] + tl;
             const size_t row = qz_kv_row_at((size_t) M.ptab[s][p >> 6], p, Gm::HKV, kh);
             qz_head_norm_rope(A.y_k + (size_t) t * Gm::AKV + (size_t) kh * QZ_HD, k_nw,
-                              p + A.rope_shift, A.eps, aq, red, tid);
+                              p + A.rope_shift + M.sh[s], A.eps, aq, red, tid);
             if (tid < QZ_HD) kv_k[row + tid] = aq[tid];
             if (tid < QZ_HD) kv_v[row + tid] = __float2half(A.y_v[(size_t) t * Gm::AKV + (size_t) kh * QZ_HD + tid]);
         }

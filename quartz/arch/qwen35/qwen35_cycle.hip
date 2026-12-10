@@ -1913,6 +1913,7 @@ __global__ void __launch_bounds__(512) qz_mtp(qz_barrier_state * bst, qz_trunk_a
 struct qz_mtp_bargs {
     const int * ptab[4];       // per-stream page tables
     int pos[4];                // per-stream pos + na (draft #2 at pos+1, draft #3 at pos+2)
+    int sh[4];                 // per-stream rope shift (its prompt's images)
     float * h_in;              // [M][QZ_D] post-FFN hidden state from catch-up (reused between steps)
     unsigned char * qv_in;     // [M][QZ_D] shared_head_norm'd int8 activations from catch-up
     float * qs_in;             // [M][QZ_D/32] scales from catch-up
@@ -2016,7 +2017,7 @@ template <int M> __device__ __forceinline__ void qz_mtp_head_greedy_m(
 template <int M> __device__ __forceinline__ void qz_mtp_pass_multi(
         qz_barrier_state * bst, int & kb, qz_trunk_args & A, const qz_mtp_w * M_w,
         const int (&p0)[M], const int * const (&ptab)[M], const int (&ptok)[M],
-        float * h_buf, int * out_dr, int step, unsigned int & xs) {
+        float * h_buf, int * out_dr, int step, unsigned int & xs, const int (&sh)[M]) {
     using Gm = qz_geo<>;
     extern __shared__ char lds_raw[];
     unsigned char * act_vals = (unsigned char *) lds_raw;
@@ -2118,7 +2119,7 @@ template <int M> __device__ __forceinline__ void qz_mtp_pass_multi(
             const int it = blockIdx.x;
             const int t = it / Gm::HQ, h = it % Gm::HQ;
             qz_head_norm_rope(A.y_q + (size_t) t * Gm::AQ + (size_t) h * 2 * QZ_HD, W->q_norm_w,
-                              p0[t] + A.rope_shift, A.eps, aq, red, tid);
+                              p0[t] + A.rope_shift + sh[t], A.eps, aq, red, tid);
             if (tid < QZ_HD)
                 A.q_f16[(size_t) t * Gm::HQ * QZ_HD + (size_t) h * QZ_HD + tid] = aq[tid];
             __syncthreads();
@@ -2128,7 +2129,7 @@ template <int M> __device__ __forceinline__ void qz_mtp_pass_multi(
             const int p = p0[t];
             const size_t row = qz_kv_row_at((size_t) ptab[t][p >> 6], p, Gm::HKV, kh);
             qz_head_norm_rope(A.y_k + (size_t) t * Gm::AKV + (size_t) kh * QZ_HD, W->k_norm_w,
-                              p + A.rope_shift, A.eps, aq, red, tid);
+                              p + A.rope_shift + sh[t], A.eps, aq, red, tid);
             if (tid < QZ_HD) W->kv_k[row + tid] = aq[tid];
             if (tid < QZ_HD) W->kv_v[row + tid] = __float2half(A.y_v[(size_t) t * Gm::AKV + (size_t) kh * QZ_HD + tid]);
             __syncthreads();
@@ -2137,7 +2138,7 @@ template <int M> __device__ __forceinline__ void qz_mtp_pass_multi(
         for (int it = blockIdx.x; it < M * Gm::HQ; it += gridDim.x) {
             const int t = it / Gm::HQ, h = it % Gm::HQ;
             qz_head_norm_rope(A.y_q + (size_t) t * Gm::AQ + (size_t) h * 2 * QZ_HD, W->q_norm_w,
-                              p0[t] + A.rope_shift, A.eps, aq, red, tid);
+                              p0[t] + A.rope_shift + sh[t], A.eps, aq, red, tid);
             if (tid < QZ_HD)
                 A.q_f16[(size_t) t * Gm::HQ * QZ_HD + (size_t) h * QZ_HD + tid] = aq[tid];
             __syncthreads();
@@ -2147,7 +2148,7 @@ template <int M> __device__ __forceinline__ void qz_mtp_pass_multi(
             const int p = p0[t];
             const size_t row = qz_kv_row_at((size_t) ptab[t][p >> 6], p, Gm::HKV, kh);
             qz_head_norm_rope(A.y_k + (size_t) t * Gm::AKV + (size_t) kh * QZ_HD, W->k_norm_w,
-                              p + A.rope_shift, A.eps, aq, red, tid);
+                              p + A.rope_shift + sh[t], A.eps, aq, red, tid);
             if (tid < QZ_HD) W->kv_k[row + tid] = aq[tid];
             if (tid < QZ_HD) W->kv_v[row + tid] = __float2half(A.y_v[(size_t) t * Gm::AKV + (size_t) kh * QZ_HD + tid]);
             __syncthreads();
@@ -2269,16 +2270,16 @@ qz_mtp_batch_d(qz_barrier_state * bst, qz_trunk_args A, qz_mtp_bargs B) {
     qz_grid_barrier(bst, ++kb);
 
     // Step 1: batched draft #2
-    int p0[M], ptok[M];
+    int p0[M], ptok[M], sh[M];
     const int * ptab[M];
     #pragma unroll
-    for (int s = 0; s < M; s++) { p0[s] = B.pos[s] + 1; ptab[s] = B.ptab[s]; ptok[s] = B.out_dr[s * 3 + 0]; }
-    qz_mtp_pass_multi<M>(bst, kb, A, A.mtp, p0, ptab, ptok, B.h_in, B.out_dr, 1, xs);
+    for (int s = 0; s < M; s++) { p0[s] = B.pos[s] + 1; ptab[s] = B.ptab[s]; ptok[s] = B.out_dr[s * 3 + 0]; sh[s] = B.sh[s]; }
+    qz_mtp_pass_multi<M>(bst, kb, A, A.mtp, p0, ptab, ptok, B.h_in, B.out_dr, 1, xs, sh);
     qz_grid_barrier(bst, ++kb);
 
     // Step 2: batched draft #3
     #pragma unroll
     for (int s = 0; s < M; s++) { p0[s] = B.pos[s] + 2; ptok[s] = B.out_dr[s * 3 + 1]; }
-    qz_mtp_pass_multi<M>(bst, kb, A, A.mtp, p0, ptab, ptok, B.h_in, B.out_dr, 2, xs);
+    qz_mtp_pass_multi<M>(bst, kb, A, A.mtp, p0, ptab, ptok, B.h_in, B.out_dr, 2, xs, sh);
     if (blockIdx.x == 0 && tid == 0) *A.xseq = xs;
 }

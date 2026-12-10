@@ -219,6 +219,7 @@ struct ink2_ctx : qz_ctx {
     struct bslot { bool on = false; std::vector<int> tab; };   // tab: its page references (-1 none)
     bslot bs[INK_SLOTS + 1];          // 1 .. E.nslot; 0 is the live sequence's
     int ms_cap = -1;                  // >= 0: generate stops after the prefill and takes into batch slot ms_cap
+    std::vector<uint64_t> cap_keys;   // that enter's prompt row keys (an image row: its content hash), for the park
     // the verify runs a chain group of CG blocks per row, so a card with fewer than VR * CG
     // blocks (a virtual card: 30) caps the rows of a round, solo or batched
     int rows_cap() const {
@@ -228,12 +229,14 @@ struct ink2_ctx : qz_ctx {
     }
     int max_batch() const override { return seq.npg && E.nslot >= 2 ? std::min(E.nslot, rows_cap()) : 1; }
     bool batchable(const qz_req & r) const override {
-        if (r.n_images || !seq.npg) return false;
-        if (r.slice == 0 || r.emitted.empty()) return false;   // resumed only: a new request's solo slice carries its prefill
-        if (std::find(r.prompt.begin(), r.prompt.end(), IMG_PAD) != r.prompt.end()) return false;
+        if (!seq.npg) return false;
+        // new requests too (their prefill runs in the enter, in pieces between the
+        // batch's rounds), and image requests when the projector is loaded
+        if (!vis && (r.n_images || std::find(r.prompt.begin(), r.prompt.end(), IMG_PAD) != r.prompt.end())) return false;
         qz_sampling m;
         return r.greedy || qz_sampling_from_c(&r.smp, m);
     }
+    bool batch_joins() const override { return true; }   // an enter between rounds (its prefill included)
     void decode_batch(qz_req * const * rs, int n) override;   // ink2_batch.h
     void take_slot(int sl, const int32_t * prompt, int P);
     bool grow_slot(int sl, int upto);
@@ -349,6 +352,7 @@ struct ink2_ctx : qz_ctx {
         // the swap policy's model pieces: the ring window a snapshot / restore point needs,
         // and the entry blob into the slot plus the SWA window back into the rings
         swap_hk.boundary = END_MESSAGE;
+        swap_hk.images = true;   // image rows keyed by content; the resume rebuilds the image rows
         swap_hk.valid = [this](int s) { return ring_valid(s); };
         swap_hk.restore_blob = [this](int i, const char * b, int pos, qz_pcache::slot & sn) {
             memcpy(sn.host[i][0], b, hist_bytes());
@@ -413,7 +417,7 @@ struct ink2_ctx : qz_ctx {
         h.restored = [&] { sync2(); };
         bool did_last = false;
         // a yield ends the prefill at a chunk boundary like an abort (the cache keeps the
-        // chunks done); image requests never yield
+        // chunks done)
         const std::atomic<int> * yfl = nullptr;
         // a resumed slice computes its last prompt row with the decode step, as the
         // unsliced run computed that row (a verify row or a step, bit-identical), so the
@@ -422,6 +426,11 @@ struct ink2_ctx : qz_ctx {
         // unsliced prefill)
         if (req_slice == 0) res.y_prev = -1;
         const bool resume = req_slice > 0 && req_emitted > 0;
+        // the last prompt row through the decode step: a resume (as the unsliced run computed
+        // that row), and every request while batching is on, so a new request that joins a
+        // batch (its first round computes the row as a verify row, bit-identical to a step)
+        // gives its solo tokens
+        const bool step_last = resume || max_batch() >= 2;
         // the rows this request writes go on pages private to the live table: the prompt
         // and a first stretch of the decode up front, the rest as the decode reaches it
         // (plus the verify round's rows past max_new)
@@ -432,13 +441,39 @@ struct ink2_ctx : qz_ctx {
         h.chunk = [&](int a, int b, int mid) {
             if (yfl && yfl->load()) return -1;
             if (!wnd.map(seq, mapped, a)) return -1;
-            if (!resume && b == n_prompt - 1 && n_prompt - a <= PF_M) {
+            if (!step_last && b == n_prompt - 1 && n_prompt - a <= PF_M) {
                 ring_mark(a, n_prompt - 1);
                 did_last = true;
                 return EPF.prefill(prompt, a, n_prompt, true, mid, b - a) ? 0 : -1;
             }
             ring_mark(a, b - 1);
-            return EPF.prefill(prompt, a, b, false, mid) ? 0 : -1;
+            // entering a running batch: while a stream decodes, the chunk runs in pieces of
+            // QZ_INK_PF_SUB rows (a multiple of 64) with one batch round before each; the
+            // core's chunk ends (its snapshots) do not move. The round points the drafter
+            // at the streams' slots: the live g parks in slot 0 and comes back after it.
+            static const int sub = std::max(64, qz_env_int("QZ_INK_PF_SUB", 1024) / 64 * 64);
+            const auto tick = [&] {
+                if (!batch_tick) return false;
+                sync2();
+                if (ds_on) {
+                    ICHECK(hipSetDevice(qz_dev_of(0)));
+                    ICHECK(hipMemcpyAsync(DS.g_of(0), DS.g, D * sizeof(float), hipMemcpyDeviceToDevice, E.C[0].st));
+                }
+                const bool ran = batch_tick();
+                if (ds_on) DS.use_slot(0, nullptr);
+                sync2();
+                return ran;
+            };
+            bool ticking = tick();
+            for (int x = a; x < b;) {
+                int y = ticking ? std::min(b, x + sub) : b;
+                if (mid > 0 && y == a + mid) y = std::min(b, y + 64);   // the snapshot row inside a piece
+                const int m = mid > 0 && a + mid > x && a + mid < y ? a + mid - x : -1;   // the staged snapshot's piece
+                if (!EPF.prefill(prompt, x, y, false, m)) return -1;
+                x = y;
+                if (ticking && x < b) ticking = tick();
+            }
+            return 0;
         };
         h.sync = [&] { sync2(); };
         h.valid = [&](int s) { return ring_valid(s); };
@@ -450,7 +485,7 @@ struct ink2_ctx : qz_ctx {
             EPF.irow = irow.data(); for (int c = 0; c < QZ_NC; c++) EPF.img[c] = img_dev[c];
         }
         struct unset { ink2_pf & f; ~unset() { f.irow = nullptr; } } un{EPF};
-        if (irow.empty()) yfl = &yield_flag;
+        yfl = &yield_flag;   // image requests too: the resume rebuilds the image rows
         // the resident sequence into the store before its rows are overwritten, then the
         // resets, the request's owner tag and the deepest stored history back if it
         // beats the resident snapshots
@@ -469,7 +504,8 @@ struct ink2_ctx : qz_ctx {
         }
         st.n_cached = start;
         if (ms_cap >= 0) {   // a batch member: its state through row P - 2 into the batch slot
-            if (!resume) { st.stop = -1; return fin(-1); }   // batchable requests continue a decode
+            if (!step_last) { st.stop = -1; return fin(-1); }   // the batch computes row P - 1
+            cap_keys = keys;
             take_slot(ms_cap + 1, prompt, n_prompt);
             st.prefill_cycles = n_prompt - start;
             return fin(0);
@@ -481,7 +517,7 @@ struct ink2_ctx : qz_ctx {
                 ICHECK(hipSetDevice(qz_dev_of(c)));
                 ICHECK(hipMemcpyAsync(E.C[c].hist, ehist[c], pc.blobs[0].bytes, hipMemcpyDeviceToDevice, E.C[c].st));
             }
-        } else if (resume) {
+        } else if (step_last) {
             E.step(prompt[n_prompt - 1], n_prompt - 1, true);   // the step writes the conv history itself
             if (ds_on) DS.fill(DS.tap, 4 * D, n_prompt - 1, 1);
         } else {
