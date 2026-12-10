@@ -87,8 +87,7 @@ still pass.
 
 Left for phase 3: the batch's MTP catch-up (`flush_slot_mtp`, the prefill's `mtp_fill`)
 ropes an image stream's MTP keys without its shift, which only lowers its draft
-acceptance once it is back to solo decode. Qwen3.8 and Inkling keep image sequences out
-of the store until they move to the loop.
+acceptance once it is back to solo decode.
 
 ### Phase 3 - Qwen4: solo <-> batch without parking
 
@@ -112,14 +111,36 @@ requests on 8 slots.
 
 Joiners, interleaved prefill, images, S = 1 on DSpine/MTP without parking.
 
+Status (2026-12-10): joiners, interleaved prefill and images done on the slice path
+(`03dcaf6`), ahead of phases 3-4. New requests join a running batch (no solo first
+slice); a joiner's prefill chunk runs in `QZ_Q35_PF_SUB` pieces (1024) with a round before
+each, only while 2+ streams decode (the multi-stream verify takes 2 or 3: `ops.min_round`);
+per-stream rope shift in the verify, the MTP catch-up and the MTP drafts; image requests
+yield, park under their content keys and batch. Gates: image joiners and text joiners give
+their solo tokens. Known, not from this work: 3-stream text batches diverge from solo
+(on the commit before it too).
+
+Left: onto the loop; S = 1 has no batched verify, so the last stream must move slot ->
+live and continue on DSpine/MTP.
+
 ### Phase 6 - Inkling onto the loop
 
 The same, with DSpark per stream and the wide verify.
 
+Status (2026-12-10): joiners, interleaved prefill (`QZ_INK_PF_SUB`, 1024; any stream
+count) and images done on the slice path (`03dcaf6`). With batching on, a request's last
+prompt row goes through the decode step, as a joiner's first round computes it (this
+changes short-prompt solo text; it stays greedy). Gates with `QZ_INK_WMAX=8`: an 8k joiner
+(the streams' largest gap 1.59 s -> 0.56 s), early completion, an image joiner, a text
+request joining an image one: all give their solo tokens.
+
+Left: onto the loop; S = 1 without parking.
+
 ### Phase 7 - remove the slice machinery
 
 Delete everything listed under "what goes", rewrite docs/concurrent-serving.md and the
-configuration entries.
+configuration entries (joiners on every model, `QZ_Q35_PF_SUB`, `QZ_INK_PF_SUB`, image
+batching on Qwen3.8 and Inkling are not in them yet).
 
 ## Open choices
 
