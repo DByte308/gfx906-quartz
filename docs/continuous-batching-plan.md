@@ -129,7 +129,49 @@ path's tokens; with the drafter, solo also runs wider rounds (DFlash2, prompt lo
 rows differ in the last bits, so a batched stream can differ from its solo run at a near
 tie, as on Qwen3.8.
 
-### Phase 5 - Qwen3.8 onto the loop
+Batching is on by default since `bf09d9a` (`QZ_QWEN4_YIELD=0` turns slicing and batching
+off). A batch stream decodes 1 token a round (no drafts), so per-stream speed in a batch is
+well below solo DFlash2: that is the performance track below, not this plan's goals.
+
+## Remaining, in order (realigned 2026-12-10)
+
+Goal 1 (no slices) is blocked on one thing: every solo <-> batch move still parks through
+the host and needs a yield. The steps:
+
+### A - Qwen4: solo <-> batch without parking
+
+- **Batch -> solo.** The last stream leaves its slot as the live state in VRAM (its slot's
+  recurrent state, MTP hidden and page table become the live ones, nothing to the host);
+  its continuation's generate takes it as is and starts at the decode (the last row as the
+  prefill tail computes it). If another request runs first, the hand-off is parked then.
+- **Solo -> batch.** A solo stream that stops for a joiner leaves its live state resident;
+  its batch enter takes the slot from live with no restore.
+- Gate: one short run, greedy exact against solo refs, no park and no host snapshot in the
+  log at either transition.
+
+### B - Qwen4: the loop's own rules (phase 4's gate)
+
+Admission by slots and pages, abort per stream, no quantum anywhere for Qwen4 (a solo
+request no longer yields on the quantum either: a new request joins it as in A). Gate:
+greedy batch == solo, seeded sampled repeat, abort during prefill and decode, 9 requests
+on 8 slots.
+
+### C - Qwen3.8 onto the loop (was phase 5)
+
+### D - Inkling onto the loop (was phase 6)
+
+### E - remove the slice machinery (was phase 7)
+
+## Performance track: drafts in Qwen4 batches
+
+After A-E: DFlash2 (or MTP first) drafts per stream inside the batch rounds, as Qwen3.8
+(MTP, 4 rows a stream) and Inkling (DSpark per stream) already do. Today a batched stream
+gets 1 token a round against ~2.5 solo with DFlash2 (sampled, 400 tokens: 2 streams 117 t/s
+each, 4 streams 64-76 each, solo 210).
+
+## Earlier phase notes (Qwen3.8 and Inkling, slice path)
+
+### Qwen3.8 (now step C)
 
 Joiners, interleaved prefill, images, S = 1 on DSpine/MTP without parking.
 
@@ -145,7 +187,7 @@ their solo tokens. Known, not from this work: 3-stream text batches diverge from
 Left: onto the loop; S = 1 has no batched verify, so the last stream must move slot ->
 live and continue on DSpine/MTP.
 
-### Phase 6 - Inkling onto the loop
+### Inkling (now step D)
 
 The same, with DSpark per stream and the wide verify.
 
@@ -158,7 +200,7 @@ request joining an image one: all give their solo tokens.
 
 Left: onto the loop; S = 1 without parking.
 
-### Phase 7 - remove the slice machinery
+### Slice machinery removal (now step E)
 
 Delete everything listed under "what goes", rewrite docs/concurrent-serving.md and the
 configuration entries (joiners on every model, `QZ_Q35_PF_SUB`, `QZ_INK_PF_SUB`, image
