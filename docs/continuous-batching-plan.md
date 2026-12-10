@@ -649,6 +649,36 @@ Steady state (`q4_dfbench`, t/s):
 Gate (drafter on, `QZ_DF_BCHK=1`): the proposals are equal, with the same three near-tie
 differences from solo as before.
 
+#### Piece 5d: a multi-stream vocab head for the drafter (2026-12-10, off by default)
+
+`QZ_DF_VMS=1` splits the batched pass's vocab head:
+- `dff_vocab_gemv_ms<ZB>` computes ZB streams' logits on each weight load, with the fused
+  kernel's dot sequence (`dff_isa_dot7x2`, `dff_tsum_even`), so the values are the same.
+  The selector gate runs through it too.
+- `dff_logit_top32` then takes each 696-row chunk's exact top-32, in the fused kernel's
+  layout for `dff_top16_b`.
+
+`QZ_DF_BCHK=1`: every proposal equals the solo one.
+
+It is not faster. Card 0, direct launches, 8 streams (`QZ_DF_PROF`):
+
+| | vocab head | of which top-32 |
+|---|---|---|
+| fused, a block per stream (default) | 3.29 ms | |
+| ZB 2 | 3.33 | 0.85 |
+| ZB 4 | 4.20 | 0.70 |
+
+The grid size (`QZ_DF_VBLK` 120, 240, 480) changes nothing. The GEMV part costs ~0.31 ms
+a stream at ZB 2 and ~0.44 at ZB 4, against ~0.4 for the fused kernel. Each stream's own
+work bounds the head (its 7-row dots from LDS and the cross-lane reductions per row
+pair); halving the weight reads does not help. The same likely holds for the drafter
+layers (0.27 ms a stream).
+
+For the ISA round: the drafter's vocab head and layer GEMVs at 2+ streams. Amortize the
+reductions and LDS reads across streams (for example, each lane accumulating several
+streams before one reduction), and make the chunk top-32 prune the way the fused kernel
+does. The check is `QZ_DF_BCHK=1` (equal proposals).
+
 #### Later optimizations (parked 2026-12-10; after the wide round and DFlash2 work)
 
 Not on the critical path; each needs its own bit check and before/after timing.

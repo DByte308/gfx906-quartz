@@ -108,6 +108,7 @@ requests by continuous batching ([concurrent serving](concurrent-serving.md)).
 | `QZ_Q4_DF_MIN` | 0.3 | With `QZ_Q4_WIDE_DF`: a stream's next draft gets a row only while its estimated acceptance (the stream's rate to the power of the draft's index) is this or more; the 16 rows go to the likeliest drafts first |
 | `QZ_DF_SOLO` | off | With `QZ_Q4_WIDE_DF`: proposes one stream at a time (the solo drafter) in place of the batched pass |
 | `QZ_DF_PROF` | off | With `QZ_Q4_WIDE_DF`: times the batched drafter pass's layers, vocab head and selection on card 0 (direct launches, every 20 passes) |
+| `QZ_DF_VMS` | off | With `QZ_Q4_WIDE_DF`: the batched drafter pass's vocab head as a multi-stream GEMV (`QZ_DF_VZB` streams a weight load, default 2; `QZ_DF_VBLK` blocks, default 240) and a chunk top-32; same proposals, not faster yet |
 | `QZ_Q4_WPROF` | off | Times the wide round's host prep, graph captures and run (every 100 rounds) |
 | `QZ_QWEN4_V4_MEGA` | off | Qwen4: a 4-row verify runs the per-row persistent kernel (`q4_verify<4>`) instead of the 4-row HIP-graph verifier. Same tokens; for A/B timing |
 | `QZ_QWEN4_PLAN` | off | Qwen4: stop after the load plan and its memory ledger, before any GPU call |

@@ -1140,6 +1140,104 @@ __global__ void __launch_bounds__(256, 3) dff_vocab_gemv_top32(
     }
 }
 
+// The batched pass's vocab head (2+ streams): the fused kernel's GEMV, ZB streams a block on
+// each weight load, into logits; then each block-chunk's top-32 (dff_logit_top32). The same
+// dot sequence per row (dff_isa_dot7x2, dff_tsum_even), so the same values, and the same
+// exact per-chunk top-32 lists as dff_vocab_gemv_top32.
+inline constexpr int DFF_VOC_RPB = ((DFF_VL + DFF_VOC_BLK - 1) / DFF_VOC_BLK + 7) & ~7; // 696 rows a chunk
+
+template <int ZB>
+__global__ void __launch_bounds__(256, 2) dff_vocab_gemv_ms(
+        const unsigned char * __restrict__ a_vals, const float * __restrict__ a_scal, int NS,
+        const char * __restrict__ wv, const __half * __restrict__ ws, int N,
+        float * __restrict__ out, size_t out_z) {
+    __shared__ uint4 lsa[ZB][DFF_P * 128];
+    __shared__ float lsf[ZB][64 * 8];
+    const int tid = threadIdx.x, wave = tid >> 6, lane = tid & 63;
+    const int z0 = blockIdx.y * ZB;
+    const int nz = min(ZB, NS - z0);
+    for (int z = 0; z < nz; ++z) {
+        const uint4 * av4 = reinterpret_cast<const uint4 *>(a_vals + (size_t)(z0 + z) * DFF_SG);
+        const float * as = a_scal + (size_t)(z0 + z) * DFF_SS;
+        for (int i = tid; i < DFF_P * 128; i += 256) lsa[z][i] = av4[i];
+        for (int i = tid; i < DFF_P * 64; i += 256) {
+            const int t = i >> 6, u = i & 63;
+            lsf[z][u * 8 + t] = as[(size_t)t * 64 + u];
+        }
+    }
+    __syncthreads();
+
+    const __amdgpu_buffer_rsrc_t rw = __builtin_amdgcn_make_buffer_rsrc(
+        (void *)wv, (short)0, (int64_t)N * DFF_D, 0x00027000);
+    const __amdgpu_buffer_rsrc_t rs = __builtin_amdgcn_make_buffer_rsrc(
+        (void *)ws, (short)0, (int64_t)N * 128, 0x00027000);
+    const unsigned voff_l0 = (unsigned)(lane * 16);
+    const unsigned soff_l0 = (unsigned)((lane >> 1) * 2);
+
+    struct WB { qz_v4u w0, w1; unsigned short sh0, sh1; };
+    auto ld_c = [&](int r, int c_idx, WB & b) {
+        const unsigned vo = (unsigned)(c_idx * 1024) + voff_l0;
+        const unsigned so = (unsigned)(c_idx * 64) + soff_l0;
+        const int r0 = min(r, N - 1);
+        const int r1 = min(r + 1, N - 1);
+        b.w0  = __builtin_bit_cast(qz_v4u, __builtin_amdgcn_raw_buffer_load_b128(rw, (unsigned)r0 * (unsigned)DFF_D + vo, 0, 0));
+        b.w1  = __builtin_bit_cast(qz_v4u, __builtin_amdgcn_raw_buffer_load_b128(rw, (unsigned)r1 * (unsigned)DFF_D + vo, 0, 0));
+        b.sh0 = __builtin_amdgcn_raw_buffer_load_b16(rs, (unsigned)r0 * 128u + so, 0, 0);
+        b.sh1 = __builtin_amdgcn_raw_buffer_load_b16(rs, (unsigned)r1 * 128u + so, 0, 0);
+    };
+
+    for (int pr = blockIdx.x * 4 + wave; pr * 2 < N; pr += gridDim.x * 4) {
+        const int r = pr * 2;
+        WB cur, nxt;
+        ld_c(r, 0, cur);
+        ld_c(r, 1, nxt);
+        const float sw0 = __half2float(__ushort_as_half(cur.sh0)), sw1 = __half2float(__ushort_as_half(cur.sh1));
+        const float nw0 = __half2float(__ushort_as_half(nxt.sh0)), nw1 = __half2float(__ushort_as_half(nxt.sh1));
+        #pragma unroll
+        for (int z = 0; z < ZB; ++z) {
+            if (z >= nz) break;
+            float fv[16];
+            dff_isa_dot7x2(cur.w0, cur.w1, sw0, sw1, (unsigned)(size_t)&lsa[z][lane],
+                           (unsigned)(size_t)&lsf[z][(lane >> 1) * 8], fv, true);
+            dff_isa_dot7x2(nxt.w0, nxt.w1, nw0, nw1, (unsigned)(size_t)&lsa[z][64 + lane],
+                           (unsigned)(size_t)&lsf[z][(32 + (lane >> 1)) * 8], fv, false);
+            fv[14] = 0.f; fv[15] = 0.f;
+            const float val = dff_tsum_even<16>(fv, lane);
+            const int k = lane >> 2;
+            if ((lane & 3) == 0 && k < 14) {
+                const int vt = k >> 1, rr = r + (k & 1);
+                if (rr < N) out[(size_t)(z0 + z) * out_z + (size_t)vt * N + rr] = val;
+            }
+        }
+    }
+}
+
+// grid (DFF_VOC_BLK, DFF_P, NS), one wave: chunk blockIdx.x's top-32 of row blockIdx.y of
+// stream blockIdx.z, sorted, in dff_vocab_gemv_top32's layout
+__global__ void __launch_bounds__(64) dff_logit_top32(
+        const float * __restrict__ logits, float * __restrict__ pv, int * __restrict__ pi, int id0) {
+    const int blk = blockIdx.x, vt = blockIdx.y, z = blockIdx.z, lane = threadIdx.x;
+    const float * L = logits + ((size_t)z * DFF_P + vt) * DFF_VL;
+    const int r0 = blk * DFF_VOC_RPB, r1 = min(r0 + DFF_VOC_RPB, DFF_VL);
+    float v = -INFINITY;
+    int id = 0x7fffffff;
+    if (r0 + lane < r1) { v = L[r0 + lane]; id = id0 + r0 + lane; }
+    dff_bitonic64_desc(v, id, lane);
+    for (int off = r0 + 64; off < r1; off += DFF_TOP) {
+        if (lane >= DFF_TOP) {
+            const int r = off + (lane - DFF_TOP);
+            if (r < r1) { v = L[r]; id = id0 + r; }
+            else        { v = -INFINITY; id = 0x7fffffff; }
+        }
+        dff_bitonic64_desc(v, id, lane);
+    }
+    if (lane < DFF_TOP) {
+        const size_t o = (size_t)z * DFF_P * DFF_TK_NCH * DFF_TOP + ((size_t)vt * DFF_TOP + lane) * DFF_VOC_BLK + blk;
+        pv[o] = v;
+        pi[o] = id;
+    }
+}
+
 __device__ __forceinline__ void dff_tk_wave_best(float & v, int & i) {
     auto step_dpp = [&](float ov, int oi) {
         if (dff_tk_better(ov, oi, v, i)) { v = ov; i = oi; }
@@ -1536,6 +1634,7 @@ struct q4_df_fast {
         int * xerr = nullptr, * out_ids_d = nullptr;
         df_draft_dist * out_dist_d = nullptr;
         const __half * const * ring_tab = nullptr;
+        float * logits = nullptr;   // the batched vocab head's [NSB][P][VL]
     };
     struct card_state {
         qz_loader weights;
@@ -1976,13 +2075,36 @@ struct q4_df_fast {
         }
 
         if (prof_live) (void) hipEventRecord(prof_ev[1], st);
-        // 15. Fused Vocab Head ISA GEMV + Per-Block Top-32 (180 blocks x 256 threads = 12 waves/CU = 3 waves/SIMD!)
-        dff_vocab_gemv_top32<<<DFF_VOC_BLK * NS, 256, 0, st>>>(
-            B.aq, B.as, out_v, out_s,
-            c == 0 ? static_cast<const char *>(b.sel_hidden->vals) : nullptr,
-            c == 0 ? static_cast<const __half *>(b.sel_hidden->scal) : nullptr,
-            c == 0 ? B.sel_gate : nullptr,
-            B.tk_pv, B.tk_pi, c * DFF_VL, NS);
+        // QZ_DF_VMS=1, the batched pass: ZB streams a weight load (QZ_DF_VZB, 2), then the
+        // chunks' top-32. Same proposals; not faster yet (the head is bound by each stream's
+        // dots and reductions, not the weight reads): the structure for the ISA round
+        static const bool vms = qz_env_on("QZ_DF_VMS");
+        if (vms && NS > 1 && B.logits) {
+            static const int zb = qz_env_int("QZ_DF_VZB", 2);
+            static const int vblk = qz_env_int("QZ_DF_VBLK", 240);
+            const auto gemv = [&](const char * wv, const __half * ws, int N, float * out, size_t oz, int nb) {
+                if (zb >= 4)
+                    dff_vocab_gemv_ms<4><<<dim3(nb, (NS + 3) / 4), 256, 0, st>>>(B.aq, B.as, NS, wv, ws, N, out, oz);
+                else if (zb == 3)
+                    dff_vocab_gemv_ms<3><<<dim3(nb, (NS + 2) / 3), 256, 0, st>>>(B.aq, B.as, NS, wv, ws, N, out, oz);
+                else
+                    dff_vocab_gemv_ms<2><<<dim3(nb, (NS + 1) / 2), 256, 0, st>>>(B.aq, B.as, NS, wv, ws, N, out, oz);
+            };
+            gemv(out_v, out_s, DFF_VL, B.logits, (size_t)DFF_P * DFF_VL, vblk);
+            if (c == 0)
+                gemv(static_cast<const char *>(b.sel_hidden->vals), static_cast<const __half *>(b.sel_hidden->scal),
+                     DFF_RANK, B.sel_gate, (size_t)DFF_P * DFF_RANK, DFF_RANK / 8);
+            if (prof_live) (void) hipEventRecord(prof_ev[4], st);
+            dff_logit_top32<<<dim3(DFF_VOC_BLK, DFF_P, NS), 64, 0, st>>>(B.logits, B.tk_pv, B.tk_pi, c * DFF_VL);
+        } else {
+            // 15. Fused Vocab Head ISA GEMV + Per-Block Top-32 (180 blocks x 256 threads = 12 waves/CU = 3 waves/SIMD!)
+            dff_vocab_gemv_top32<<<DFF_VOC_BLK * NS, 256, 0, st>>>(
+                B.aq, B.as, out_v, out_s,
+                c == 0 ? static_cast<const char *>(b.sel_hidden->vals) : nullptr,
+                c == 0 ? static_cast<const __half *>(b.sel_hidden->scal) : nullptr,
+                c == 0 ? B.sel_gate : nullptr,
+                B.tk_pv, B.tk_pi, c * DFF_VL, NS);
+        }
         if (prof_live) (void) hipEventRecord(prof_ev[2], st);
 
         // 16. Fast Stage-B Top-32 merge (180 * 32 -> 32 per row)
@@ -2005,9 +2127,9 @@ struct q4_df_fast {
     }
 
     // QZ_DF_PROF: the batched pass timed on card 0 (direct launches): layers, vocab, select
-    hipEvent_t prof_ev[4] = {};
+    hipEvent_t prof_ev[5] = {};
     bool prof_live = false;
-    double prof_ms[DFF_NSB + 1][3] = {};
+    double prof_ms[DFF_NSB + 1][4] = {};
     int prof_n[DFF_NSB + 1] = {};
 
     bool bat_init() {
@@ -2034,6 +2156,7 @@ struct q4_df_fast {
                       dal(&B.gate, N * DFF_SG) && dal(&B.up, N * DFF_SG) && dal(&B.aq, N * DFF_SG) && dal(&B.as, N * DFF_SS) &&
                       dal(&B.tk_pv, N * DFF_P * DFF_TK_NCH * DFF_TOP) && dal(&B.tk_pi, N * DFF_P * DFF_TK_NCH * DFF_TOP) &&
                       dal(&B.done_ctr, N * (2 * DFF_L + 2)) && dal(&b.bat_ring_d, N * 2) &&
+                      dal(&B.logits, N * DFF_P * DFF_VL) &&
                       xal(&B.peer_part[0], N * DFF_SX) && xal(&B.peer_part[1], N * DFF_SX) && xal(&B.xflags, N * DFF_XSITES);
             if (ok && c == 0)
                 ok = dal(&B.sel_gate, N * DFF_P * DFF_RANK) && dal(&B.tk_v, N * DFF_P * DFF_TOP) && dal(&B.tk_i, N * DFF_P * DFF_TOP) &&
@@ -2105,12 +2228,13 @@ struct q4_df_fast {
                 if (e != hipSuccess) return false;
             }
             for (int c = 0; c < 2; ++c) { (void) hipSetDevice(qz_dev_of(c)); (void) hipStreamSynchronize(C[c].st); }
-            float t[3];
+            float t[4] = {};
             for (int i = 0; i < 3; ++i) (void) hipEventElapsedTime(&t[i], prof_ev[i], prof_ev[i + 1]);
-            for (int i = 0; i < 3; ++i) prof_ms[NS][i] += t[i];
+            if (NS > 1) (void) hipEventElapsedTime(&t[3], prof_ev[4], prof_ev[2]);
+            for (int i = 0; i < 4; ++i) prof_ms[NS][i] += t[i];
             if (++prof_n[NS] % 20 == 0)
-                fprintf(stderr, "qwen4 dflash2 batched pass, %d streams: layers %.3f vocab %.3f select %.3f ms (card 0, direct)\n", NS,
-                        prof_ms[NS][0] / prof_n[NS], prof_ms[NS][1] / prof_n[NS], prof_ms[NS][2] / prof_n[NS]);
+                fprintf(stderr, "qwen4 dflash2 batched pass, %d streams: layers %.3f vocab %.3f (top-32 %.3f) select %.3f ms (card 0, direct)\n", NS,
+                        prof_ms[NS][0] / prof_n[NS], prof_ms[NS][1] / prof_n[NS], prof_ms[NS][3] / prof_n[NS], prof_ms[NS][2] / prof_n[NS]);
             goto done;
         }
         if (use_graphs) {
