@@ -3448,6 +3448,8 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
                     const int t = u / (QR_HQL + 1), h = u % (QR_HQL + 1);
                     const int pos = BATCH ? batch_p->pos[t] : (pos0 + t);
                     const int * pt_t = BATCH ? s_rp[t].ptab : s_rp[0].ptab;
+                    // a batch row ropes at its own request's image shift (row 0's is another's)
+                    const int shift = BATCH ? Ap[t].rope_shift : A0.rope_shift;
                     const bool act = tid < HD;
                     const float * src = h < QR_HQL ? s_rp[t].qg + (size_t) h * 2 * HD : nullptr;
                     const float xv = act ? (h < QR_HQL ? src[tid] : s_rp[t].kr[tid]) : 0.f;
@@ -3458,7 +3460,7 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
                         float o = sm.w.x[tid];
                         if (tid < ROPE) {
                             const int i = tid % (ROPE / 2);
-                            const float th = (float) (pos + A0.rope_shift) * powf(A0.rope_base, -2.f * i / ROPE);
+                            const float th = (float) (pos + shift) * powf(A0.rope_base, -2.f * i / ROPE);
                             const float c = cosf(th), sn = sinf(th);
                             o = tid < ROPE / 2 ? sm.w.x[i] * c - sm.w.x[i + ROPE / 2] * sn : sm.w.x[i] * sn + sm.w.x[i + ROPE / 2] * c;
                         }

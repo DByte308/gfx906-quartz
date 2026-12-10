@@ -46,7 +46,11 @@ decode step, which is bit-identical to a verify row. Qwen4 (`QZ_QWEN4_YIELD=1`) 
 at a round boundary or between prefill chunks; after an MTP round the snapshot also carries
 the round's pending state (the lazy GDN/PLE replay rows, the hidden rows the next draft
 reads, the next token), and the resume re-enters the decode loop there instead of
-recomputing a row, so the rounds line up with an unsliced run. Image requests never yield.
+recomputing a row, so the rounds line up with an unsliced run. Image requests yield too:
+the resume rebuilds the image rows and RoPE positions from the request's images, and the
+sequence store keeps Qwen4's image sequences (an image row is keyed by its image's
+content). An image encode runs between slices, so the running slice (a batch included)
+yields as soon as one is queued.
 
 ## Sequence store
 
@@ -105,7 +109,13 @@ joiner, instead of the whole prefill). A single running stream decodes there too
 decode step's kernel bound to its batch slot. Requests that continue a slice enter before
 new ones, so they are already decoding when a new prompt prefills. A stream that ends
 during an enter completes at once; its sequence is parked after the enter. The pieces
-cost the joiner prefill speed (about 1.25x its prefill time at 1024 rows). Each stream emits
+cost the joiner prefill speed (about 1.25x its prefill time at 1024 rows).
+
+Image requests batch on Qwen4 like text ones. A batch slot keeps its request's image RoPE
+shift and the prompt rows' (t, y, x) positions, which the decode's QSA pools read, and
+every row of the batched verify ropes at its own request's shift. An image request's
+prefill runs in pieces between batch rounds like any joiner's. A batched image stream
+gives its solo greedy tokens, with text or image streams beside it. Each stream emits
 with the solo rules (`max_tokens`, stop ids, a refused callback). The arch supplies the
 round and the moves into and out of its batch slots.
 

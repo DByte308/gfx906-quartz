@@ -222,12 +222,12 @@ against `qwen4_hparams.h` and prints what the file carries when they differ.
   drafter's confidences and the measured round times (`QZ_QWEN4_DFLASH2_DYN`).
   A DFlash2 stretch is judged only once it holds `QZ_Q4SW_WIN` tokens, so short
   T=2 rounds cannot end it early.
-- **Sequence store and time slicing** behind `QZ_QWEN4_YIELD=1` (phase 1: the
-  contiguous caches are saved and restored as 64-row pages, no page pool yet).
-  Without it requests run one at a time. There is no batched decode yet.
+- **Sequence store, time slicing and batched decode** behind `QZ_QWEN4_YIELD=1`
+  ([concurrent serving](concurrent-serving.md)). Without it requests run one at a time.
 - **Images** (`--mmproj`) use the `qwen3vl_merger` encoder split over both cards,
-  with M-RoPE positions in prefill and a per-request RoPE shift in decode. Image
-  requests never yield.
+  with M-RoPE positions in prefill and a per-request RoPE shift in decode. In a batch
+  each slot keeps its request's shift and prompt positions, and every row ropes at its
+  own request's shift. Image requests yield, park and batch like text ones.
 - **Four cards** (`make tp4`, experimental): two TP2 pairs in a pipeline, cards
   0,1 run layers 0-19 and cards 2,3 run layers 20-39, the head and MTP. In decode
   the first pair pushes the residual into a mailbox on the second pair and sets a

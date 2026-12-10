@@ -74,6 +74,22 @@ reseeds (phase 4 removes both).
 Gate: an image request decoding in a batch gives its solo greedy tokens; text streams
 beside it unchanged.
 
+Status (2026-12-10): done. Per-slot `rope_shift` / `rope3` (copied at `take_slot`, bound
+at the rows' rebind); the batched verify ropes each row at its own request's shift (it
+used row 0's for every row, so a text stream behind an image one roped wrong); the batch
+enter passes the request's images; image requests yield (the resume's generate rebuilds
+the image rows and rope); the store keeps image sequences (`qz_seq_swap_hooks::images`,
+Qwen4 only) and a batch stream parks under its image-aware row keys; a queued image
+encode yields the running slice at once. Gates passed with yields every 24 rounds: an
+image joiner with two text streams, a text request arriving while an image one decodes
+alone, two image + two text streams; all equal their solo runs. Phase 1's edge cases
+still pass.
+
+Left for phase 3: the batch's MTP catch-up (`flush_slot_mtp`, the prefill's `mtp_fill`)
+ropes an image stream's MTP keys without its shift, which only lowers its draft
+acceptance once it is back to solo decode. Qwen3.8 and Inkling keep image sequences out
+of the store until they move to the loop.
+
 ### Phase 3 - Qwen4: solo <-> batch without parking
 
 The last stream standing moves slot -> live on the cards and continues on the solo fast

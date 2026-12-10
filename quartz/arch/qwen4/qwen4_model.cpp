@@ -283,7 +283,8 @@ public:
     size_t irow_cap = 0;
     int * rope3_dev[2] = {};
     size_t rope3_cap = 0;
-    bool req_img = false;   // the running request carries images: it never yields
+    bool req_img = false;   // the running request carries images (set_mm reset at its end)
+    std::vector<uint64_t> cap_keys;   // a batch enter's prompt row keys (generate's), for its stream's park
     int max_ctx() const override { return engine.capacity; }
     void info(qz_model_info * out) const override {
         snprintf(out->arch, sizeof out->arch, "qwen4exp");
@@ -307,7 +308,7 @@ public:
         return (q40_yield_enabled() && engine.use_batch && seq.npg > 0 && !fast_draft && !prefix.slots.empty()) ? Q4_BMAX : 1;
     }
     bool batchable(const qz_req & r) const override {
-        if (max_batch() < 2 || r.n_images || r.max_new < 1 || r.n_prompt < 1 || r.n_prompt + 1 >= engine.capacity) return false;
+        if (max_batch() < 2 || (r.n_images && !vis) || r.max_new < 1 || r.n_prompt < 1 || r.n_prompt + 1 >= engine.capacity) return false;
         qz_sampling m;
         return r.greedy || qz_sampling_from_c(&r.smp, m);
     }
@@ -587,7 +588,7 @@ public:
                 }
                 mm.n_pos = n_prompt;
                 mm.shift = r - n_prompt;
-                req_img = true;   // image requests never yield (their rows pin the prefill)
+                req_img = true;   // a yield is fine: the resume's generate rebuilds the rows and rope
                 engine.set_mm(mm.shift, rope3_dev[0], rope3_dev[1], n_prompt);
             }
             qz_sampler sampler;
@@ -603,12 +604,13 @@ public:
             for (int q = 0; q < n_prompt; q++)
                 keys[q] = irow.empty() || irow[q] < 0 ? (uint64_t) (uint32_t) prompt[q] : row_hash[irow[q]];
             seq.live_rows = (int) prefix.keys.size();
+            if (batch_cap >= 0) cap_keys = keys;   // the batch stream parks under these (image rows)
             win.init(n_prompt, batch_cap >= 0 ? 0 : max_new, batch_cap >= 0 ? 0 : Q4_TMAX - 1, max_ctx());
             int next = prefill(prompt, n_prompt, keys, st, mm.n_pos ? &mm : nullptr);
             const auto decode = clock::now();
             st.prefill_ms = std::chrono::duration<double, std::milli>(decode - start).count();
             if (next < 0) {
-                const bool yl = !aborted && !req_img && q40_yield_enabled() && yield_flag.load();
+                const bool yl = !aborted && q40_yield_enabled() && yield_flag.load();
                 res.yielded = yl;   // a yield mid-prefill: the chunks done are its progress
                 return finish(aborted ? 2 : yl ? 5 : -1);
             }
@@ -1370,9 +1372,9 @@ public:
                     if ((why = flush())) break;   // the last round's tokens + this anchor
                     // the round boundary: the anchor is emitted, no round is pending; a
                     // yield here carries the round, the resume re-enters the loop (not after a
-                    // prompt-lookup round wider than the carried rows). Image requests never
-                    // yield (their rows pin the prefill and the decode).
-                    if (!req_img && q40_yield_enabled() && prev_n_acc < Q4_MTP_TMAX && yield_flag.load()) { why = 5; break; }
+                    // prompt-lookup round wider than the carried rows). An image request's
+                    // resume rebuilds its image rows and rope in generate.
+                    if (q40_yield_enabled() && prev_n_acc < Q4_MTP_TMAX && yield_flag.load()) { why = 5; break; }
                     const int32_t anchor = next;
                     const int pos = (int) engine.toks.size();
                     last_pos = pos;
@@ -1473,8 +1475,8 @@ public:
                     why = emit(next);
                     if (why) break;
                     // the round boundary: the emitted token's row is the continuation's last
-                    // prompt row, recomputed by the resume's step. Image requests never yield.
-                    if (!req_img && q40_yield_enabled() && yield_flag.load()) { why = 5; break; }
+                    // prompt row, recomputed by the resume's step.
+                    if (q40_yield_enabled() && yield_flag.load()) { why = 5; break; }
                 }
             }
             if (why == 5) res.yielded = true;   // the swap-out parks the sequence for the resume
@@ -1760,6 +1762,7 @@ private:
         // the swap policy's model pieces: the message boundary, and the entry blob
         // (recurrent, mtp_hidden, the round) into the pcache slot, host to host
         swap_hk.boundary = message_start;
+        swap_hk.images = true;   // image rows keyed by content; generate rebuilds the image rope at a resume
         // a yielded sequence resumes exact only from its own rows (no page binds at phase 1)
         if (q40_yield_enabled()) swap_hk.min_host_rows = 1;
         swap_hk.restore_blob = [this](int i, const char * b, int, qz_pcache::slot & sn) {
@@ -1908,7 +1911,7 @@ private:
         // overwrites its rows, then the deepest stored history back if it beats the
         // resident snapshots (qz_seq_enter), so pc.prefill's match finds both.
         const int end = n - 1;
-        const std::atomic<int> * yfl = (!req_img && q40_yield_enabled()) ? &yield_flag : nullptr;
+        const std::atomic<int> * yfl = q40_yield_enabled() ? &yield_flag : nullptr;
         if (batch_resident) {
             batch_resident = false;
             res.live_ok = false;

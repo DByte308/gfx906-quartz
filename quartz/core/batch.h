@@ -60,14 +60,14 @@ inline void qz_bemit(qz_bstream & b, const int32_t * v, int na) {
 }
 
 // the request's continuation through the arch's generate, as the scheduler runs it
-// (the arch's capture slot set by the caller): its stats in st, its rc. No sampler: the
+// (the arch's capture slot set by the caller), images included: its stats in st, its rc. No sampler: the
 // capture ends before the first pick, and the batch samples a stream with its own chain
 inline int qz_batch_generate(qz_ctx * c, qz_req & r, qz_stats & st) {
     c->owner_req = r.owner;
     c->req_slice = r.slice;
     c->req_id = r.id;
     c->req_emitted = (int) r.emitted.size();
-    return c->generate(r.prompt.data(), r.n_prompt, nullptr, 0, r.max_new,
+    return c->generate(r.prompt.data(), r.n_prompt, r.images.empty() ? nullptr : r.images.data(), r.n_images, r.max_new,
                        r.stop.empty() ? nullptr : r.stop.data(), r.n_stop, r.cb, r.user, &st, nullptr);
 }
 

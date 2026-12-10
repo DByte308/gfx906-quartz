@@ -288,6 +288,10 @@ private:
                 if (run && quantum_ms > 0 && waiting_locked() && can_yield_ctx && can_yield_ctx() &&
                     std::chrono::steady_clock::now() - slice_t0 > std::chrono::milliseconds(quantum_ms))
                     if (yield_ctx) yield_ctx();
+                // exclusive work (an image encode) runs between slices: the running slice
+                // yields for it now, or a batch that keeps taking joiners would hold it
+                if (run && !fns.empty() && can_yield_ctx && can_yield_ctx() && yield_ctx)
+                    yield_ctx();
                 // a solo request that could batch with a queued one yields now, so the
                 // two decode together instead of after its quantum
                 if (cur && cur->yld && batchable_req(*cur) && batchable_queued_locked() &&

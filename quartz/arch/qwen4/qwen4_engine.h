@@ -19,6 +19,10 @@ struct q4c_card {
     std::vector<int> slot_ptab_h[Q4_BMAX];
     float * slot_mtp_h[Q4_BMAX] = {};
     float * slot_R_hist[Q4_BMAX] = {};
+    // the slot's image positions (an image request's rope3, copied at take): grown on
+    // demand, freed with the engine
+    int * slot_rope3[Q4_BMAX] = {};
+    size_t slot_rope3_cap[Q4_BMAX] = {};
     q4c_batch * batch_d = nullptr;
     hparams * hp_d = nullptr;
     int * out_drafts = nullptr;
@@ -115,6 +119,8 @@ struct q4c_engine : qr_engine {
                 if (Y[c].v8_meta_h) { (void) hipHostFree(Y[c].v8_meta_h); Y[c].v8_meta_h = nullptr; }
                 if (Y[c].v8_best_h) { (void) hipHostFree(Y[c].v8_best_h); Y[c].v8_best_h = nullptr; }
             }
+            for (int sl = 0; sl < Q4_BMAX; ++sl)
+                if (Y[c].slot_rope3[sl]) { on(c); (void) qz_dfree(Y[c].slot_rope3[sl]); Y[c].slot_rope3[sl] = nullptr; }
         }
     }
 
@@ -616,7 +622,16 @@ struct q4c_engine : qr_engine {
         }
     }
 
+    // the slots' image rope (set_mm's, per slot): a text slot has shift 0 and no rope3
+    int slot_rope_shift[Q4_BMAX] = {};
+    int slot_rope3_n[Q4_BMAX] = {};
+
     void slot_copy_live(int sl) {
+        // the live request's image rope (set_mm) goes with it: its decode ropes at
+        // pos + shift and its pools over prompt rows at their stored (t, y, x)
+        const int n3 = Y[0].h.rope3 ? Y[0].h.rope3_n : 0;
+        slot_rope_shift[sl] = Y[0].h.rope_shift;
+        slot_rope3_n[sl] = n3;
         for (int c = 0; c < QZ_NC; ++c) {
             on(c);
             QR_CHECK(hipMemcpy(Y[c].slot_recr[sl], C[c].recurrent,
@@ -624,7 +639,20 @@ struct q4c_engine : qr_engine {
             if (use_mtp && q4_owns_head(c))
                 QR_CHECK(hipMemcpy(Y[c].slot_mtp_h[sl], C[c].mtp_hidden,
                                    HCD * sizeof(float), hipMemcpyDeviceToDevice));
+            if (n3 && Y[c].h.rope3) {
+                const size_t need = (size_t) 3 * n3;
+                if (need > Y[c].slot_rope3_cap[sl]) {
+                    if (Y[c].slot_rope3[sl]) (void) qz_dfree(Y[c].slot_rope3[sl]);
+                    Y[c].slot_rope3[sl] = nullptr;
+                    Y[c].slot_rope3_cap[sl] = 0;
+                    qz_mem_scope mem("batch image rope");
+                    QR_CHECK(qz_dmalloc(&Y[c].slot_rope3[sl], need * sizeof(int)));
+                    Y[c].slot_rope3_cap[sl] = need;
+                }
+                QR_CHECK(hipMemcpy(Y[c].slot_rope3[sl], Y[c].h.rope3, need * sizeof(int), hipMemcpyDeviceToDevice));
+            }
         }
+        batch_bound_S = 0;   // the rows rebind to the slot's rope
     }
 
     void batch_step(int S, const int * slots, const int * vtoks, const int * poses,
@@ -657,6 +685,9 @@ struct q4c_engine : qr_engine {
                     dst.ptab = Q.slot_ptab_d[sl];
                     dst.recurrent = Q.slot_recr[sl];
                     dst.ple_hist = Q.slot_recr[sl] + ple_off;
+                    dst.rope_shift = slot_rope_shift[sl];   // not the live request's (set_mm)
+                    dst.rope3 = slot_rope3_n[sl] ? Q.slot_rope3[sl] : nullptr;
+                    dst.rope3_n = slot_rope3_n[sl];
                     for (int il = 0; il < NL; ++il) {
                         if (!dst.L[il].recr || !q4_owns_layer(c, il)) continue;
                         dst.L[il].gdn_hist = Q.slot_recr[sl] + (K.gdn_hist[il] - K.recurrent);

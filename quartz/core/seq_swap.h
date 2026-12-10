@@ -28,6 +28,10 @@ struct qz_seq_swap_hooks {
     // a host entry is loaded only this many rows past the resident match; below it the
     // prefill recomputes (cheaper, but its rows differ in the last bits from the decode's)
     int min_host_rows = 256;
+    // image sequences go to the store and come back: the arch keys an image row by its
+    // image's content (bit 63 set, never a token id) and rebuilds the image rope at the
+    // resume (qwen4). Off: a sequence with image rows is neither saved nor restored
+    bool images = false;
     // a snapshot / claim position still holds its state in the engine (a sliding-window
     // ring may have lost it); null: every position (qwen35)
     std::function<bool(int)> valid;
@@ -46,8 +50,9 @@ struct qz_seq_swap_hooks {
 inline void qz_seq_swap_out(qz_seq_store & seq, qz_pcache & pc, const qz_seq_swap_hooks & hk,
                             const qz_seq_resident & res, const std::vector<uint64_t> & k) {
     if (!seq.on || pc.keys.empty()) return;
-    for (uint64_t x : pc.keys)
-        if (x >> 63) return;                    // image rows are not stored (phase 1)
+    if (!hk.images)
+        for (uint64_t x : pc.keys)
+            if (x >> 63) return;                // image rows are not stored
     const int d = qz_seq_store::lcp(pc.keys, k);
     // a yield mid-prefill: the resident's chunks up to its deepest snapshot are the
     // progress its resume starts from. Saved even when the next prompt extends every
@@ -121,8 +126,9 @@ inline void qz_seq_swap_out(qz_seq_store & seq, qz_pcache & pc, const qz_seq_swa
 inline bool qz_seq_swap_in(qz_seq_store & seq, qz_pcache & pc, const qz_seq_swap_hooks & hk,
                           const std::vector<uint64_t> & k, int P) {
     if (!seq.on || seq.entries.empty()) return false;
-    for (uint64_t x : k)
-        if (x >> 63) return false;               // no image restore (phase 1)
+    if (!hk.images)
+        for (uint64_t x : k)
+            if (x >> 63) return false;           // no image restore
     // today's best: the deepest resident snapshot that matches this prompt. match
     // also drops the snapshots this prompt invalidates, which pc.prefill would do
     // anyway, and re-running it there changes nothing.
@@ -195,11 +201,15 @@ inline bool qz_seq_swap_in(qz_seq_store & seq, qz_pcache & pc, const qz_seq_swap
 inline bool qz_seq_park(qz_seq_store & seq, const qz_seq_swap_hooks & hk,
                        const std::vector<int32_t> & prompt, const std::string & owner_req, int req_id,
                        const std::vector<int32_t> & gen, int stop, int32_t stop_id, bool can,
-                       std::vector<int> & tab, const std::function<void(int, void *)> & put_blob) {
+                       std::vector<int> & tab, const std::function<void(int, void *)> & put_blob,
+                       const std::vector<uint64_t> * prompt_keys = nullptr) {
     if (!can) return false;
+    // the prompt rows' keys: the token ids, or the arch's own (an image row: its image's
+    // content hash, as its generate keys the prompt)
     std::vector<uint64_t> keys;
     keys.reserve(prompt.size() + gen.size() + 1);
-    for (int32_t t : prompt) keys.push_back((uint64_t) (uint32_t) t);
+    if (prompt_keys && prompt_keys->size() == prompt.size()) keys = *prompt_keys;
+    else for (int32_t t : prompt) keys.push_back((uint64_t) (uint32_t) t);
     // the owner tag as the arch's run path takes it: the session id, else the prompt's head
     const uint64_t owner = owner_req.empty() ? qz_pcache::owner_of(keys, hk.boundary)
                                              : qz_pcache::owner_hash(owner_req.data(), owner_req.size());

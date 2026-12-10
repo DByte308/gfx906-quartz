@@ -23,6 +23,7 @@ struct q4_bstream : qz_bstream {
     qz_sampler sp;                    // per-stream RNG & top-k state
     int hist_p0 = 0;                  // starting position of buffered MTP catch-up rows
     std::vector<int32_t> hist_toks;   // buffered tokens awaiting batched mtp_fill
+    std::vector<uint64_t> keys;       // the prompt rows' keys (an image row: its content hash), for the park
 };
 
 void q4_ctx::take_slot(int sl, int end) {
@@ -130,6 +131,8 @@ void q4_ctx::decode_batch(qz_req * const * rs, int n) {
             if (bs[b.set].on) clear_slot(b.set);
             return false;
         }
+        b.keys = std::move(cap_keys);
+        cap_keys.clear();
         b.pos = r.n_prompt - 1;
         b.anchor = r.prompt[r.n_prompt - 1];
         b.prev1 = r.n_prompt >= 2 ? r.prompt[r.n_prompt - 2] : -1;
@@ -262,7 +265,7 @@ void q4_ctx::decode_batch(qz_req * const * rs, int n) {
                 }
                 if (round_dev[0]) memset(hd + rb + hb, 0, sizeof(q4_round_hdr));
                 QR_CHECK(hipStreamSynchronize(engine.P[i].st));
-            });
+            }, &b.keys);
             if (!saved && qz_batch_log()) {
                 qz_stamp(stderr);
                 fprintf(stderr, "qz_sched: qwen4 batch id %d not parked (claim %d, pos %d)\n", r.id, f, b.pos);
