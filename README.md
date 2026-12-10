@@ -110,7 +110,7 @@ The forward pass quartz implements is in [docs/inkling2.md](docs/inkling2.md).
 | **Context** | Default 262,144 tokens (engine supports up to 1M as VRAM allows) |
 | **Images** | With `--mmproj`: the qwen3vl_merger encoder, images in chat as on Qwen3.8 (8..4096 tokens each) |
 | **Four cards** | Experimental (`make tp4`): two TP2 pairs in a pipeline, plain or MTP only; not yet validated on four physical GPUs |
-| **Concurrent serving** | With `QZ_QWEN4_YIELD=1`: time slicing, a sequence store, and batched decode of up to 8 greedy requests (one row each, bit-identical to solo); a new request joins a running batch between rounds. 1 / 4 / 6 / 8 streams: about 200 / 322 / 348 / 376 tok/s in total ([concurrent serving](docs/concurrent-serving.md)) |
+| **Concurrent serving** | With `QZ_QWEN4_YIELD=1`: time slicing, a sequence store, and batched decode of up to 8 requests, greedy or sampled (one row each; greedy is bit-identical to solo); a new request joins a running batch between rounds. 1 / 4 / 6 / 8 streams: about 200 / 322 / 348 / 376 tok/s in total ([concurrent serving](docs/concurrent-serving.md)) |
 
 <img src="docs/images/bench/qwen4-35b-a3b.jpg" alt="Qwen4-35B-A3B Q8_0 on 2x MI50: session prompt processing, token generation, and context up to 264K tokens" width="880">
 
@@ -133,8 +133,8 @@ Speculative and batched decoding on the three models:
 | Rows per round | 8-12 | up to 8 exact, up to 48 in the wide verify | up to 8 |
 | Drafter in the batch | MTP (DSpine drafts only for a request decoding alone) | DSpark, each stream with its own context | none |
 | Batched drafting | one kernel for the greedy streams | one DSpark pass for all streams | - |
-| Accept | greedy on the GPU, sampled on the host (p / q) | greedy and sampled, the solo rules per stream | greedy |
-| Sampled requests batch | yes | yes | no |
+| Accept | greedy on the GPU, sampled on the host (p / q) | greedy and sampled, the solo rules per stream | greedy on the GPU; sampled on the host, each stream with its own sampler and seed |
+| Sampled requests batch | yes | yes | yes |
 | Spare rows go to drafts | no (fixed width) | yes, the row budget split by expected tokens per round | no |
 | New request joins a running batch | no (a solo slice first) | no | yes, between rounds |
 | Batched greedy equals solo | yes (the DSpine path) | yes in rounds of up to 8 rows | yes, every batch size |

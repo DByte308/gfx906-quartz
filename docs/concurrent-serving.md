@@ -192,6 +192,12 @@ path decoded that token. A batched stream matches the DSpine path.
 To compare batched with solo, start the server with `QZ_NO_SWITCH=1`, and use
 `QZ_SCHED_QUANTUM_ROUNDS` so the slice boundaries don't depend on timing.
 
+On Qwen4 a batched greedy stream gives exactly its solo tokens at every batch size, with
+greedy or sampled streams beside it. A sampled stream draws one token per round from its
+row's logits with its own sampler and seed, so a seeded request repeats, but its tokens
+differ from a solo run, where MTP accepts drafts by speculative sampling. The distribution
+is the same.
+
 On Inkling, in rounds of up to 8 rows, a row's arithmetic depends neither on the round's
 row count nor on the other streams, and the decode step is bit-identical to a verify row.
 With `QZ_INK_WMAX=8` a batched greedy stream gives exactly its solo tokens, with or
