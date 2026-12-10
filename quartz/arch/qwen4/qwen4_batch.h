@@ -282,7 +282,7 @@ void q4_ctx::decode_batch(qz_req * const * rs, int n) {
     long cost_mega = 0;
     double pick_read_ms = 0, pick_host_ms = 0;   // sampled wide rounds: candidates, host sampling
     long pick_n = 0, pick_chk = 0, pick_bad = 0;
-    long smp_try[8] = {}, smp_acc[8] = {}, smp_rank[6] = {};   // sampled drafts: tried / accepted by index; a rejection's token rank
+    long smp_try[8] = {}, smp_acc[8] = {};   // sampled drafts: tried / accepted by index
 
     ops.round = [&](std::vector<q4_bstream *> & L) {
         const auto rt0 = std::chrono::steady_clock::now();
@@ -325,7 +325,11 @@ void q4_ctx::decode_batch(qz_req * const * rs, int n) {
             rate[j] = (b.dacc_s + 0.6f * 2.f) / (b.dacc_t + 2.f);   // a prior of 0.6 over two drafts
             gain[j] = rate[j];
         }
-        int left = QW_G - S;
+        // the most rows a round holds: QZ_Q4_WIDE_R, 16 (two row groups of 8) up to QW_G (24).
+        // Rounds of 17 .. 24 rows are bit-exact but cost ~40% more than 16 for ~25% more tokens
+        // at 8 streams (the third group: dense kernels 1.5x, MoE down's grid tail), so off.
+        static const int wide_r = std::max(Q4_BMAX, std::min(QW_G, getenv("QZ_Q4_WIDE_R") ? atoi(getenv("QZ_Q4_WIDE_R")) : 16));
+        int left = wide_r - S;
         for (int j = 0; j < S && left > 0; ++j)   // every drafting stream its first draft first
             if (cap[j] >= 2 && gain[j] >= df_min) { nrow[j] = 2; gain[j] *= rate[j]; --left; }
         for (; left > 0; --left) {
@@ -391,8 +395,7 @@ void q4_ctx::decode_batch(qz_req * const * rs, int n) {
                     for (int oi = 0; oi < b.ms.n_order; ++oi) f.order[oi] = b.ms.order[oi];
                     std::uniform_real_distribution<float> uf(0.0f, 1.0f);
                     for (int r = 0; r < DFF_P; ++r) f.u[r] = uf(b.sp.rng);
-                    static const float qs = getenv("QZ_DF_QSCALE") ? (float) atof(getenv("QZ_DF_QSCALE")) : 1.0f;
-                    f.q_temp_scale = qs;   // the drafter's temperature over the stream's (QZ_DF_QSCALE, 1)
+                    f.q_temp_scale = 1.0f;   // the stream's temperature (0.8 and 1.25 measured no better)
                     f.q_unfiltered = 0;
                     sc[nd] = &f;
                     any_sc = true;
@@ -412,12 +415,7 @@ void q4_ctx::decode_batch(qz_req * const * rs, int n) {
                 const __half * out_s[2] = {engine.C[0].out_w.s, engine.C[1].out_w.s};
                 const double * inv_freq[2] = {engine.df_cache->cards[0].freq, engine.df_cache->cards[1].freq};
                 std::array<int, DFF_P> drafts[Q4_BMAX];
-                static const bool solo_props = qz_env_on("QZ_DF_SOLO");
-                if (solo_props) {
-                    for (int z = 0; z < nd; ++z)
-                        if (!fast_draft->propose_checked(anc[z], dpos[z], emb_v, emb_s, out_v, out_s, inv_freq, rk[z], rv[z], drafts[z], sc[z], &dists[z]))
-                            throw qr_error{};
-                } else if (!fast_draft->propose_streams(nd, anc, dpos, emb_v, emb_s, out_v, out_s, inv_freq, rk, rv, drafts,
+                if (!fast_draft->propose_streams(nd, anc, dpos, emb_v, emb_s, out_v, out_s, inv_freq, rk, rv, drafts,
                                                         any_sc ? sc : nullptr, dists)) {
                     throw qr_error{};
                 }
@@ -431,7 +429,7 @@ void q4_ctx::decode_batch(qz_req * const * rs, int n) {
                 df_props += nd;
                 df_calls++;
                 static const bool bchk = qz_env_on("QZ_DF_BCHK");
-                if (bchk && !solo_props) {
+                if (bchk) {
                     for (int z = 0; z < nd; ++z) {
                         std::array<int, DFF_P> ref{};
                         df_draft_dist rd{};
@@ -568,10 +566,7 @@ void q4_ctx::decode_batch(qz_req * const * rs, int n) {
                         const double u2 = uniform(sp.rng);
                         const qz_spec_out out = qz_spec_row(ids, p.data(), np, d, q_of(d), qv, u, u2);
                         smp_try[std::min(r, 7)]++;
-                        if (!out.accepted) {   // where the target's token sits in the drafter's candidates
-                            int rk = 0;
-                            while (rk < nq && qids[rk] != out.id) ++rk;
-                            smp_rank[rk < 4 ? rk : rk < nq ? 4 : 5]++;
+                        if (!out.accepted) {
                             target = out.id;
                             break;
                         }
@@ -733,11 +728,6 @@ void q4_ctx::decode_batch(qz_req * const * rs, int n) {
             if (smp_try[0]) {
                 o += " | sampled accept by draft:";
                 for (int r = 0; r < 8 && smp_try[r]; ++r) { snprintf(d, sizeof d, " %.2f", (double) smp_acc[r] / smp_try[r]); o += d; }
-                const long nr = smp_rank[0] + smp_rank[1] + smp_rank[2] + smp_rank[3] + smp_rank[4] + smp_rank[5];
-                snprintf(d, sizeof d, "; rejected token = drafter's #1 %.2f #2 %.2f #3 %.2f #4 %.2f #5+ %.2f none %.2f (%ld)",
-                         (double) smp_rank[0] / nr, (double) smp_rank[1] / nr, (double) smp_rank[2] / nr, (double) smp_rank[3] / nr,
-                         (double) smp_rank[4] / nr, (double) smp_rank[5] / nr, nr);
-                o += d;
             }
             o += " | pass ms by streams:";
             for (int n = 1; n <= Q4_BMAX; ++n)
@@ -1465,9 +1455,9 @@ void q4_ctx::mschk(int anchor, int pos) {
                     QR_CHECK(hipMemcpy(hw[0][8 + t].R, rB.data() + t * HCD, HCD * sizeof(float), hipMemcpyHostToDevice));
                 }
                 hipLaunchKernelGGL(k_v8_prequant, dim3(nr), dim3(512), 0, 0, W16[0], L.hc_norm[0]);
-                hipLaunchKernelGGL(k_w_hc_di, dim3(120), dim3(512), 0, 0, W16[0], (const char *) L.hc_di[0].v, L.hc_di[0].s, L.hc_di[0].ldv, L.hc_di[0].N, nr);
+                hipLaunchKernelGGL((k_w_hc_di<2>), dim3(120), dim3(512), 0, 0, W16[0], (const char *) L.hc_di[0].v, L.hc_di[0].s, L.hc_di[0].ldv, L.hc_di[0].N, nr);
                 hipLaunchKernelGGL(k_w_quant_hcr, dim3(2), dim3(512), 0, 0, W16[0], ws16[0], 1, nr);
-                hipLaunchKernelGGL(k_w_hc_up, dim3(2 * (D / 32)), dim3(256), 0, 0, W16[0], ws16[0], L.hc_norm[0],
+                hipLaunchKernelGGL((k_w_hc_up<2>), dim3(2 * (D / 32)), dim3(256), 0, 0, W16[0], ws16[0], L.hc_norm[0],
                                    (const char *) L.hc_up[0].v, L.hc_up[0].s, L.hc_up[0].ldv, -1, nr);
                 QR_CHECK(hipDeviceSynchronize());
                 for (int t = 0; t < nr; ++t) {
@@ -1505,7 +1495,7 @@ void q4_ctx::mschk(int anchor, int pos) {
                 QR_CHECK(hipMemcpy(ws16[0]->as, asA_h.data(), 8 * (D / 32) * sizeof(float), hipMemcpyHostToDevice));
                 QR_CHECK(hipMemcpy(ws16[0]->as + 8 * (D / 32), asB_h.data(), 8 * (D / 32) * sizeof(float), hipMemcpyHostToDevice));
                 hipLaunchKernelGGL((k_w_gemv_2k<0>), dim3(120), dim3(512), 0, 0, W16[0], ws16[0], (const char *) L.qkvz.v, L.qkvz.s, NQ_G, nr);
-                hipLaunchKernelGGL(k_w_ba, dim3(2 * ((2 * QR_HVL + 3) / 4)), dim3(256), 0, 0, W16[0], ws16[0], il_gdn, nr);
+                hipLaunchKernelGGL((k_w_ba<2>), dim3(2 * ((2 * QR_HVL + 3) / 4)), dim3(256), 0, 0, W16[0], ws16[0], il_gdn, nr);
                 hipLaunchKernelGGL((k_w_gemv_2k<1>), dim3(120), dim3(512), 0, 0, W16[0], ws16[0], (const char *) L.ssm_out.v, L.ssm_out.s, D, nr);
                 QR_CHECK(hipDeviceSynchronize());
                 for (int t = 0; t < nr; ++t) {
@@ -1773,7 +1763,7 @@ void q4_ctx::mschk(int anchor, int pos) {
                 for (int c = 0; c < QZ_NC; ++c) {
                     E.on(c);
                     hipLaunchKernelGGL(k_w_vocab, dim3(60), dim3(1024), 0, E.Y[c].v8_st, W16[c], ws16[c], wm16[c], nr);
-                    hipLaunchKernelGGL(k_w_argmax, dim3(1), dim3(QW_G * 64), 0, E.Y[c].v8_st, W16[c], ws16[c], wm16[c], ob16[c], nr, 60);
+                    hipLaunchKernelGGL(k_w_argmax, dim3(1), dim3(1024), 0, E.Y[c].v8_st, W16[c], ws16[c], wm16[c], ob16[c], nr, 60);
                 }
                 for (int c = 0; c < QZ_NC; ++c) { E.on(c); QR_CHECK(hipStreamSynchronize(E.Y[c].v8_st)); }
                 E.on(0); QR_CHECK(hipMemcpy(bestW, ob16[0], nr * sizeof(int), hipMemcpyDeviceToHost));
@@ -1850,9 +1840,9 @@ void q4_ctx::mschk(int anchor, int pos) {
                                 hipLaunchKernelGGL((k_v8_hc_up<8>), dim3(D / 32), dim3(256), 0, E.Y[0].v8_st, A8[0], E.Y[0].v8_ws, nw, (const char *) up.v, up.s, up.ldv, -1);
                             } else {
                                 if (!pre_q) hipLaunchKernelGGL(k_v8_prequant, dim3(16), dim3(512), 0, E.Y[0].v8_st, W16[0], nw);
-                                hipLaunchKernelGGL(k_w_hc_di, dim3(120), dim3(512), 0, E.Y[0].v8_st, W16[0], (const char *) di.v, di.s, di.ldv, di.N, 16);
+                                hipLaunchKernelGGL((k_w_hc_di<2>), dim3(120), dim3(512), 0, E.Y[0].v8_st, W16[0], (const char *) di.v, di.s, di.ldv, di.N, 16);
                                 hipLaunchKernelGGL(k_w_quant_hcr, dim3(2), dim3(512), 0, E.Y[0].v8_st, W16[0], ws16[0], !is_head ? 1 : 0, 16);
-                                hipLaunchKernelGGL(k_w_hc_up, dim3(2 * (D / 32)), dim3(256), 0, E.Y[0].v8_st, W16[0], ws16[0], nw, (const char *) up.v, up.s, up.ldv, -1, 16);
+                                hipLaunchKernelGGL((k_w_hc_up<2>), dim3(2 * (D / 32)), dim3(256), 0, E.Y[0].v8_st, W16[0], ws16[0], nw, (const char *) up.v, up.s, up.ldv, -1, 16);
                             }
                         }
                     });
@@ -1868,7 +1858,7 @@ void q4_ctx::mschk(int anchor, int pos) {
                                 hipLaunchKernelGGL((k_v8_gemv_2k<8, 1>), dim3(120), dim3(512), 0, E.Y[0].v8_st, A8[0], E.Y[0].v8_ws, (const char *) L.ssm_out.v, L.ssm_out.s, D);
                             } else {
                                 hipLaunchKernelGGL((k_w_gemv_2k<0>), dim3(120), dim3(512), 0, E.Y[0].v8_st, W16[0], ws16[0], (const char *) L.qkvz.v, L.qkvz.s, NQ_G, 16);
-                                hipLaunchKernelGGL(k_w_ba, dim3(2 * ((2 * QR_HVL + 3) / 4)), dim3(256), 0, E.Y[0].v8_st, W16[0], ws16[0], il, 16);
+                                hipLaunchKernelGGL((k_w_ba<2>), dim3(2 * ((2 * QR_HVL + 3) / 4)), dim3(256), 0, E.Y[0].v8_st, W16[0], ws16[0], il, 16);
                                 hipLaunchKernelGGL((k_w_gemv_2k<1>), dim3(120), dim3(512), 0, E.Y[0].v8_st, W16[0], ws16[0], (const char *) L.ssm_out.v, L.ssm_out.s, D, 16);
                             }
                         }
@@ -1941,7 +1931,7 @@ void q4_ctx::mschk(int anchor, int pos) {
                                     hipLaunchKernelGGL((k_v8_argmax<8>), dim3(1), dim3(8 * 64), 0, E.Y[c].v8_st, A8[c], E.Y[c].v8_ws, E.Y[c].out_drafts);
                                 } else {
                                     hipLaunchKernelGGL(k_w_vocab, dim3(60), dim3(1024), 0, E.Y[c].v8_st, W16[c], ws16[c], wm16[c], 16);
-                                    hipLaunchKernelGGL(k_w_argmax, dim3(1), dim3(QW_G * 64), 0, E.Y[c].v8_st, W16[c], ws16[c], wm16[c], ob16[c], 16, 60);
+                                    hipLaunchKernelGGL(k_w_argmax, dim3(1), dim3(1024), 0, E.Y[c].v8_st, W16[c], ws16[c], wm16[c], ob16[c], 16, 60);
                                 }
                             }
                         });
@@ -2171,10 +2161,12 @@ void q4_ctx::mschk(int anchor, int pos) {
                 r2[sI][k] = E.toks[n - 3 - k - 7 * sI];
             }
         struct wshape { const char * name; std::vector<int> T; };
-        const wshape shapes[8] = {
+        const wshape shapes[12] = {
             {"2x8", {8, 8}}, {"4x4", {4, 4, 4, 4}}, {"8x2", {2, 2, 2, 2, 2, 2, 2, 2}},
             {"1+3+4+8", {1, 3, 4, 8}}, {"8x1", {1, 1, 1, 1, 1, 1, 1, 1}},
             {"2x1", {1, 1}}, {"4x1", {1, 1, 1, 1}}, {"6x1", {1, 1, 1, 1, 1, 1}},
+            // 17 .. 24 rows: three row groups
+            {"8x3", {3, 3, 3, 3, 3, 3, 3, 3}}, {"3x8", {8, 8, 8}}, {"2+8+6+8", {2, 8, 6, 8}}, {"8+8+1", {8, 8, 1}},
         };
         const int p1 = E.toks[n - 1], p2 = E.toks[n - 2];
         std::string wl, wt;
@@ -2199,7 +2191,7 @@ void q4_ctx::mschk(int anchor, int pos) {
             // Time the full-width first round as well as the replay round. Each timed
             // launch starts from fresh slot state and private KV tail pages.
             for (int j = 0; j < NS; ++j) { pos0[j] = pos; pr1[j] = p1; pr2[j] = p2; nrep[j] = 0; }
-            const int warm_reps = R == QW_G ? 5 : 0;
+            const int warm_reps = R >= 16 ? 5 : 0;
             std::vector<double> first_ms;
             bool ok = true;
             for (int rep = 0; rep <= warm_reps && ok; ++rep) {

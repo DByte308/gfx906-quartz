@@ -1069,53 +1069,56 @@ __global__ void __launch_bounds__(256) k_v8_moe_gsus_router(const q4c_args * Ap,
 }
 
 template <int VT, class WS = q4_v8_ws>
-__global__ void __launch_bounds__(VT * 64) k_v8_moe_topk_dedup(const q4c_args * Ap, WS * ws, int nr) {
+__global__ void __launch_bounds__((VT > 16 ? 16 : VT) * 64) k_v8_moe_topk_dedup(const q4c_args * Ap, WS * ws, int nr) {
+    constexpr int NWV = VT > 16 ? 16 : VT;   // waves; a wave's rows: wave, wave + 16
     __shared__ int s_ids[VT][NE_USED];
     const int tid = threadIdx.x, wave = tid >> 6, lane = tid & 63;
-    const int t = wave;
-    const bool row_on = t < nr;
-    float l[4], mx = -INFINITY;
-    #pragma unroll
-    for (int j = 0; j < 4; j++) { l[j] = Ap[row_on ? t : 0].logits_r[lane + 64 * j]; mx = fmaxf(mx, l[j]); }
-    mx = qr_wmax(mx);
-    float s = 0.f;
-    #pragma unroll
-    for (int j = 0; j < 4; j++) { l[j] = expf(l[j] - mx); s += l[j]; }
-    s = qz_wsum_dpp(s);
-    #pragma unroll
-    for (int j = 0; j < 4; j++) l[j] /= s;
-    float sum = 0.f, pk = 0.f;
-    int idk = 0;
-    for (int k = 0; k < NE_USED; k++) {
-        float bv = -1.f;
+    for (int t = wave; t < VT; t += NWV) {
+        const bool row_on = t < nr;
+        float l[4], mx = -INFINITY;
         #pragma unroll
-        for (int j = 0; j < 4; ++j) bv = fmaxf(bv, l[j]);
-        bv = cy_fl_wmax(bv);
-        int bi = 1 << 30;
-        if (bv > -1.f) {
+        for (int j = 0; j < 4; j++) { l[j] = Ap[row_on ? t : 0].logits_r[lane + 64 * j]; mx = fmaxf(mx, l[j]); }
+        mx = qr_wmax(mx);
+        float s = 0.f;
+        #pragma unroll
+        for (int j = 0; j < 4; j++) { l[j] = expf(l[j] - mx); s += l[j]; }
+        s = qz_wsum_dpp(s);
+        #pragma unroll
+        for (int j = 0; j < 4; j++) l[j] /= s;
+        float sum = 0.f, pk = 0.f;
+        int idk = 0;
+        for (int k = 0; k < NE_USED; k++) {
+            float bv = -1.f;
             #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const unsigned long long mask = __ballot(l[j] == bv);
-                if (mask) { bi = j * 64 + __ffsll(mask) - 1; break; }
+            for (int j = 0; j < 4; ++j) bv = fmaxf(bv, l[j]);
+            bv = cy_fl_wmax(bv);
+            int bi = 1 << 30;
+            if (bv > -1.f) {
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const unsigned long long mask = __ballot(l[j] == bv);
+                    if (mask) { bi = j * 64 + __ffsll(mask) - 1; break; }
+                }
             }
+            sum += bv;
+            if (lane == k) { idk = bi; pk = bv; }
+            #pragma unroll
+            for (int j = 0; j < 4; ++j)
+                if (bi == lane + j * 64) l[j] = -1.f;
         }
-        sum += bv;
-        if (lane == k) { idk = bi; pk = bv; }
-        #pragma unroll
-        for (int j = 0; j < 4; ++j)
-            if (bi == lane + j * 64) l[j] = -1.f;
-    }
-    if (lane < NE_USED) {
-        s_ids[t][lane] = row_on ? idk : -1;
-        ws->ids[t * NE_USED + lane] = idk;
-        ws->wts[t * NE_USED + lane] = pk / sum * Ap[0].escale;
+        if (lane < NE_USED) {
+            s_ids[t][lane] = row_on ? idk : -1;
+            ws->ids[t * NE_USED + lane] = idk;
+            ws->wts[t * NE_USED + lane] = pk / sum * Ap[0].escale;
+        }
     }
     __syncthreads();
     if constexpr (VT > 8) {
         // O(1) per-pair dedup via NE=256 shared table; preserves first-seen order
         __shared__ int s_first[NE];
         __shared__ int s_u[NE];
-        __shared__ int s_wcnt[2];
+        constexpr int NWP = (VT * NE_USED + 63) / 64;   // waves over the row-expert pairs
+        __shared__ int s_wcnt[NWP];
         const int np = nr * NE_USED;
         if (tid < NE) s_first[tid] = np;
         __syncthreads();
@@ -1128,16 +1131,19 @@ __global__ void __launch_bounds__(VT * 64) k_v8_moe_topk_dedup(const q4c_args * 
         const unsigned long long kb = __ballot(keep);
         if (p < VT * NE_USED && lane == 0) s_wcnt[wave] = __popcll(kb);
         __syncthreads();
-        const int nu = s_wcnt[0] + s_wcnt[1];
+        int nu = 0;
+        #pragma unroll
+        for (int w = 0; w < NWP; ++w) nu += s_wcnt[w];
         if (keep) {
             int u = __popcll(kb & ((1ull << lane) - 1));
-            if (wave == 1) u += s_wcnt[0];
+            #pragma unroll
+            for (int w = 0; w < NWP - 1; ++w) u += w < wave ? s_wcnt[w] : 0;
             ws->ueid[u] = eid;
             s_u[eid] = u;
         }
         if (tid == 0) ws->nu = nu;
-        for (int i = tid; i < nu * VT; i += VT * 64) ws->uslot[i] = -1;
-        for (int i = tid; i < nu; i += VT * 64) ws->umask[i] = 0;
+        for (int i = tid; i < nu * VT; i += NWV * 64) ws->uslot[i] = -1;
+        for (int i = tid; i < nu; i += NWV * 64) ws->umask[i] = 0;
         __syncthreads();
         if (active) {
             const int r = p / NE_USED, k = p % NE_USED;
@@ -1427,6 +1433,7 @@ __global__ void __launch_bounds__(256, VT > 8 ? 1 : 3) k_v8_moe_down(const q4c_a
 template <int VT, class WS>
 __global__ void __launch_bounds__(512, 2) k_v8_moe_gsus_router_wide(const q4c_args * Ap, const WS * ws, int il, int nr) {
     constexpr int H = 8;
+    constexpr int NG = (VT + H - 1) / H;   // row groups of 8 (grid 48 NG + 1)
     constexpr int FL = FFE / 2, FSL = FFS / 2;
     __shared__ union {
         struct {
@@ -1440,8 +1447,8 @@ __global__ void __launch_bounds__(512, 2) k_v8_moe_gsus_router_wide(const q4c_ar
     const int tid = threadIdx.x, wave = tid >> 6, lane = tid & 63;
     const int b = blockIdx.x;
 
-    if (b < 32) {
-        const int t0 = __builtin_amdgcn_readfirstlane((b & 1) * H);
+    if (b < 16 * NG) {
+        const int t0 = __builtin_amdgcn_readfirstlane((b % NG) * H);
         if (t0 >= nr) return;
         const int nrem = (nr - t0) < H ? (nr - t0) : H;
         const uint4 * aq4 = reinterpret_cast<const uint4 *>(ws->aq + t0 * D);
@@ -1452,7 +1459,7 @@ __global__ void __launch_bounds__(512, 2) k_v8_moe_gsus_router_wide(const q4c_ar
         sm.gu.as[tid] = as_h[tid];
         __syncthreads();
 
-        const int task = __builtin_amdgcn_readfirstlane((b >> 1) * 8 + wave);
+        const int task = __builtin_amdgcn_readfirstlane((b / NG) * 8 + wave);
         const char * gs_v = qz_sptr((const char *) L.gs.v);
         const __half * gs_s = qz_sptr(L.gs.s);
         const char * us_v = qz_sptr((const char *) L.us.v);
@@ -1508,12 +1515,12 @@ __global__ void __launch_bounds__(512, 2) k_v8_moe_gsus_router_wide(const q4c_ar
                 }
             }
         }
-    } else if (b < 96) {
-        const int rb_blk = b - 32;
-        const int t0 = __builtin_amdgcn_readfirstlane((rb_blk & 1) * H);
+    } else if (b < 48 * NG) {
+        const int rb_blk = b - 16 * NG;
+        const int t0 = __builtin_amdgcn_readfirstlane((rb_blk % NG) * H);
         if (t0 >= nr) return;
         const int nrem = (nr - t0) < H ? (nr - t0) : H;
-        const int rr = __builtin_amdgcn_readfirstlane((rb_blk >> 1) * 8 + wave);
+        const int rr = __builtin_amdgcn_readfirstlane((rb_blk / NG) * 8 + wave);
         const int64_t rb = (int64_t) rr;
         const __amdgpu_buffer_rsrc_t rbuf = __builtin_amdgcn_make_buffer_rsrc(
                 (void *) (qz_sptr((const char *) L.router) + rb * (D * 4)), (short) 0, D * 4, 0x00027000);
@@ -1550,7 +1557,7 @@ __global__ void __launch_bounds__(512, 2) k_v8_moe_gsus_router_wide(const q4c_ar
             acc[t] = qz_wsum_dpp(acc[t]);
             if (lane == 0 && t < nrem) Ap[t0 + t].logits_r[rr] = acc[t];
         }
-    } else if (wave < 2) {
+    } else if (wave < NG) {
         const int t0 = __builtin_amdgcn_readfirstlane(wave * H);
         if (t0 >= nr) return;
         const int nrem = (nr - t0) < H ? (nr - t0) : H;
@@ -1583,18 +1590,20 @@ __global__ void __launch_bounds__(512, 2) k_v8_moe_gsus_router_wide(const q4c_ar
 
 // Wide (>8 rows) MoE helpers: keep 8-row path untouched, maximize occupancy for 9..16 rows.
 // 32 KB LDS exact -> 2 blocks/CU (16 waves/CU) at VT=16; scales read from L1/L2 (4 KB).
+// Past 16 rows (48 KB LDS: one block a CU) the block is 16 waves, so a CU still runs 16.
 template <int VT, class WS>
-__global__ void __launch_bounds__(512, 2) k_v8_moe_geue_wide(const q4c_args * Ap, const WS * ws, int il) {
+__global__ void __launch_bounds__(VT > 16 ? 1024 : 512, VT > 16 ? 1 : 2) k_v8_moe_geue_wide(const q4c_args * Ap, const WS * ws, int il) {
     constexpr int FL = FFE / 2;
+    constexpr int NWB = VT > 16 ? 16 : 8;   // waves a block
     __shared__ uint4 s_aq[VT * (D / 16)];
     const int tid = threadIdx.x, wave = tid >> 6, lane = tid & 63;
     const uint4 * av4 = reinterpret_cast<const uint4 *>(ws->aq);
-    for (int i = tid; i < VT * (D / 16); i += 512) s_aq[i] = av4[i];
+    for (int i = tid; i < VT * (D / 16); i += NWB * 64) s_aq[i] = av4[i];
     __syncthreads();
 
     const q4c_layer & L = Ap[0].L[il];
     const int nu = ws->nu;
-    const int gw = blockIdx.x * 8 + wave, nw = gridDim.x * 8;
+    const int gw = blockIdx.x * NWB + wave, nw = gridDim.x * NWB;
     const char * ge_v = qz_sptr((const char *) L.ge.v);
     const __half * ge_s = qz_sptr(L.ge.s);
     const char * ue_v = qz_sptr((const char *) L.ue.v);
@@ -1699,7 +1708,8 @@ __global__ void __launch_bounds__(576, 2) k_v8_moe_down_wide(const q4c_args * Ap
     __shared__ int s_ueid[H * NE_USED];
     __shared__ unsigned int s_umask[H * NE_USED];
     __shared__ unsigned char s_uslot[H * NE_USED * H];
-    __shared__ int s_wcnt[2];
+    constexpr int NWU = (VT * NE_USED + 63) / 64;   // waves over the round's unique experts
+    __shared__ int s_wcnt[NWU];
 
     const int tid = threadIdx.x, wave = tid >> 6, lane = tid & 63;
     const int nu_all = ws->nu;
@@ -1717,11 +1727,15 @@ __global__ void __launch_bounds__(576, 2) k_v8_moe_down_wide(const q4c_args * Ap
     const unsigned int m_row = (tid < nu_all) ? ((ws->umask[tid] >> t0) & 0xffu) : 0u;
     const bool keep = m_row != 0u;
     const unsigned long long kb = __ballot(keep);
-    if (wave < 2 && lane == 0) s_wcnt[wave] = __popcll(kb);
+    if (wave < NWU && lane == 0) s_wcnt[wave] = __popcll(kb);
     __syncthreads();
-    const int nu = s_wcnt[0] + s_wcnt[1];
+    int nu = 0;
+    #pragma unroll
+    for (int w = 0; w < NWU; ++w) nu += s_wcnt[w];
     if (keep) {
-        const int kh = __popcll(kb & ((1ull << lane) - 1)) + (wave == 1 ? s_wcnt[0] : 0);
+        int kh = __popcll(kb & ((1ull << lane) - 1));
+        #pragma unroll
+        for (int w = 0; w < NWU - 1; ++w) kh += w < wave ? s_wcnt[w] : 0;
         s_ueid[kh] = ws->ueid[tid];
         s_umask[kh] = m_row;
         #pragma unroll

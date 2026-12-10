@@ -2368,12 +2368,11 @@ struct q4_df_fast {
             B.x, B.norm, B.aq, B.as);
 
         constexpr int NW = 4;
-        static const bool gms = qz_env_int("QZ_DF_GMS", 1) != 0;
         auto make_seg = [](const qz_dev_tensor * t, float * y, int b0) -> dff_seg {
             return {static_cast<const char *>(t->vals), static_cast<const __half *>(t->scal), y, (int)t->ne1, b0};
         };
         auto launch_gemv64 = [&](const dff_segs & G, int ngr, int solo_blk) {
-            if (NS > 1 && gms) {
+            if (NS > 1) {
                 if (NS <= 2) {
                     const int nb = min((ngr + 15) / 16, 60);
                     dff_gemv_isa8x2_ms<2, 16, 64, 1, true><<<nb, 1024, 0, st>>>(B.aq, B.as, DFF_D, G, ngr, NS);
@@ -2432,7 +2431,7 @@ struct q4_df_fast {
                 const int pb = site & 1;
                 dff_segs G{{make_seg(lp.o, B.part, 0)}, 1};
                 const int ngr = (DFF_D + 1) / 2;
-                if (NS > 1 && gms) {
+                if (NS > 1) {
                     const int ny = (NS + 3) / 4;
                     const int nb = min((ngr + 15) / 16, 60 / ny);
                     dff_gemv_isa8x2_ms<4, 16, 32, 1, true><<<nb * ny, 1024, 0, st>>>(
@@ -2482,7 +2481,7 @@ struct q4_df_fast {
                 const int pb = site & 1;
                 dff_segs G{{make_seg(lp.down, B.part, 0)}, 1};
                 const int ngr = (DFF_D + 1) / 2;
-                if (NS > 1 && gms) {
+                if (NS > 1) {
                     const int ny = (NS + 1) / 2;
                     const int nb = min((ngr + 15) / 16, 60 / ny);
                     dff_gemv_isa8x2_ms<2, 16, 96, 1, true><<<nb * ny, 1024, 0, st>>>(
@@ -2509,22 +2508,19 @@ struct q4_df_fast {
         }
 
         if (prof_live) (void) hipEventRecord(prof_ev[1], st);
-        // Multi-stream vocab head (on by default for NS >= 2; QZ_DF_VMS=0 falls back to fused)
-        static const bool vms = qz_env_int("QZ_DF_VMS", 1) != 0;
-        const bool split_vocab = vms && NS > 1 && B.logits;
+        // Multi-stream vocab head for NS >= 2 (one stream: the fused head)
+        const bool split_vocab = NS > 1 && B.logits;
         if (prof_live) prof_split_vocab = split_vocab;
         if (split_vocab) {
-            static const int zb_env = qz_env_int("QZ_DF_VZB", 0);
-            static const int vblk_env = qz_env_int("QZ_DF_VBLK", 0);
-            const int zb = zb_env > 0 ? zb_env : (NS <= 2 ? 2 : 4);
+            const int zb = NS <= 2 ? 2 : 4;   // streams a block
             const auto gemv = [&](const char * wv, const __half * ws, int N, float * out, size_t oz, int nb_cap) {
                 if (zb >= 4) {
                     const int ny = (NS + 3) / 4;
-                    const int nblks = nb_cap > 0 ? min(nb_cap, (N / 2 + 15) / 16) : (vblk_env > 0 ? vblk_env : 60 / ny);
+                    const int nblks = nb_cap > 0 ? min(nb_cap, (N / 2 + 15) / 16) : 60 / ny;
                     dff_vocab_gemv_ms<4, 16, 1><<<nblks * ny, 1024, 0, st>>>(B.aq, B.as, NS, wv, ws, N, out, oz);
                 } else {
                     const int ny = (NS + 1) / 2;
-                    const int nblks = nb_cap > 0 ? min(nb_cap, (N / 2 + 7) / 8) : (vblk_env > 0 ? vblk_env : 120 / ny);
+                    const int nblks = nb_cap > 0 ? min(nb_cap, (N / 2 + 7) / 8) : 120 / ny;
                     dff_vocab_gemv_ms<2, 8, 2><<<nblks * ny, 512, 0, st>>>(B.aq, B.as, NS, wv, ws, N, out, oz);
                 }
             };

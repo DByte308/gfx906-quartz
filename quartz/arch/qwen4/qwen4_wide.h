@@ -229,29 +229,30 @@ static inline void q4w_attn(const q4c_args * Ap, const q4w_meta * wm, const q4w_
 }
 
 // ---- MoE (the graph verifier's kernels at up to QW_G rows a launch) ----
-constexpr int QW_G = 16;
+constexpr int QW_G = 24;   // the most rows a wide round holds (17 .. 24: three groups of 8)
 using q4w_ws = q4_vws<QW_G>;
 
 // the MoE of layer il for rows 0 .. nr - 1 (nr <= VT): each row's mixed (the router and the
 // shared expert's gate) and ws->aq / as (its quantized mixed) in, its part out. A row's
 // sums are the graph verifier's for that row, whatever the others in the launch.
 // mark(k): an optional hook between the kernels (k = 0..4: router, top-k, gate/up, quant, down)
-template <int VT>
-static inline void q4w_moe(const q4c_args * Ap, q4_vws<VT> * ws, int il, int nr, hipStream_t st,
+// VT: the rows the kernels hold (8, 16 or 24), at most the workspace's
+template <int VT, class WS = q4_vws<VT>>
+static inline void q4w_moe(const q4c_args * Ap, WS * ws, int il, int nr, hipStream_t st,
                            const std::function<void(int)> & mark = nullptr) {
-    using WS = q4_vws<VT>;
     constexpr int FSL = FFS / 2;
     auto mk = [&](int k) { if (mark) mark(k); };
     if constexpr (VT > 8) {
-        hipLaunchKernelGGL((k_v8_moe_gsus_router_wide<VT, WS>), dim3(97), dim3(512), 0, st, Ap, ws, il, nr);
+        constexpr int NG = (VT + 7) / 8;   // row groups of 8
+        hipLaunchKernelGGL((k_v8_moe_gsus_router_wide<VT, WS>), dim3(48 * NG + 1), dim3(512), 0, st, Ap, ws, il, nr);
         mk(0);
-        hipLaunchKernelGGL((k_v8_moe_topk_dedup<VT, WS>), dim3(1), dim3(VT * 64), 0, st, Ap, ws, nr);
+        hipLaunchKernelGGL((k_v8_moe_topk_dedup<VT, WS>), dim3(1), dim3((VT > 16 ? 16 : VT) * 64), 0, st, Ap, ws, nr);
         mk(1);
-        hipLaunchKernelGGL((k_v8_moe_geue_wide<VT, WS>), dim3(120), dim3(512), 0, st, Ap, ws, il);
+        hipLaunchKernelGGL((k_v8_moe_geue_wide<VT, WS>), dim3(VT > 16 ? 60 : 120), dim3(VT > 16 ? 1024 : 512), 0, st, Ap, ws, il);
         mk(2);
         hipLaunchKernelGGL(k_v8_moe_quant<WS>, dim3(nr), dim3(512), 0, st, Ap, ws);
         mk(3);
-        hipLaunchKernelGGL((k_v8_moe_down_wide<VT, WS>), dim3(60, 2), dim3(576), 0, st, Ap, ws, il, nr);
+        hipLaunchKernelGGL((k_v8_moe_down_wide<VT, WS>), dim3(60, NG), dim3(576), 0, st, Ap, ws, il, nr);
         mk(4);
     } else {
         hipLaunchKernelGGL((k_v8_moe_gsus_router<VT, WS>), dim3(((FSL / 2) + NE + 1 + 3) / 4), dim3(256), 0, st, Ap, ws, il, nr);
@@ -381,12 +382,13 @@ __global__ void __launch_bounds__(256) k_w_ple_conv(const q4c_args * Ap, const q
 // Same-CU paired 8-row halves (half = blockIdx.x & 1, blk = blockIdx.x >> 1) share L.hc_di in L1/L2.
 // Even/odd lane pairing packs rows (2p, 2p+1) into (even, odd) lanes, halving cy_wsum_even32_batch
 // and scale/cvt math; 1-ahead weight prefetch overlaps HBM loads with reduction + __syncthreads().
+template <int NG = 2>
 __global__ void __launch_bounds__(512, 2) k_w_hc_di(const q4c_args * Ap, const char * dv_base,
                                                      const __half * ds_base, int64_t ldv, int N, int nr) {
     constexpr int H = 8;
-    const int half = blockIdx.x & 1;
-    const int blk = blockIdx.x >> 1;
-    const int nblk = gridDim.x >> 1;
+    const int half = blockIdx.x % NG;   // its group of 8 rows (adjacent blocks: the same weights)
+    const int blk = blockIdx.x / NG;
+    const int nblk = gridDim.x / NG;
     const int t0 = half * H;
     if (t0 >= nr) return;
     const int nrem = (nr - t0) < H ? (nr - t0) : H;
@@ -486,12 +488,13 @@ __global__ void __launch_bounds__(512) k_w_quant_hcr(const q4c_args * Ap, q4w_ws
 
 // Wide hc_up: dim3(2 * (D/32)) x 256 threads (128 blocks, interleaved halves sharing L.hc_up in L2).
 // Matches k_v8_hc_up<8> 2-c-at-a-time ILP, 3.5 KB LDS, 0 spills, s_R[8] cached in LDS, fused quant_d<0> + df_taps.
+template <int NG = 2>
 __global__ void __launch_bounds__(256) k_w_hc_up(const q4c_args * Ap, q4w_ws * ws,
                                                   const float * nw, const char * uv_base,
                                                   const __half * us_base, int64_t uldv, int tap, int nr) {
     constexpr int H = 8;
-    const int half = blockIdx.x & 1;
-    const int bx = blockIdx.x >> 1;
+    const int half = blockIdx.x % NG;   // its group of 8 rows (adjacent blocks: the same weights)
+    const int bx = blockIdx.x / NG;
     const int t0 = half * H;
     if (t0 >= nr) return;
     const int nrem = (nr - t0) < H ? (nr - t0) : H;
@@ -820,13 +823,13 @@ __device__ __forceinline__ void w_isa_dot4x2_pair(
 // High-occupancy 16-row K=2048 paired GEMV: 120 blocks x 512 threads (2 blocks/CU = 16 waves/CU, 0 spills!).
 // Same-CU paired 8-row halves share weights in L2 (glc=1), and w_isa_dot4x2_pair packs rows
 // (0..3, 4..7) into (even, odd) lanes -> 1 scale ds_read_b128, v8_tsum_even<8>, ~50 VGPRs.
-template <int DST_KIND>
+template <int DST_KIND, int NG = 2>
 __global__ void __launch_bounds__(512, 2) k_w_gemv_2k(const q4c_args * Ap, const q4w_ws * ws,
                                                        const char * vb, const __half * sb, int n, int nr) {
     constexpr int H = 8;
-    const int half = blockIdx.x & 1;
-    const int blk = blockIdx.x >> 1;
-    const int nblk = gridDim.x >> 1;
+    const int half = blockIdx.x % NG;   // its group of 8 rows (adjacent blocks: the same weights)
+    const int blk = blockIdx.x / NG;
+    const int nblk = gridDim.x / NG;
     const int t0 = half * H;
     if (t0 >= nr) return;
     const int nrem = (nr - t0) < H ? (nr - t0) : H;
@@ -899,11 +902,12 @@ __global__ void __launch_bounds__(512, 2) k_w_gemv_2k(const q4c_args * Ap, const
 }
 
 // Wide ba: grid (2 * ((2*QR_HVL+3)/4)), block 256 (interleaved 8-row halves sharing L.ba in L2)
+template <int NG = 2>
 __global__ void __launch_bounds__(256) k_w_ba(const q4c_args * Ap, const q4w_ws * ws, int il, int nr) {
     constexpr int H = 8;
     constexpr int NQ = QR_CCHL + QR_HVL * SS;
-    const int half = blockIdx.x & 1;
-    const int bx = blockIdx.x >> 1;
+    const int half = blockIdx.x % NG;   // its group of 8 rows (adjacent blocks: the same weights)
+    const int bx = blockIdx.x / NG;
     const int t0 = half * H;
     if (t0 >= nr) return;
     const q4c_layer & L = Ap[0].L[il];
@@ -922,7 +926,7 @@ __global__ void __launch_bounds__(256) k_w_ba(const q4c_args * Ap, const q4w_ws 
 // Wide single-pass wk / wv / indexer projection: grid ((wkv_rows+7)/8), block 512 (8 waves/block,
 // 2 blocks/CU = 16 waves/CU). Indexer blocks (blockIdx.x * 8 >= 2 * HD) cooperatively stage
 // s_mx[16][128] (8 KB LDS) per i-tile, cutting mx L2 reads by 8x while keeping bit-exact FMA order.
-template <bool SPARSE>
+template <bool SPARSE, int G = 16>   // G: the rows it holds (16, or 24)
 __global__ void __launch_bounds__(512, 2) k_w_wkv_idx(const q4c_args * Ap, const q4w_ws * ws, const q4w_meta * wm, int il, int nr) {
     const q4c_layer & L = Ap[0].L[il];
     const int tid = threadIdx.x, wave = tid >> 6, lane = tid & 63;
@@ -932,7 +936,7 @@ __global__ void __launch_bounds__(512, 2) k_w_wkv_idx(const q4c_args * Ap, const
         const bool is_k = gw < HD;
         const qw & W = is_k ? L.wk : L.wv;
         #pragma unroll
-        for (int t0 = 0; t0 < QW_G; t0 += 8) {
+        for (int t0 = 0; t0 < G; t0 += 8) {
             if (t0 >= nr) break;
             float v[8];
             qz_gemv_coal16_t<8, D, 0>((const unsigned char *) (ws->aq + t0 * D), ws->as + t0 * (D / 32),
@@ -947,9 +951,9 @@ __global__ void __launch_bounds__(512, 2) k_w_wkv_idx(const q4c_args * Ap, const
         }
     } else if (L.index.raw) {
         constexpr int IDX_ROWS = SPARSE ? (NIDX + 1) * IDXD : IDXD;
-        __shared__ float s_mx[QW_G][128];
-        __shared__ const float * s_mxp[QW_G];
-        if (tid < QW_G) s_mxp[tid] = Ap[(tid < nr) ? tid : 0].mixed;
+        __shared__ float s_mx[G][128];
+        __shared__ const float * s_mxp[G];
+        if (tid < G) s_mxp[tid] = Ap[(tid < nr) ? tid : 0].mixed;
         __syncthreads();
         const int r = gw - 2 * HD;
         const bool active = r < IDX_ROWS;
@@ -957,21 +961,23 @@ __global__ void __launch_bounds__(512, 2) k_w_wkv_idx(const q4c_args * Ap, const
         const int r_clamped = active ? r : 0;
         const float * weight = qz_sptr(is_key ? (L.index.wk + (size_t) r_clamped * D)
                                               : (L.index.wq + (size_t) (r_clamped - IDXD) * D));
-        float acc[QW_G];
+        float acc[G];
         #pragma unroll
-        for (int t = 0; t < QW_G; ++t) acc[t] = 0.f;
+        for (int t = 0; t < G; ++t) acc[t] = 0.f;
         const int lt = tid >> 5;       // 0..15 (row)
         const int lx = (tid & 31) * 4; // 0,4,..,124 (float4 offset in 128-wide tile)
         const float * mx_t = s_mxp[lt];
+        const float * mx_t2 = (G > 16 && lt + 16 < G) ? s_mxp[lt + 16] : nullptr;   // rows 16 .. G - 1
         #pragma unroll 1
         for (int i0 = 0; i0 < D; i0 += 128) {
             *(float4 *) &s_mx[lt][lx] = *(const float4 *) (mx_t + i0 + lx);
+            if constexpr (G > 16) { if (mx_t2) *(float4 *) &s_mx[lt + 16][lx] = *(const float4 *) (mx_t2 + i0 + lx); }
             __syncthreads();
             if (active) {
                 const float w0 = weight[i0 + lane];
                 const float w1 = weight[i0 + lane + 64];
                 #pragma unroll
-                for (int t = 0; t < QW_G; ++t) {
+                for (int t = 0; t < G; ++t) {
                     acc[t] = fmaf(w0, s_mx[t][lane], acc[t]);
                     acc[t] = fmaf(w1, s_mx[t][lane + 64], acc[t]);
                 }
@@ -980,7 +986,7 @@ __global__ void __launch_bounds__(512, 2) k_w_wkv_idx(const q4c_args * Ap, const
         }
         if (active) {
             #pragma unroll
-            for (int t = 0; t < QW_G; ++t) {
+            for (int t = 0; t < G; ++t) {
                 acc[t] = qz_wsum_dpp(acc[t]);
                 if (lane == 0 && t < nr) {
                     if (is_key) L.index.raw[(size_t) q4_phys_row(Ap[t].ptab, wm->pos[t]) * IDXD + r] = __float2half(acc[t]);
@@ -1061,29 +1067,34 @@ __global__ void __launch_bounds__(512) k_w_exch_sum(const q4c_args * Ap, q4w_ws 
 
 // Single-pass 16-row vocabulary head: 60 blocks x 1024 threads (1 block/CU = 16 waves/CU, <= 64 VGPRs, 0 spills!).
 // Reads out_w ONCE via w_isa_dot8x2_pair (rows 0..7 in even lanes, 8..15 in odd lanes).
-__global__ void __launch_bounds__(1024, 1) k_w_vocab(const q4c_args * Ap, q4w_ws * ws, const q4w_meta * wm, int nr) {
+// r_base: its first row (a round of more than 16 rows: a second launch for rows 16 ..)
+__global__ void __launch_bounds__(1024, 1) k_w_vocab(const q4c_args * Ap, q4w_ws * ws, const q4w_meta * wm, int nr_all,
+                                                      int r_base = 0) {
     constexpr int H = 8;
+    const int nr = min(16, nr_all - r_base);
+    Ap += r_base;
     const int blk = blockIdx.x;
     const int nblk = gridDim.x;
 
     __shared__ uint4 s_aq[2][H * (D / 16)];   // 32,768 B
     __shared__ float s_as[2][(D / 32) * H];   //  4,096 B
-    __shared__ float s_bv[QW_G][16];          //  1,024 B
-    __shared__ int   s_bi[QW_G][16];          //  1,024 B (total 38,912 B -> 1 block/CU = 16 waves/CU)
+    __shared__ float s_bv[16][16];            //  1,024 B
+    __shared__ int   s_bi[16][16];            //  1,024 B (total 38,912 B -> 1 block/CU = 16 waves/CU)
     const int tid = threadIdx.x, wave = tid >> 6, lane = tid & 63;
     const int nvl = Ap[0].nvl;
     const bool write_logits = wm->write_logits != 0;
 
-    const uint4 * av4 = reinterpret_cast<const uint4 *>(ws->aq);
+    const uint4 * av4 = reinterpret_cast<const uint4 *>(ws->aq + r_base * D);
     for (int i = tid; i < nr * (D / 16); i += 1024) {
         const int row = i >> 7, col = i & 127;
         s_aq[row >> 3][(row & 7) * 128 + col] = av4[i];
     }
+    const float * as_b = ws->as + r_base * (D / 32);
     for (int i = tid; i < nr * (D / 32); i += 1024) {
         const int row = i >> 6, u = i & 63;
         const int half = row >> 3, t = row & 7;
         const int ts = half ? (t ^ 4) : t;
-        s_as[half][u * H + ts] = ws->as[i];
+        s_as[half][u * H + ts] = as_b[i];
     }
     __syncthreads();
 
@@ -1162,18 +1173,18 @@ __global__ void __launch_bounds__(1024, 1) k_w_vocab(const q4c_args * Ap, q4w_ws
             const int ci = s_bi[tid][j];
             if (cv > mv || (cv == mv && ci < mi)) { mv = cv; mi = ci; }
         }
-        ws->best_v[tid * V8_VOCAB_BLOCKS + blk] = mv;
-        ws->best_i[tid * V8_VOCAB_BLOCKS + blk] = mi;
+        ws->best_v[(r_base + tid) * V8_VOCAB_BLOCKS + blk] = mv;
+        ws->best_i[(r_base + tid) * V8_VOCAB_BLOCKS + blk] = mi;
     }
 }
 
-// Wide parallel argmax: grid 1, block QW_G * 64 (1024 threads, 1 wave per row), nblk blocks (60)
-__global__ void __launch_bounds__(QW_G * 64) k_w_argmax(const q4c_args * Ap, const q4w_ws * ws,
-                                                         const q4w_meta * wm, int * out_best, int nr, int nblk = 60) {
+// Wide parallel argmax: grid 1, block 1024 (16 waves; wave w the rows w, w + 16), nblk blocks (60)
+__global__ void __launch_bounds__(1024) k_w_argmax(const q4c_args * Ap, const q4w_ws * ws,
+                                                   const q4w_meta * wm, int * out_best, int nr, int nblk = 60) {
     __shared__ float s_lv[QW_G];
     __shared__ int s_li[QW_G];
-    const int tid = threadIdx.x, row = tid >> 6, lane = tid & 63;
-    if (row < nr) {
+    const int tid = threadIdx.x, lane = tid & 63;
+    for (int row = tid >> 6; row < nr; row += 16) {
         float v = -INFINITY;
         int idx = 0x7fffffff;
         for (int b = lane; b < nblk; b += 64) {
@@ -1439,6 +1450,15 @@ struct q4w_launch {
     hipStream_t st = 0;
 };
 
+// the kernels over row groups of 8 at the round's group count: 2 (up to 16 rows, the
+// kernels as tuned) or 3 (17 .. 24 rows)
+static inline int q4w_ng(int R) { return R > 16 ? 3 : 2; }
+template <int K>
+static inline void q4w_gemv(int R, hipStream_t st, const q4c_args * Ap, const q4w_ws * ws, const char * v, const __half * sc, int n) {
+    if (q4w_ng(R) == 3) hipLaunchKernelGGL((k_w_gemv_2k<K, 3>), dim3(180), dim3(512), 0, st, Ap, ws, v, sc, n, R);
+    else                hipLaunchKernelGGL((k_w_gemv_2k<K, 2>), dim3(120), dim3(512), 0, st, Ap, ws, v, sc, n, R);
+}
+
 static inline void q4w_enqueue_part(const q4w_launch & k, int part) {
     const q4c_args & Ah = *k.Ah;
     const q4c_args * Ap = k.Ap;
@@ -1457,10 +1477,8 @@ static inline void q4w_enqueue_part(const q4w_launch & k, int part) {
         hipLaunchKernelGGL(k_w_ple_commit, dim3(HCD / 256, NS), dim3(256), 0, st, Ap, wm);
         hipLaunchKernelGGL(k_w_ple_gather, dim3(R * PLE_HEADS), dim3(PLE_DIM), 0, st, Ap, wm);
         hipLaunchKernelGGL((k_v8_quant_d<1, q4w_ws>), dim3(R), dim3(512), 0, st, Ap, ws, -1);
-        hipLaunchKernelGGL((k_w_gemv_2k<3>), dim3(120), dim3(512), 0, st, Ap, ws,
-                           (const char *) Ah.ple_key.v, Ah.ple_key.s, HCD, R);
-        hipLaunchKernelGGL((k_w_gemv_2k<4>), dim3(120), dim3(512), 0, st, Ap, ws,
-                           (const char *) Ah.ple_value.v, Ah.ple_value.s, D, R);
+        q4w_gemv<3>(R, st, Ap, ws, (const char *) Ah.ple_key.v, Ah.ple_key.s, HCD);
+        q4w_gemv<4>(R, st, Ap, ws, (const char *) Ah.ple_value.v, Ah.ple_value.s, D);
         hipLaunchKernelGGL(k_w_ple_gate, dim3(R), dim3(512), 0, st, Ap, ws);
         hipLaunchKernelGGL(k_w_ple_conv, dim3(HCD / 256, NS), dim3(256), 0, st, Ap, ws, wm);
     }
@@ -1471,32 +1489,42 @@ static inline void q4w_enqueue_part(const q4w_launch & k, int part) {
     const bool pre_q = sub_i > 0 && sub_i != 2 * PLE_LAYER;
     if (!pre_q)
         hipLaunchKernelGGL(k_v8_prequant, dim3(R), dim3(512), 0, st, Ap, nw);
-    hipLaunchKernelGGL(k_w_hc_di, dim3(120), dim3(512), 0, st, Ap, (const char *) di.v, di.s, di.ldv, di.N, R);
-    hipLaunchKernelGGL(k_w_quant_hcr, dim3(2), dim3(512), 0, st, Ap, ws, !is_head ? 1 : 0, R);
+    const int NG = q4w_ng(R);
+    if (NG == 3) hipLaunchKernelGGL((k_w_hc_di<3>), dim3(180), dim3(512), 0, st, Ap, (const char *) di.v, di.s, di.ldv, di.N, R);
+    else         hipLaunchKernelGGL((k_w_hc_di<2>), dim3(120), dim3(512), 0, st, Ap, (const char *) di.v, di.s, di.ldv, di.N, R);
+    hipLaunchKernelGGL(k_w_quant_hcr, dim3(NG), dim3(512), 0, st, Ap, ws, !is_head ? 1 : 0, R);
     const int tap = (k.taps && !is_head && slot == 0) ? df_tap_index(il) : -1;
-    hipLaunchKernelGGL(k_w_hc_up, dim3(2 * (D / 32)), dim3(256), 0, st, Ap, ws, nw,
-                       (const char *) up.v, up.s, up.ldv, tap, R);
+    if (NG == 3) hipLaunchKernelGGL((k_w_hc_up<3>), dim3(3 * (D / 32)), dim3(256), 0, st, Ap, ws, nw, (const char *) up.v, up.s, up.ldv, tap, R);
+    else         hipLaunchKernelGGL((k_w_hc_up<2>), dim3(2 * (D / 32)), dim3(256), 0, st, Ap, ws, nw, (const char *) up.v, up.s, up.ldv, tap, R);
     if (is_head) {
-        hipLaunchKernelGGL(k_w_vocab, dim3(60), dim3(1024), 0, st, Ap, ws, wm, R);
-        hipLaunchKernelGGL(k_w_argmax, dim3(1), dim3(QW_G * 64), 0, st, Ap, ws, wm, k.ob, R, 60);
+        hipLaunchKernelGGL(k_w_vocab, dim3(60), dim3(1024), 0, st, Ap, ws, wm, R, 0);
+        if (R > 16) hipLaunchKernelGGL(k_w_vocab, dim3(60), dim3(1024), 0, st, Ap, ws, wm, R, 16);
+        hipLaunchKernelGGL(k_w_argmax, dim3(1), dim3(1024), 0, st, Ap, ws, wm, k.ob, R, 60);
         return;
     }
     if (slot == 0) {
         if (L.recr) {
             constexpr int NQ = QR_CCHL + QR_HVL * SS;
-            hipLaunchKernelGGL((k_w_gemv_2k<0>), dim3(120), dim3(512), 0, st, Ap, ws, (const char *) L.qkvz.v, L.qkvz.s, NQ, R);
-            hipLaunchKernelGGL(k_w_ba, dim3(2 * ((2 * QR_HVL + 3) / 4)), dim3(256), 0, st, Ap, ws, il, R);
+            q4w_gemv<0>(R, st, Ap, ws, (const char *) L.qkvz.v, L.qkvz.s, NQ);
+            if (NG == 3) hipLaunchKernelGGL((k_w_ba<3>), dim3(3 * ((2 * QR_HVL + 3) / 4)), dim3(256), 0, st, Ap, ws, il, R);
+            else         hipLaunchKernelGGL((k_w_ba<2>), dim3(2 * ((2 * QR_HVL + 3) / 4)), dim3(256), 0, st, Ap, ws, il, R);
             hipLaunchKernelGGL(k_w_conv1d, dim3((QR_CCHL + 255) / 256, NS), dim3(256), 0, st, Ap, wm, il);
             hipLaunchKernelGGL(k_w_gdn_step, dim3(2 * QR_HVL, NS), dim3(512), 0, st, Ap, wm, il);
             hipLaunchKernelGGL(k_w_gdn_quant, dim3(R), dim3(512), 0, st, Ap, ws, wm, il);
-            hipLaunchKernelGGL((k_w_gemv_2k<1>), dim3(120), dim3(512), 0, st, Ap, ws, (const char *) L.ssm_out.v, L.ssm_out.s, D, R);
+            q4w_gemv<1>(R, st, Ap, ws, (const char *) L.ssm_out.v, L.ssm_out.s, D);
         } else {
             constexpr int NQ_A = QR_HQL * 2 * HD;
-            hipLaunchKernelGGL((k_w_gemv_2k<2>), dim3(120), dim3(512), 0, st, Ap, ws, (const char *) L.wq.v, L.wq.s, NQ_A, R);
+            q4w_gemv<2>(R, st, Ap, ws, (const char *) L.wq.v, L.wq.s, NQ_A);
             const int idx_rows = L.index.raw ? (k.sp ? (NIDX + 1) * IDXD : IDXD) : 0;
             const int wkv_rows = 2 * HD + idx_rows;
-            if (k.sp) hipLaunchKernelGGL((k_w_wkv_idx<true>), dim3((wkv_rows + 7) / 8), dim3(512), 0, st, Ap, ws, wm, il, R);
-            else      hipLaunchKernelGGL((k_w_wkv_idx<false>), dim3((wkv_rows + 7) / 8), dim3(512), 0, st, Ap, ws, wm, il, R);
+            const dim3 gk((wkv_rows + 7) / 8);
+            if (R > 16) {
+                if (k.sp) hipLaunchKernelGGL((k_w_wkv_idx<true, 24>), gk, dim3(512), 0, st, Ap, ws, wm, il, R);
+                else      hipLaunchKernelGGL((k_w_wkv_idx<false, 24>), gk, dim3(512), 0, st, Ap, ws, wm, il, R);
+            } else {
+                if (k.sp) hipLaunchKernelGGL((k_w_wkv_idx<true>), gk, dim3(512), 0, st, Ap, ws, wm, il, R);
+                else      hipLaunchKernelGGL((k_w_wkv_idx<false>), gk, dim3(512), 0, st, Ap, ws, wm, il, R);
+            }
             hipLaunchKernelGGL(k_w_qknorm_rope, dim3(R * (QR_HQL + 1)), dim3(512), 0, st, Ap, wm, il);
             if (L.index.raw) {
                 hipLaunchKernelGGL(k_w_qsa_pool_query, dim3(R), dim3(512), 0, st, Ap, wm, il, 1);
@@ -1509,10 +1537,12 @@ static inline void q4w_enqueue_part(const q4w_launch & k, int part) {
             hipLaunchKernelGGL(k_w_flash, dim3(ns, R), dim3(512), 0, st, Ap, wm, il, ns);
             hipLaunchKernelGGL(k_w_flash_reduce, dim3(R * QR_HQL), dim3(256), 0, st, Ap, wm, il, ns);
             hipLaunchKernelGGL((k_v8_quant_d<2, q4w_ws>), dim3(R), dim3(512), 0, st, Ap, ws, -1);
-            hipLaunchKernelGGL((k_w_gemv_2k<1>), dim3(120), dim3(512), 0, st, Ap, ws, (const char *) L.wo.v, L.wo.s, D, R);
+            q4w_gemv<1>(R, st, Ap, ws, (const char *) L.wo.v, L.wo.s, D);
         }
+    } else if (R > 16) {
+        q4w_moe<24>(Ap, ws, il, R, st);
     } else {
-        q4w_moe<QW_G>(Ap, ws, il, R, st);
+        q4w_moe<16>(Ap, ws, il, R, st);
     }
     const int next_sub = sub_i + 1;
     const float * next_nw = (next_sub == 2 * PLE_LAYER) ? nullptr

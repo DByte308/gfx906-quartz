@@ -86,7 +86,7 @@ __global__ void __launch_bounds__(256) k4_mixnorm(const float * R, const float *
         for (int d = t; d < D; d += 256) pf_quant_unit(x[s * D + d] * iv[s] * nw[s * D + d], s * D + d, row, Mp, Ag, sag, t & 31);
 }
 
-// ---- Fused hc_di (K=8192, N=260) + k4_lo: 32-row x 128-token tiles (NN=2, 144 blocks -> 2.4/CU,
+// ---- Fused hc_di (K=8192, N=260) + lo: 32-row x 128-token tiles (NN=2, 144 blocks -> 2.4/CU,
 // 2x ALU-to-LDS ratio, zero spills), quantizing silu(li / 4) straight into P256 and writing INJ ----
 __global__ void __launch_bounds__(256, 2) k4_hc_di_lo(
         const int8_t * __restrict__ Ag, const float * __restrict__ sag, int Mp,
@@ -311,7 +311,7 @@ __global__ void __launch_bounds__(128, 3) k4_hc_di_lo_t32(
     }
 }
 
-// ---- Fused hc_up (K=256, N=8192) + k4_mixed: 32 dims x 128 tokens (NN=2, 1024 blocks,
+// ---- Fused hc_up (K=256, N=8192) + mixed: 32 dims x 128 tokens (NN=2, 1024 blocks,
 // acc[8][2] -> ZERO spills!, 16 Y-blocks, 1 Q8 block per tile, all 4 streams in one launch!) ----
 __global__ void __launch_bounds__(256, 2) k4_hc_up_mixed(
         const int8_t * __restrict__ Ag, const float * __restrict__ sag, int Mp,
@@ -602,36 +602,6 @@ __global__ void __launch_bounds__(256, 2) p4_gemm(
             }
         }
         __syncthreads();
-    }
-}
-
-// lo = silu(li / HC) quantized as the up input; the inject columns
-__global__ void __launch_bounds__(256) k4_lo(const float * li, int ldl, int8_t * Ag, float * sag, int Mp, float * inj) {
-    const int row = blockIdx.x, t = threadIdx.x;
-    pf_quant_unit(qr_silu(li[(size_t) row * ldl + t] * (1.f / HC)), t, row, Mp, Ag, sag, t & 31);
-    if (t < HC) inj[row * HC + t] = li[(size_t) row * ldl + HCR + t] * (1.f / HC);
-}
-
-// mixed = mean over the streams of xn * sigmoid(gate), in f32 and quantized; with sgw,
-// also the shared expert's gate sigmoid(sgw . mixed)
-__global__ void __launch_bounds__(256) k4_mixed(const float * R, const float * inv, const float * nw, const float * gate,
-                                                int8_t * Ag, float * sag, int Mp, float * mix, const float * sgw, float * sg) {
-    __shared__ float red[4];
-    const int row = blockIdx.x, t = threadIdx.x;
-    const float * x = R + (size_t) row * HCD, * gt = gate + (size_t) row * HCD;
-    float sd = 0.f;
-    for (int d = t; d < D; d += 256) {
-        float s = 0.f;
-        #pragma unroll
-        for (int c = 0; c < HC; c++) s += (x[c * D + d] * inv[row * HC + c] * nw[c * D + d]) * qr_sigm(gt[c * D + d]);
-        s *= 1.f / HC;
-        mix[(size_t) row * D + d] = s;
-        pf_quant_unit(s, d, row, Mp, Ag, sag, t & 31);
-        if (sgw) sd += sgw[d] * s;
-    }
-    if (sgw) {
-        sd = p4_bsum(sd, red);
-        if (t == 0) sg[row] = qr_sigm(sd);
     }
 }
 
@@ -2398,11 +2368,7 @@ struct q4p_engine : q4c_engine {
                     gemm_part(c, b.PA, l.ssm_out, m, Mp);
                 } else {
                     const int first_sparse = std::max(p0, QSA_FIRST);
-                    static const int tmp_noidx = qz_env_int("QZ_TMP_NOIDX", 0);
-                    const bool sparse_attention = this->sparse_attention && !tmp_noidx;
-                    if (tmp_noidx == 2) { gemm(c, b.P2K, l.wq, b.QG, QR_HQL * 2 * HD, QR_HQL * 2 * HD, m, Mp); gemm(c, b.P2K, l.wk, b.KR, HD, HD, m, Mp); gemm(c, b.P2K, l.wv, b.VR, HD, HD, m, Mp);
-                        k4_attn_prep<><<<m * (QR_HQL + 1), HD, 0, b.st>>>(b.QG, b.KR, b.VR, l.qn, l.kn, b.Q16, K.kc[il], K.vc[il], p0, hp.rope_base, hp.eps, mm ? mm->rope3[lc] : nullptr, K.ptab_d);
-                        pf_quant<<<m, 256, 0, b.st>>>(b.AO, QR_HQL * HD, QR_HQL * HD, b.PA.q, b.PA.s, Mp, 0); gemm_part(c, b.PA, l.wo, m, Mp); continue; }
+                    const bool sparse_attention = this->sparse_attention;
                     if (sparse_attention) {
                         QR_CHECK(hipEventRecord(b.ev_sh0, b.st));
                         QR_CHECK(hipStreamWaitEvent(b.aux, b.ev_sh0, 0));

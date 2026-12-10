@@ -67,7 +67,7 @@ static __global__ void qz_topk_rows(const float * y, int n, int id0, float2 * ou
     qz_topk_block(y + (size_t) blockIdx.y * n, n, id0, out);
 }
 // the same for rows anywhere: row t at rows.p[t]
-#define QZ_TOPK_TAB 16
+#define QZ_TOPK_TAB 24
 struct qz_topk_tab { const float * p[QZ_TOPK_TAB]; };
 static __global__ void qz_topk_rows_tab(qz_topk_tab rows, int n, int id0, float2 * out) {
     qz_topk_block(rows.p[blockIdx.y], n, id0, out);

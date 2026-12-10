@@ -3,6 +3,15 @@
 Goal: (1) no time slices: no quantum, no yield, no requeue; (2) continuous batching for
 every request on every model; (3) image requests in batches.
 
+**Status (2026-12-11): done on all three models; Qwen4's performance track through piece 8.**
+- Steps A-E: no time slices; every model runs the step loop (Qwen4, Qwen3.8, Inkling),
+  with interleaved prefill and images in Qwen4 batches.
+- Qwen4 performance track: up to 8 streams; wide rounds of up to 16 rows (24 built, off:
+  piece 8); DFlash2 drafts for greedy and sampled streams in one drafter pass; the
+  sequence store keeps parked streams' rows for the next turn.
+- Known differences, all near-ties, not bugs: greedy repeats where two candidates tie
+  (batch vs solo), and the store's second turn against a recomputed prefill (a word).
+
 ## Target design: the step loop
 
 One engine thread runs a loop of steps over a fixed set of slots (Qwen4: 8).
@@ -648,6 +657,9 @@ differences from solo as before.
 
 #### Piece 5d: a multi-stream vocab head for the drafter (2026-12-10, off by default)
 
+(Later always on for two or more streams; the `QZ_DF_VMS`, `QZ_DF_GMS`, `QZ_DF_VZB`,
+`QZ_DF_VBLK` and `QZ_DF_SOLO` switches below were removed on 2026-12-11.)
+
 `QZ_DF_VMS=1` splits the batched pass's vocab head:
 - `dff_vocab_gemv_ms<ZB>` computes ZB streams' logits on each weight load, with the fused
   kernel's dot sequence (`dff_isa_dot7x2`, `dff_tsum_even`), so the values are the same.
@@ -978,6 +990,44 @@ temperature 1 (prose, 256 tokens, three runs per setting):
   streams the 16 rows are the limit (about one draft a stream), so chains beat branches.
 - **The lever is rows:** cheaper wide-round rows, or more than 16 a round. A 24-row round
   at ~0.45 ms a row would cost ~+13% for ~+23% tokens at 8 streams (estimated).
+
+The rejected-token rank counter and `QZ_DF_QSCALE` were removed after this study (the
+drafter samples at the stream's temperature).
+
+#### Piece 8: 24-row wide rounds (2026-12-11, built, off by default)
+
+`QW_G` is 24. A round of 17-24 rows runs every row-group kernel over three groups of 8
+rows: the dense GEMVs, `hc_di`, `hc_up` and `ba` take the group count as a template (`NG`
+2 or 3, grid `NG` x blocks, adjacent blocks on the same weights); `k_w_quant_hcr` a block
+a group; `k_w_wkv_idx` stages the extra rows (`G` = 24); the vocab head a second launch
+for rows 16-23; the argmax and the MoE top-k loop rows over at most 16 waves; the MoE
+router, dedup and down count waves and groups from `VT`; `geue_wide<24>` runs 16-wave
+blocks (its 48 KB LDS fits one block a CU). Rounds of up to 16 rows run the kernels and
+launch sizes they did. `QZ_Q4_MSCHK=7` adds `8x3`, `3x8`, `2+8+6+8`, `8+8+1`: all
+bit-equal to the graph verifier at pos 276 and 4116.
+
+The estimate above was wrong. Round ms (`QZ_Q4_MSCHK=7`, first round):
+
+| Rows | pos 276 | pos 4116 |
+|---|---|---|
+| 16 | 19.4 | 20.9 |
+| 17 | 22.9 | 24.6 |
+| 24 | 27.1 | 29.7 |
+
+The third group costs ~3.5 ms with one row in it. Per layer, 16 -> 24 rows (rocprofv3,
+before the 16-wave `geue`): the dense kernels 1.4-1.7x (`gemv_2k` qkvz 31.7 -> 47.5 us,
+`hc_di` 17 -> 27, `wkv_idx` 37 -> 70), MoE gate/up 65 -> 158 us (one block a CU), down
+49 -> 94 (180 blocks over 120 resident: two block waves), router 24 -> 37. The wide
+kernels are issue-bound per group of 8, not weight-bandwidth bound, so their cost
+follows groups rather than rows; the MoE also reads more unique experts (~+33% expected
+at independent routing, 16 -> 24 rows).
+
+Serving (one build, `QZ_Q4_WIDE_R` 16 / 24): 8 streams temperature 1 380 and 408 (two
+runs) / 351 t/s, greedy 434 / 419; 4 streams greedy 366 / 353. Below 16 rows of demand
+nothing changes. At current acceptance even a perfect third group (~0.5 ms a row) would
+only break even, so `QZ_Q4_WIDE_R` defaults to 16. Worth another look with a better
+drafter, a down kernel without the block tail, and dense kernels that reuse weights
+across all 24 rows in registers.
 
 #### Later optimizations (parked 2026-12-10; after the wide round and DFlash2 work)
 

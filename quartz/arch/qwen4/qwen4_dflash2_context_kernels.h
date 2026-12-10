@@ -5,9 +5,6 @@
 //   df_context_quant  grid(n_rows * width/256), block(256)
 //                     Q8_0 quantize of one [n_rows, width] F32 plane;
 //                     width = 10240 (packed taps) or 2048 (inp_g), width % 256 == 0.
-//   df_context_gemv    grid(dim3((n_out+3)/4, n_rows)), block(256)
-//                     4 complete waves per block, one weight row per wave,
-//                     blockIdx.y the token row, lane 0 writes.
 //   df_context_norm    grid(n_rows), block(256)
 //                     in-place RMSNorm of one 2048-element token row per block.
 //   df_context_key     grid(dim3(n_heads, n_rows)), block(64)
@@ -64,21 +61,6 @@ __global__ void __launch_bounds__(256) df_context_gemv_t(
             for (int t = 0; t < T; ++t)
                 if (row0 + t < n_rows) out[(size_t)(row0 + t) * n_out + r] = acc[t][0];
         }
-    }
-}
-
-__global__ void df_context_gemv(const unsigned char * codes, const float * scales,
-        const char * w, const __half * ws, int width, int n_out, float * out) {
-    const int wave = threadIdx.x >> 6;                              // 4 complete waves per 256-thread block
-    const int lane = threadIdx.x & 63;
-    const int r = blockIdx.x * 4 + wave;                            // one output weight row per wave
-    if (r < n_out) {
-        const size_t row = blockIdx.y;                              // token row
-        float acc[1][1];
-        qz_gemv_rows_t<1, 1>(codes + row * (size_t) width,
-                             scales + row * (size_t) (width >> 5),
-                             width, w, ws, n_out, r, lane, acc);
-        if (lane == 0) out[row * (size_t) n_out + r] = acc[0][0];
     }
 }
 
