@@ -913,12 +913,18 @@ void q4_ctx::mschk(int anchor, int pos) {
                     std::vector<hipEvent_t> ev;
                     auto mark = [&](int) { hipEvent_t e; (void) hipEventCreate(&e); (void) hipEventRecord(e, 0); ev.push_back(e); };
                     double tk[5] = {};
+                    int nu_sum = 0;
                     for (int rep = 0; rep < 3; ++rep) {
                         ev.clear();
                         mark(-1);
                         for (int l = 0; l < NL; ++l) {
                             if (VTr == 8) q4w_moe<8>(A8[0], E.Y[0].v8_ws, l, 8, 0, mark);
                             else q4w_moe<16>(W16[0], ws16[0], l, 16, 0, mark);
+                            if (rep == 0) {
+                                int nu_l = 0;
+                                QR_CHECK(hipMemcpy(&nu_l, VTr == 8 ? &E.Y[0].v8_ws->nu : &ws16[0]->nu, sizeof(int), hipMemcpyDeviceToHost));
+                                nu_sum += nu_l;
+                            }
                         }
                         QR_CHECK(hipDeviceSynchronize());
                         if (rep == 0) continue;
@@ -926,6 +932,7 @@ void q4_ctx::mschk(int anchor, int pos) {
                         for (hipEvent_t e : ev) (void) hipEventDestroy(e);
                     }
                     kl += VTr == 8 ? " | 8 rows:" : " | 16 rows:";
+                    snprintf(b, sizeof b, " nu %.1f", nu_sum / (double) NL); kl += b;
                     double tot = 0;
                     for (int k = 0; k < 5; ++k) { snprintf(b, sizeof b, " %s %.2f", kn[k], tk[k]); kl += b; tot += tk[k]; }
                     snprintf(b, sizeof b, " = %.2f ms", tot); kl += b;

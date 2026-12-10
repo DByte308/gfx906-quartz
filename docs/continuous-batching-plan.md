@@ -355,6 +355,42 @@ measured near 31 ms: 8 streams x 2 rows with DFlash2 ~390-465 t/s against 420 pl
 ~300-360 against 345. The projection above (24 ms) assumed the experts' cost grows only
 with their union; on these kernels a row's compute grows with it too.
 
+Wide verify, piece 2b (16-row MoE scaling, 2026-12-10): optimized the `VT > 8` MoE path
+(`k_v8_moe_topk_dedup`, `k_v8_moe_geue_wide`, `k_v8_moe_down_wide`) while keeping the 8-row
+path untouched and all per-row outputs bit-exact (`QZ_Q4_MSCHK=4`: `R16:= R12:=` and
+`q4 mschk ok` at pos 276 and 4116):
+- `k_v8_moe_topk_dedup` (`VT > 8`): replaced the O(128^2) dedup loop with O(1) per-pair
+  `atomicMin` into `s_first[NE]` + parallel `uslot`/`umask` scatter (1.30 -> 0.69 ms).
+- `k_v8_moe_geue_wide`: dropped `s_as` (4 KB) from LDS (read from L1/L2) so `s_aq` (32,768 B)
+  fits 2 blocks/CU (16 waves/CU vs 8), reaching 638-646 GB/s (5.83 -> 5.28 ms at pos 4116).
+- `k_v8_moe_down_wide`: split 16 rows into two 8-row halves (`dim3(128, 2)` x 256, compacting
+  `nu` per half) so `s_aq` + `s_as` + metadata fit in 19.25 KB LDS -> 3 blocks/CU (12 waves/CU)
+  with 0 spills and 2-ahead `ld_exp` prefetch intact (9.52 -> 4.55 ms at pos 4116).
+
+Before / after (40 layers, card 0, ms):
+
+| pos | rows | state | nu | router | topk | gu | quant | down | total |
+|---|---|---|---|---|---|---|---|---|---|
+| 276 | 8 | before | 40.2 | 1.28 | 0.54 | 2.90 | 0.43 | 2.61 | 7.75 |
+| 276 | 8 | after | 40.2 | 1.92 | 0.55 | 2.90 | 0.42 | 2.59 | 8.38 |
+| 276 | 16 | before | 79.2 | 2.48 | 1.29 | 5.95 | 0.48 | 9.62 | 19.82 |
+| 276 | 16 | after | 79.2 | 2.74 | 0.70 | 5.46 | 0.51 | 4.66 | 14.06 |
+| 4116 | 8 | before | 37.9 | 1.28 | 0.54 | 2.80 | 0.43 | 2.57 | 7.62 |
+| 4116 | 8 | after | 37.9 | 1.27 | 0.55 | 2.78 | 0.42 | 3.18 | 8.20 |
+| 4116 | 16 | before | 75.6 | 2.49 | 1.30 | 5.83 | 0.48 | 9.52 | 19.62 |
+| 4116 | 16 | after | 75.6 | 2.71 | 0.69 | 5.28 | 0.51 | 4.55 | 13.74 |
+
+Weight bytes and achieved bandwidth (40 layers, 1 card, pos 4116):
+- `router` (`gs` + `us` + `router` + `sgw` = 128.8 MB): 100.6 GB/s at 8 rows (1.28 ms),
+  47.5 GB/s at 16 rows (2.71 ms; bound by per-row compute at 136 VGPRs and `mixed` L1 misses).
+- `gu` (`ge` + `ue` = 1.114 MB/expert): 1,689 MB / 2.80 ms = 603 GB/s at 8 rows (`nu = 37.9`);
+  3,369 MB / 5.28 ms = 638 GB/s at 16 rows (`nu = 75.6`, HBM2 bandwidth-bound).
+- `down` (`de` + `ds` = 557 KB/expert): 867 MB / 2.57 ms = 337 GB/s at 8 rows; 1,707 MB logical /
+  4.55 ms = 375 GB/s at 16 rows (bound by 2-half weight reads + 256-block tail on 60 CUs).
+- 16 rows is now 13.74 ms vs 15.24 ms for two 8-row launches (-10%), but 1.74 ms above the 12.0 ms
+  target because `gu` (3.37 GB at 638 GB/s) and `down` (1.71 GB at 375 GB/s) alone take 9.83 ms,
+  and bit-exactness forbids split-K.
+
 ## Earlier phase notes (Qwen3.8 and Inkling, slice path)
 
 ### Qwen3.8 (now step C)
