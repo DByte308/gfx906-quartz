@@ -169,6 +169,22 @@ request no longer yields on the quantum either: a new request joins it as in A).
 greedy batch == solo, seeded sampled repeat, abort during prefill and decode, 9 requests
 on 8 slots.
 
+Status (2026-12-10): done, except the seeded sampled repeat.
+- A solo Qwen4 request no longer yields on the quantum for a request that can join it (the
+  arrival makes it yield at once); only a request that cannot batch still ends a slice.
+- A joiner's own abort reaches its prefill (`qz_ctx::enter_abort`; `qz_abort_id` only flags
+  a batch member).
+- Fixed: a stream that ended in a joiner's prefill ticks (completed there, its caller
+  possibly gone) ran one more round after the join and called its freed emit callback (a
+  segfault when a client disconnected during another request's join). The loop drops ended
+  streams again after the join.
+- Gate (`q4_rules.py`, one start, no drafter): 9 greedy requests on 8 slots, the 9th joins
+  when one ends, all equal their solo runs; a decode abort and a joiner abort mid-prefill
+  beside a running stream, which equals its solo run.
+- Open: a seeded sampled request is not reproducible across schedules. Its draws depend on
+  where its slices fall (each slice reseeds) and on solo speculative vs batch decode. A fix
+  needs draws keyed by (seed, position); it belongs with E, when slices go.
+
 ### C - Qwen3.8 onto the loop (was phase 5)
 
 ### D - Inkling onto the loop (was phase 6)

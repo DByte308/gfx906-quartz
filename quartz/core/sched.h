@@ -290,7 +290,9 @@ private:
                 // a step-loop batch: a queued batchable request joins it or waits for a slot,
                 // and exclusive work runs between its rounds; only a request that cannot
                 // join ends it on the quantum
-                const bool stepping = !curb.empty() && steps();
+                // (a solo request it would batch with is a stepping one too: a batchable
+                // arrival joins it below, without the quantum)
+                const bool stepping = steps() && (!curb.empty() || (cur && batchable_req(*cur)));
                 if (run && quantum_ms > 0 && (stepping ? unjoinable_queued_locked() : waiting_locked()) &&
                     can_yield_ctx && can_yield_ctx() &&
                     std::chrono::steady_clock::now() - slice_t0 > std::chrono::milliseconds(quantum_ms))

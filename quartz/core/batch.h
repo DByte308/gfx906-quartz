@@ -147,7 +147,9 @@ void qz_batch_run(qz_ctx * c, qz_req * const * rs, int n, std::vector<S> & B, co
     };
     auto enter = [&](S & b, int j) {
         c->batch_tick = tick;
+        c->enter_abort = &b.r->abort;
         const bool ok = ops.enter(b, j);
+        c->enter_abort = nullptr;
         c->batch_tick = nullptr;
         return ok;
     };
@@ -232,7 +234,11 @@ void qz_batch_run(qz_ctx * c, qz_req * const * rs, int n, std::vector<S> & B, co
         }
         drop_ended();
         if (c->batch_steps()) c->sched.run_fns();   // an image encode between rounds
-        if (!ab && !(rounds > 0 && c->yield_flag.load() != 0)) join();
+        if (!ab && !(rounds > 0 && c->yield_flag.load() != 0)) {
+            join();
+            drop_ended();   // a stream can end in a joiner's prefill ticks (completed there:
+                            // its caller may be gone), it must not run another round
+        }
         if (L.size() < 2) break;
         const auto r0 = clk::now();
         ops.round(L);

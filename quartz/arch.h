@@ -35,6 +35,9 @@ struct qz_ctx {
     // pieces calls it between them, so the batch decodes during a joiner's prefill
     // (engine thread only)
     std::function<bool()> batch_tick;
+    // the request entering a running batch: its own abort (qz_abort_id only sets the
+    // flag for a batch member), which its prefill checks (engine thread only)
+    const std::atomic<int> * enter_abort = nullptr;
     int req_slice = 0;         // the running request's slice count (engine thread only)
     int req_id = 0;             // the running request's id (engine thread only)
     int req_emitted = 0;        // tokens its earlier slices emitted (the continuation's tail; engine thread only)

@@ -299,6 +299,7 @@ public:
     int    image_add(const void * bytes, size_t n, int * nx, int * ny) override;
     double image_last_ms() const override;
     void abort() override { aborted = true; }
+    bool enter_aborted() const { return enter_abort && enter_abort->load(); }   // a batch joiner's own abort
     void clear_abort() override { aborted = false; }
     // time slicing (on unless QZ_QWEN4_YIELD=0): the decode loops and the
     // batched prefill's chunk boundaries end the generate with stop 5, a decode-end
@@ -630,9 +631,10 @@ public:
             const auto decode = clock::now();
             st.prefill_ms = std::chrono::duration<double, std::milli>(decode - start).count();
             if (next < 0) {
-                const bool yl = !aborted && q40_yield_enabled() && yield_flag.load();
+                const bool ab = aborted || enter_aborted();
+                const bool yl = !ab && q40_yield_enabled() && yield_flag.load();
                 res.yielded = yl;   // a yield mid-prefill: the chunks done are its progress
-                return finish(aborted ? 2 : yl ? 5 : -1);
+                return finish(ab ? 2 : yl ? 5 : -1);
             }
             if (batch_cap >= 0) return finish(0);
             // the prefill/decode hand-over: what the prompt cost, and the drafter decode
@@ -1975,7 +1977,7 @@ private:
         };
         bool mapped = false;
         h.chunk = [&](int a, int b, int) {
-            if (aborted || (yfl && yfl->load())) return -1;   // 0b: an abort or a yield keeps the cache
+            if (aborted || enter_aborted() || (yfl && yfl->load())) return -1;   // 0b: an abort or a yield keeps the cache
             if (!win.map(seq, mapped, a)) return -1;
             // the history the chunk extends is this prompt's: a toks of the same length can
             // be another request's (the previous resident's), so the contents are compared
@@ -2008,7 +2010,7 @@ private:
             qz_stamp(stderr);
             fprintf(stderr, "#%d prefill %d/%d %.0f t/s %.1f s\n", req_id, b, total, tps, tot_s);
         };
-        h.aborted = [&] { return aborted || (yfl && yfl->load()); };
+        h.aborted = [&] { return aborted || enter_aborted() || (yfl && yfl->load()); };
         h.shrink = [&](int a, int b) {   // today's boundary: the first message start in
             const int limit = std::min(b, (a / P4_M + 1) * P4_M);   // (a, the next P4_M multiple)
             const int ms = (int) (std::find(prompt + a + 1, prompt + limit, message_start) - prompt);
