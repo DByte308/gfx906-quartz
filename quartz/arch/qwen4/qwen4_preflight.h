@@ -56,7 +56,7 @@ inline double q40_state_bytes() {
 }
 
 constexpr int Q40_PREFIX_SLOTS = 6;
-// the carried round's blob per card (QZ_QWEN4_YIELD, greedy MTP): the staged GDN / PLE
+// the carried round's blob per card (time slicing on, greedy MTP): the staged GDN / PLE
 // replay rows (Q4_TMAX = 3 verify rows, 2 staged per GDN layer), the round's hiddens
 inline double q40_round_bytes() {
     constexpr int Q40_ROUND_ROWS = 2;   // Q4_TMAX - 1, qwen4_cycle.h
@@ -107,7 +107,7 @@ inline bool q40_ledger(const qz_gguf & g, int ctx, q40_plan & p, const double * 
     if (q40_prefix_enabled()) {
         p.snapshots = Q40_PREFIX_SLOTS * QZ_NC *
             (q40_state_bytes() + (q40_mtp_enabled() ? HCD * sizeof(float) : 0));
-        if (q40_mtp_enabled() && qz_env_on("QZ_QWEN4_YIELD"))
+        if (q40_mtp_enabled() && qz_env_int("QZ_QWEN4_YIELD", 1) != 0)
             p.snapshots += Q40_PREFIX_SLOTS * QZ_NC * q40_round_bytes();
         p.host += p.snapshots;
     }
@@ -115,7 +115,7 @@ inline bool q40_ledger(const qz_gguf & g, int ctx, q40_plan & p, const double * 
     p.fixed = q40_state_bytes() + Q40_PF_FIXED + Q40_PF_HEADROOM;
     if (q40_mtp_enabled())
         p.fixed += q40_state_bytes() + (double) P4_M * HCD * sizeof(float) + 32e6;
-    if (qz_env_on("QZ_QWEN4_YIELD") && !q40_dflash2_enabled() &&
+    if (qz_env_int("QZ_QWEN4_YIELD", 1) != 0 &&
         qz_env_int("QZ_KV_POOL", 1) != 0 && qz_env_int("QZ_SCHED_BATCH", 1) != 0)
         p.fixed += 4.0 * q40_state_bytes() + (q40_mtp_enabled() ? 4.0 * 256.0 * HCD * sizeof(float) : 0.0);
     char vterm[48] = "";

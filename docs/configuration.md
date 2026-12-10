@@ -76,7 +76,7 @@ Qwen4 runs one request at a time and keeps prefix checkpoints for the resident s
 
 | Variable | Default | Effect |
 |---|---|---|
-| `QZ_QWEN4_YIELD` | off | Qwen4 joins time slicing: a request yields at a round boundary or between prefill chunks and resumes from the sequence store, with the same greedy tokens as an unsliced run (a yielded MTP round is carried in the snapshot and resumed, not recomputed). Off, Qwen4 runs requests one at a time. Needs the prefix cache (`QZ_QWEN4_PREFIX`) |
+| `QZ_QWEN4_YIELD` | `1` | Qwen4 joins time slicing and batched decode (with the DFlash2 drafter too; a stream back to solo returns to DFlash2 once the drafter holds `QZ_Q4SW_MIN_CTX` rows, 128): a request yields at a round boundary or between prefill chunks and resumes from the sequence store, with the same greedy tokens as an unsliced run (a yielded MTP round is carried in the snapshot and resumed, not recomputed). `0`: Qwen4 runs requests one at a time. Needs the prefix cache (`QZ_QWEN4_PREFIX`) |
 | `QZ_QWEN4_PREFIX` | on | Store up to six Qwen4 recurrent-state checkpoints in pinned host memory and reuse the matching KV and QSA rows already on the cards. `0` disables the cache for A/B tests |
 | `QZ_KV_STORE` | on | The sequence store. A sequence another prompt is about to overwrite parks its KV pages and recurrent state, and comes back when a later prompt extends it. `0` keeps one resident sequence (the prefix cache alone) and turns off batched decode |
 | `QZ_KV_POOL` | `1` | Parked sequences keep their KV pages in VRAM (a refcounted page pool) until the space is needed. `0` moves every parked sequence to host memory and turns off batched decode |

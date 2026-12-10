@@ -224,14 +224,14 @@ static bool q40_toks_are(const std::vector<int32_t> & toks, const int32_t * prom
     return (int) toks.size() == n && std::equal(toks.begin(), toks.end(), prompt);
 }
 
-// the yield opt-in, read once: time slicing (stop 5) and the decode-end snapshots only
-// with QZ_QWEN4_YIELD=1
+// time slicing (stop 5), the decode-end snapshots and batched decode, read once: on
+// unless QZ_QWEN4_YIELD=0
 static bool q40_yield_enabled() {
-    static const bool on = qz_env_on("QZ_QWEN4_YIELD");
+    static const bool on = qz_env_int("QZ_QWEN4_YIELD", 1) != 0;
     return on;
 }
 
-// The carried round (QZ_QWEN4_YIELD, greedy MTP): the yield's snapshot also holds the
+// The carried round (greedy MTP, with time slicing on): the yield's snapshot also holds the
 // decode loop's state after its last round - the loop scalars and the staged rows the
 // next round reads - so the resume re-enters the loop there. A resumed request that
 // recomputes a row instead cannot be bit-exact: the row would run as `step` where the
@@ -300,7 +300,7 @@ public:
     double image_last_ms() const override;
     void abort() override { aborted = true; }
     void clear_abort() override { aborted = false; }
-    // time slicing behind the opt-in: with QZ_QWEN4_YIELD the decode loops and the
+    // time slicing (on unless QZ_QWEN4_YIELD=0): the decode loops and the
     // batched prefill's chunk boundaries end the generate with stop 5, a decode-end
     // snapshot taken; without it requests run to completion (today's behaviour)
     bool supports_yield() const override { return q40_yield_enabled(); }

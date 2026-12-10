@@ -1,8 +1,8 @@
 # Concurrent serving
 
 An agent and its subagents send several requests at once. quartz serves them together
-on Qwen3.8, Inkling and Qwen4 (Qwen4 with `QZ_QWEN4_YIELD=1`, which turns on its time
-slicing, sequence store and batched decode):
+on Qwen3.8, Inkling and Qwen4 (on Qwen4 `QZ_QWEN4_YIELD=0` turns off its time slicing,
+sequence store and batched decode):
 
 - **Time slicing.** Requests take turns in 2 s slices, so one long prefill or answer does
   not hold the others for its whole length.
@@ -42,7 +42,7 @@ run with the same seed.
 An arch opts in with `supports_yield()`. Qwen yields from every decode loop (MTP, DSpine,
 the switch, plain) and between prefill chunks. Inkling yields after a round's anchor (DSpark
 or a single step) and between prefill chunks; its resume computes the last row with the
-decode step, which is bit-identical to a verify row. Qwen4 (`QZ_QWEN4_YIELD=1`) yields
+decode step, which is bit-identical to a verify row. Qwen4 yields
 at a round boundary or between prefill chunks; after an MTP round the snapshot also carries
 the round's pending state (the lazy GDN/PLE replay rows, the hidden rows the next draft
 reads, the next token), and the resume re-enters the decode loop there instead of

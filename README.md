@@ -110,7 +110,7 @@ The forward pass quartz implements is in [docs/inkling2.md](docs/inkling2.md).
 | **Context** | Default 262,144 tokens (engine supports up to 1M as VRAM allows) |
 | **Images** | With `--mmproj`: the qwen3vl_merger encoder, images in chat as on Qwen3.8 (8..4096 tokens each) |
 | **Four cards** | Experimental (`make tp4`): two TP2 pairs in a pipeline, plain or MTP only; not yet validated on four physical GPUs |
-| **Concurrent serving** | With `QZ_QWEN4_YIELD=1`: time slicing, a sequence store, and batched decode of up to 8 requests, greedy or sampled, with or without images (one row each; greedy is bit-identical to solo); a new request joins a running batch between rounds. 1 / 4 / 6 / 8 streams: about 200 / 322 / 348 / 376 tok/s in total ([concurrent serving](docs/concurrent-serving.md)) |
+| **Concurrent serving** | On by default (`QZ_QWEN4_YIELD=0` turns it off), with or without the DFlash2 drafter: time slicing, a sequence store, and batched decode of up to 8 requests, greedy or sampled, with or without images (one row each; greedy is bit-identical to solo); a new request joins a running batch between rounds. 1 / 4 / 6 / 8 streams: about 200 / 322 / 348 / 376 tok/s in total ([concurrent serving](docs/concurrent-serving.md)) |
 
 <img src="docs/images/bench/qwen4-35b-a3b.jpg" alt="Qwen4-35B-A3B Q8_0 on 2x MI50: session prompt processing, token generation, and context up to 264K tokens" width="880">
 
@@ -192,8 +192,8 @@ set it answers every request, so keep it behind a firewall or a reverse proxy, o
 set an access key (`QZ_API_KEY_FILE`; [server](docs/server.md)). It also serves a
 web UI (chat and a monitor) at `/`, and the monitor's numbers at `GET /stats`. Concurrent
 requests take turns in time slices and decode together in batches
-([concurrent serving](docs/concurrent-serving.md)); on Qwen4 they run one at a time
-unless `QZ_QWEN4_YIELD=1` turns on time slicing and batches.
+([concurrent serving](docs/concurrent-serving.md)); on Qwen4 too unless
+`QZ_QWEN4_YIELD=0`, which runs them one at a time.
 
 If it does not start, see [Troubleshooting](docs/troubleshooting.md).
 
