@@ -830,6 +830,118 @@ void q4_ctx::mschk(int anchor, int pos) {
         qz_stamp(stderr);
         fprintf(stderr, "q4 wide attn #%d pos %d layer %d%s: %s%s\n", req_id, pos, il, sp ? " sparse" : "",
                 wbad ? "DIFF" : "ok", wl.c_str());
+
+        // the MoE: references from the graph verifier's 8-row kernels on two sets of inputs
+        // (A: the rows' mixed as the round left it, B: its negation), then 16 rows (A + B)
+        // and 12 rows (A + B's first 4) in one wide launch; every row's part bit-equal
+        {
+            const int ilm = NL / 2;
+            constexpr int FLm = FFE / 2, GU = NE_USED * FLm + FFS / 2;
+            std::vector<float> mixA((size_t) QZ_NC * 8 * D), refA((size_t) QZ_NC * 8 * D), refB((size_t) QZ_NC * 8 * D), gp(D);
+            q4c_args * A8[QZ_NC] = {}, * W16[QZ_NC] = {};
+            q4w_ws * ws16[QZ_NC] = {};
+            std::vector<void *> extra[QZ_NC];
+            q4c_args hw[QZ_NC][16];
+            using clk = std::chrono::steady_clock;
+            double t8 = 0, t16 = 0;
+            const auto runv8 = [&](int c) {
+                E.on(c);
+                hipLaunchKernelGGL((k_v8_quant_d<0>), dim3(8), dim3(512), 0, 0, A8[c], E.Y[c].v8_ws, -1);
+                QR_CHECK(hipDeviceSynchronize());
+                const auto a0 = clk::now();
+                q4w_moe<8>(A8[c], E.Y[c].v8_ws, ilm, 8, 0);
+                QR_CHECK(hipDeviceSynchronize());
+                return std::chrono::duration<double, std::milli>(clk::now() - a0).count();
+            };
+            const auto setmix = [&](int c, int t, const float * src, float sign) {
+                std::vector<float> v(src, src + D);
+                for (float & f : v) f *= sign;
+                QR_CHECK(hipMemcpy(hw[c][t].mixed, v.data(), D * sizeof(float), hipMemcpyHostToDevice));
+            };
+            for (int c = 0; c < QZ_NC; ++c) {
+                E.on(c);
+                QR_CHECK(hipMalloc((void **) &A8[c], 8 * sizeof(q4c_args)));
+                QR_CHECK(hipMalloc((void **) &W16[c], 16 * sizeof(q4c_args)));
+                QR_CHECK(hipMalloc((void **) &ws16[c], sizeof(q4w_ws)));
+                for (int t = 0; t < 16; ++t) {
+                    hw[c][t] = E.Y[c].rows[t & 7];
+                    if (t < 8) continue;
+                    auto al = [&](float *& f, size_t n) { QR_CHECK(hipMalloc((void **) &f, n * sizeof(float))); extra[c].push_back(f); };
+                    al(hw[c][t].mixed, D); al(hw[c][t].logits_r, NE); al(hw[c][t].g, GU); al(hw[c][t].u, GU);
+                    al(hw[c][t].sg, 4); al(hw[c][t].part, D);
+                }
+                QR_CHECK(hipMemcpy(A8[c], hw[c], 8 * sizeof(q4c_args), hipMemcpyHostToDevice));
+                for (int t = 0; t < 8; ++t)
+                    QR_CHECK(hipMemcpy(mixA.data() + ((size_t) c * 8 + t) * D, hw[c][t].mixed, D * sizeof(float), hipMemcpyDeviceToHost));
+                t8 += runv8(c);
+                for (int t = 0; t < 8; ++t)
+                    QR_CHECK(hipMemcpy(refA.data() + ((size_t) c * 8 + t) * D, hw[c][t].part, D * sizeof(float), hipMemcpyDeviceToHost));
+                for (int t = 0; t < 8; ++t) setmix(c, t, mixA.data() + ((size_t) c * 8 + t) * D, -1.f);
+                runv8(c);
+                for (int t = 0; t < 8; ++t)
+                    QR_CHECK(hipMemcpy(refB.data() + ((size_t) c * 8 + t) * D, hw[c][t].part, D * sizeof(float), hipMemcpyDeviceToHost));
+            }
+            std::string ml;
+            int mbad = 0;
+            for (int nr : {16, 12}) {
+                std::string r;
+                for (int c = 0; c < QZ_NC; ++c) {
+                    E.on(c);
+                    for (int t = 0; t < 16; ++t) setmix(c, t, mixA.data() + ((size_t) c * 8 + (t & 7)) * D, t < 8 ? 1.f : -1.f);
+                    QR_CHECK(hipMemcpy(W16[c], hw[c], 16 * sizeof(q4c_args), hipMemcpyHostToDevice));
+                    hipLaunchKernelGGL((k_v8_quant_d<0, q4w_ws>), dim3(nr), dim3(512), 0, 0, W16[c], ws16[c], -1);
+                    QR_CHECK(hipDeviceSynchronize());
+                    const auto a0 = clk::now();
+                    q4w_moe<16>(W16[c], ws16[c], ilm, nr, 0);
+                    QR_CHECK(hipDeviceSynchronize());
+                    if (nr == 16) t16 += std::chrono::duration<double, std::milli>(clk::now() - a0).count();
+                    for (int t = 0; t < nr; ++t) {
+                        QR_CHECK(hipMemcpy(gp.data(), hw[c][t].part, D * sizeof(float), hipMemcpyDeviceToHost));
+                        const float * ref = (t < 8 ? refA.data() : refB.data()) + ((size_t) c * 8 + (t & 7)) * D;
+                        if (memcmp(gp.data(), ref, D * sizeof(float))) { ++mbad; r += "c" + std::to_string(c) + "r" + std::to_string(t) + " "; }
+                    }
+                }
+                snprintf(b, sizeof b, " R%d:%s", nr, r.empty() ? "=" : r.c_str());
+                ml += b;
+            }
+            // per kernel on card 0, over all layers' weights (each layer once), 8 rows vs 16 rows
+            std::string kl;
+            {
+                E.on(0);
+                const char * kn[5] = {"router", "topk", "gu", "quant", "down"};
+                for (int VTr : {8, 16}) {
+                    std::vector<hipEvent_t> ev;
+                    auto mark = [&](int) { hipEvent_t e; (void) hipEventCreate(&e); (void) hipEventRecord(e, 0); ev.push_back(e); };
+                    double tk[5] = {};
+                    for (int rep = 0; rep < 3; ++rep) {
+                        ev.clear();
+                        mark(-1);
+                        for (int l = 0; l < NL; ++l) {
+                            if (VTr == 8) q4w_moe<8>(A8[0], E.Y[0].v8_ws, l, 8, 0, mark);
+                            else q4w_moe<16>(W16[0], ws16[0], l, 16, 0, mark);
+                        }
+                        QR_CHECK(hipDeviceSynchronize());
+                        if (rep == 0) continue;
+                        for (size_t i = 1; i < ev.size(); ++i) { float ms = 0; (void) hipEventElapsedTime(&ms, ev[i - 1], ev[i]); tk[(i - 1) % 5] += ms / 2; }
+                        for (hipEvent_t e : ev) (void) hipEventDestroy(e);
+                    }
+                    kl += VTr == 8 ? " | 8 rows:" : " | 16 rows:";
+                    double tot = 0;
+                    for (int k = 0; k < 5; ++k) { snprintf(b, sizeof b, " %s %.2f", kn[k], tk[k]); kl += b; tot += tk[k]; }
+                    snprintf(b, sizeof b, " = %.2f ms", tot); kl += b;
+                }
+            }
+            for (int c = 0; c < QZ_NC; ++c) {
+                E.on(c);
+                for (int t = 0; t < 8; ++t) setmix(c, t, mixA.data() + ((size_t) c * 8 + t) * D, 1.f);
+                QR_CHECK(hipFree(A8[c])); QR_CHECK(hipFree(W16[c])); QR_CHECK(hipFree(ws16[c]));
+                for (void * x : extra[c]) QR_CHECK(hipFree(x));
+            }
+            qz_stamp(stderr);
+            fprintf(stderr, "q4 wide moe #%d layer %d: %s%s; 40 layers, card 0%s\n",
+                    req_id, ilm, mbad ? "DIFF" : "ok", ml.c_str(), kl.c_str());
+            (void) t8; (void) t16;
+        }
     }
     restore();
     for (int c = 0; c < QZ_NC; ++c) {

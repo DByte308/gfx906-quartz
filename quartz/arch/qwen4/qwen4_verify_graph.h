@@ -193,25 +193,28 @@ struct q4_v8_meta {
     q4c_batch batch;
 };
 
-struct q4_v8_ws {
-    int8_t aq[V8_T * CY_ACT];
-    float as[V8_T * (CY_ACT / 32)];
-    int8_t hcr_aq[V8_T * HCR];
-    float hcr_as[V8_T * (HCR / 32)];
-    int ids[V8_T * NE_USED];
-    float wts[V8_T * NE_USED];
-    int ueid[V8_T * NE_USED];
-    int uslot[V8_T * NE_USED * V8_T];
-    unsigned int umask[V8_T * NE_USED];
+// the graph verifier's workspace for NT rows (the wide verify's MoE uses NT = 16)
+template <int NT>
+struct q4_vws {
+    int8_t aq[NT * CY_ACT];
+    float as[NT * (CY_ACT / 32)];
+    int8_t hcr_aq[NT * HCR];
+    float hcr_as[NT * (HCR / 32)];
+    int ids[NT * NE_USED];
+    float wts[NT * NE_USED];
+    int ueid[NT * NE_USED];
+    int uslot[NT * NE_USED * NT];
+    unsigned int umask[NT * NE_USED];
     int nu;
     unsigned int xseq0;
-    float ple_g[V8_T * HC];
-    float ple_inv[V8_T * HC];
-    float best_v[V8_T * V8_VOCAB_BLOCKS];
-    int best_i[V8_T * V8_VOCAB_BLOCKS];
+    float ple_g[NT * HC];
+    float ple_inv[NT * HC];
+    float best_v[NT * V8_VOCAB_BLOCKS];
+    int best_i[NT * V8_VOCAB_BLOCKS];
     unsigned int px_done[2 * NL];
     q4_v8_meta meta;
 };
+using q4_v8_ws = q4_vws<V8_T>;
 
 // ---- 1. Embed + snapshot starting xseq ----
 __global__ void __launch_bounds__(256) k_v8_embed(const q4c_args * Ap, q4_v8_ws * ws) {
@@ -537,8 +540,8 @@ __global__ void __launch_bounds__(256) k_v8_hc_up(const q4c_args * Ap, q4_v8_ws 
 }
 
 // Quantize a D-wide vector per row (src_kind: 0=mixed + optional tap, 1=emb, 2=ao) -> ws->aq/as
-template <int SRC_KIND>
-__global__ void __launch_bounds__(512) k_v8_quant_d(const q4c_args * Ap, q4_v8_ws * ws, int tap) {
+template <int SRC_KIND, class WS = q4_v8_ws>
+__global__ void __launch_bounds__(512) k_v8_quant_d(const q4c_args * Ap, WS * ws, int tap) {
     const int t = blockIdx.x;
     const int tid = threadIdx.x;
     const float * src = SRC_KIND == 0 ? Ap[t].mixed : (SRC_KIND == 1 ? Ap[t].emb : Ap[t].ao);
@@ -983,8 +986,9 @@ __global__ void __launch_bounds__(256) k_v8_flash_reduce(const q4c_args * Ap, co
 }
 
 // ---- 7. MoE layer kernels ----
-template <int VT>
-__global__ void __launch_bounds__(256) k_v8_moe_gsus_router(const q4c_args * Ap, const q4_v8_ws * ws, int il) {
+// nr: the round's rows (at most VT); the rows past it are neither read nor written
+template <int VT, class WS = q4_v8_ws>
+__global__ void __launch_bounds__(256) k_v8_moe_gsus_router(const q4c_args * Ap, const WS * ws, int il, int nr) {
     constexpr int FL = FFE / 2, FSL = FFS / 2;
     const q4c_layer & L = Ap[0].L[il];
     const int tid = threadIdx.x, wave = tid >> 6, lane = tid & 63;
@@ -1002,6 +1006,7 @@ __global__ void __launch_bounds__(256) k_v8_moe_gsus_router(const q4c_args * Ap,
             if (lane == 0) {
                 #pragma unroll
                 for (int t = 0; t < VT; ++t) {
+                    if (t >= nr) break;
                     Ap[t].g[NE_USED * FL + r] = g_v[t];
                     Ap[t].u[NE_USED * FL + r] = u_v[t];
                 }
@@ -1022,7 +1027,7 @@ __global__ void __launch_bounds__(256) k_v8_moe_gsus_router(const q4c_args * Ap,
             asm volatile ("" : "+v"(w0.x) : "v"(w1.w));
             #pragma unroll
             for (int t = 0; t < VT; ++t) {
-                const float4 * xm = (const float4 *) Ap[t].mixed;
+                const float4 * xm = (const float4 *) Ap[t < nr ? t : 0].mixed;
                 const float4 x0 = xm[k + lane], x1 = xm[k + 64 + lane];
                 acc[t] = __builtin_fmaf(w0.x, x0.x, acc[t]); acc[t] = __builtin_fmaf(w0.y, x0.y, acc[t]);
                 acc[t] = __builtin_fmaf(w0.z, x0.z, acc[t]); acc[t] = __builtin_fmaf(w0.w, x0.w, acc[t]);
@@ -1033,7 +1038,7 @@ __global__ void __launch_bounds__(256) k_v8_moe_gsus_router(const q4c_args * Ap,
         #pragma unroll
         for (int t = 0; t < VT; ++t) {
             acc[t] = qz_wsum_dpp(acc[t]);
-            if (lane == 0) Ap[t].logits_r[rr] = acc[t];
+            if (lane == 0 && t < nr) Ap[t].logits_r[rr] = acc[t];
         }
     } else if (task == (FSL / 2) + NE) {
         const float * sgw = L.sgw;
@@ -1046,7 +1051,7 @@ __global__ void __launch_bounds__(256) k_v8_moe_gsus_router(const q4c_args * Ap,
             const float w0 = sgw[base], w1 = sgw[base + 512], w2 = sgw[base + 1024], w3 = sgw[base + 1536];
             #pragma unroll
             for (int t = 0; t < VT; ++t) {
-                const float * mx = Ap[t].mixed;
+                const float * mx = Ap[t < nr ? t : 0].mixed;
                 float s = 0.f;
                 s += w0 * mx[base];
                 s += w1 * mx[base + 512];
@@ -1058,19 +1063,20 @@ __global__ void __launch_bounds__(256) k_v8_moe_gsus_router(const q4c_args * Ap,
         }
         if (lane == 0) {
             #pragma unroll
-            for (int t = 0; t < VT; ++t) Ap[t].sg[0] = qr_sigm(tot[t]);
+            for (int t = 0; t < VT; ++t) if (t < nr) Ap[t].sg[0] = qr_sigm(tot[t]);
         }
     }
 }
 
-template <int VT>
-__global__ void __launch_bounds__(VT * 64) k_v8_moe_topk_dedup(const q4c_args * Ap, q4_v8_ws * ws) {
+template <int VT, class WS = q4_v8_ws>
+__global__ void __launch_bounds__(VT * 64) k_v8_moe_topk_dedup(const q4c_args * Ap, WS * ws, int nr) {
     __shared__ int s_ids[VT][NE_USED];
     const int tid = threadIdx.x, wave = tid >> 6, lane = tid & 63;
     const int t = wave;
+    const bool row_on = t < nr;
     float l[4], mx = -INFINITY;
     #pragma unroll
-    for (int j = 0; j < 4; j++) { l[j] = Ap[t].logits_r[lane + 64 * j]; mx = fmaxf(mx, l[j]); }
+    for (int j = 0; j < 4; j++) { l[j] = Ap[row_on ? t : 0].logits_r[lane + 64 * j]; mx = fmaxf(mx, l[j]); }
     mx = qr_wmax(mx);
     float s = 0.f;
     #pragma unroll
@@ -1100,13 +1106,48 @@ __global__ void __launch_bounds__(VT * 64) k_v8_moe_topk_dedup(const q4c_args * 
             if (bi == lane + j * 64) l[j] = -1.f;
     }
     if (lane < NE_USED) {
-        s_ids[t][lane] = idk;
+        s_ids[t][lane] = row_on ? idk : -1;
         ws->ids[t * NE_USED + lane] = idk;
         ws->wts[t * NE_USED + lane] = pk / sum * Ap[0].escale;
     }
     __syncthreads();
-    if (wave == 0) {
-        const bool active = lane < VT * NE_USED;
+    if constexpr (VT > 8) {
+        // more pairs than a wave: one thread per (row, slot) pair, the unique experts in the
+        // order of their first pair (as below; the order changes no row's sums)
+        __shared__ int s_wcnt[VT * NE_USED / 64];
+        const int p = tid;
+        const int np = nr * NE_USED;
+        const bool active = p < np;
+        const int eid = active ? s_ids[p / NE_USED][p % NE_USED] : -1;
+        bool keep = active;
+        for (int q = 0; keep && q < p; ++q)
+            if (s_ids[q / NE_USED][q % NE_USED] == eid) keep = false;
+        const unsigned long long kb = __ballot(keep);
+        if (p < VT * NE_USED && lane == 0) s_wcnt[wave] = __popcll(kb);
+        __syncthreads();
+        if (keep) {
+            int u = __popcll(kb & ((1ull << lane) - 1));
+            for (int w = 0; w < wave; ++w) u += s_wcnt[w];
+            ws->ueid[u] = eid;
+            unsigned int mask = 0;
+            for (int r = 0; r < VT; ++r) {
+                int match = -1;
+                if (r < nr)
+                    for (int k = 0; k < NE_USED; ++k)
+                        if (s_ids[r][k] == eid) match = k;
+                ws->uslot[u * VT + r] = match;
+                if (match >= 0) mask |= (1u << r);
+            }
+            ws->umask[u] = mask;
+        }
+        if (tid == 0) {
+            int nu = 0;
+            for (int w = 0; w < VT * NE_USED / 64; ++w) nu += s_wcnt[w];
+            ws->nu = nu;
+        }
+        return;
+    } else if (wave == 0) {
+        const bool active = lane < nr * NE_USED;
         const int rt = active ? (lane / NE_USED) : 0;
         const int slot = active ? (lane % NE_USED) : 0;
         const int eid = active ? s_ids[rt][slot] : -1;
@@ -1141,15 +1182,15 @@ __global__ void __launch_bounds__(VT * 64) k_v8_moe_topk_dedup(const q4c_args * 
 }
 
 // High-occupancy deduplicated MoE gate+up (120 blocks x 512 threads = 16 waves/CU, <=64 VGPRs, 0 spills!)
-template <int VT>
-__global__ void __launch_bounds__(512, 2) k_v8_moe_geue(const q4c_args * Ap, const q4_v8_ws * ws, int il) {
+template <int VT, class WS = q4_v8_ws>
+__global__ void __launch_bounds__(512, VT > 8 ? 1 : 2) k_v8_moe_geue(const q4c_args * Ap, const WS * ws, int il) {
     constexpr int FL = FFE / 2;
     __shared__ uint4 s_aq[VT * (D / 16)];
     __shared__ float s_as[VT * (D / 32)];
     const int tid = threadIdx.x, wave = tid >> 6, lane = tid & 63;
     const uint4 * av4 = reinterpret_cast<const uint4 *>(ws->aq);
     for (int i = tid; i < VT * (D / 16); i += 512) s_aq[i] = av4[i];
-    if (tid < VT * (D / 32)) s_as[tid] = ws->as[tid];
+    for (int i = tid; i < VT * (D / 32); i += 512) s_as[i] = ws->as[i];
     __syncthreads();
 
     const q4c_layer & L = Ap[0].L[il];
@@ -1241,7 +1282,8 @@ __global__ void __launch_bounds__(512, 2) k_v8_moe_geue(const q4c_args * Ap, con
     }
 }
 
-__global__ void __launch_bounds__(512) k_v8_moe_quant(const q4c_args * Ap, q4_v8_ws * ws) {
+template <class WS = q4_v8_ws>
+__global__ void __launch_bounds__(512) k_v8_moe_quant(const q4c_args * Ap, WS * ws) {
     const int t = blockIdx.x;
     const int tid = threadIdx.x;
     auto q4_act = [&](int idx4) {
@@ -1267,8 +1309,8 @@ __global__ void __launch_bounds__(512) k_v8_moe_quant(const q4c_args * Ap, q4_v8
 
 // Zero-tail single-wave MoE down: 128 blocks x 256 threads, <=19.25 KB LDS (9.5 KB for VT=4) -> >=3 blocks/CU (ZERO tail!),
 // register-cached r_down[VT] (replaces s_down!), 2-ahead pipelined 16-lane contiguous HBM streaming!
-template <int VT>
-__global__ void __launch_bounds__(256, 3) k_v8_moe_down(const q4c_args * Ap, const q4_v8_ws * ws, int il) {
+template <int VT, class WS = q4_v8_ws>
+__global__ void __launch_bounds__(256, VT > 8 ? 1 : 3) k_v8_moe_down(const q4c_args * Ap, const WS * ws, int il, int nr) {
     constexpr int FL = FFE / 2;
     constexpr int ACT_E16 = NE_USED * (FL / 16); // 128 uint4s/row (routed experts only; shared read once at end)
     constexpr int ACT_E32 = NE_USED * (FL / 32); // 64 floats/row
@@ -1308,7 +1350,7 @@ __global__ void __launch_bounds__(256, 3) k_v8_moe_down(const q4c_args * Ap, con
     const q4c_layer & L = Ap[0].L[il];
     float sg_v[VT];
     #pragma unroll
-    for (int t = 0; t < VT; ++t) sg_v[t] = Ap[t].sg[0];
+    for (int t = 0; t < VT; ++t) sg_v[t] = t < nr ? Ap[t].sg[0] : 0.f;
     const char * dev_base = qz_sptr((const char *) L.de.v);
     const __half * des_base = qz_sptr(L.de.s);
     const int64_t deldv = L.de.ldv;
@@ -1364,7 +1406,7 @@ __global__ void __launch_bounds__(256, 3) k_v8_moe_down(const q4c_args * Ap, con
         const float sw = __half2float(__ushort_as_half(sh));
         const int base_lane = sub * 16;
         #pragma unroll 1
-        for (int t = 0; t < VT; ++t) {
+        for (int t = 0; t < nr; ++t) {
             const uint4 av = *(const uint4 *) (ws->aq + t * CY_ACT + NE_USED * FL + li * 16);
             const float sa = ws->as[t * (CY_ACT / 32) + NE_USED * (FL / 32) + k32];
             const float sh_v = sg_v[t] * v8_dot256_16lane(w, sw, av, sa, li);
@@ -1720,14 +1762,14 @@ static inline void q4_vg_enqueue(const q4c_args & Ah, const q4c_args * verify_d,
             }
         } else {
             constexpr int FSL = FFS / 2;
-            hipLaunchKernelGGL((k_v8_moe_gsus_router<VT>), dim3(((FSL / 2) + NE + 1 + 3) / 4), dim3(256), 0, st, verify_d, ws_d, il);
+            hipLaunchKernelGGL((k_v8_moe_gsus_router<VT>), dim3(((FSL / 2) + NE + 1 + 3) / 4), dim3(256), 0, st, verify_d, ws_d, il, VT);
             Q4VGM(8);
-            hipLaunchKernelGGL((k_v8_moe_topk_dedup<VT>), dim3(1), dim3(VT * 64), 0, st, verify_d, ws_d);
+            hipLaunchKernelGGL((k_v8_moe_topk_dedup<VT>), dim3(1), dim3(VT * 64), 0, st, verify_d, ws_d, VT);
             Q4VGM(9);
             hipLaunchKernelGGL((k_v8_moe_geue<VT>), dim3(120), dim3(512), 0, st, verify_d, ws_d, il);
             Q4VGM(10);
-            hipLaunchKernelGGL(k_v8_moe_quant, dim3(VT), dim3(512), 0, st, verify_d, ws_d);
-            hipLaunchKernelGGL((k_v8_moe_down<VT>), dim3(128), dim3(256), 0, st, verify_d, ws_d, il);
+            hipLaunchKernelGGL(k_v8_moe_quant<>, dim3(VT), dim3(512), 0, st, verify_d, ws_d);
+            hipLaunchKernelGGL((k_v8_moe_down<VT>), dim3(128), dim3(256), 0, st, verify_d, ws_d, il, VT);
             Q4VGM(11);
         }
 

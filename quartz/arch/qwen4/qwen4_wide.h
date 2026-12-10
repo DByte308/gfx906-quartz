@@ -218,3 +218,29 @@ static inline void q4w_attn(const q4c_args * Ap, const q4w_meta * wm, const q4w_
     hipLaunchKernelGGL(k_w_flash, dim3(ns, R), dim3(512), 0, st, Ap, wm, il, ns);
     hipLaunchKernelGGL(k_w_flash_reduce, dim3(R * QR_HQL), dim3(256), 0, st, Ap, wm, il, ns);
 }
+
+// ---- MoE (the graph verifier's kernels at up to QW_G rows a launch) ----
+constexpr int QW_G = 16;
+using q4w_ws = q4_vws<QW_G>;
+
+// the MoE of layer il for rows 0 .. nr - 1 (nr <= VT): each row's mixed (the router and the
+// shared expert's gate) and ws->aq / as (its quantized mixed) in, its part out. A row's
+// sums are the graph verifier's for that row, whatever the others in the launch.
+// mark(k): an optional hook between the kernels (k = 0..4: router, top-k, gate/up, quant, down)
+template <int VT>
+static inline void q4w_moe(const q4c_args * Ap, q4_vws<VT> * ws, int il, int nr, hipStream_t st,
+                           const std::function<void(int)> & mark = nullptr) {
+    using WS = q4_vws<VT>;
+    constexpr int FSL = FFS / 2;
+    auto mk = [&](int k) { if (mark) mark(k); };
+    hipLaunchKernelGGL((k_v8_moe_gsus_router<VT, WS>), dim3(((FSL / 2) + NE + 1 + 3) / 4), dim3(256), 0, st, Ap, ws, il, nr);
+    mk(0);
+    hipLaunchKernelGGL((k_v8_moe_topk_dedup<VT, WS>), dim3(1), dim3(VT * 64), 0, st, Ap, ws, nr);
+    mk(1);
+    hipLaunchKernelGGL((k_v8_moe_geue<VT, WS>), dim3(120), dim3(512), 0, st, Ap, ws, il);
+    mk(2);
+    hipLaunchKernelGGL(k_v8_moe_quant<WS>, dim3(nr), dim3(512), 0, st, Ap, ws);
+    mk(3);
+    hipLaunchKernelGGL((k_v8_moe_down<VT, WS>), dim3(128), dim3(256), 0, st, Ap, ws, il, nr);
+    mk(4);
+}

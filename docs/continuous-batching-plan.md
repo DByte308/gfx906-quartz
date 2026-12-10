@@ -337,6 +337,24 @@ stream's tokens a round guessed at 2.6 with 4 rows, 3.3 with 8) and a batched dr
 ~385 vs 345 (+12%); 2 x 8 ~250 vs 242 (+3%). Inkling gains more from its wide verify
 because its 8-row kernel costs ~4 ms a row against Qwen4's ~2.4.
 
+Wide verify, piece 2 (MoE, 2026-12-10): the graph verifier's MoE kernels templated on the
+rows a launch holds (`q4_vws<NT>`, up to 16) with a runtime row count, the expert dedup
+block-wide past 8 rows (`q4w_moe`). `QZ_Q4_MSCHK=4`: 16 and 12 rows (two input sets in one
+launch) bit-equal per row to the 8-row kernels. Measured, 40 layers, card 0 (ms):
+
+| rows | router | top-k | experts gate/up | quant | experts down | total |
+|---|---|---|---|---|---|---|
+| 8 | 1.28 | 0.54 | 2.8 | 0.4 | 2.6 | 7.6 |
+| 16 | 2.5-3.1 | 1.3 | 5.8-6.7 | 0.5 | 9.5 | 20.2 |
+
+16 rows in one launch cost more than two 8-row launches (15.2): down holds the 16 rows'
+activations in LDS (35 KB, one 4-wave block per CU against three at 8 rows), the router is
+per-row compute, gate/up follows the experts the rows touch (~2x). Even at its floor
+(~2x the weight reads, ~10.5 ms for 16 rows) a 16-row round lands near 26 ms, and as
+measured near 31 ms: 8 streams x 2 rows with DFlash2 ~390-465 t/s against 420 plain, 4 x 4
+~300-360 against 345. The projection above (24 ms) assumed the experts' cost grows only
+with their union; on these kernels a row's compute grows with it too.
+
 ## Earlier phase notes (Qwen3.8 and Inkling, slice path)
 
 ### Qwen3.8 (now step C)
