@@ -576,16 +576,55 @@ Speed (9 greedy streams on 8 slots, 80 tokens each):
 | batch megakernel (no drafts) | 305 | 24.6 | 18.1 | 17.9 |
 | wide + DFlash2 (8 x 2 rows, 0.71 accepted) | 275 | 43.2 | 31.1 | 22.5 |
 
-2 streams: 124 t/s (2.1 accepted of 7, 25 ms/rnd) against 131. The drafts are proposed
-one stream at a time, 1.4 ms each: 11 ms of an 8-stream round, as expected. The
-scheduler's per-round work outside the round grows to 12 ms (6.5 without drafts).
+2 streams: 124 t/s (2.1 accepted of 7, 25 ms/rnd) against 131. The drafts were proposed
+one stream at a time, 1.4 ms each: 11 ms of an 8-stream round. (These gate runs are short
+and include the graphs' captures; the steady-state numbers are below.)
 
-Next (5b):
-- a batched proposal: one drafter pass over all the streams' 8-row blocks, each with
-  its own position and ring;
-- trim the per-round host work (the MTP history copies, which a drafting stream does not
-  need, and the syncs around the fill);
-- at 2 to 4 streams, more rows a stream (the 16-row cap).
+#### Piece 5b: one drafter pass for all the streams (2026-12-10)
+
+`q4_df_fast::propose_streams` runs the drafter once over up to 8 streams' 8-row blocks:
+- Every drafter kernel takes a stream index: `blockIdx.z`, or for the GEMVs and the vocab
+  head an interleaved block index (`z = blockIdx.x % NS`). Stream z works on its own
+  buffers at z times a fixed stride (`DFF_SX`, `DFF_SG`, ...), with its own meta and peer
+  flags. Its drafter ring comes from a table (`ring_tab`), so one graph per stream count
+  serves every set of slots. The attention grid is the full `DFF_NSPL`: each stream keeps
+  its own split count.
+- With one stream at z = 0 the kernels are the solo ones; `enqueue_card` is now
+  `enqueue_bufs` over the solo buffers.
+- `QZ_DF_BCHK=1` also runs every stream's solo proposal and compares: all 328 batched
+  proposals in the gate equal their solo ones. The gate's greedy outputs differ from solo
+  at the same characters as the batch path without drafts (the near tie).
+
+A pass costs 1.3 ms for one stream, 2.0 for 2, 3.4 for 4, 6.1 for 8 (11 one at a time).
+`QZ_DF_PROF=1` times its phases on card 0 (direct launches): 8 streams, layers 2.7 ms and
+vocab head 3.2 (2 streams: 1.2, 0.8). The vocab head costs 0.4 ms a stream whatever the
+batch: each stream's blocks read the 254 MB head again. Loading those rows into L2 for
+the other streams (no streaming hint) changed nothing.
+
+Steady state (`q4_dfbench`: warm graphs, S greedy streams x 256 tokens, wall clock):
+
+| streams | batch megakernel | wide + DFlash2 | accepted a stream |
+|---|---|---|---|
+| 2 | 233 t/s | 226 | 1.9 of 7 |
+| 4 | 310 | 349 (+13%) | 1.56 of 3 |
+| 8 | 364 | 408 (+12%) | 0.76 of 1 |
+
+An 8-stream round: wide verify 22.1 ms (16 rows), drafter 6.1, ring fill 0.65.
+`QZ_Q4_WPROF=1` splits the wide round: host prep 0.04 ms and the graph's run 20-22 ms.
+MSCHK 7's timings were labelled with round 1's rows but timed round 2's (fewer rows since
+5a); the label is fixed. The 16-row round is ~20-22 ms, as piece 4 measured.
+
+Where the rest is (next):
+- the vocab head over several streams per block: logits from a multi-row GEMV (the same
+  dot order, so the same values), then a per-chunk top-32. About 2 ms of an 8-stream
+  round.
+- the drafter layers' GEMVs, the same way (2.7 ms at 8 streams, direct).
+- rows by acceptance: 8 streams x 2 rows accept 0.76 of 1, while 4 x 4 leave half
+  unused. Share the 16 rows by each stream's recent acceptance.
+- 2 streams lose 3%: a 16-row round (20 ms) for ~2.9 tokens a stream.
+- a stream that runs a megakernel round falls behind in its drafter ring and stops
+  drafting, so `QZ_Q4_WIDE_DF` runs every round wide. Mixing the two needs the ring
+  filled from the megakernel's rows (it has no taps).
 
 #### Later optimizations (parked 2026-12-10; after the wide round and DFlash2 work)
 

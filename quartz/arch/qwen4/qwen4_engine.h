@@ -787,6 +787,10 @@ struct q4c_engine : qr_engine {
     // (else each row's logits). R = sum nrow <= QW_G, every nrow[s] <= Q4_TMAX.
     void wide_round(int NS, const int * slots, const int * nrow, const int * toks, const int * pos0,
                     const int * prev1, const int * prev2, const int * n_rep, int * best_out, bool taps = false) {
+        static const bool wprof = qz_env_on("QZ_Q4_WPROF");
+        static double wp_ms[4] = {};
+        static int wp_n = 0, wp_cap = 0, wp_re = 0;
+        const auto wt0 = std::chrono::steady_clock::now();
         wide_init();
         q4w_meta & m = *Y[0].w_meta_h;
         m = q4w_meta{};
@@ -838,6 +842,7 @@ struct q4c_engine : qr_engine {
                 re = true;
             }
             if (re) QR_CHECK(hipMemcpy(Q.w_args_d, Q.w_args, (size_t) R * sizeof(q4c_args), hipMemcpyHostToDevice));
+            if (re && c == 0) wp_re++;
             if (c > 0) *Q.w_meta_h = m;
             QR_CHECK(hipMemcpyAsync(Q.w_meta_d, Q.w_meta_h, sizeof(q4w_meta), hipMemcpyHostToDevice, Q.v8_st));
         }
@@ -847,6 +852,7 @@ struct q4c_engine : qr_engine {
             k.R = R; k.NS = NS; k.sp = sp_any; k.ncu = Y[c].ncu; k.ob = Y[c].w_best_d; k.st = Y[c].v8_st; k.taps = taps;
             return k;
         };
+        const auto wt1 = std::chrono::steady_clock::now();
         const int key = R | (NS << 8) | ((sp_any ? 1 : 0) << 16) | ((taps ? 1 : 0) << 17);
         bool use_gr = wide_graphs;
         hipGraphExec_t ge[QZ_NC] = {};
@@ -866,7 +872,9 @@ struct q4c_engine : qr_engine {
                 break;
             }
             Q.w_graph.push_back({key, ge[c]});
+            if (c == 0) wp_cap++;
         }
+        const auto wt2 = std::chrono::steady_clock::now();
         if (use_gr) {
             for (int c = 0; c < QZ_NC; ++c) { on(c); QR_CHECK(hipGraphLaunch(ge[c], Y[c].v8_st)); }
         } else {   // sublayer by sublayer across the cards: neither queue fills while the other waits
@@ -883,6 +891,14 @@ struct q4c_engine : qr_engine {
         for (int c = 0; c < QZ_NC; ++c) { on(c); QR_CHECK(hipStreamSynchronize(Y[c].v8_st)); }
         for (int c = 0; c < QZ_NC; ++c) { on(c); qz_xerr_check(c, Y[c].h.xerr, (long long) pos0[0]); }
         if (best_out) memcpy(best_out, Y[0].w_best_h, (size_t) R * sizeof(int));
+        if (wprof) {
+            const auto wt3 = std::chrono::steady_clock::now();
+            const auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+            wp_ms[0] += ms(wt0, wt1); wp_ms[1] += ms(wt1, wt2); wp_ms[2] += ms(wt2, wt3);
+            if (++wp_n % 100 == 0)
+                fprintf(stderr, "qwen4 wide round: %d rounds, prep %.2f capture %.2f run %.2f ms a round; %d captures, %d rebinds\n",
+                        wp_n, wp_ms[0] / wp_n, wp_ms[1] / wp_n, wp_ms[2] / wp_n, wp_cap, wp_re);
+        }
     }
 
     void bind_slot_recr(int c, int sl, q4c_args & dst) const {

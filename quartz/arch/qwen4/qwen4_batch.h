@@ -263,7 +263,9 @@ void q4_ctx::decode_batch(qz_req * const * rs, int n) {
     static const bool wide_df = qz_env_on("QZ_Q4_WIDE_DF");
     const bool df_batch = wide_df && engine.df_cache && fast_draft && engine.Y[0].v8_ws && engine.Y[1].v8_ws;
     double df_prop_ms = 0, df_fill_ms = 0;
-    long df_props = 0, df_acc = 0;
+    long df_props = 0, df_acc = 0, df_calls = 0, df_chk = 0, df_bad = 0;
+    double df_ms_n[Q4_BMAX + 1] = {};
+    int df_cnt_n[Q4_BMAX + 1] = {};
 
     ops.round = [&](std::vector<q4_bstream *> & L) {
         const int S = (int) L.size();
@@ -295,24 +297,63 @@ void q4_ctx::decode_batch(qz_req * const * rs, int n) {
                 if (m.dfe != b.pos || m.dfe - m.dfb < 16) T = 1;   // its ring does not hold the rows before it
                 if (T >= 2 && !grow_slot(b.set, std::min(b.pos + T, engine.capacity - 1))) T = 1;
             }
-            if (T >= 2) {
+            nrow[j] = T;
+            R += T;
+        }
+        // the drafting streams' proposals, one batched drafter pass (QZ_DF_BCHK=1: each also
+        // solo, compared)
+        {
+            int nd = 0, dz[Q4_BMAX], anc[Q4_BMAX], dpos[Q4_BMAX];
+            const __half * rk[Q4_BMAX][2], * rv[Q4_BMAX][2];
+            for (int j = 0; j < S; ++j) {
+                if (nrow[j] < 2) continue;
+                const q4_bstream & b = *L[j];
+                dz[nd] = j; anc[nd] = b.anchor; dpos[nd] = b.pos;
+                for (int c = 0; c < 2; ++c) {
+                    rk[nd][c] = engine.df_cache->cards[c].slot_k[b.set];
+                    rv[nd][c] = engine.df_cache->cards[c].slot_v[b.set];
+                }
+                ++nd;
+            }
+            if (nd) {
                 const auto p0 = std::chrono::steady_clock::now();
-                std::array<int, DFF_P> draft{};
                 const char * emb_v[2] = {reinterpret_cast<const char *>(engine.C[0].emb_v), reinterpret_cast<const char *>(engine.C[1].emb_v)};
                 const __half * emb_s[2] = {engine.C[0].emb_s, engine.C[1].emb_s};
                 const char * out_v[2] = {reinterpret_cast<const char *>(engine.C[0].out_w.v), reinterpret_cast<const char *>(engine.C[1].out_w.v)};
                 const __half * out_s[2] = {engine.C[0].out_w.s, engine.C[1].out_w.s};
                 const double * inv_freq[2] = {engine.df_cache->cards[0].freq, engine.df_cache->cards[1].freq};
-                const __half * rk[2] = {engine.df_cache->cards[0].slot_k[b.set], engine.df_cache->cards[1].slot_k[b.set]};
-                const __half * rv[2] = {engine.df_cache->cards[0].slot_v[b.set], engine.df_cache->cards[1].slot_v[b.set]};
-                if (!fast_draft->propose_checked(b.anchor, b.pos, emb_v, emb_s, out_v, out_s, inv_freq, rk, rv, draft, nullptr, nullptr))
+                std::array<int, DFF_P> drafts[Q4_BMAX];
+                static const bool solo_props = qz_env_on("QZ_DF_SOLO");
+                if (solo_props) {
+                    for (int z = 0; z < nd; ++z)
+                        if (!fast_draft->propose_checked(anc[z], dpos[z], emb_v, emb_s, out_v, out_s, inv_freq, rk[z], rv[z], drafts[z], nullptr, nullptr))
+                            throw qr_error{};
+                } else if (!fast_draft->propose_streams(nd, anc, dpos, emb_v, emb_s, out_v, out_s, inv_freq, rk, rv, drafts)) {
                     throw qr_error{};
-                for (int k = 1; k < T; ++k) vtoks[R + k] = draft[k - 1];
-                df_prop_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - p0).count();
-                df_props++;
+                }
+                const double pms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - p0).count();
+                df_prop_ms += pms;
+                if (df_cnt_n[nd]++ > 0) df_ms_n[nd] += pms;   // the first: its graph's capture
+                df_props += nd;
+                df_calls++;
+                static const bool bchk = qz_env_on("QZ_DF_BCHK");
+                if (bchk && !solo_props) {
+                    for (int z = 0; z < nd; ++z) {
+                        std::array<int, DFF_P> ref{};
+                        if (!fast_draft->propose_checked(anc[z], dpos[z], emb_v, emb_s, out_v, out_s, inv_freq, rk[z], rv[z], ref, nullptr, nullptr))
+                            throw qr_error{};
+                        df_chk++;
+                        if (ref != drafts[z]) {
+                            df_bad++;
+                            fprintf(stderr, "qwen4 dflash2 batched: stream %d/%d pos %d differs from its solo proposal\n", z, nd, dpos[z]);
+                        }
+                    }
+                }
+                for (int z = 0; z < nd; ++z) {
+                    const int j = dz[z];
+                    for (int k = 1; k < nrow[j]; ++k) vtoks[r0[j] + k] = drafts[z][k - 1];
+                }
             }
-            nrow[j] = T;
-            R += T;
         }
         if (engine.use_mtp) {
             for (int j = 0; j < S; ++j) {
@@ -463,10 +504,14 @@ void q4_ctx::decode_batch(qz_req * const * rs, int n) {
         snprintf(b, sizeof b, ", %.2f batch_step", pf_n ? pf_step / pf_n : 0.0);
         std::string o(b);
         if (df_props) {
-            char d[160];
-            snprintf(d, sizeof d, ", drafts %ld (%.2f ms each, %.2f accepted), %.2f fill/rnd",
-                     df_props, df_prop_ms / df_props, (double) df_acc / df_props, pf_n ? df_fill_ms / pf_n : 0.0);
+            char d[256];
+            snprintf(d, sizeof d, ", drafts %ld in %ld passes (%.2f ms a pass, %.2f accepted), %.2f fill/rnd%s",
+                     df_props, df_calls, df_prop_ms / std::max(1L, df_calls), (double) df_acc / df_props, pf_n ? df_fill_ms / pf_n : 0.0,
+                     df_chk ? (df_bad ? ", BATCHED PROPOSALS DIFFER" : ", batched proposals = solo") : "");
             o += d;
+            o += " | pass ms by streams:";
+            for (int n = 1; n <= Q4_BMAX; ++n)
+                if (df_cnt_n[n] > 1) { snprintf(d, sizeof d, " %d:%.2f", n, df_ms_n[n] / (df_cnt_n[n] - 1)); o += d; }
         }
         return o;
     };
@@ -1945,7 +1990,7 @@ void q4_ctx::mschk(int anchor, int pos) {
                     v.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a0).count());
                 }
                 std::sort(v.begin(), v.end());
-                snprintf(b, sizeof b, " %s(R%d) %.2f", sh.name, R, v[2]);
+                snprintf(b, sizeof b, " %s(R%d) %.2f", sh.name, R2, v[2]);
                 wt += b;
             }
             for (int j = 0; j < NS; ++j) clear_slot(j);

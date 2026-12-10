@@ -76,6 +76,18 @@ struct df_round_meta {
     df_samp_cfg smp;
 };
 
+// The batched proposal (propose_streams): stream z = blockIdx.z (or an interleaved block
+// index) works on its own buffers at z times these strides, its own meta and ring; z = 0
+// is the solo proposal, unchanged.
+inline constexpr int DFF_NSB   = 8;                    // most streams in one batched proposal
+inline constexpr size_t DFF_SX = (size_t)DFF_T * DFF_D;           // x, norm, part, peer_part
+inline constexpr size_t DFF_SC = (size_t)DFF_T * DFF_DYN;         // coeff
+inline constexpr size_t DFF_SQ = (size_t)DFF_T * DFF_HQL * DFF_HD; // q
+inline constexpr size_t DFF_SK = (size_t)DFF_T * DFF_HD;          // k, v
+inline constexpr size_t DFF_SG = (size_t)DFF_T * DFF_FFL;         // gate, up, aq (bytes)
+inline constexpr size_t DFF_SS = DFF_SG / 32;                     // as
+inline constexpr size_t DFF_SR = (size_t)DFF_T * (DFF_HD / 2);    // rope_cs
+
 // Monotonic peer flag helpers (safe inside captured HIP graphs, works for P2P and host mailboxes).
 __device__ __forceinline__ void dff_xsig_set(unsigned * peer_flag, unsigned tok) {
     __threadfence_system();
@@ -98,6 +110,7 @@ __device__ __forceinline__ void dff_xwait(const unsigned * flag, unsigned tok, i
 __global__ void __launch_bounds__(512) dff_pcopy4_xflag(
         float4 * __restrict__ dst, const float4 * __restrict__ src, int n4,
         unsigned * __restrict__ peer_flag, const df_round_meta * __restrict__ meta) {
+    { const int z = blockIdx.z; dst += z * (DFF_SX / 4); src += z * (DFF_SX / 4); peer_flag += z; meta += z; }
     const int tid = threadIdx.x;
     #pragma unroll
     for (int i = tid; i < n4; i += 512) dst[i] = src[i];
@@ -124,6 +137,7 @@ __global__ void __launch_bounds__(256) dff_embed_norm_quant(
         const float * __restrict__ nw, float eps,
         float * __restrict__ x_out, float * __restrict__ norm_out,
         unsigned char * __restrict__ aq, float * __restrict__ as) {
+    { const int z = blockIdx.z; meta += z; x_out += z * DFF_SX; norm_out += z * DFF_SX; aq += z * DFF_SG; as += z * DFF_SS; }
     __shared__ double waves[4];
     const int row = blockIdx.x;
     const int tid = threadIdx.x;
@@ -186,6 +200,7 @@ __global__ void __launch_bounds__(256) dff_conv_in_quant(
         const float * __restrict__ norm, const float * __restrict__ dyn,
         const float * __restrict__ base,
         unsigned char * __restrict__ aq, float * __restrict__ as) {
+    { const int z = blockIdx.z; norm += z * DFF_SX; dyn += z * DFF_SC; aq += z * DFF_SG; as += z * DFF_SS; }
     const int row = blockIdx.x;
     const int tid = threadIdx.x;
     const float * drow = dyn + (size_t)row * DFF_DYN;  // side 0
@@ -344,8 +359,13 @@ __device__ __forceinline__ void dff_isa_dot8x2(
 template <int NW, int NU, int CACHE = 0, int MIN_W = 2, bool DB = false>
 __global__ void __launch_bounds__(64 * NW, MIN_W) dff_gemv_isa8x2(
         const unsigned char * __restrict__ a_vals, const float * __restrict__ a_scal,
-        int K, dff_segs G, int ngr) {
+        int K, dff_segs G, int ngr, int NS = 1) {
     constexpr int NC = (2 * NU) / 64;
+    // streams interleaved in the block order (z = blockIdx.x % NS): the blocks of one weight
+    // tile run together and share its reads in L2
+    const int z = (int)blockIdx.x % NS, bx = (int)blockIdx.x / NS;
+    a_vals += (size_t)z * DFF_SG;   // the activations' stride, whatever K
+    a_scal += (size_t)z * DFF_SS;
     constexpr int STRIDE_B = 2 * NU * 16; // bytes between consecutive T rows in lsa
 
     __shared__ uint4 lsa[DFF_T * 2 * NU];
@@ -366,15 +386,15 @@ __global__ void __launch_bounds__(64 * NW, MIN_W) dff_gemv_isa8x2(
     const unsigned lds_a_base = (unsigned)(size_t)&lsa[lane];
     const unsigned lds_s_base = (unsigned)(size_t)&lsf[(lane >> 1) * DFF_T];
 
-    const int stride_w = gridDim.x * NW;
-    for (int gw = __builtin_amdgcn_readfirstlane(blockIdx.x * NW + wave); gw < ngr; gw += stride_w) {
+    const int stride_w = ((int)gridDim.x / NS) * NW;
+    for (int gw = __builtin_amdgcn_readfirstlane(bx * NW + wave); gw < ngr; gw += stride_w) {
         int seg = 0;
         #pragma unroll
         for (int j = 1; j < 3; ++j) if (j < G.n && gw >= G.s[j].b0) seg = j;
         const char * w_vals = G.s[seg].w;
         const __half * w_scal = G.s[seg].ws;
         const int N = G.s[seg].N;
-        float * y = G.s[seg].y;
+        float * y = G.s[seg].y + (size_t)z * DFF_T * N;
         const int r0 = (gw - G.s[seg].b0) * 2;
 
         const __amdgpu_buffer_rsrc_t rw = __builtin_amdgcn_make_buffer_rsrc(
@@ -448,6 +468,7 @@ __global__ void __launch_bounds__(64) dff_qk_norm_rope(
         float * __restrict__ q, const float * __restrict__ qw,
         float * __restrict__ k, const float * __restrict__ kw,
         const float2 * __restrict__ rope_cs, float eps) {
+    { const int z = blockIdx.z; q += z * DFF_SQ; k += z * DFF_SK; rope_cs += z * DFF_SR; }
     const int h = blockIdx.x;
     const int row = blockIdx.y;
     const int r = threadIdx.x;
@@ -494,9 +515,16 @@ __device__ __forceinline__ void dff_unpack_h8(uint4 h, float4 & f0, float4 & f1)
 __global__ void __launch_bounds__(256, 3) dff_attn_split(
         const float * __restrict__ q, const float * __restrict__ kb, const float * __restrict__ vb,
         const __half * __restrict__ ring_k, const __half * __restrict__ ring_v,
-        const df_round_meta * __restrict__ meta, float * __restrict__ part) {
+        const df_round_meta * __restrict__ meta, float * __restrict__ part,
+        const __half * const * __restrict__ ring_tab = nullptr, size_t ring_off = 0) {
     __shared__ float4 ks[DFF_ATILE][DFF_HD / 4]; // 16 * 32 * 16B = 8 KB
     __shared__ float4 vs[DFF_ATILE][DFF_HD / 4]; // 16 * 32 * 16B = 8 KB
+    {
+        const int z = blockIdx.z;
+        q += z * DFF_SQ; kb += z * DFF_SK; vb += z * DFF_SK; meta += z;
+        part += (size_t)z * DFF_NSPL * DFF_NQV * DFF_PW;
+        if (ring_tab) { ring_k = ring_tab[2 * z] + ring_off; ring_v = ring_tab[2 * z + 1] + ring_off; }
+    }
 
     const int sp = blockIdx.x;
     const int hg = blockIdx.y;       // 0: Q heads 0..3, 1: Q heads 4..7
@@ -659,6 +687,7 @@ __global__ void __launch_bounds__(256, 3) dff_attn_split(
 __global__ void __launch_bounds__(128) dff_attn_merge_quant(
         const float * __restrict__ part, const df_round_meta * __restrict__ meta,
         unsigned char * __restrict__ aq, float * __restrict__ as) {
+    { const int z = blockIdx.z; part += (size_t)z * DFF_NSPL * DFF_NQV * DFF_PW; meta += z; aq += z * DFF_SG; as += z * DFF_SS; }
     const int nspl = meta->nspl;
     const int h = blockIdx.x;
     const int r = blockIdx.y;
@@ -699,6 +728,13 @@ __global__ void __launch_bounds__(256) dff_xadd_conv_out_norm_quant(
         float * __restrict__ x, const float * __restrict__ nw, float eps,
         float * __restrict__ norm_out, unsigned char * __restrict__ aq, float * __restrict__ as,
         bool is_final) {
+    {
+        const int z = blockIdx.z;
+        part += z * DFF_SX; peer_part += z * DFF_SX; meta += z; dyn += z * DFF_SC; x += z * DFF_SX;
+        if (my_flag) my_flag += z;
+        if (norm_out) norm_out += z * DFF_SX;
+        aq += z * DFF_SG; as += z * DFF_SS;
+    }
     __shared__ double waves[4];
     const int row = blockIdx.x;
     const int tid = threadIdx.x;
@@ -927,7 +963,11 @@ __global__ void __launch_bounds__(256, 3) dff_vocab_gemv_top32(
         const char * __restrict__ out_v, const __half * __restrict__ out_s,
         const char * __restrict__ sel_v, const __half * __restrict__ sel_s,
         float * __restrict__ sel_gate,
-        float * __restrict__ pv, int * __restrict__ pi, int id0) {
+        float * __restrict__ pv, int * __restrict__ pi, int id0, int NS = 1) {
+    const int z = (int)blockIdx.x % NS, bx = (int)blockIdx.x / NS;
+    a_vals += z * DFF_SG; a_scal += z * DFF_SS;
+    if (sel_gate) sel_gate += (size_t)z * DFF_P * DFF_RANK;
+    pv += (size_t)z * DFF_P * DFF_TK_NCH * DFF_TOP; pi += (size_t)z * DFF_P * DFF_TK_NCH * DFF_TOP;
     constexpr int CAND_CAP = 32; // 4 iters * 4 waves * 2 rows = 32 max pushes -> cannot overflow!
     __shared__ uint4 lsa[DFF_P * 128];
     __shared__ float lsf[64 * 8];
@@ -975,7 +1015,7 @@ __global__ void __launch_bounds__(256, 3) dff_vocab_gemv_top32(
 
     constexpr int ROWS_PER_BLK = ((DFF_VL + DFF_VOC_BLK - 1) / DFF_VOC_BLK + 7) & ~7; // 696
     constexpr int N_ITERS      = ROWS_PER_BLK / 8; // 87
-    const int blk_r0 = blockIdx.x * ROWS_PER_BLK;
+    const int blk_r0 = bx * ROWS_PER_BLK;
     const int blk_r1 = min(blk_r0 + ROWS_PER_BLK, DFF_VL);
     const int r_init = blk_r0 + wave * 2;
 
@@ -1060,15 +1100,15 @@ __global__ void __launch_bounds__(256, 3) dff_vocab_gemv_top32(
     for (int vt = wave; vt < DFF_P; vt += 4) {
         compact_row(vt);
         if (lane < DFF_TOP) {
-            const size_t o = ((size_t)vt * DFF_TOP + lane) * DFF_VOC_BLK + blockIdx.x;
+            const size_t o = ((size_t)vt * DFF_TOP + lane) * DFF_VOC_BLK + bx;
             pv[o] = s_top_v[vt][lane];
             pi[o] = s_top_i[vt][lane];
         }
     }
 
     // Optional fused selector_hidden GEMV (Card 0 only, 256 rows = blocks 0..31 x 4 waves x 2 rows!)
-    if (sel_v && blockIdx.x < (DFF_RANK / 8)) {
-        const int r = blockIdx.x * 8 + wave * 2;
+    if (sel_v && bx < (DFF_RANK / 8)) {
+        const int r = bx * 8 + wave * 2;
         const __amdgpu_buffer_rsrc_t srw = __builtin_amdgcn_make_buffer_rsrc(
             (void *)sel_v, (short)0, (int64_t)DFF_RANK * DFF_D, 0x00027000);
         const __amdgpu_buffer_rsrc_t srs = __builtin_amdgcn_make_buffer_rsrc(
@@ -1123,6 +1163,12 @@ __global__ void __launch_bounds__(256) dff_top16_b(
         unsigned * __restrict__ peer_flag = nullptr,
         const df_round_meta * __restrict__ meta = nullptr,
         unsigned * __restrict__ done_ctr = nullptr) {
+    {
+        const int z = blockIdx.z;
+        pv += (size_t)z * DFF_P * DFF_TK_NCH * DFF_TOP; pi += (size_t)z * DFF_P * DFF_TK_NCH * DFF_TOP;
+        outv += (size_t)z * DFF_P * DFF_TOP; outi += (size_t)z * DFF_P * DFF_TOP;
+        if (peer_flag) { peer_flag += z; meta += z; done_ctr += z; }
+    }
     constexpr int TOT = DFF_VOC_BLK * DFF_TOP;
     constexpr int FILT_CAP = 1024;
     __shared__ float s_lb_v;
@@ -1275,6 +1321,14 @@ __global__ void __launch_bounds__(512) dff_merge_and_select(
         const char * __restrict__ pred_v, const __half * __restrict__ pred_s,
         const char * __restrict__ succ_v, const __half * __restrict__ succ_s,
         int * __restrict__ out_ids, df_draft_dist * __restrict__ out_dist) {
+    {
+        const int z = blockIdx.z;
+        v0 += (size_t)z * DFF_P * DFF_TOP; i0 += (size_t)z * DFF_P * DFF_TOP;
+        v1 += (size_t)z * DFF_P * DFF_TOP; i1 += (size_t)z * DFF_P * DFF_TOP;
+        if (my_flag) my_flag += z;
+        meta += z; gate += (size_t)z * DFF_P * DFF_RANK; out_ids += z * DFF_P;
+        if (out_dist) out_dist += z;
+    }
     __shared__ float  top_v[DFF_P][DFF_TOP];
     __shared__ int    top_i[DFF_P][DFF_TOP];
     __shared__ float  pg[DFF_RANK];
@@ -1452,6 +1506,7 @@ __global__ void __launch_bounds__(512) dff_merge_and_select(
 __global__ void __launch_bounds__(64) dff_rope_precomp(
         const double * __restrict__ inv_freq, const df_round_meta * __restrict__ meta,
         float2 * __restrict__ rope_cs) {
+    { const int z = blockIdx.z; meta += z; rope_cs += z * DFF_SR; }
     const int row = blockIdx.x;
     const int r = threadIdx.x;
     const double theta = (double)(meta->abs_pos + row) * inv_freq[r];
@@ -1464,6 +1519,24 @@ __global__ void __launch_bounds__(64) dff_rope_precomp(
 // 11. TP2 Fast Draft Engine Host Orchestrator
 // =========================================================================
 struct q4_df_fast {
+    // a proposal's buffers: the solo ones (ns 1) or the batched set (stream z at z x stride)
+    struct bufs {
+        int ns = 1, fs = 1;   // streams; the flag / counter stride per site
+        df_round_meta * meta_d = nullptr;
+        float2 * rope_cs = nullptr;
+        float * x = nullptr, * norm = nullptr, * coeff = nullptr, * q = nullptr, * k = nullptr, * v = nullptr;
+        float * attn_part = nullptr, * part = nullptr, * gate = nullptr, * up = nullptr;
+        unsigned char * aq = nullptr;
+        float * as = nullptr, * sel_gate = nullptr, * tk_pv = nullptr, * tk_v = nullptr;
+        int * tk_pi = nullptr, * tk_i = nullptr;
+        float * peer_part[2] = {};
+        float * peer_tk_v = nullptr;
+        int * peer_tk_i = nullptr;
+        unsigned * xflags = nullptr, * done_ctr = nullptr;
+        int * xerr = nullptr, * out_ids_d = nullptr;
+        df_draft_dist * out_dist_d = nullptr;
+        const __half * const * ring_tab = nullptr;
+    };
     struct card_state {
         qz_loader weights;
         hipStream_t st = nullptr;
@@ -1517,6 +1590,16 @@ struct q4_df_fast {
 
         // HIP graph state (keyed by nspl so split-K gridDim.x matches!)
         hipGraphExec_t graph[DFF_NSPL + 1] = {};
+
+        // the batched proposal (propose_streams): its buffers, allocated on first use
+        bufs bat;
+        bool bat_on = false;
+        df_round_meta * bat_meta_h = nullptr;
+        const __half ** bat_ring_h = nullptr;   // [NSB][2]
+        const __half ** bat_ring_d = nullptr;
+        int * bat_ids_h = nullptr;
+        hipGraphExec_t bat_graph[DFF_NSB + 1] = {};
+        std::vector<void *> bat_dev, bat_x;
     } C[2];
 
     // graphs of the other rings (the batch slots'): the ring is a captured argument
@@ -1546,6 +1629,12 @@ struct q4_df_fast {
             auto & b = C[c];
             for (auto & g : b.graph) if (g) (void)hipGraphExecDestroy(g);
             for (auto & e : ring_graphs) if (e.g[c]) (void)hipGraphExecDestroy(e.g[c]);
+            for (auto & g : b.bat_graph) if (g) (void)hipGraphExecDestroy(g);
+            for (void * p : b.bat_dev) (void)qz_dfree(p);
+            for (void * p : b.bat_x) (void)qz_xfree(p);
+            if (b.bat_meta_h) (void)hipHostFree(b.bat_meta_h);
+            if (b.bat_ring_h) (void)hipHostFree(b.bat_ring_h);
+            if (b.bat_ids_h) (void)hipHostFree(b.bat_ids_h);
             if (b.st) (void)hipStreamDestroy(b.st);
             if (b.meta_h) (void)hipHostFree(b.meta_h);
             if (b.out_ids_h) (void)hipHostFree(b.out_ids_h);
@@ -1735,23 +1824,44 @@ struct q4_df_fast {
         return n;
     }
 
+    bufs solo_bufs(int c) {
+        auto & b = C[c];
+        bufs B;
+        B.meta_d = b.meta_d; B.rope_cs = b.rope_cs; B.x = b.x; B.norm = b.norm; B.coeff = b.coeff;
+        B.q = b.q; B.k = b.k; B.v = b.v; B.attn_part = b.attn_part; B.part = b.part; B.gate = b.gate; B.up = b.up;
+        B.aq = b.aq; B.as = b.as; B.sel_gate = b.sel_gate; B.tk_pv = b.tk_pv; B.tk_pi = b.tk_pi; B.tk_v = b.tk_v; B.tk_i = b.tk_i;
+        B.peer_part[0] = b.peer_part[0]; B.peer_part[1] = b.peer_part[1]; B.peer_tk_v = b.peer_tk_v; B.peer_tk_i = b.peer_tk_i;
+        B.xflags = b.xflags; B.done_ctr = b.done_ctr; B.xerr = b.xerr; B.out_ids_d = b.out_ids_d; B.out_dist_d = b.out_dist_d;
+        return B;
+    }
+
     // Enqueue one card's entire draft round on stream st (used for both direct launch & graph capture).
     hipError_t enqueue_card(int c, int nspl,
                             const char * emb_v, const __half * emb_s,
                             const char * out_v, const __half * out_s,
                             const double * inv_freq,
                             const __half * ring_k, const __half * ring_v) {
-        auto & b = C[c];
-        auto & peer = C[1 - c];
+        const bufs B = solo_bufs(c), P = solo_bufs(1 - c);
+        return enqueue_bufs(c, B, P, nspl, emb_v, emb_s, out_v, out_s, inv_freq, ring_k, ring_v);
+    }
+
+    hipError_t enqueue_bufs(int c, const bufs & B, const bufs & P, int nspl,
+                            const char * emb_v, const __half * emb_s,
+                            const char * out_v, const __half * out_s,
+                            const double * inv_freq,
+                            const __half * ring_k, const __half * ring_v) {
+        const auto & b = C[c];   // weights
         hipStream_t st = b.st;
+        const int NS = B.ns;
+        const dim3 gT(DFF_T, 1, NS);
 
         // 0. Precompute RoPE (cos, sin) ONCE for all 5 layers!
-        dff_rope_precomp<<<DFF_T, DFF_HD / 2, 0, st>>>(inv_freq, b.meta_d, b.rope_cs);
+        dff_rope_precomp<<<gT, DFF_HD / 2, 0, st>>>(inv_freq, B.meta_d, B.rope_cs);
 
         // 1. Embed + Layer 0 attn_norm + quant
-        dff_embed_norm_quant<<<DFF_T, 256, 0, st>>>(
-            emb_v, emb_s, b.meta_d, mask, b.ly[0].attn_norm, eps,
-            b.x, b.norm, b.aq, b.as);
+        dff_embed_norm_quant<<<gT, 256, 0, st>>>(
+            emb_v, emb_s, B.meta_d, mask, b.ly[0].attn_norm, eps,
+            B.x, B.norm, B.aq, B.as);
 
         constexpr int NW = 4;
         auto make_seg = [](const qz_dev_tensor * t, float * y, int b0) -> dff_seg {
@@ -1765,14 +1875,14 @@ struct q4_df_fast {
 
             // 2. Attn conv_proj: K=2048 (NU=64), N=512 -> ISA 8x2
             {
-                dff_segs G{{make_seg(lp.attn_conv_proj, b.coeff, 0)}, 1};
+                dff_segs G{{make_seg(lp.attn_conv_proj, B.coeff, 0)}, 1};
                 const int ngr = (DFF_DYN + 1) / 2;
-                dff_gemv_isa8x2<4, 64, 0, 3, true><<<(ngr + NW - 1) / NW, 256, 0, st>>>(
-                    b.aq, b.as, DFF_D, G, ngr);
+                dff_gemv_isa8x2<4, 64, 0, 3, true><<<((ngr + NW - 1) / NW) * NS, 256, 0, st>>>(
+                    B.aq, B.as, DFF_D, G, ngr, NS);
             }
 
             // 3. Fused attn conv_in + quant
-            dff_conv_in_quant<<<DFF_T, 256, 0, st>>>(b.norm, b.coeff, lp.attn_conv_base, b.aq, b.as);
+            dff_conv_in_quant<<<gT, 256, 0, st>>>(B.norm, B.coeff, lp.attn_conv_base, B.aq, B.as);
 
             // 4. Fused QKV: K=2048 (NU=64), N=1280 -> ISA 8x2
             {
@@ -1780,115 +1890,255 @@ struct q4_df_fast {
                 const int b1 = b0 + (DFF_HQL * DFF_HD) / 2;
                 const int b2 = b1 + DFF_HD / 2;
                 const int ngr = b2 + DFF_HD / 2;
-                dff_segs G{{make_seg(lp.q, b.q, b0), make_seg(lp.k, b.k, b1), make_seg(lp.v, b.v, b2)}, 3};
-                dff_gemv_isa8x2<4, 64, 0, 3, true><<<(ngr + NW - 1) / NW, 256, 0, st>>>(
-                    b.aq, b.as, DFF_D, G, ngr);
+                dff_segs G{{make_seg(lp.q, B.q, b0), make_seg(lp.k, B.k, b1), make_seg(lp.v, B.v, b2)}, 3};
+                dff_gemv_isa8x2<4, 64, 0, 3, true><<<((ngr + NW - 1) / NW) * NS, 256, 0, st>>>(
+                    B.aq, B.as, DFF_D, G, ngr, NS);
             }
 
             // 5. Fused Q/K norm + precomputed RoPE
-            dff_qk_norm_rope<<<dim3(DFF_HQL + 1, DFF_T), 64, 0, st>>>(
-                b.q, lp.q_norm, b.k, lp.k_norm, b.rope_cs, eps);
+            dff_qk_norm_rope<<<dim3(DFF_HQL + 1, DFF_T, NS), 64, 0, st>>>(
+                B.q, lp.q_norm, B.k, lp.k_norm, B.rope_cs, eps);
 
             // 6. Split-K GQA Sliding-Window FlashAttention + Merge-Quant
-            dff_attn_split<<<dim3(nspl, 2), 256, 0, st>>>(
-                b.q, b.k, b.v, ring_k + il * plane, ring_v + il * plane, b.meta_d, b.attn_part);
-            dff_attn_merge_quant<<<dim3(DFF_HQL, DFF_T), 128, 0, st>>>(
-                b.attn_part, b.meta_d, b.aq, b.as);
+            dff_attn_split<<<dim3(nspl, 2, NS), 256, 0, st>>>(
+                B.q, B.k, B.v, ring_k ? ring_k + il * plane : nullptr, ring_v ? ring_v + il * plane : nullptr, B.meta_d, B.attn_part,
+                B.ring_tab, il * plane);
+            dff_attn_merge_quant<<<dim3(DFF_HQL, DFF_T, NS), 128, 0, st>>>(
+                B.attn_part, B.meta_d, B.aq, B.as);
 
             // 7. Attn Output (K=1024, NU=32, N=2048) -> ISA 8x2 + FP32 coalesced P2P copy (bit-identical!)
             {
                 const int pb = site & 1;
-                dff_segs G{{make_seg(lp.o, b.part, 0)}, 1};
+                dff_segs G{{make_seg(lp.o, B.part, 0)}, 1};
                 const int ngr = (DFF_D + 1) / 2;
-                dff_gemv_isa8x2<4, 32, 0, 4, false><<<180, 256, 0, st>>>(
-                    b.aq, b.as, DFF_HQL * DFF_HD, G, ngr);
+                dff_gemv_isa8x2<4, 32, 0, 4, false><<<(180) * NS, 256, 0, st>>>(
+                    B.aq, B.as, DFF_HQL * DFF_HD, G, ngr, NS);
                 constexpr int N4 = (DFF_T * DFF_D) / 4;
-                dff_pcopy4_xflag<<<1, 512, 0, st>>>(
-                    reinterpret_cast<float4 *>(peer.peer_part[pb]),
-                    reinterpret_cast<const float4 *>(b.part), N4,
-                    peer.xflags + site, b.meta_d);
+                dff_pcopy4_xflag<<<dim3(1, 1, NS), 512, 0, st>>>(
+                    reinterpret_cast<float4 *>(P.peer_part[pb]),
+                    reinterpret_cast<const float4 *>(B.part), N4,
+                    P.xflags + site * B.fs, B.meta_d);
                 // 8. Fused All-Reduce + attn_conv_out + residual + ffn_norm + quant
-                dff_xadd_conv_out_norm_quant<<<DFF_T, 256, 0, st>>>(
-                    b.part, b.peer_part[pb],
-                    b.xflags + site, b.meta_d, b.xerr,
-                    b.coeff, lp.attn_conv_base, b.x, lp.ffn_norm, eps,
-                    b.norm, b.aq, b.as, false);
+                dff_xadd_conv_out_norm_quant<<<gT, 256, 0, st>>>(
+                    B.part, B.peer_part[pb],
+                    B.xflags + site * B.fs, B.meta_d, B.xerr,
+                    B.coeff, lp.attn_conv_base, B.x, lp.ffn_norm, eps,
+                    B.norm, B.aq, B.as, false);
                 ++site;
             }
 
             // 9. FFN conv_proj: K=2048 (NU=64), N=512 -> ISA 8x2
             {
-                dff_segs G{{make_seg(lp.ffn_conv_proj, b.coeff, 0)}, 1};
+                dff_segs G{{make_seg(lp.ffn_conv_proj, B.coeff, 0)}, 1};
                 const int ngr = (DFF_DYN + 1) / 2;
-                dff_gemv_isa8x2<4, 64, 0, 3, true><<<(ngr + NW - 1) / NW, 256, 0, st>>>(
-                    b.aq, b.as, DFF_D, G, ngr);
+                dff_gemv_isa8x2<4, 64, 0, 3, true><<<((ngr + NW - 1) / NW) * NS, 256, 0, st>>>(
+                    B.aq, B.as, DFF_D, G, ngr, NS);
             }
 
             // 10. Fused FFN conv_in + quant
-            dff_conv_in_quant<<<DFF_T, 256, 0, st>>>(b.norm, b.coeff, lp.ffn_conv_base, b.aq, b.as);
+            dff_conv_in_quant<<<gT, 256, 0, st>>>(B.norm, B.coeff, lp.ffn_conv_base, B.aq, B.as);
 
             // 11. Fused FFN Gate + Up: K=2048 (NU=64), N=6144 -> ISA 8x2 DB=true, 180 blocks x 256 threads (12 waves/CU!)
             {
                 const int b0 = 0;
                 const int b1 = DFF_FFL / 2;
                 const int ngr = b1 + DFF_FFL / 2;
-                dff_segs G{{make_seg(lp.gate, b.gate, b0), make_seg(lp.up, b.up, b1)}, 2};
-                dff_gemv_isa8x2<4, 64, 0, 3, true><<<180, 256, 0, st>>>(
-                    b.aq, b.as, DFF_D, G, ngr);
+                dff_segs G{{make_seg(lp.gate, B.gate, b0), make_seg(lp.up, B.up, b1)}, 2};
+                dff_gemv_isa8x2<4, 64, 0, 3, true><<<(180) * NS, 256, 0, st>>>(
+                    B.aq, B.as, DFF_D, G, ngr, NS);
             }
 
             // 12. Fused SwiGLU + quant (3072 elems/row)
-            dff_swiglu_quant<<<DFF_T * (DFF_FFL / 256), 256, 0, st>>>(b.gate, b.up, b.aq, b.as);
+            dff_swiglu_quant<<<NS * DFF_T * (DFF_FFL / 256), 256, 0, st>>>(B.gate, B.up, B.aq, B.as);
 
             // 13. FFN Down (K=3072, NU=96, N=2048) -> ISA 8x2 DB=false (v=60, 16 waves/CU!) + FP32 P2P copy!
             {
                 const int pb = site & 1;
-                dff_segs G{{make_seg(lp.down, b.part, 0)}, 1};
+                dff_segs G{{make_seg(lp.down, B.part, 0)}, 1};
                 const int ngr = (DFF_D + 1) / 2;
-                dff_gemv_isa8x2<8, 96, 0, 2, false><<<120, 512, 0, st>>>(
-                    b.aq, b.as, DFF_FFL, G, ngr);
+                dff_gemv_isa8x2<8, 96, 0, 2, false><<<(120) * NS, 512, 0, st>>>(
+                    B.aq, B.as, DFF_FFL, G, ngr, NS);
                 constexpr int N4 = (DFF_T * DFF_D) / 4;
-                dff_pcopy4_xflag<<<1, 512, 0, st>>>(
-                    reinterpret_cast<float4 *>(peer.peer_part[pb]),
-                    reinterpret_cast<const float4 *>(b.part), N4,
-                    peer.xflags + site, b.meta_d);
+                dff_pcopy4_xflag<<<dim3(1, 1, NS), 512, 0, st>>>(
+                    reinterpret_cast<float4 *>(P.peer_part[pb]),
+                    reinterpret_cast<const float4 *>(B.part), N4,
+                    P.xflags + site * B.fs, B.meta_d);
                 // 14. Fused All-Reduce + ffn_conv_out + residual + (next attn_norm OR final output_norm) + quant
                 const bool is_final = (il + 1 == DFF_L);
                 const float * next_nw = is_final ? b.out_norm : b.ly[il + 1].attn_norm;
-                dff_xadd_conv_out_norm_quant<<<DFF_T, 256, 0, st>>>(
-                    b.part, b.peer_part[pb],
-                    b.xflags + site, b.meta_d, b.xerr,
-                    b.coeff, lp.ffn_conv_base, b.x, next_nw, eps,
-                    is_final ? nullptr : b.norm, b.aq, b.as, is_final);
+                dff_xadd_conv_out_norm_quant<<<gT, 256, 0, st>>>(
+                    B.part, B.peer_part[pb],
+                    B.xflags + site * B.fs, B.meta_d, B.xerr,
+                    B.coeff, lp.ffn_conv_base, B.x, next_nw, eps,
+                    is_final ? nullptr : B.norm, B.aq, B.as, is_final);
                 ++site;
             }
         }
 
+        if (prof_live) (void) hipEventRecord(prof_ev[1], st);
         // 15. Fused Vocab Head ISA GEMV + Per-Block Top-32 (180 blocks x 256 threads = 12 waves/CU = 3 waves/SIMD!)
-        dff_vocab_gemv_top32<<<DFF_VOC_BLK, 256, 0, st>>>(
-            b.aq, b.as, out_v, out_s,
+        dff_vocab_gemv_top32<<<DFF_VOC_BLK * NS, 256, 0, st>>>(
+            B.aq, B.as, out_v, out_s,
             c == 0 ? static_cast<const char *>(b.sel_hidden->vals) : nullptr,
             c == 0 ? static_cast<const __half *>(b.sel_hidden->scal) : nullptr,
-            c == 0 ? b.sel_gate : nullptr,
-            b.tk_pv, b.tk_pi, c * DFF_VL);
+            c == 0 ? B.sel_gate : nullptr,
+            B.tk_pv, B.tk_pi, c * DFF_VL, NS);
+        if (prof_live) (void) hipEventRecord(prof_ev[2], st);
 
         // 16. Fast Stage-B Top-32 merge (180 * 32 -> 32 per row)
         if (c == 1) {
-            dff_top16_b<<<DFF_P, 256, 0, st>>>(
-                b.tk_pv, b.tk_pi, peer.peer_tk_v, peer.peer_tk_i,
-                peer.xflags + site, b.meta_d, b.done_ctr + site);
+            dff_top16_b<<<dim3(DFF_P, 1, NS), 256, 0, st>>>(
+                B.tk_pv, B.tk_pi, P.peer_tk_v, P.peer_tk_i,
+                P.xflags + site * B.fs, B.meta_d, B.done_ctr + site * B.fs);
         } else {
-            dff_top16_b<<<DFF_P, 256, 0, st>>>(b.tk_pv, b.tk_pi, b.tk_v, b.tk_i);
+            dff_top16_b<<<dim3(DFF_P, 1, NS), 256, 0, st>>>(B.tk_pv, B.tk_pi, B.tk_v, B.tk_i);
             // 17. Global Top-32 merge + conditional selector on card 0 (writes directly to mapped host memory!)
-            dff_merge_and_select<<<1, 512, 0, st>>>(
-                b.tk_v, b.tk_i, b.peer_tk_v, b.peer_tk_i,
-                b.xflags + site, b.meta_d, b.xerr,
-                b.sel_gate,
+            dff_merge_and_select<<<dim3(1, 1, NS), 512, 0, st>>>(
+                B.tk_v, B.tk_i, B.peer_tk_v, B.peer_tk_i,
+                B.xflags + site * B.fs, B.meta_d, B.xerr,
+                B.sel_gate,
                 static_cast<const char *>(b.sel_pred->vals), static_cast<const __half *>(b.sel_pred->scal),
                 static_cast<const char *>(b.sel_succ->vals), static_cast<const __half *>(b.sel_succ->scal),
-                b.out_ids_d, b.out_dist_d);
+                B.out_ids_d, B.out_dist_d);
         }
         return hipGetLastError();
+    }
+
+    // QZ_DF_PROF: the batched pass timed on card 0 (direct launches): layers, vocab, select
+    hipEvent_t prof_ev[4] = {};
+    bool prof_live = false;
+    double prof_ms[DFF_NSB + 1][3] = {};
+    int prof_n[DFF_NSB + 1] = {};
+
+    bool bat_init() {
+        for (int c = 0; c < 2; ++c) {
+            auto & b = C[c];
+            if (b.bat_on) continue;
+            if (hipSetDevice(qz_dev_of(c)) != hipSuccess) return false;
+            bufs & B = b.bat;
+            B.ns = DFF_NSB; B.fs = DFF_NSB;
+            constexpr size_t N = DFF_NSB;
+            auto dal = [&](auto ** p, size_t n) -> bool {
+                if (qz_dmalloc(p, n * sizeof(**p), "df_fast batch") != hipSuccess) return false;
+                b.bat_dev.push_back((void *) *p);
+                return hipMemset(*p, 0, n * sizeof(**p)) == hipSuccess;
+            };
+            auto xal = [&](auto ** p, size_t n) -> bool {
+                if (qz_xalloc((void **) p, n * sizeof(**p), c, "df_fast batch x") != hipSuccess) return false;
+                b.bat_x.push_back((void *) *p);
+                return true;
+            };
+            bool ok = dal(&B.meta_d, N) && dal(&B.rope_cs, N * DFF_SR) && dal(&B.x, N * DFF_SX) && dal(&B.norm, N * DFF_SX) &&
+                      dal(&B.coeff, N * DFF_SC) && dal(&B.q, N * DFF_SQ) && dal(&B.k, N * DFF_SK) && dal(&B.v, N * DFF_SK) &&
+                      dal(&B.attn_part, N * DFF_NSPL * DFF_NQV * DFF_PW) && dal(&B.part, N * DFF_SX) &&
+                      dal(&B.gate, N * DFF_SG) && dal(&B.up, N * DFF_SG) && dal(&B.aq, N * DFF_SG) && dal(&B.as, N * DFF_SS) &&
+                      dal(&B.tk_pv, N * DFF_P * DFF_TK_NCH * DFF_TOP) && dal(&B.tk_pi, N * DFF_P * DFF_TK_NCH * DFF_TOP) &&
+                      dal(&B.done_ctr, N * (2 * DFF_L + 2)) && dal(&b.bat_ring_d, N * 2) &&
+                      xal(&B.peer_part[0], N * DFF_SX) && xal(&B.peer_part[1], N * DFF_SX) && xal(&B.xflags, N * DFF_XSITES);
+            if (ok && c == 0)
+                ok = dal(&B.sel_gate, N * DFF_P * DFF_RANK) && dal(&B.tk_v, N * DFF_P * DFF_TOP) && dal(&B.tk_i, N * DFF_P * DFF_TOP) &&
+                     xal(&B.peer_tk_v, N * DFF_P * DFF_TOP) && xal(&B.peer_tk_i, N * DFF_P * DFF_TOP);
+            if (!ok) return false;
+            if (hipHostMalloc(&b.bat_meta_h, N * sizeof(df_round_meta), hipHostMallocPortable) != hipSuccess) return false;
+            if (hipHostMalloc(&b.bat_ring_h, N * 2 * sizeof(void *), hipHostMallocPortable) != hipSuccess) return false;
+            B.xerr = b.xerr;
+            B.ring_tab = b.bat_ring_d;
+            if (c == 0) {
+                if (hipHostMalloc(&b.bat_ids_h, N * DFF_P * sizeof(int), hipHostMallocPortable | hipHostMallocMapped) != hipSuccess) return false;
+                if (hipHostGetDevicePointer(reinterpret_cast<void **>(&B.out_ids_d), b.bat_ids_h, 0) != hipSuccess) return false;
+            }
+            if (hipDeviceSynchronize() != hipSuccess) return false;
+            b.bat_on = true;
+        }
+        return true;
+    }
+
+    // NS greedy streams' proposals in one pass (each its anchor, position and drafter ring:
+    // rk[z][card], rv[z][card]); out[z] as propose_checked gives it, bit for bit
+    bool propose_streams(int NS, const int * anchor, const int * abs_pos,
+                         const char * const emb_v[2], const __half * const emb_s[2],
+                         const char * const out_v[2], const __half * const out_s[2],
+                         const double * const inv_freq[2],
+                         const __half * const (*rk)[2], const __half * const (*rv)[2],
+                         std::array<int, DFF_P> * out) {
+        if (NS < 1 || NS > DFF_NSB || !bat_init()) return false;
+        const unsigned tok = ++xtok;
+        for (int c = 0; c < 2; ++c) {
+            if (hipSetDevice(qz_dev_of(c)) != hipSuccess) return false;
+            auto & b = C[c];
+            for (int z = 0; z < NS; ++z) {
+                df_round_meta m{};
+                const int lo = std::max(0, abs_pos[z] - (DFF_WIN - 1));
+                const int n_scan = abs_pos[z] - lo;
+                const int total = n_scan + DFF_T;
+                const int nspl = choose_nspl(total);
+                m.anchor = anchor[z]; m.abs_pos = abs_pos[z]; m.lo = lo; m.n_scan = n_scan;
+                m.nspl = nspl; m.cks = ((total + nspl - 1) / nspl + DFF_ATILE - 1) & ~(DFF_ATILE - 1);
+                m.tok = tok;
+                b.bat_meta_h[z] = m;
+                b.bat_ring_h[2 * z] = rk[z][c];
+                b.bat_ring_h[2 * z + 1] = rv[z][c];
+            }
+            *b.xerr_h = 0;
+            if (hipMemcpyAsync(b.bat.meta_d, b.bat_meta_h, NS * sizeof(df_round_meta), hipMemcpyHostToDevice, b.st) != hipSuccess ||
+                hipMemcpyAsync(b.bat_ring_d, b.bat_ring_h, NS * 2 * sizeof(void *), hipMemcpyHostToDevice, b.st) != hipSuccess)
+                return false;
+        }
+        auto enq = [&](int c) {
+            bufs B = C[c].bat, P = C[1 - c].bat;
+            B.ns = P.ns = NS;
+            return enqueue_bufs(c, B, P, DFF_NSPL, emb_v[c], emb_s[c], out_v[c], out_s[c], inv_freq[c], nullptr, nullptr);
+        };
+        static const bool prof = qz_env_on("QZ_DF_PROF");
+        if (prof && !prof_ev[0]) {
+            (void) hipSetDevice(qz_dev_of(0));
+            for (auto & e : prof_ev) (void) hipEventCreate(&e);
+        }
+        if (prof) {
+            for (int c = 1; c >= 0; --c) {
+                (void) hipSetDevice(qz_dev_of(c));
+                if (c == 0) (void) hipEventRecord(prof_ev[0], C[0].st);
+                prof_live = c == 0;
+                const hipError_t e = enq(c);
+                prof_live = false;
+                if (c == 0) (void) hipEventRecord(prof_ev[3], C[0].st);
+                if (e != hipSuccess) return false;
+            }
+            for (int c = 0; c < 2; ++c) { (void) hipSetDevice(qz_dev_of(c)); (void) hipStreamSynchronize(C[c].st); }
+            float t[3];
+            for (int i = 0; i < 3; ++i) (void) hipEventElapsedTime(&t[i], prof_ev[i], prof_ev[i + 1]);
+            for (int i = 0; i < 3; ++i) prof_ms[NS][i] += t[i];
+            if (++prof_n[NS] % 20 == 0)
+                fprintf(stderr, "qwen4 dflash2 batched pass, %d streams: layers %.3f vocab %.3f select %.3f ms (card 0, direct)\n", NS,
+                        prof_ms[NS][0] / prof_n[NS], prof_ms[NS][1] / prof_n[NS], prof_ms[NS][2] / prof_n[NS]);
+            goto done;
+        }
+        if (use_graphs) {
+            for (int c = 0; c < 2; ++c) {
+                if (C[c].bat_graph[NS]) continue;
+                (void) hipSetDevice(qz_dev_of(c));
+                if (qz_graph_capture(C[c].st, hipStreamCaptureModeThreadLocal, C[c].bat_graph[NS], [&] { return enq(c); }) != hipSuccess)
+                    return false;
+            }
+        }
+        for (int c = 0; c < 2; ++c) {
+            (void) hipSetDevice(qz_dev_of(c));
+            const hipError_t e = use_graphs ? hipGraphLaunch(C[c].bat_graph[NS], C[c].st) : enq(c);
+            if (e != hipSuccess) return false;
+        }
+        for (int c = 0; c < 2; ++c) {
+            (void) hipSetDevice(qz_dev_of(c));
+            if (hipStreamSynchronize(C[c].st) != hipSuccess) return false;
+        }
+    done:
+        if (*C[0].xerr_h != 0 || *C[1].xerr_h != 0) {
+            fprintf(stderr, "qwen4 dflash2: batched draft peer exchange timeout\n");
+            for (int c = 0; c < 2; ++c) *C[c].xerr_h = 0;
+            return false;
+        }
+        for (int z = 0; z < NS; ++z)
+            for (int i = 0; i < DFF_P; ++i) out[z][i] = C[0].bat_ids_h[z * DFF_P + i];
+        return true;
     }
 
     bool propose_checked(
