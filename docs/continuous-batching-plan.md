@@ -440,6 +440,73 @@ What bounds each kernel at the end:
 - `down` (3.76–3.80 ms, 452 GB/s): on `QZ_Q4_MSCHK=4`, Set A (`nu = 37.9`) and Set B (`nu = 37.9`) are nearly disjoint (`nu = 75.6` union), so unique weight traffic is 1,707 MB (2.67 ms at 640 GB/s). During the 60-CU phase D8 runs at ~635 GB/s; the remaining 1.406× factor (`2.67 × 1.406 = 3.75 ms`) is the geometric load imbalance of 128 blocks on 60 CUs (52 CUs get 2 blocks, 8 CUs get 3 blocks) under the non-split-K bit-exactness constraint.
 - `gu` (5.35 ms, 630 GB/s): HBM2 bandwidth-bound (3,369 MB unique). Together `gu` + `down` + `topk` + `quant` + `router` = 11.58–11.68 ms (vs 15.26 ms for two 8-row launches, -24%).
 
+#### Wide verify, piece 3: dense kernels and multi-stream GDN at 16 rows
+
+Status (2026-12-10): Part A (every remaining non-attention, non-MoE kernel of the verify round at `VT = 16`, runtime `nr` in 9..16) and Part B (multi-stream GDN with per-slot recurrent state, per-slot replay buffers, and per-stream `n_rep` for any stream split `T = 1..8` including 1-row streams) implemented in `qwen4_wide.h` and `qwen4_engine.h`, checked with `QZ_Q4_MSCHK=6` in `qwen4_batch.h`.
+
+- **Bit checks:** `QZ_Q4_MSCHK=6` is `ok` at both pos 276 and pos 4116 across all 7 Part A groups (`embed`, `mix`, `gdn_proj`, `attn_proj`, `exch`, `ple`, `head`, at 16 and 12 rows vs two 8-row launches) and all 4 Part B GDN stream shapes (`8x2`, `4x4`, `2x8`, `1+3+4+8`, Round 1 `n_rep = 0` and Round 2 per-stream `n_rep` vs solo verifier, comparing `fo`, `aq`, `as`, and slot recurrent state, with live state restored). `QZ_Q4_MSCHK=4` (`q4 wide attn ok`, `q4 wide moe ok R16:= R12:=` at 11.72 ms, `q4 mschk ok`) and `QZ_Q4_MSCHK=2` (`q4 mschk ok`) remain `ok`.
+- **8-row ISA invariance:** All 64 `k_v8_*` kernels in `qwen4_model.o` have 0 metadata diffs and 0 instruction diffs against `055fda4`.
+
+Per-group dense + GDN timings (full round, card 0, ms; two runs `r1 / r2`):
+
+| pos | rows | embed | ple | mix | gdn_proj | attn_proj | exch | head | dense | gdn (8x2) | dense+gdn | ratio |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 276 | 8 | 0.01 / 0.01 | 0.10 / 0.10 | 2.97 / 2.98 | 1.20 / 1.98* | 0.54 / 0.68 | 1.03 / 1.13 | 0.42 / 0.74 | 6.28 / 7.61* | 1.05 / 1.06 | 7.33 / 8.67* | — |
+| 276 | 16 | 0.01 / 0.01 | 0.11 / 0.11 | 4.29 / 4.32 | 1.94 / 1.92 | 1.00 / 1.01 | 1.53 / 1.57 | 0.62 / 0.62 | 9.50 / 9.56 | 1.50 / 1.50 | 11.00 / 11.06 | 1.50× / 1.28× |
+| 4116 | 8 | 0.01 / 0.01 | 0.10 / 0.10 | 2.98 / 2.97 | 1.22 / 1.22 | 0.71 / 0.72 | 1.14 / 1.13 | 0.44 / 0.49 | 6.60 / 6.65 | 1.10 / 1.07 | 7.70 / 7.71 | — |
+| 4116 | 16 | 0.02 / 0.01 | 0.11 / 0.12 | 4.28 / 4.23 | 2.52* / 1.86 | 1.42 / 1.34 | 1.56 / 1.62 | 0.62 / 0.62 | 10.54* / 9.81 | 1.50 / 1.50 | 12.03* / 11.31 | 1.56×* / 1.47× |
+
+(*Single-run clock/PCIe jitter spikes on `gdn_proj` in 276 r2 8-row and 4116 r1 16-row; clean steady-state at pos 4116 is 7.71 ms vs 11.31 ms = **1.47×**, and 11.12 ms = **1.45×** in P3-v15.)
+
+Multi-stream GDN timings across 30 GDN layers (card 0, ms; `r1 / r2`):
+
+| pos | 8-row solo | 8x2 | 4x4 | 2x8 | 1+3+4+8 |
+|---|---|---|---|---|---|
+| 276 | 1.05 / 1.06 | 1.50 / 1.50 | 1.49 / 1.47 | 1.59 / 1.59 | 1.69 / 1.68 |
+| 4116 | 1.10 / 1.07 | 1.50 / 1.50 | 1.47 / 1.49 | 1.59 / 2.23* | 1.68 / 1.65 |
+
+ISA metadata and achieved bandwidth for the wide kernels (pos 4116, 16 rows, card 0):
+
+| group / kernel | grid × block | VGPRs | SGPRs | LDS (B) | waves/SIMD | spills | unique weight bytes | ms (clean) | GB/s |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|
+| `embed` (`k_w_embed`) | (8,16) × 256 | 18 | 18 | 0 | 8 | 0 | 0.13 MB | 0.01 | 13 |
+| `ple` (`k_w_ple_*` + `gemv_2k<3,4>`) | 120 × 512 | 5–63 | 14–33 | 0–18,496 | 4 | 0 | 21.0 MB | 0.12 | 175 |
+| `mix` (`k_w_hc_di`) | 120 × 512 | 62 | 36 | 576 | 4 | 0 | 172.5 MB | 1.60 | 108 |
+| `mix` (`k_w_quant_hcr`) | 2 × 512 | 21 | 14 | 0 | 8 | 0 | — | 0.18 | — |
+| `mix` (`k_w_hc_up`) | 128 × 256 | 77 | 44 | 3,520 | 3 | 0 | 170.0 MB | 2.19 | 78 |
+| `gdn_proj` (`k_w_gemv_2k<0,1>`) | 120 × 512 | 63 | 33 | 18,496 | 4 | 0 | 692.1 MB | 1.61 | 430 |
+| `gdn_proj` (`k_w_ba`) | 32 × 256 | 59 | 24 | 0 | 4 | 0 | 7.9 MB | 0.25 | 32 |
+| `attn_proj` (`k_w_gemv_2k<1,2>`) | 120 × 512 | 63 | 33 | 18,496 | 4 | 0 | 125.8 MB | 0.49 | 257 |
+| `attn_proj` (`k_w_wkv_idx<true>`) | 656 × 256 | 64 | 86 | 0 | 4 | 0 | 178.3 MB | 0.70 | 255 |
+| `exch` (`k_w_exch_sum`) | 64 × 512 | 19 | 40 | 36 | 8 | 0 | 10.5 MB PCIe | 1.56 | 6.7 (PCIe) |
+| `head` (`k_w_vocab` + `argmax`) | 120 × 512 | 64 | 49 | 19,456 | 4 | 0 | 254.3 MB | 0.62 | 410 |
+| `gdn` (`k_w_gdn_step`, 8x2) | (32,2) × 512 | 61 | 48 | 14,200 | 4 | 0 | 31.5 MB state | 1.50 | — |
+
+Iteration log (pos 4116, 16 rows dense + GDN `8x2`, all kept iterations `ok`):
+- `P3-v1`: initial bring-up — `k_w_hc_up` spilled 338 VGPRs (`mix` 14.23 ms), `k_w_hc_di` 126 VGPRs, `k_w_gemv_2k` 66 VGPRs -> 23.47 ms (3.05×).
+- `P3-v2`: `k_w_hc_up` split into 2×8 halves (48 VGPRs, 0 spills), `k_w_hc_di` 64 VGPRs (pointer chases inside `r` loop) -> 17.26 ms (2.27×).
+- `P3-v3`: `k_w_hc_di` interleaved 2×8 halves caching `qat[8]` (63 VGPRs, 0 spills, `mix` 4.44 ms), `k_w_gemv_2k` 4-pass `w_isa_dot4x2_2k` (58 VGPRs, strided VMEM scale loads) -> 12.71 ms (1.66×).
+- `P3-v4`: `k_w_gemv_2k` & `k_w_vocab` moved to `60 × 1024` (36.9 KB LDS with transposed `s_as`, `ds_read_b128` scales, 60 VGPRs, 0 spills on `gemv_2k`; `head` 0.97 -> 0.73 ms) -> 12.50 ms (1.62×).
+- `P3-v5`: `60 × 1024` 2-pass `v8_isa_dot8x2_2k` + `s_dst[16]` in LDS spilled 7/15 VGPRs (`gdn_proj` 2.67 ms, `head` 0.79 ms) -> reverted.
+- `P3-v6`: `k_w_gemv_2k` & `k_w_vocab` switched to same-CU paired `120 × 512` (`half = blockIdx.x & 1`, 63–64 VGPRs, 0 spills, 16 waves/CU, `s_dst[8]` in LDS) -> `gdn_proj` 2.57 -> 1.93 ms, `head` 0.73 -> 0.62 ms -> **11.53 ms (1.50×)** (kept).
+- `P3-v7/v8`: single-pass `k_w_hc_up` (110 VGPRs, lost 2-stream ILP) and naive 16-row `k_w_wkv_idx` (serialized 32 `flat_load_dword`s) regressed -> reverted `hc_up`, fixed `wkv_idx` in `P3-v9`.
+- `P3-v9`: `k_w_wkv_idx` single-pass with `qz_sptr` `mx[16]` in SGPRs and two parallel 8-row load batches (64 VGPRs, 0 spills, 16 waves/CU) -> `attn_proj` 1.36 -> **1.33 ms** (kept). Single-pass `k_w_hc_di` hit 126 VGPRs -> reverted.
+- `P3-v10..v14`, `P3-v17`: tested non-persistent `k_w_gemv_2k` grids, single-pass `16×1` (`60 × 1024`, 54 VGPRs, 0 spills, 4× LDS traffic -> 2.19 ms), `blockIdx.x >= 60` pairing (broke same-CU locality -> 2.23 ms), `60 × 512` 8 waves/CU (74 VGPRs, 0 spills -> 2.19 ms), and `60 × 1024` 2-pass with 4-VGPR reused scale reg (2 spills -> 2.38 ms) — all slower than P3-v6's `120 × 512` 16 waves/CU.
+- `P3-v15/v16` (final): P3-v6 `120 × 512` `k_w_gemv_2k`/`k_w_vocab` with `glc=1` (L1-bypass, L2-cached), `k_w_quant_hcr` at `2 × 512` (2 CUs in parallel), `k_w_hc_di` with `s_li[8]` in LDS + `glc=1`, `k_w_hc_up` with `glc=1` + parallel `r0/r1` loads -> `mix` 4.46 -> **4.23 ms**, total **11.12–11.31 ms (1.45–1.47×)** (kept).
+
+What bounds each group at the end:
+- `mix` (4.23 ms, 1.42×): 81 sublayers × 3 kernels (243 launches) + 342.5 MB of small per-sublayer weights (`2.1 MB` each) and 128-block vs 64-block tail on 60 CUs in `k_w_hc_up`.
+- `gdn_proj` (1.86 ms, 1.52×) and `head` (0.62 ms, 1.27–1.44×): both achieve ~410–430 GB/s unique weight bandwidth at 16 waves/CU (`120 × 512`, 0 spills). All single-HBM-read `60 × *` designs were slower (2.19–2.57 ms) because 16-row `K = 2048` GEMV at 16 waves/CU is bounded by VALU + LDS + L2 throughput when doubling rows.
+- `attn_proj` (1.34 ms, 1.86×): `wq` + `wo` scale cleanly (0.49 ms), while sparse `k_w_wkv_idx` (`L.index.wq`, 168 MB FP32 + 2× `mx[0..15]` L2 reads) takes 0.70 ms vs 0.42 ms.
+- `exch` (1.56–1.62 ms, 1.37–1.43×): 80 TP2 PCIe Gen3 ×16 exchanges transferring 2× payload (128 KB vs 64 KB per sublayer = 10.5 MB/round).
+- `gdn` (`8x2` 1.50 ms, 1.40×; `4x4` 1.47 ms, 1.37×): `8x2` launches 64 blocks on 60 CUs (4 CUs run 2 blocks at 16 waves/CU while 56 CUs run 1 block).
+
+Updated 16-row round projection (pos 4116, sparse, card 0):
+- Dense + GDN (`8x2`, piece 3): **11.31 ms** (8-row: 7.71 ms)
+- Sparse attention (10 layers, piece 1 `NS2`): **~1.50 ms** (0.15 ms/layer × 10)
+- MoE (40 layers, piece 2c): **11.68 ms** (8-row: 7.65 ms)
+- **Projected 16-row round total: ~24.5 ms** (under the ~26 ms target needed for the 2×8 DFlash2 throughput gain, vs 2 × 15.0 ms = 30.0 ms for two sequential 8-row rounds). Note: standalone dense + GDN is 1.45–1.47× (0.4–0.5 ms above the 1.40× piece-3 target) due to the `120 × 512` VALU/LDS floor on `qkvz` and 2× `mx` traffic on sparse `wkv_idx`, while the full 16-row round stays comfortably below 26 ms.
+
 ## Earlier phase notes (Qwen3.8 and Inkling, slice path)
 
 ### Qwen3.8 (now step C)

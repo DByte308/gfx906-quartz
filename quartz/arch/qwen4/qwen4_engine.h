@@ -16,6 +16,10 @@ struct q4c_card {
     q4c_args * batch_verify = nullptr;
     q4c_args batch_rows[Q4_BMAX]{};
     float * slot_recr[Q4_BMAX] = {};
+    float * slot_gdn_rep_y[Q4_BMAX][NL] = {};
+    float * slot_gdn_rep_conv[Q4_BMAX][NL] = {};
+    float * slot_gdn_rep_ba[Q4_BMAX][NL] = {};
+    float * slot_ple_pending[Q4_BMAX] = {};
     int * slot_ptab_d[Q4_BMAX] = {};
     std::vector<int> slot_ptab_h[Q4_BMAX];
     float * slot_mtp_h[Q4_BMAX] = {};
@@ -225,7 +229,7 @@ struct q4c_engine : qr_engine {
             A.sg = K.sg; A.emb = K.emb; A.key = K.key; A.val = K.val; A.logits = K.logits;
             A.best_v = alloc<float>(Q.ncu + 1);
             A.best_i = alloc<int>(Q.ncu + 1, false);
-            A.xin_mine = mailbox<float>((Q4_XV_OFF + 2 * (size_t) (need_v ? verify_rows : 1) * D) * sizeof(float), c, "qwen4 xin");   // [0, 2 D) one-row kernels, then the verify's
+            A.xin_mine = mailbox<float>((Q4_XV_OFF + 2 * (size_t) (need_v ? std::max(verify_rows, QW_G) : 1) * D) * sizeof(float), c, "qwen4 xin");   // [0, 2 D) one-row kernels, then the verify's
             A.xflag_mine = mailbox<unsigned int>(64, c, "qwen4 xflag");
             A.xseq = alloc<unsigned int>(1);
             A.xerr = alloc<int>(8);
@@ -307,6 +311,13 @@ struct q4c_engine : qr_engine {
                     Q.batch_verify = alloc<q4c_args>(Q4_BMAX, false);
                     for (int sl = 0; sl < Q4_BMAX; ++sl) {
                         Q.slot_recr[sl] = alloc<float>(QR_RECURRENT, false);
+                        Q.slot_ple_pending[sl] = alloc<float>((size_t) (Q4_TMAX - 1) * HCD, false);
+                        for (int il = 0; il < NL; ++il) {
+                            if (!q4_owns_layer(c, il) || !K.ly[il].recr) continue;
+                            Q.slot_gdn_rep_y[sl][il] = alloc<float>((size_t) (Q4_TMAX - 1) * QR_CCHL, false);
+                            Q.slot_gdn_rep_conv[sl][il] = alloc<float>((size_t) (Q4_TMAX - 1) * QR_CCHL, false);
+                            Q.slot_gdn_rep_ba[sl][il] = alloc<float>((size_t) (Q4_TMAX - 1) * 2 * QR_HVL, false);
+                        }
                         Q.slot_ptab_h[sl].assign(n_logical, trash);
                         Q.slot_ptab_d[sl] = alloc<int>(n_logical, false);
                         QR_CHECK(hipMemcpy(Q.slot_ptab_d[sl], Q.slot_ptab_h[sl].data(),
@@ -654,6 +665,23 @@ struct q4c_engine : qr_engine {
             }
         }
         batch_bound_S = 0;   // the rows rebind to the slot's rope
+    }
+
+    void bind_slot_recr(int c, int sl, q4c_args & dst) const {
+        const auto & Q = Y[c];
+        const auto & K = C[c];
+        const ptrdiff_t ple_off = K.ple_hist - K.recurrent;
+        dst.recurrent = Q.slot_recr[sl];
+        dst.ple_hist = Q.slot_recr[sl] + ple_off;
+        dst.ple_pending = Q.slot_ple_pending[sl];
+        for (int il = 0; il < NL; ++il) {
+            if (!dst.L[il].recr || !q4_owns_layer(c, il)) continue;
+            dst.L[il].gdn_hist = Q.slot_recr[sl] + (K.gdn_hist[il] - K.recurrent);
+            dst.L[il].gdn_state = Q.slot_recr[sl] + (K.gdn_state[il] - K.recurrent);
+            dst.L[il].gdn_rep_y = Q.slot_gdn_rep_y[sl][il];
+            dst.L[il].gdn_rep_conv = Q.slot_gdn_rep_conv[sl][il];
+            dst.L[il].gdn_rep_ba = Q.slot_gdn_rep_ba[sl][il];
+        }
     }
 
     void batch_step(int S, const int * slots, const int * vtoks, const int * poses,

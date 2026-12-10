@@ -950,6 +950,809 @@ void q4_ctx::mschk(int anchor, int pos) {
             (void) t8; (void) t16;
         }
     }
+    // QZ_Q4_MSCHK=6: wide dense kernels (Part A: 16/12 rows vs two 8-row launches) and
+    // multi-stream GDN (Part B: 8x2, 4x4, 2x8, 1+3+4+8, Round 1 + Round 2 n_rep).
+    if (mschk_mode == 6 && E.Y[0].v8_ws && E.Y[1].v8_ws && E.use_batch && pos + 16 < E.capacity) {
+        char b[128];
+        int best[Q4_TMAX];
+        restore();
+        E.verify(8, vt, pos, 0, best);
+        for (int c = 0; c < QZ_NC; ++c) { E.on(c); QR_CHECK(hipDeviceSynchronize()); }
+        const int n_voc = E.Y[0].h.nvl;
+        constexpr int NQ_G = QR_CCHL + QR_HVL * SS;
+        constexpr int NQ_A = QR_HQL * 2 * HD;
+        const bool sp = E.sparse_attention && pos >= QSA_FIRST;
+        int il_gdn = -1, il_attn = -1;
+        for (int il = 0; il < NL; ++il) {
+            if (E.Y[0].h.L[il].recr && il_gdn < 0) il_gdn = il;
+            if (!E.Y[0].h.L[il].recr && il_attn < 0) il_attn = il;
+        }
+        q4c_args * A8[QZ_NC] = {}, * W16[QZ_NC] = {};
+        q4w_ws * ws16[QZ_NC] = {};
+        q4w_meta * wm16[QZ_NC] = {};
+        int * ob16[QZ_NC] = {};
+        std::vector<void *> extra[QZ_NC];
+        q4c_args hw[QZ_NC][16];
+        for (int c = 0; c < QZ_NC; ++c) {
+            E.on(c);
+            QR_CHECK(hipMalloc((void **) &A8[c], 8 * sizeof(q4c_args)));
+            QR_CHECK(hipMalloc((void **) &W16[c], 16 * sizeof(q4c_args)));
+            QR_CHECK(hipMalloc((void **) &ws16[c], sizeof(q4w_ws)));
+            QR_CHECK(hipMemset(ws16[c], 0, sizeof(q4w_ws)));
+            QR_CHECK(hipMalloc((void **) &wm16[c], sizeof(q4w_meta)));
+            QR_CHECK(hipMalloc((void **) &ob16[c], 16 * sizeof(int)));
+            for (int t = 0; t < 16; ++t) {
+                hw[c][t] = E.Y[c].rows[t & 7];
+                if (t < 8) continue;
+                auto al_f = [&](float *& f, size_t n) { QR_CHECK(hipMalloc((void **) &f, n * sizeof(float))); extra[c].push_back(f); };
+                auto al_i = [&](int8_t *& p, size_t n) { QR_CHECK(hipMalloc((void **) &p, n)); extra[c].push_back(p); };
+                auto al_id = [&](int *& p, size_t n) { QR_CHECK(hipMalloc((void **) &p, n * sizeof(int))); extra[c].push_back(p); };
+                al_f(hw[c][t].R, HCD); al_f(hw[c][t].inv, HC); al_f(hw[c][t].li, HCR + HC);
+                al_f(hw[c][t].inj, HC); al_f(hw[c][t].mixed, D);
+                al_f(hw[c][t].y, (size_t) NQ_G + 2 * QR_HVL); al_f(hw[c][t].conv, QR_CCHL);
+                al_f(hw[c][t].fo, QR_HVL * SS); al_f(hw[c][t].qg, NQ_A);
+                al_f(hw[c][t].kr, HD); al_f(hw[c][t].vr, HD); al_f(hw[c][t].ao, (size_t) QR_HQL * HD);
+                al_f(hw[c][t].part, D); al_i(hw[c][t].aq8k, HCD); al_f(hw[c][t].as8k, HCD / 32);
+                al_f(hw[c][t].emb, D); al_f(hw[c][t].key, HCD); al_f(hw[c][t].val, D);
+                if (E.sparse_attention) al_f(hw[c][t].index_q, NIDX * IDXD);
+                if (q4_owns_head(c)) al_f(hw[c][t].logits, E.Y[c].h.nvl);
+                al_f(hw[c][t].best_v, E.Y[c].ncu + 1); al_id(hw[c][t].best_i, E.Y[c].ncu + 1);
+            }
+            QR_CHECK(hipMemcpy(A8[c], hw[c], 8 * sizeof(q4c_args), hipMemcpyHostToDevice));
+            QR_CHECK(hipMemcpy(W16[c], hw[c], 16 * sizeof(q4c_args), hipMemcpyHostToDevice));
+        }
+
+        // ---- Part A: bit-exactness of all dense groups (16 and 12 rows vs two 8-row launches) ----
+        int dbad = 0;
+        std::string dline;
+        auto add_res = [&](const char * name, int err) {
+            dbad += err;
+            dline += " "; dline += name; dline += err ? ":DIFF" : ":=";
+        };
+        auto cmp_dev = [&](const void * p, const void * ref, size_t bytes) -> int {
+            std::vector<uint8_t> tmp(bytes);
+            QR_CHECK(hipMemcpy(tmp.data(), p, bytes, hipMemcpyDeviceToHost));
+            return memcmp(tmp.data(), ref, bytes) != 0 ? 1 : 0;
+        };
+
+        // 1. embed (card 0)
+        {
+            E.on(0);
+            int tokA[8], tokB[8];
+            for (int t = 0; t < 8; ++t) { tokA[t] = vt[t]; tokB[t] = (vt[t] + 17) % n_voc; }
+            std::vector<float> refA(8 * HCD), refB(8 * HCD);
+            q4_v8_meta m8{};
+            for (int t = 0; t < 8; ++t) m8.batch.tok[t] = tokA[t];
+            QR_CHECK(hipMemcpy(&E.Y[0].v8_ws->meta, &m8, sizeof(m8), hipMemcpyHostToDevice));
+            hipLaunchKernelGGL(k_v8_embed, dim3(D / 256, 8), dim3(256), 0, 0, A8[0], E.Y[0].v8_ws);
+            QR_CHECK(hipDeviceSynchronize());
+            for (int t = 0; t < 8; ++t) QR_CHECK(hipMemcpy(refA.data() + t * HCD, hw[0][t].R, HCD * sizeof(float), hipMemcpyDeviceToHost));
+            for (int t = 0; t < 8; ++t) m8.batch.tok[t] = tokB[t];
+            QR_CHECK(hipMemcpy(&E.Y[0].v8_ws->meta, &m8, sizeof(m8), hipMemcpyHostToDevice));
+            hipLaunchKernelGGL(k_v8_embed, dim3(D / 256, 8), dim3(256), 0, 0, A8[0], E.Y[0].v8_ws);
+            QR_CHECK(hipDeviceSynchronize());
+            for (int t = 0; t < 8; ++t) QR_CHECK(hipMemcpy(refB.data() + t * HCD, hw[0][t].R, HCD * sizeof(float), hipMemcpyDeviceToHost));
+            int err = 0;
+            for (int nr : {16, 12}) {
+                q4w_meta wm{}; wm.R = nr;
+                for (int t = 0; t < 16; ++t) wm.tok[t] = t < 8 ? tokA[t] : tokB[t - 8];
+                QR_CHECK(hipMemcpy(wm16[0], &wm, sizeof(wm), hipMemcpyHostToDevice));
+                hipLaunchKernelGGL(k_w_embed, dim3(D / 256, nr), dim3(256), 0, 0, W16[0], ws16[0], wm16[0]);
+                QR_CHECK(hipDeviceSynchronize());
+                for (int t = 0; t < nr; ++t)
+                    err += cmp_dev(hw[0][t].R, (t < 8 ? refA.data() : refB.data()) + (t & 7) * HCD, HCD * sizeof(float));
+            }
+            add_res("embed", err);
+        }
+        // Keep R from embed A/B loaded in hw[0][0..15].R for mix
+        // 2. mix (prequant + hc_di + quant_hcr + hc_up at il_gdn, slot 0)
+        std::vector<float> mixA_h(8 * D), mixB_h(8 * D), asA_h(8 * (D / 32)), asB_h(8 * (D / 32));
+        std::vector<int8_t> aqA_h(8 * D), aqB_h(8 * D);
+        {
+            E.on(0);
+            const q4c_layer & L = E.Y[0].h.L[il_gdn];
+            std::vector<float> rA(8 * HCD), rB(8 * HCD), injA(8 * HC), injB(8 * HC);
+            for (int t = 0; t < 8; ++t) {
+                QR_CHECK(hipMemcpy(rA.data() + t * HCD, hw[0][t].R, HCD * sizeof(float), hipMemcpyDeviceToHost));
+                QR_CHECK(hipMemcpy(rB.data() + t * HCD, hw[0][8 + t].R, HCD * sizeof(float), hipMemcpyDeviceToHost));
+            }
+            auto run_mix8 = [&](const std::vector<float> & rsrc, std::vector<float> & mout, std::vector<float> & iout,
+                                std::vector<int8_t> & aqout, std::vector<float> & asout) {
+                for (int t = 0; t < 8; ++t) QR_CHECK(hipMemcpy(hw[0][t].R, rsrc.data() + t * HCD, HCD * sizeof(float), hipMemcpyHostToDevice));
+                hipLaunchKernelGGL(k_v8_prequant, dim3(8), dim3(512), 0, 0, A8[0], L.hc_norm[0]);
+                hipLaunchKernelGGL((k_v8_hc_di<8>), dim3(120), dim3(512), 0, 0, A8[0], (const char *) L.hc_di[0].v, L.hc_di[0].s, L.hc_di[0].ldv, L.hc_di[0].N);
+                hipLaunchKernelGGL((k_v8_quant_hcr<8>), dim3(1), dim3(8 * 64), 0, 0, A8[0], E.Y[0].v8_ws, 1);
+                hipLaunchKernelGGL((k_v8_hc_up<8>), dim3(D / 32), dim3(256), 0, 0, A8[0], E.Y[0].v8_ws, L.hc_norm[0],
+                                   (const char *) L.hc_up[0].v, L.hc_up[0].s, L.hc_up[0].ldv, -1);
+                QR_CHECK(hipDeviceSynchronize());
+                for (int t = 0; t < 8; ++t) {
+                    QR_CHECK(hipMemcpy(mout.data() + t * D, hw[0][t].mixed, D * sizeof(float), hipMemcpyDeviceToHost));
+                    QR_CHECK(hipMemcpy(iout.data() + t * HC, hw[0][t].inj, HC * sizeof(float), hipMemcpyDeviceToHost));
+                }
+                QR_CHECK(hipMemcpy(aqout.data(), E.Y[0].v8_ws->aq, 8 * D, hipMemcpyDeviceToHost));
+                QR_CHECK(hipMemcpy(asout.data(), E.Y[0].v8_ws->as, 8 * (D / 32) * sizeof(float), hipMemcpyDeviceToHost));
+            };
+            run_mix8(rA, mixA_h, injA, aqA_h, asA_h);
+            run_mix8(rB, mixB_h, injB, aqB_h, asB_h);
+            int err = 0;
+            for (int nr : {16, 12}) {
+                for (int t = 0; t < 8; ++t) {
+                    QR_CHECK(hipMemcpy(hw[0][t].R, rA.data() + t * HCD, HCD * sizeof(float), hipMemcpyHostToDevice));
+                    QR_CHECK(hipMemcpy(hw[0][8 + t].R, rB.data() + t * HCD, HCD * sizeof(float), hipMemcpyHostToDevice));
+                }
+                hipLaunchKernelGGL(k_v8_prequant, dim3(nr), dim3(512), 0, 0, W16[0], L.hc_norm[0]);
+                hipLaunchKernelGGL(k_w_hc_di, dim3(120), dim3(512), 0, 0, W16[0], (const char *) L.hc_di[0].v, L.hc_di[0].s, L.hc_di[0].ldv, L.hc_di[0].N, nr);
+                hipLaunchKernelGGL(k_w_quant_hcr, dim3(2), dim3(512), 0, 0, W16[0], ws16[0], 1, nr);
+                hipLaunchKernelGGL(k_w_hc_up, dim3(2 * (D / 32)), dim3(256), 0, 0, W16[0], ws16[0], L.hc_norm[0],
+                                   (const char *) L.hc_up[0].v, L.hc_up[0].s, L.hc_up[0].ldv, -1, nr);
+                QR_CHECK(hipDeviceSynchronize());
+                for (int t = 0; t < nr; ++t) {
+                    err += cmp_dev(hw[0][t].mixed, (t < 8 ? mixA_h.data() : mixB_h.data()) + (t & 7) * D, D * sizeof(float));
+                    err += cmp_dev(hw[0][t].inj, (t < 8 ? injA.data() : injB.data()) + (t & 7) * HC, HC * sizeof(float));
+                    err += cmp_dev(ws16[0]->aq + t * D, (t < 8 ? aqA_h.data() : aqB_h.data()) + (t & 7) * D, D);
+                    err += cmp_dev(ws16[0]->as + t * (D / 32), (t < 8 ? asA_h.data() : asB_h.data()) + (t & 7) * (D / 32), (D / 32) * sizeof(float));
+                }
+            }
+            add_res("mix", err);
+        }
+        // 3. gdn_proj (qkvz + ba + ssm_out at il_gdn)
+        {
+            E.on(0);
+            const q4c_layer & L = E.Y[0].h.L[il_gdn];
+            std::vector<float> yA(8 * (NQ_G + 2 * QR_HVL)), yB(8 * (NQ_G + 2 * QR_HVL)), pA(8 * D), pB(8 * D);
+            auto run_gp8 = [&](const std::vector<int8_t> & aq, const std::vector<float> & as, std::vector<float> & yo, std::vector<float> & po) {
+                QR_CHECK(hipMemcpy(E.Y[0].v8_ws->aq, aq.data(), 8 * D, hipMemcpyHostToDevice));
+                QR_CHECK(hipMemcpy(E.Y[0].v8_ws->as, as.data(), 8 * (D / 32) * sizeof(float), hipMemcpyHostToDevice));
+                hipLaunchKernelGGL((k_v8_gemv_2k<8, 0>), dim3(120), dim3(512), 0, 0, A8[0], E.Y[0].v8_ws, (const char *) L.qkvz.v, L.qkvz.s, NQ_G);
+                hipLaunchKernelGGL((k_v8_ba<8>), dim3((2 * QR_HVL + 3) / 4), dim3(256), 0, 0, A8[0], E.Y[0].v8_ws, il_gdn);
+                hipLaunchKernelGGL((k_v8_gemv_2k<8, 1>), dim3(120), dim3(512), 0, 0, A8[0], E.Y[0].v8_ws, (const char *) L.ssm_out.v, L.ssm_out.s, D);
+                QR_CHECK(hipDeviceSynchronize());
+                for (int t = 0; t < 8; ++t) {
+                    QR_CHECK(hipMemcpy(yo.data() + t * (NQ_G + 2 * QR_HVL), hw[0][t].y, (NQ_G + 2 * QR_HVL) * sizeof(float), hipMemcpyDeviceToHost));
+                    QR_CHECK(hipMemcpy(po.data() + t * D, hw[0][t].part, D * sizeof(float), hipMemcpyDeviceToHost));
+                }
+            };
+            run_gp8(aqA_h, asA_h, yA, pA);
+            run_gp8(aqB_h, asB_h, yB, pB);
+            int err = 0;
+            for (int nr : {16, 12}) {
+                QR_CHECK(hipMemcpy(ws16[0]->aq, aqA_h.data(), 8 * D, hipMemcpyHostToDevice));
+                QR_CHECK(hipMemcpy(ws16[0]->aq + 8 * D, aqB_h.data(), 8 * D, hipMemcpyHostToDevice));
+                QR_CHECK(hipMemcpy(ws16[0]->as, asA_h.data(), 8 * (D / 32) * sizeof(float), hipMemcpyHostToDevice));
+                QR_CHECK(hipMemcpy(ws16[0]->as + 8 * (D / 32), asB_h.data(), 8 * (D / 32) * sizeof(float), hipMemcpyHostToDevice));
+                hipLaunchKernelGGL((k_w_gemv_2k<0>), dim3(120), dim3(512), 0, 0, W16[0], ws16[0], (const char *) L.qkvz.v, L.qkvz.s, NQ_G, nr);
+                hipLaunchKernelGGL(k_w_ba, dim3(2 * ((2 * QR_HVL + 3) / 4)), dim3(256), 0, 0, W16[0], ws16[0], il_gdn, nr);
+                hipLaunchKernelGGL((k_w_gemv_2k<1>), dim3(120), dim3(512), 0, 0, W16[0], ws16[0], (const char *) L.ssm_out.v, L.ssm_out.s, D, nr);
+                QR_CHECK(hipDeviceSynchronize());
+                for (int t = 0; t < nr; ++t) {
+                    err += cmp_dev(hw[0][t].y, (t < 8 ? yA.data() : yB.data()) + (t & 7) * (NQ_G + 2 * QR_HVL), (NQ_G + 2 * QR_HVL) * sizeof(float));
+                    err += cmp_dev(hw[0][t].part, (t < 8 ? pA.data() : pB.data()) + (t & 7) * D, D * sizeof(float));
+                }
+            }
+            add_res("gdn_proj", err);
+        }
+        // 4. attn_proj (wq + wkv_idx + quant_d<2> + wo at il_attn)
+        {
+            E.on(0);
+            const q4c_layer & L = E.Y[0].h.L[il_attn];
+            const int idx_rows = L.index.raw ? (sp ? (NIDX + 1) * IDXD : IDXD) : 0;
+            const int wkv_rows = 2 * HD + idx_rows;
+            std::vector<float> qgA(8 * NQ_A), qgB(8 * NQ_A), krA(8 * HD), krB(8 * HD), vrA(8 * HD), vrB(8 * HD), pA(8 * D), pB(8 * D);
+            std::vector<float> iqA(8 * NIDX * IDXD), iqB(8 * NIDX * IDXD);
+            auto run_ap8 = [&](const std::vector<int8_t> & aq, const std::vector<float> & as, const std::vector<float> & mx,
+                               int p0, std::vector<float> & qgo, std::vector<float> & kro, std::vector<float> & vro,
+                               std::vector<float> & iqo, std::vector<float> & po) {
+                q4_v8_meta m8{}; m8.pos0 = p0;
+                QR_CHECK(hipMemcpy(&E.Y[0].v8_ws->meta, &m8, sizeof(m8), hipMemcpyHostToDevice));
+                QR_CHECK(hipMemcpy(E.Y[0].v8_ws->aq, aq.data(), 8 * D, hipMemcpyHostToDevice));
+                QR_CHECK(hipMemcpy(E.Y[0].v8_ws->as, as.data(), 8 * (D / 32) * sizeof(float), hipMemcpyHostToDevice));
+                for (int t = 0; t < 8; ++t) {
+                    QR_CHECK(hipMemcpy(hw[0][t].mixed, mx.data() + t * D, D * sizeof(float), hipMemcpyHostToDevice));
+                    QR_CHECK(hipMemcpy(hw[0][t].ao, mx.data() + t * D, D * sizeof(float), hipMemcpyHostToDevice));
+                }
+                hipLaunchKernelGGL((k_v8_gemv_2k<8, 2>), dim3(120), dim3(512), 0, 0, A8[0], E.Y[0].v8_ws, (const char *) L.wq.v, L.wq.s, NQ_A);
+                if (sp) hipLaunchKernelGGL((k_v8_wkv_idx<8, true>), dim3((wkv_rows + 3) / 4), dim3(256), 0, 0, A8[0], E.Y[0].v8_ws, il_attn);
+                else    hipLaunchKernelGGL((k_v8_wkv_idx<8, false>), dim3((wkv_rows + 3) / 4), dim3(256), 0, 0, A8[0], E.Y[0].v8_ws, il_attn);
+                hipLaunchKernelGGL((k_v8_quant_d<2>), dim3(8), dim3(512), 0, 0, A8[0], E.Y[0].v8_ws, -1);
+                hipLaunchKernelGGL((k_v8_gemv_2k<8, 1>), dim3(120), dim3(512), 0, 0, A8[0], E.Y[0].v8_ws, (const char *) L.wo.v, L.wo.s, D);
+                QR_CHECK(hipDeviceSynchronize());
+                for (int t = 0; t < 8; ++t) {
+                    QR_CHECK(hipMemcpy(qgo.data() + t * NQ_A, hw[0][t].qg, NQ_A * sizeof(float), hipMemcpyDeviceToHost));
+                    QR_CHECK(hipMemcpy(kro.data() + t * HD, hw[0][t].kr, HD * sizeof(float), hipMemcpyDeviceToHost));
+                    QR_CHECK(hipMemcpy(vro.data() + t * HD, hw[0][t].vr, HD * sizeof(float), hipMemcpyDeviceToHost));
+                    if (sp && L.index.raw) QR_CHECK(hipMemcpy(iqo.data() + t * NIDX * IDXD, hw[0][t].index_q, NIDX * IDXD * sizeof(float), hipMemcpyDeviceToHost));
+                    QR_CHECK(hipMemcpy(po.data() + t * D, hw[0][t].part, D * sizeof(float), hipMemcpyDeviceToHost));
+                }
+            };
+            run_ap8(aqA_h, asA_h, mixA_h, pos, qgA, krA, vrA, iqA, pA);
+            run_ap8(aqB_h, asB_h, mixB_h, pos + 8, qgB, krB, vrB, iqB, pB);
+            int err = 0;
+            for (int nr : {16, 12}) {
+                q4w_meta wm{}; wm.R = nr;
+                for (int t = 0; t < 16; ++t) wm.pos[t] = pos + t;
+                QR_CHECK(hipMemcpy(wm16[0], &wm, sizeof(wm), hipMemcpyHostToDevice));
+                QR_CHECK(hipMemcpy(ws16[0]->aq, aqA_h.data(), 8 * D, hipMemcpyHostToDevice));
+                QR_CHECK(hipMemcpy(ws16[0]->aq + 8 * D, aqB_h.data(), 8 * D, hipMemcpyHostToDevice));
+                QR_CHECK(hipMemcpy(ws16[0]->as, asA_h.data(), 8 * (D / 32) * sizeof(float), hipMemcpyHostToDevice));
+                QR_CHECK(hipMemcpy(ws16[0]->as + 8 * (D / 32), asB_h.data(), 8 * (D / 32) * sizeof(float), hipMemcpyHostToDevice));
+                for (int t = 0; t < 16; ++t) {
+                    const float * src = (t < 8 ? mixA_h.data() : mixB_h.data()) + (t & 7) * D;
+                    QR_CHECK(hipMemcpy(hw[0][t].mixed, src, D * sizeof(float), hipMemcpyHostToDevice));
+                    QR_CHECK(hipMemcpy(hw[0][t].ao, src, D * sizeof(float), hipMemcpyHostToDevice));
+                }
+                hipLaunchKernelGGL((k_w_gemv_2k<2>), dim3(120), dim3(512), 0, 0, W16[0], ws16[0], (const char *) L.wq.v, L.wq.s, NQ_A, nr);
+                if (sp) hipLaunchKernelGGL((k_w_wkv_idx<true>), dim3((wkv_rows + 3) / 4), dim3(256), 0, 0, W16[0], ws16[0], wm16[0], il_attn, nr);
+                else    hipLaunchKernelGGL((k_w_wkv_idx<false>), dim3((wkv_rows + 3) / 4), dim3(256), 0, 0, W16[0], ws16[0], wm16[0], il_attn, nr);
+                hipLaunchKernelGGL((k_v8_quant_d<2, q4w_ws>), dim3(nr), dim3(512), 0, 0, W16[0], ws16[0], -1);
+                hipLaunchKernelGGL((k_w_gemv_2k<1>), dim3(120), dim3(512), 0, 0, W16[0], ws16[0], (const char *) L.wo.v, L.wo.s, D, nr);
+                QR_CHECK(hipDeviceSynchronize());
+                for (int t = 0; t < nr; ++t) {
+                    err += cmp_dev(hw[0][t].qg, (t < 8 ? qgA.data() : qgB.data()) + (t & 7) * NQ_A, NQ_A * sizeof(float));
+                    err += cmp_dev(hw[0][t].kr, (t < 8 ? krA.data() : krB.data()) + (t & 7) * HD, HD * sizeof(float));
+                    err += cmp_dev(hw[0][t].vr, (t < 8 ? vrA.data() : vrB.data()) + (t & 7) * HD, HD * sizeof(float));
+                    if (sp && L.index.raw) err += cmp_dev(hw[0][t].index_q, (t < 8 ? iqA.data() : iqB.data()) + (t & 7) * NIDX * IDXD, NIDX * IDXD * sizeof(float));
+                    err += cmp_dev(hw[0][t].part, (t < 8 ? pA.data() : pB.data()) + (t & 7) * D, D * sizeof(float));
+                }
+            }
+            add_res("attn_proj", err);
+        }
+        // 5. exch (both cards, TP2 P2P exchange + residual + prequant)
+        {
+            const float * nw0 = E.Y[0].h.L[0].hc_norm[1];
+            std::vector<float> rA[QZ_NC], rB[QZ_NC], pA[QZ_NC], pB[QZ_NC], iA[QZ_NC], iB[QZ_NC];
+            std::vector<float> outRA[QZ_NC], outRB[QZ_NC];
+            for (int c = 0; c < QZ_NC; ++c) {
+                E.on(c);
+                rA[c].resize(8 * HCD); rB[c].resize(8 * HCD); pA[c].resize(8 * D); pB[c].resize(8 * D);
+                iA[c].resize(8 * HC); iB[c].resize(8 * HC); outRA[c].resize(8 * HCD); outRB[c].resize(8 * HCD);
+                for (int t = 0; t < 8; ++t) {
+                    QR_CHECK(hipMemcpy(rA[c].data() + t * HCD, hw[c][t].R, HCD * sizeof(float), hipMemcpyDeviceToHost));
+                    QR_CHECK(hipMemcpy(pA[c].data() + t * D, hw[c][t].part, D * sizeof(float), hipMemcpyDeviceToHost));
+                    QR_CHECK(hipMemcpy(iA[c].data() + t * HC, hw[c][t].inj, HC * sizeof(float), hipMemcpyDeviceToHost));
+                }
+                for (size_t i = 0; i < rA[c].size(); ++i) rB[c][i] = -0.5f * rA[c][i];
+                for (size_t i = 0; i < pA[c].size(); ++i) pB[c][i] = -0.75f * pA[c][i];
+                for (size_t i = 0; i < iA[c].size(); ++i) iB[c][i] = -iA[c][i];
+            }
+            auto sync_xseq = [&](unsigned int & xs_cur) {
+                E.on(0);
+                QR_CHECK(hipMemcpy(&xs_cur, E.Y[0].h.xseq, sizeof(unsigned int), hipMemcpyDeviceToHost));
+                for (int c = 0; c < QZ_NC; ++c) {
+                    E.on(c);
+                    QR_CHECK(hipMemcpy(&E.Y[c].v8_ws->xseq0, &xs_cur, sizeof(unsigned int), hipMemcpyHostToDevice));
+                    QR_CHECK(hipMemcpy(&ws16[c]->xseq0, &xs_cur, sizeof(unsigned int), hipMemcpyHostToDevice));
+                    QR_CHECK(hipMemset(E.Y[c].v8_ws->px_done, 0, sizeof(E.Y[c].v8_ws->px_done)));
+                    QR_CHECK(hipMemset(ws16[c]->px_done, 0, sizeof(ws16[c]->px_done)));
+                }
+            };
+            auto adv_xseq = [&](unsigned int xs_new) {
+                for (int c = 0; c < QZ_NC; ++c) {
+                    E.on(c);
+                    QR_CHECK(hipMemcpy(E.Y[c].h.xseq, &xs_new, sizeof(unsigned int), hipMemcpyHostToDevice));
+                }
+            };
+            unsigned int xs_cur = 0;
+            auto run_exch8 = [&](std::vector<float> (&ri)[QZ_NC], std::vector<float> (&pi)[QZ_NC],
+                                 std::vector<float> (&ii)[QZ_NC], std::vector<float> (&ro)[QZ_NC]) {
+                sync_xseq(xs_cur);
+                for (int c = 0; c < QZ_NC; ++c) {
+                    E.on(c);
+                    for (int t = 0; t < 8; ++t) {
+                        QR_CHECK(hipMemcpy(hw[c][t].R, ri[c].data() + t * HCD, HCD * sizeof(float), hipMemcpyHostToDevice));
+                        QR_CHECK(hipMemcpy(hw[c][t].part, pi[c].data() + t * D, D * sizeof(float), hipMemcpyHostToDevice));
+                        QR_CHECK(hipMemcpy(hw[c][t].inj, ii[c].data() + t * HC, HC * sizeof(float), hipMemcpyHostToDevice));
+                    }
+                }
+                for (int c = 0; c < QZ_NC; ++c) {
+                    E.on(c);
+                    hipLaunchKernelGGL((k_v8_exch_sum<8>), dim3(8 * HC), dim3(512), 0, E.Y[c].v8_st, A8[c], E.Y[c].v8_ws, E.Y[c].h.L[0].hc_norm[1], 0);
+                }
+                for (int c = 0; c < QZ_NC; ++c) { E.on(c); QR_CHECK(hipStreamSynchronize(E.Y[c].v8_st)); }
+                adv_xseq(xs_cur + 1);
+                for (int c = 0; c < QZ_NC; ++c) {
+                    E.on(c);
+                    for (int t = 0; t < 8; ++t) QR_CHECK(hipMemcpy(ro[c].data() + t * HCD, hw[c][t].R, HCD * sizeof(float), hipMemcpyDeviceToHost));
+                }
+            };
+            run_exch8(rA, pA, iA, outRA);
+            run_exch8(rB, pB, iB, outRB);
+            int err = 0;
+            for (int nr : {16, 12}) {
+                sync_xseq(xs_cur);
+                for (int c = 0; c < QZ_NC; ++c) {
+                    E.on(c);
+                    for (int t = 0; t < 16; ++t) {
+                        const int k = t & 7;
+                        QR_CHECK(hipMemcpy(hw[c][t].R, (t < 8 ? rA[c].data() : rB[c].data()) + k * HCD, HCD * sizeof(float), hipMemcpyHostToDevice));
+                        QR_CHECK(hipMemcpy(hw[c][t].part, (t < 8 ? pA[c].data() : pB[c].data()) + k * D, D * sizeof(float), hipMemcpyHostToDevice));
+                        QR_CHECK(hipMemcpy(hw[c][t].inj, (t < 8 ? iA[c].data() : iB[c].data()) + k * HC, HC * sizeof(float), hipMemcpyHostToDevice));
+                    }
+                }
+                for (int c = 0; c < QZ_NC; ++c) {
+                    E.on(c);
+                    hipLaunchKernelGGL(k_w_exch_sum, dim3(nr * HC), dim3(512), 0, E.Y[c].v8_st, W16[c], ws16[c], E.Y[c].h.L[0].hc_norm[1], 0, nr);
+                }
+                for (int c = 0; c < QZ_NC; ++c) { E.on(c); QR_CHECK(hipStreamSynchronize(E.Y[c].v8_st)); }
+                adv_xseq(xs_cur + 1);
+                for (int c = 0; c < QZ_NC; ++c) {
+                    E.on(c);
+                    for (int t = 0; t < nr; ++t)
+                        err += cmp_dev(hw[c][t].R, (t < 8 ? outRA[c].data() : outRB[c].data()) + (t & 7) * HCD, HCD * sizeof(float));
+                }
+            }
+            (void) nw0;
+            add_res("exch", err);
+        }
+        // 6. ple (at PLE_LAYER, multi-stream 2 slots of 8 rows vs two solo 8-row launches)
+        {
+            E.on(0);
+            const auto & A0 = E.Y[0].h;
+            q4c_rows rowsA[8], rowsB[8];
+            for (int t = 0; t < 8; ++t) {
+                q40_ple_rows(vt[t], t ? vt[t - 1] : 0, t > 1 ? vt[t - 2] : 0, E.hp, rowsA[t].r);
+                const int tb = (vt[t] + 17) % n_voc;
+                q40_ple_rows(tb, t ? ((vt[t - 1] + 17) % n_voc) : 0, 0, E.hp, rowsB[t].r);
+            }
+            std::vector<float> rA(8 * HCD), rB(8 * HCD), outRA(8 * HCD), outRB(8 * HCD);
+            for (int t = 0; t < 8; ++t) QR_CHECK(hipMemcpy(rA.data() + t * HCD, hw[0][t].R, HCD * sizeof(float), hipMemcpyDeviceToHost));
+            for (size_t i = 0; i < rA.size(); ++i) rB[i] = -0.5f * rA[i];
+            auto run_ple8 = [&](const q4c_rows * rws, const std::vector<float> & rsrc, std::vector<float> & rout) {
+                QR_CHECK(hipMemcpy(E.C[0].recurrent, rec[0], QR_RECURRENT * sizeof(float), hipMemcpyDeviceToDevice));
+                q4_v8_meta m8{}; m8.pos0 = pos; m8.n_rep = 0;
+                for (int t = 0; t < 8; ++t) {
+                    m8.batch.rows[t] = rws[t];
+                    QR_CHECK(hipMemcpy(hw[0][t].R, rsrc.data() + t * HCD, HCD * sizeof(float), hipMemcpyHostToDevice));
+                }
+                QR_CHECK(hipMemcpy(&E.Y[0].v8_ws->meta, &m8, sizeof(m8), hipMemcpyHostToDevice));
+                hipLaunchKernelGGL(k_v8_ple_commit, dim3(HCD / 256), dim3(256), 0, 0, A8[0], E.Y[0].v8_ws);
+                hipLaunchKernelGGL(k_v8_ple_gather, dim3(8 * PLE_HEADS), dim3(PLE_DIM), 0, 0, A8[0], E.Y[0].v8_ws);
+                hipLaunchKernelGGL((k_v8_quant_d<1>), dim3(8), dim3(512), 0, 0, A8[0], E.Y[0].v8_ws, -1);
+                hipLaunchKernelGGL((k_v8_gemv_2k<8, 3>), dim3(120), dim3(512), 0, 0, A8[0], E.Y[0].v8_ws, (const char *) A0.ple_key.v, A0.ple_key.s, HCD);
+                hipLaunchKernelGGL((k_v8_gemv_2k<8, 4>), dim3(120), dim3(512), 0, 0, A8[0], E.Y[0].v8_ws, (const char *) A0.ple_value.v, A0.ple_value.s, D);
+                hipLaunchKernelGGL(k_v8_ple_gate, dim3(8), dim3(512), 0, 0, A8[0], E.Y[0].v8_ws);
+                hipLaunchKernelGGL((k_v8_ple_conv<8>), dim3(HCD / 256), dim3(256), 0, 0, A8[0], E.Y[0].v8_ws);
+                QR_CHECK(hipDeviceSynchronize());
+                for (int t = 0; t < 8; ++t) QR_CHECK(hipMemcpy(rout.data() + t * HCD, hw[0][t].R, HCD * sizeof(float), hipMemcpyDeviceToHost));
+            };
+            run_ple8(rowsA, rA, outRA);
+            run_ple8(rowsB, rB, outRB);
+            int err = 0;
+            for (int nr : {16, 12}) {
+                for (int sl = 0; sl < 2; ++sl)
+                    QR_CHECK(hipMemcpy(E.Y[0].slot_recr[sl], rec[0], QR_RECURRENT * sizeof(float), hipMemcpyDeviceToDevice));
+                q4c_args hwp[16];
+                for (int t = 0; t < 16; ++t) { hwp[t] = hw[0][t]; E.bind_slot_recr(0, t < 8 ? 0 : 1, hwp[t]); }
+                QR_CHECK(hipMemcpy(W16[0], hwp, 16 * sizeof(q4c_args), hipMemcpyHostToDevice));
+                q4w_meta wm{}; wm.R = nr; wm.NS = 2; wm.sb[0] = 0; wm.sb[1] = 8; wm.sb[2] = nr;
+                wm.n_rep[0] = 0; wm.n_rep[1] = 0;
+                for (int t = 0; t < nr; ++t) {
+                    wm.pos[t] = pos + (t & 7);
+                    wm.rows[t] = t < 8 ? rowsA[t] : rowsB[t - 8];
+                    QR_CHECK(hipMemcpy(hw[0][t].R, (t < 8 ? rA.data() : rB.data()) + (t & 7) * HCD, HCD * sizeof(float), hipMemcpyHostToDevice));
+                }
+                QR_CHECK(hipMemcpy(wm16[0], &wm, sizeof(wm), hipMemcpyHostToDevice));
+                hipLaunchKernelGGL(k_w_ple_commit, dim3(HCD / 256, 2), dim3(256), 0, 0, W16[0], wm16[0]);
+                hipLaunchKernelGGL(k_w_ple_gather, dim3(nr * PLE_HEADS), dim3(PLE_DIM), 0, 0, W16[0], wm16[0]);
+                hipLaunchKernelGGL((k_v8_quant_d<1, q4w_ws>), dim3(nr), dim3(512), 0, 0, W16[0], ws16[0], -1);
+                hipLaunchKernelGGL((k_w_gemv_2k<3>), dim3(120), dim3(512), 0, 0, W16[0], ws16[0], (const char *) A0.ple_key.v, A0.ple_key.s, HCD, nr);
+                hipLaunchKernelGGL((k_w_gemv_2k<4>), dim3(120), dim3(512), 0, 0, W16[0], ws16[0], (const char *) A0.ple_value.v, A0.ple_value.s, D, nr);
+                hipLaunchKernelGGL(k_w_ple_gate, dim3(nr), dim3(512), 0, 0, W16[0], ws16[0]);
+                hipLaunchKernelGGL(k_w_ple_conv, dim3(HCD / 256, 2), dim3(256), 0, 0, W16[0], ws16[0], wm16[0]);
+                QR_CHECK(hipDeviceSynchronize());
+                for (int t = 0; t < nr; ++t)
+                    err += cmp_dev(hw[0][t].R, (t < 8 ? outRA.data() : outRB.data()) + (t & 7) * HCD, HCD * sizeof(float));
+            }
+            // Restore W16[0] to live args
+            QR_CHECK(hipMemcpy(W16[0], hw[0], 16 * sizeof(q4c_args), hipMemcpyHostToDevice));
+            add_res("ple", err);
+        }
+        // 7. head (vocab + argmax on BOTH cards)
+        {
+            int bestA[8] = {}, bestB[8] = {}, bestW[16] = {};
+            auto run_head8 = [&](const std::vector<int8_t> & aq, const std::vector<float> & as, int * bout) {
+                unsigned int xs_cur = 0;
+                E.on(0); QR_CHECK(hipMemcpy(&xs_cur, E.Y[0].h.xseq, sizeof(unsigned int), hipMemcpyDeviceToHost));
+                const unsigned int xs0 = xs_cur - (unsigned int) (2 * NL);
+                q4_v8_meta m8{}; m8.write_best = 1;
+                for (int c = 0; c < QZ_NC; ++c) {
+                    E.on(c);
+                    QR_CHECK(hipMemcpy(&E.Y[c].v8_ws->xseq0, &xs0, sizeof(unsigned int), hipMemcpyHostToDevice));
+                    QR_CHECK(hipMemcpy(&E.Y[c].v8_ws->meta, &m8, sizeof(m8), hipMemcpyHostToDevice));
+                    QR_CHECK(hipMemcpy(E.Y[c].v8_ws->aq, aq.data(), 8 * D, hipMemcpyHostToDevice));
+                    QR_CHECK(hipMemcpy(E.Y[c].v8_ws->as, as.data(), 8 * (D / 32) * sizeof(float), hipMemcpyHostToDevice));
+                }
+                for (int c = 0; c < QZ_NC; ++c) {
+                    E.on(c);
+                    hipLaunchKernelGGL((k_v8_vocab<8>), dim3(V8_VOCAB_BLOCKS), dim3(512), 0, E.Y[c].v8_st, A8[c], E.Y[c].v8_ws);
+                    hipLaunchKernelGGL((k_v8_argmax<8>), dim3(1), dim3(8 * 64), 0, E.Y[c].v8_st, A8[c], E.Y[c].v8_ws, E.Y[c].out_drafts);
+                }
+                for (int c = 0; c < QZ_NC; ++c) { E.on(c); QR_CHECK(hipStreamSynchronize(E.Y[c].v8_st)); }
+                E.on(0); QR_CHECK(hipMemcpy(bout, E.Y[0].out_drafts, 8 * sizeof(int), hipMemcpyDeviceToHost));
+            };
+            run_head8(aqA_h, asA_h, bestA);
+            run_head8(aqB_h, asB_h, bestB);
+            int err = 0;
+            for (int nr : {16, 12}) {
+                unsigned int xs_cur = 0;
+                E.on(0); QR_CHECK(hipMemcpy(&xs_cur, E.Y[0].h.xseq, sizeof(unsigned int), hipMemcpyDeviceToHost));
+                const unsigned int xs0 = xs_cur - (unsigned int) (2 * NL);
+                q4w_meta wm{}; wm.R = nr; wm.write_best = 1;
+                for (int c = 0; c < QZ_NC; ++c) {
+                    E.on(c);
+                    QR_CHECK(hipMemcpy(&ws16[c]->xseq0, &xs0, sizeof(unsigned int), hipMemcpyHostToDevice));
+                    QR_CHECK(hipMemcpy(wm16[c], &wm, sizeof(wm), hipMemcpyHostToDevice));
+                    QR_CHECK(hipMemcpy(ws16[c]->aq, aqA_h.data(), 8 * D, hipMemcpyHostToDevice));
+                    QR_CHECK(hipMemcpy(ws16[c]->aq + 8 * D, aqB_h.data(), 8 * D, hipMemcpyHostToDevice));
+                    QR_CHECK(hipMemcpy(ws16[c]->as, asA_h.data(), 8 * (D / 32) * sizeof(float), hipMemcpyHostToDevice));
+                    QR_CHECK(hipMemcpy(ws16[c]->as + 8 * (D / 32), asB_h.data(), 8 * (D / 32) * sizeof(float), hipMemcpyHostToDevice));
+                }
+                for (int c = 0; c < QZ_NC; ++c) {
+                    E.on(c);
+                    hipLaunchKernelGGL(k_w_vocab, dim3(120), dim3(512), 0, E.Y[c].v8_st, W16[c], ws16[c], wm16[c], nr);
+                    hipLaunchKernelGGL(k_w_argmax, dim3(1), dim3(QW_G * 64), 0, E.Y[c].v8_st, W16[c], ws16[c], wm16[c], ob16[c], nr, 60);
+                }
+                for (int c = 0; c < QZ_NC; ++c) { E.on(c); QR_CHECK(hipStreamSynchronize(E.Y[c].v8_st)); }
+                E.on(0); QR_CHECK(hipMemcpy(bestW, ob16[0], nr * sizeof(int), hipMemcpyDeviceToHost));
+                for (int t = 0; t < nr; ++t)
+                    if (bestW[t] != (t < 8 ? bestA[t] : bestB[t - 8])) ++err;
+            }
+            add_res("head", err);
+        }
+
+        // ---- Part A timing (card 0, full 40-layer round counts, 8 rows vs 16 rows) ----
+        std::string dtline;
+        double dense_tot[2] = {};
+        {
+            const char * gn[7] = {"embed", "ple", "mix", "gdn_proj", "attn_proj", "exch", "head"};
+            const auto & Ah = E.Y[0].h;
+            for (int vi = 0; vi < 2; ++vi) {
+                const int VTr = vi == 0 ? 8 : 16;
+                double tg[7] = {};
+                for (int rep = 0; rep < 3; ++rep) {
+                    auto time_one = [&](int gi, auto fn) {
+                        E.on(0);
+                        hipEvent_t e0, e1; (void) hipEventCreate(&e0); (void) hipEventCreate(&e1);
+                        (void) hipEventRecord(e0, E.Y[0].v8_st);
+                        fn();
+                        E.on(0);
+                        (void) hipEventRecord(e1, E.Y[0].v8_st);
+                        for (int c = 0; c < QZ_NC; ++c) { E.on(c); QR_CHECK(hipStreamSynchronize(E.Y[c].v8_st)); }
+                        float ms = 0; (void) hipEventElapsedTime(&ms, e0, e1);
+                        (void) hipEventDestroy(e0); (void) hipEventDestroy(e1);
+                        if (rep > 0) tg[gi] += ms / 2.0;
+                    };
+                    // embed (1x)
+                    time_one(0, [&]() {
+                        E.on(0);
+                        if (VTr == 8) hipLaunchKernelGGL(k_v8_embed, dim3(D / 256, 8), dim3(256), 0, E.Y[0].v8_st, A8[0], E.Y[0].v8_ws);
+                        else          hipLaunchKernelGGL(k_w_embed, dim3(D / 256, 16), dim3(256), 0, E.Y[0].v8_st, W16[0], ws16[0], wm16[0]);
+                    });
+                    // ple (1x)
+                    time_one(1, [&]() {
+                        E.on(0);
+                        if (VTr == 8) {
+                            hipLaunchKernelGGL(k_v8_ple_commit, dim3(HCD / 256), dim3(256), 0, E.Y[0].v8_st, A8[0], E.Y[0].v8_ws);
+                            hipLaunchKernelGGL(k_v8_ple_gather, dim3(8 * PLE_HEADS), dim3(PLE_DIM), 0, E.Y[0].v8_st, A8[0], E.Y[0].v8_ws);
+                            hipLaunchKernelGGL((k_v8_quant_d<1>), dim3(8), dim3(512), 0, E.Y[0].v8_st, A8[0], E.Y[0].v8_ws, -1);
+                            hipLaunchKernelGGL((k_v8_gemv_2k<8, 3>), dim3(120), dim3(512), 0, E.Y[0].v8_st, A8[0], E.Y[0].v8_ws, (const char *) Ah.ple_key.v, Ah.ple_key.s, HCD);
+                            hipLaunchKernelGGL((k_v8_gemv_2k<8, 4>), dim3(120), dim3(512), 0, E.Y[0].v8_st, A8[0], E.Y[0].v8_ws, (const char *) Ah.ple_value.v, Ah.ple_value.s, D);
+                            hipLaunchKernelGGL(k_v8_ple_gate, dim3(8), dim3(512), 0, E.Y[0].v8_st, A8[0], E.Y[0].v8_ws);
+                            hipLaunchKernelGGL((k_v8_ple_conv<8>), dim3(HCD / 256), dim3(256), 0, E.Y[0].v8_st, A8[0], E.Y[0].v8_ws);
+                        } else {
+                            hipLaunchKernelGGL(k_w_ple_commit, dim3(HCD / 256, 2), dim3(256), 0, E.Y[0].v8_st, W16[0], wm16[0]);
+                            hipLaunchKernelGGL(k_w_ple_gather, dim3(16 * PLE_HEADS), dim3(PLE_DIM), 0, E.Y[0].v8_st, W16[0], wm16[0]);
+                            hipLaunchKernelGGL((k_v8_quant_d<1, q4w_ws>), dim3(16), dim3(512), 0, E.Y[0].v8_st, W16[0], ws16[0], -1);
+                            hipLaunchKernelGGL((k_w_gemv_2k<3>), dim3(120), dim3(512), 0, E.Y[0].v8_st, W16[0], ws16[0], (const char *) Ah.ple_key.v, Ah.ple_key.s, HCD, 16);
+                            hipLaunchKernelGGL((k_w_gemv_2k<4>), dim3(120), dim3(512), 0, E.Y[0].v8_st, W16[0], ws16[0], (const char *) Ah.ple_value.v, Ah.ple_value.s, D, 16);
+                            hipLaunchKernelGGL(k_w_ple_gate, dim3(16), dim3(512), 0, E.Y[0].v8_st, W16[0], ws16[0]);
+                            hipLaunchKernelGGL(k_w_ple_conv, dim3(HCD / 256, 2), dim3(256), 0, E.Y[0].v8_st, W16[0], ws16[0], wm16[0]);
+                        }
+                    });
+                    // mix (81x)
+                    time_one(2, [&]() {
+                        E.on(0);
+                        for (int sub_i = 0; sub_i <= 2 * NL; ++sub_i) {
+                            const bool is_head = (sub_i == 2 * NL);
+                            const int il = sub_i >> 1, sl = sub_i & 1;
+                            const q4c_layer & L = Ah.L[is_head ? 0 : il];
+                            const float * nw = is_head ? Ah.head_norm : L.hc_norm[sl];
+                            const qw & di = is_head ? Ah.head_down : L.hc_di[sl];
+                            const qw & up = is_head ? Ah.head_up   : L.hc_up[sl];
+                            const bool pre_q = sub_i > 0 && sub_i != 2 * PLE_LAYER;
+                            if (VTr == 8) {
+                                if (!pre_q) hipLaunchKernelGGL(k_v8_prequant, dim3(8), dim3(512), 0, E.Y[0].v8_st, A8[0], nw);
+                                hipLaunchKernelGGL((k_v8_hc_di<8>), dim3(120), dim3(512), 0, E.Y[0].v8_st, A8[0], (const char *) di.v, di.s, di.ldv, di.N);
+                                hipLaunchKernelGGL((k_v8_quant_hcr<8>), dim3(1), dim3(8 * 64), 0, E.Y[0].v8_st, A8[0], E.Y[0].v8_ws, !is_head ? 1 : 0);
+                                hipLaunchKernelGGL((k_v8_hc_up<8>), dim3(D / 32), dim3(256), 0, E.Y[0].v8_st, A8[0], E.Y[0].v8_ws, nw, (const char *) up.v, up.s, up.ldv, -1);
+                            } else {
+                                if (!pre_q) hipLaunchKernelGGL(k_v8_prequant, dim3(16), dim3(512), 0, E.Y[0].v8_st, W16[0], nw);
+                                hipLaunchKernelGGL(k_w_hc_di, dim3(120), dim3(512), 0, E.Y[0].v8_st, W16[0], (const char *) di.v, di.s, di.ldv, di.N, 16);
+                                hipLaunchKernelGGL(k_w_quant_hcr, dim3(2), dim3(512), 0, E.Y[0].v8_st, W16[0], ws16[0], !is_head ? 1 : 0, 16);
+                                hipLaunchKernelGGL(k_w_hc_up, dim3(2 * (D / 32)), dim3(256), 0, E.Y[0].v8_st, W16[0], ws16[0], nw, (const char *) up.v, up.s, up.ldv, -1, 16);
+                            }
+                        }
+                    });
+                    // gdn_proj (30 GDN layers)
+                    time_one(3, [&]() {
+                        E.on(0);
+                        for (int il = 0; il < NL; ++il) {
+                            const q4c_layer & L = Ah.L[il];
+                            if (!L.recr) continue;
+                            if (VTr == 8) {
+                                hipLaunchKernelGGL((k_v8_gemv_2k<8, 0>), dim3(120), dim3(512), 0, E.Y[0].v8_st, A8[0], E.Y[0].v8_ws, (const char *) L.qkvz.v, L.qkvz.s, NQ_G);
+                                hipLaunchKernelGGL((k_v8_ba<8>), dim3((2 * QR_HVL + 3) / 4), dim3(256), 0, E.Y[0].v8_st, A8[0], E.Y[0].v8_ws, il);
+                                hipLaunchKernelGGL((k_v8_gemv_2k<8, 1>), dim3(120), dim3(512), 0, E.Y[0].v8_st, A8[0], E.Y[0].v8_ws, (const char *) L.ssm_out.v, L.ssm_out.s, D);
+                            } else {
+                                hipLaunchKernelGGL((k_w_gemv_2k<0>), dim3(120), dim3(512), 0, E.Y[0].v8_st, W16[0], ws16[0], (const char *) L.qkvz.v, L.qkvz.s, NQ_G, 16);
+                                hipLaunchKernelGGL(k_w_ba, dim3(2 * ((2 * QR_HVL + 3) / 4)), dim3(256), 0, E.Y[0].v8_st, W16[0], ws16[0], il, 16);
+                                hipLaunchKernelGGL((k_w_gemv_2k<1>), dim3(120), dim3(512), 0, E.Y[0].v8_st, W16[0], ws16[0], (const char *) L.ssm_out.v, L.ssm_out.s, D, 16);
+                            }
+                        }
+                    });
+                    // attn_proj (10 attention layers)
+                    time_one(4, [&]() {
+                        E.on(0);
+                        for (int il = 0; il < NL; ++il) {
+                            const q4c_layer & L = Ah.L[il];
+                            if (L.recr) continue;
+                            const int idx_rows = L.index.raw ? (sp ? (NIDX + 1) * IDXD : IDXD) : 0;
+                            const int wkv_rows = 2 * HD + idx_rows;
+                            if (VTr == 8) {
+                                hipLaunchKernelGGL((k_v8_gemv_2k<8, 2>), dim3(120), dim3(512), 0, E.Y[0].v8_st, A8[0], E.Y[0].v8_ws, (const char *) L.wq.v, L.wq.s, NQ_A);
+                                if (sp) hipLaunchKernelGGL((k_v8_wkv_idx<8, true>), dim3((wkv_rows + 3) / 4), dim3(256), 0, E.Y[0].v8_st, A8[0], E.Y[0].v8_ws, il);
+                                else    hipLaunchKernelGGL((k_v8_wkv_idx<8, false>), dim3((wkv_rows + 3) / 4), dim3(256), 0, E.Y[0].v8_st, A8[0], E.Y[0].v8_ws, il);
+                                hipLaunchKernelGGL((k_v8_quant_d<2>), dim3(8), dim3(512), 0, E.Y[0].v8_st, A8[0], E.Y[0].v8_ws, -1);
+                                hipLaunchKernelGGL((k_v8_gemv_2k<8, 1>), dim3(120), dim3(512), 0, E.Y[0].v8_st, A8[0], E.Y[0].v8_ws, (const char *) L.wo.v, L.wo.s, D);
+                            } else {
+                                hipLaunchKernelGGL((k_w_gemv_2k<2>), dim3(120), dim3(512), 0, E.Y[0].v8_st, W16[0], ws16[0], (const char *) L.wq.v, L.wq.s, NQ_A, 16);
+                                if (sp) hipLaunchKernelGGL((k_w_wkv_idx<true>), dim3((wkv_rows + 3) / 4), dim3(256), 0, E.Y[0].v8_st, W16[0], ws16[0], wm16[0], il, 16);
+                                else    hipLaunchKernelGGL((k_w_wkv_idx<false>), dim3((wkv_rows + 3) / 4), dim3(256), 0, E.Y[0].v8_st, W16[0], ws16[0], wm16[0], il, 16);
+                                hipLaunchKernelGGL((k_v8_quant_d<2, q4w_ws>), dim3(16), dim3(512), 0, E.Y[0].v8_st, W16[0], ws16[0], -1);
+                                hipLaunchKernelGGL((k_w_gemv_2k<1>), dim3(120), dim3(512), 0, E.Y[0].v8_st, W16[0], ws16[0], (const char *) L.wo.v, L.wo.s, D, 16);
+                            }
+                        }
+                    });
+                    // exch (80 sublayers, both cards)
+                    {
+                        unsigned int xs_cur = 0;
+                        E.on(0); QR_CHECK(hipMemcpy(&xs_cur, E.Y[0].h.xseq, sizeof(unsigned int), hipMemcpyDeviceToHost));
+                        for (int c = 0; c < QZ_NC; ++c) {
+                            E.on(c);
+                            QR_CHECK(hipMemcpy(&E.Y[c].v8_ws->xseq0, &xs_cur, sizeof(unsigned int), hipMemcpyHostToDevice));
+                            QR_CHECK(hipMemcpy(&ws16[c]->xseq0, &xs_cur, sizeof(unsigned int), hipMemcpyHostToDevice));
+                            QR_CHECK(hipMemset(E.Y[c].v8_ws->px_done, 0, sizeof(E.Y[c].v8_ws->px_done)));
+                            QR_CHECK(hipMemset(ws16[c]->px_done, 0, sizeof(ws16[c]->px_done)));
+                        }
+                        time_one(5, [&]() {
+                            for (int sub_i = 0; sub_i < 2 * NL; ++sub_i) {
+                                const int next_sub = sub_i + 1;
+                                for (int c = 0; c < QZ_NC; ++c) {
+                                    E.on(c);
+                                    const auto & Ac = E.Y[c].h;
+                                    const float * next_nw = (next_sub == 2 * PLE_LAYER) ? nullptr
+                                                          : (next_sub == 2 * NL ? Ac.head_norm : Ac.L[next_sub >> 1].hc_norm[next_sub & 1]);
+                                    if (VTr == 8) hipLaunchKernelGGL((k_v8_exch_sum<8>), dim3(8 * HC), dim3(512), 0, E.Y[c].v8_st, A8[c], E.Y[c].v8_ws, next_nw, sub_i);
+                                    else          hipLaunchKernelGGL(k_w_exch_sum, dim3(16 * HC), dim3(512), 0, E.Y[c].v8_st, W16[c], ws16[c], next_nw, sub_i, 16);
+                                }
+                            }
+                        });
+                        const unsigned int xs_new = xs_cur + (unsigned int) (2 * NL);
+                        for (int c = 0; c < QZ_NC; ++c) { E.on(c); QR_CHECK(hipMemcpy(E.Y[c].h.xseq, &xs_new, sizeof(unsigned int), hipMemcpyHostToDevice)); }
+                    }
+                    // head (1x, both cards)
+                    {
+                        unsigned int xs_cur = 0;
+                        E.on(0); QR_CHECK(hipMemcpy(&xs_cur, E.Y[0].h.xseq, sizeof(unsigned int), hipMemcpyDeviceToHost));
+                        const unsigned int xs0 = xs_cur - (unsigned int) (2 * NL);
+                        for (int c = 0; c < QZ_NC; ++c) {
+                            E.on(c);
+                            QR_CHECK(hipMemcpy(&E.Y[c].v8_ws->xseq0, &xs0, sizeof(unsigned int), hipMemcpyHostToDevice));
+                            QR_CHECK(hipMemcpy(&ws16[c]->xseq0, &xs0, sizeof(unsigned int), hipMemcpyHostToDevice));
+                        }
+                        time_one(6, [&]() {
+                            for (int c = 0; c < QZ_NC; ++c) {
+                                E.on(c);
+                                if (VTr == 8) {
+                                    hipLaunchKernelGGL((k_v8_vocab<8>), dim3(V8_VOCAB_BLOCKS), dim3(512), 0, E.Y[c].v8_st, A8[c], E.Y[c].v8_ws);
+                                    hipLaunchKernelGGL((k_v8_argmax<8>), dim3(1), dim3(8 * 64), 0, E.Y[c].v8_st, A8[c], E.Y[c].v8_ws, E.Y[c].out_drafts);
+                                } else {
+                                    hipLaunchKernelGGL(k_w_vocab, dim3(120), dim3(512), 0, E.Y[c].v8_st, W16[c], ws16[c], wm16[c], 16);
+                                    hipLaunchKernelGGL(k_w_argmax, dim3(1), dim3(QW_G * 64), 0, E.Y[c].v8_st, W16[c], ws16[c], wm16[c], ob16[c], 16, 60);
+                                }
+                            }
+                        });
+                    }
+                }
+                dtline += VTr == 8 ? " | 8 rows:" : " | 16 rows:";
+                double tot = 0;
+                for (int gi = 0; gi < 7; ++gi) { snprintf(b, sizeof b, " %s %.2f", gn[gi], tg[gi]); dtline += b; tot += tg[gi]; }
+                snprintf(b, sizeof b, " = %.2f ms", tot); dtline += b;
+                dense_tot[vi] = tot;
+            }
+        }
+        qz_stamp(stderr);
+        fprintf(stderr, "q4 wide dense #%d:%s%s%s\n", req_id, dbad ? " DIFF" : " ok", dline.c_str(), dtline.c_str());
+
+        // ---- Part B: multi-stream GDN (8x2, 4x4, 2x8, 1+3+4+8), Round 1 + Round 2 (per-stream n_rep) ----
+        {
+            E.on(0);
+            constexpr int NY = NQ_G + 2 * QR_HVL;
+            std::vector<float> y_base(8 * NY);
+            for (int t = 0; t < 8; ++t)
+                QR_CHECK(hipMemcpy(y_base.data() + t * NY, hw[0][t].y, NY * sizeof(float), hipMemcpyDeviceToHost));
+            // Build 16 distinct row inputs for Round 1 and Round 2
+            std::vector<float> yR1(16 * NY), yR2(16 * NY);
+            for (int r = 0; r < 16; ++r) {
+                const float sc1 = (r & 1 ? -1.f : 1.f) * (1.f - 0.03f * r);
+                const float sc2 = (r & 1 ? 1.f : -1.f) * (0.85f + 0.02f * r);
+                const float * src = y_base.data() + (r & 7) * NY;
+                for (int i = 0; i < NY; ++i) { yR1[r * NY + i] = src[i] * sc1; yR2[r * NY + i] = src[i] * sc2; }
+            }
+            struct gshape { const char * name; std::vector<int> lens; };
+            const gshape shapes[4] = {
+                {"8x2", {8, 8}},
+                {"4x4", {4, 4, 4, 4}},
+                {"2x8", {2, 2, 2, 2, 2, 2, 2, 2}},
+                {"1+3+4+8", {1, 3, 4, 8}},
+            };
+            auto run_solo_gdn = [&](int T, int n_rep, const float * y_in) {
+                q4_v8_meta m8{}; m8.n_rep = n_rep;
+                QR_CHECK(hipMemcpy(&E.Y[0].v8_ws->meta, &m8, sizeof(m8), hipMemcpyHostToDevice));
+                for (int t = 0; t < T; ++t)
+                    QR_CHECK(hipMemcpy(hw[0][t].y, y_in + t * NY, NY * sizeof(float), hipMemcpyHostToDevice));
+                for (int il = 0; il < NL; ++il) {
+                    if (!E.Y[0].h.L[il].recr) continue;
+                    auto go = [&](auto tc) {
+                        constexpr int TT = decltype(tc)::value;
+                        hipLaunchKernelGGL((k_v8_conv1d<TT>), dim3((QR_CCHL + 255) / 256), dim3(256), 0, 0, A8[0], E.Y[0].v8_ws, il);
+                        hipLaunchKernelGGL((k_v8_gdn_step<TT>), dim3(2 * QR_HVL), dim3(512), 0, 0, A8[0], E.Y[0].v8_ws, il);
+                        hipLaunchKernelGGL(k_v8_gdn_quant, dim3(TT), dim3(512), 0, 0, A8[0], E.Y[0].v8_ws, il);
+                    };
+                    switch (T) {
+                        case 1: go(std::integral_constant<int, 1>{}); break;
+                        case 2: go(std::integral_constant<int, 2>{}); break;
+                        case 3: go(std::integral_constant<int, 3>{}); break;
+                        case 4: go(std::integral_constant<int, 4>{}); break;
+                        default: go(std::integral_constant<int, 8>{}); break;
+                    }
+                }
+                QR_CHECK(hipDeviceSynchronize());
+            };
+            auto run_wide_gdn = [&](int NS, int nr, hipStream_t st) {
+                for (int il = 0; il < NL; ++il) {
+                    if (!E.Y[0].h.L[il].recr) continue;
+                    hipLaunchKernelGGL(k_w_conv1d, dim3((QR_CCHL + 255) / 256, NS), dim3(256), 0, st, W16[0], wm16[0], il);
+                    hipLaunchKernelGGL(k_w_gdn_step, dim3(2 * QR_HVL, NS), dim3(512), 0, st, W16[0], wm16[0], il);
+                    hipLaunchKernelGGL(k_w_gdn_quant, dim3(nr), dim3(512), 0, st, W16[0], ws16[0], wm16[0], il);
+                }
+            };
+            int gbad = 0;
+            std::string gline, gtline;
+            // Time solo 8-row GDN (30 GDN layers)
+            double gdn8_ms = 0;
+            {
+                q4_v8_meta m8{}; m8.n_rep = 0;
+                QR_CHECK(hipMemcpy(&E.Y[0].v8_ws->meta, &m8, sizeof(m8), hipMemcpyHostToDevice));
+                for (int rep = 0; rep < 3; ++rep) {
+                    hipEvent_t e0, e1; (void) hipEventCreate(&e0); (void) hipEventCreate(&e1);
+                    (void) hipEventRecord(e0, 0);
+                    for (int il = 0; il < NL; ++il) {
+                        if (!E.Y[0].h.L[il].recr) continue;
+                        hipLaunchKernelGGL((k_v8_conv1d<8>), dim3((QR_CCHL + 255) / 256), dim3(256), 0, 0, A8[0], E.Y[0].v8_ws, il);
+                        hipLaunchKernelGGL((k_v8_gdn_step<8>), dim3(2 * QR_HVL), dim3(512), 0, 0, A8[0], E.Y[0].v8_ws, il);
+                        hipLaunchKernelGGL(k_v8_gdn_quant, dim3(8), dim3(512), 0, 0, A8[0], E.Y[0].v8_ws, il);
+                    }
+                    (void) hipEventRecord(e1, 0);
+                    QR_CHECK(hipDeviceSynchronize());
+                    float ms = 0; (void) hipEventElapsedTime(&ms, e0, e1);
+                    (void) hipEventDestroy(e0); (void) hipEventDestroy(e1);
+                    if (rep > 0) gdn8_ms += ms / 2.0;
+                }
+            }
+            double gdn8x2_ms = 0;
+            std::vector<float> w_fo1(16 * QR_HVL * SS), w_fo2(16 * QR_HVL * SS), w_as1(16 * (D / 32)), w_as2(16 * (D / 32));
+            std::vector<int8_t> w_aq1(16 * D), w_aq2(16 * D);
+            std::vector<float> w_rec1, w_rec2, s_rec(QR_RECURRENT);
+            for (int si = 0; si < 4; ++si) {
+                const auto & sh = shapes[si];
+                const int NS = (int) sh.lens.size();
+                q4w_meta wm{}; wm.NS = NS; wm.sb[0] = 0;
+                for (int s = 0; s < NS; ++s) wm.sb[s + 1] = wm.sb[s] + sh.lens[s];
+                wm.R = wm.sb[NS];
+                q4c_args hwg[16];
+                for (int s = 0; s < NS; ++s) {
+                    QR_CHECK(hipMemcpy(E.Y[0].slot_recr[s], rec[0], QR_RECURRENT * sizeof(float), hipMemcpyDeviceToDevice));
+                    for (int r = wm.sb[s]; r < wm.sb[s + 1]; ++r) {
+                        hwg[r] = hw[0][r];
+                        E.bind_slot_recr(0, s, hwg[r]);
+                    }
+                }
+                QR_CHECK(hipMemcpy(W16[0], hwg, 16 * sizeof(q4c_args), hipMemcpyHostToDevice));
+                // Round 1 (n_rep = 0)
+                for (int s = 0; s < NS; ++s) wm.n_rep[s] = 0;
+                QR_CHECK(hipMemcpy(wm16[0], &wm, sizeof(wm), hipMemcpyHostToDevice));
+                for (int r = 0; r < wm.R; ++r)
+                    QR_CHECK(hipMemcpy(hw[0][r].y, yR1.data() + r * NY, NY * sizeof(float), hipMemcpyHostToDevice));
+                run_wide_gdn(NS, wm.R, 0);
+                QR_CHECK(hipDeviceSynchronize());
+                w_rec1.resize((size_t) NS * QR_RECURRENT);
+                for (int s = 0; s < NS; ++s)
+                    QR_CHECK(hipMemcpy(w_rec1.data() + (size_t) s * QR_RECURRENT, E.Y[0].slot_recr[s], QR_RECURRENT * sizeof(float), hipMemcpyDeviceToHost));
+                for (int r = 0; r < wm.R; ++r)
+                    QR_CHECK(hipMemcpy(w_fo1.data() + r * QR_HVL * SS, hw[0][r].fo, QR_HVL * SS * sizeof(float), hipMemcpyDeviceToHost));
+                QR_CHECK(hipMemcpy(w_aq1.data(), ws16[0]->aq, wm.R * D, hipMemcpyDeviceToHost));
+                QR_CHECK(hipMemcpy(w_as1.data(), ws16[0]->as, wm.R * (D / 32) * sizeof(float), hipMemcpyDeviceToHost));
+
+                // Round 2 (distinct n_rep per stream)
+                for (int s = 0; s < NS; ++s) wm.n_rep[s] = (sh.lens[s] == 1) ? 0 : ((s + 1) % sh.lens[s]);
+                QR_CHECK(hipMemcpy(wm16[0], &wm, sizeof(wm), hipMemcpyHostToDevice));
+                for (int r = 0; r < wm.R; ++r)
+                    QR_CHECK(hipMemcpy(hw[0][r].y, yR2.data() + r * NY, NY * sizeof(float), hipMemcpyHostToDevice));
+                run_wide_gdn(NS, wm.R, 0);
+                QR_CHECK(hipDeviceSynchronize());
+                w_rec2.resize((size_t) NS * QR_RECURRENT);
+                for (int s = 0; s < NS; ++s)
+                    QR_CHECK(hipMemcpy(w_rec2.data() + (size_t) s * QR_RECURRENT, E.Y[0].slot_recr[s], QR_RECURRENT * sizeof(float), hipMemcpyDeviceToHost));
+                for (int r = 0; r < wm.R; ++r)
+                    QR_CHECK(hipMemcpy(w_fo2.data() + r * QR_HVL * SS, hw[0][r].fo, QR_HVL * SS * sizeof(float), hipMemcpyDeviceToHost));
+                QR_CHECK(hipMemcpy(w_aq2.data(), ws16[0]->aq, wm.R * D, hipMemcpyDeviceToHost));
+                QR_CHECK(hipMemcpy(w_as2.data(), ws16[0]->as, wm.R * (D / 32) * sizeof(float), hipMemcpyDeviceToHost));
+
+                // Compare each stream against solo verifier Round 1 + Round 2
+                int serr = 0;
+                for (int s = 0; s < NS; ++s) {
+                    const int r0 = wm.sb[s], Ts = sh.lens[s];
+                    QR_CHECK(hipMemcpy(E.C[0].recurrent, rec[0], QR_RECURRENT * sizeof(float), hipMemcpyDeviceToDevice));
+                    run_solo_gdn(Ts, 0, yR1.data() + r0 * NY);
+                    QR_CHECK(hipMemcpy(s_rec.data(), E.C[0].recurrent, QR_RECURRENT * sizeof(float), hipMemcpyDeviceToHost));
+                    if (memcmp(s_rec.data(), w_rec1.data() + (size_t) s * QR_RECURRENT, QR_RECURRENT * sizeof(float))) ++serr;
+                    for (int t = 0; t < Ts; ++t) {
+                        serr += cmp_dev(hw[0][t].fo, w_fo1.data() + (r0 + t) * QR_HVL * SS, QR_HVL * SS * sizeof(float));
+                        serr += cmp_dev(E.Y[0].v8_ws->aq + t * D, w_aq1.data() + (r0 + t) * D, D);
+                        serr += cmp_dev(E.Y[0].v8_ws->as + t * (D / 32), w_as1.data() + (r0 + t) * (D / 32), (D / 32) * sizeof(float));
+                    }
+                    run_solo_gdn(Ts, wm.n_rep[s], yR2.data() + r0 * NY);
+                    QR_CHECK(hipMemcpy(s_rec.data(), E.C[0].recurrent, QR_RECURRENT * sizeof(float), hipMemcpyDeviceToHost));
+                    if (memcmp(s_rec.data(), w_rec2.data() + (size_t) s * QR_RECURRENT, QR_RECURRENT * sizeof(float))) ++serr;
+                    for (int t = 0; t < Ts; ++t) {
+                        serr += cmp_dev(hw[0][t].fo, w_fo2.data() + (r0 + t) * QR_HVL * SS, QR_HVL * SS * sizeof(float));
+                        serr += cmp_dev(E.Y[0].v8_ws->aq + t * D, w_aq2.data() + (r0 + t) * D, D);
+                        serr += cmp_dev(E.Y[0].v8_ws->as + t * (D / 32), w_as2.data() + (r0 + t) * (D / 32), (D / 32) * sizeof(float));
+                    }
+                }
+                gbad += serr;
+                gline += " "; gline += sh.name; gline += serr ? ":DIFF" : ":=";
+
+                // Time this shape (n_rep = 0, 30 GDN layers, 3 reps)
+                for (int s = 0; s < NS; ++s) wm.n_rep[s] = 0;
+                QR_CHECK(hipMemcpy(wm16[0], &wm, sizeof(wm), hipMemcpyHostToDevice));
+                double sh_ms = 0;
+                for (int rep = 0; rep < 3; ++rep) {
+                    hipEvent_t e0, e1; (void) hipEventCreate(&e0); (void) hipEventCreate(&e1);
+                    (void) hipEventRecord(e0, 0);
+                    run_wide_gdn(NS, wm.R, 0);
+                    (void) hipEventRecord(e1, 0);
+                    QR_CHECK(hipDeviceSynchronize());
+                    float ms = 0; (void) hipEventElapsedTime(&ms, e0, e1);
+                    (void) hipEventDestroy(e0); (void) hipEventDestroy(e1);
+                    if (rep > 0) sh_ms += ms / 2.0;
+                }
+                if (si == 0) gdn8x2_ms = sh_ms;
+                snprintf(b, sizeof b, " %s %.2f", sh.name, sh_ms); gtline += b;
+            }
+            const double tot8 = dense_tot[0] + gdn8_ms, tot16 = dense_tot[1] + gdn8x2_ms;
+            qz_stamp(stderr);
+            fprintf(stderr, "q4 wide gdn #%d:%s%s | 8 rows: %.2f ms | ms%s | dense+gdn: 8r %.2f vs 16r %.2f (%.2fx)\n",
+                    req_id, gbad ? " DIFF" : " ok", gline.c_str(), gdn8_ms, gtline.c_str(), tot8, tot16, tot16 / tot8);
+        }
+
+        for (int c = 0; c < QZ_NC; ++c) {
+            E.on(c);
+            QR_CHECK(hipFree(A8[c])); QR_CHECK(hipFree(W16[c])); QR_CHECK(hipFree(ws16[c]));
+            QR_CHECK(hipFree(wm16[c])); QR_CHECK(hipFree(ob16[c]));
+            for (void * x : extra[c]) QR_CHECK(hipFree(x));
+        }
+    }
     restore();
     for (int c = 0; c < QZ_NC; ++c) {
         E.on(c);
