@@ -305,7 +305,7 @@ public:
     // snapshot taken; without it requests run to completion (today's behaviour)
     bool supports_yield() const override { return q40_yield_enabled(); }
     int max_batch() const override {
-        return (q40_yield_enabled() && engine.use_batch && seq.npg > 0 && !fast_draft && !prefix.slots.empty()) ? Q4_BMAX : 1;
+        return (q40_yield_enabled() && engine.use_batch && seq.npg > 0 && !prefix.slots.empty()) ? Q4_BMAX : 1;
     }
     bool batchable(const qz_req & r) const override {
         if (max_batch() < 2 || (r.n_images && !vis) || r.max_new < 1 || r.n_prompt < 1 || r.n_prompt + 1 >= engine.capacity) return false;
@@ -390,7 +390,7 @@ public:
     bool load(const char * model, const qz_gguf & gguf, const char * draft, const qz_gguf & dg) {
         engine.use_mtp = q40_mtp_enabled();
         engine.use_verify = (draft != nullptr) || (engine.use_mtp && pl_max_t_cfg() > Q4_MTP_TMAX);
-        engine.use_batch = !draft && q40_yield_enabled() && qz_env_int("QZ_KV_POOL", 1) != 0 && qz_env_int("QZ_SCHED_BATCH", 1) != 0;
+        engine.use_batch = q40_yield_enabled() && qz_env_int("QZ_KV_POOL", 1) != 0 && qz_env_int("QZ_SCHED_BATCH", 1) != 0;
         if (!engine.load(model, gguf) || !engine.pf_alloc()) return false;
         if (draft) {
             engine.df_cache = std::make_unique<q4_df_cache>();
@@ -795,6 +795,7 @@ public:
                 const int cooldown_cap   = std::max(cooldown_base, qz_env_int("QZ_Q4SW_COOLDOWN_CAP", 128));
                 const int df_win_tok     = std::max(8, qz_env_int("QZ_Q4SW_WIN", 32));
                 const int df_min_rnds    = std::max(1, qz_env_int("QZ_Q4SW_MIN_RNDS", 3));
+                const int df_min_ctx     = std::max(0, qz_env_int("QZ_Q4SW_MIN_CTX", 128));
                 const double sw_margin   = qz_env_f("QZ_Q4SW_MARGIN", 0.95);
                 const int pl_max_t       = pl_max_t_cfg();   // prompt lookup in the MTP stretches
                 int tot_pl_rnd = 0, tot_pl_acc = 0;
@@ -864,6 +865,9 @@ public:
 
                 while (st.n_gen < max_new && !(why = emit(next)) && st.n_gen < max_new) {
                     if ((why = flush())) break;
+                    // the round boundary (the anchor emitted, not fed): a yield ends here as
+                    // the MTP loop's does; the exit below commits the pending rows
+                    if (q40_yield_enabled() && yield_flag.load()) { why = 5; break; }
                     const int anchor = next;
                     const int pos = (int) engine.toks.size();
                     const int rem = max_new - st.n_gen;
@@ -958,8 +962,10 @@ public:
 
                         const int next_rem = max_new - st.n_gen;
                         const int next_room = engine.capacity - (int) engine.toks.size();
+                        // the drafter needs some context: after a restore its window
+                        // restarts at the restored row (QZ_Q4SW_MIN_CTX rows, 128)
                         if (cooldown == 0 && mtp_full_streak >= promote_streak &&
-                            next_rem >= 4 && next_room >= 4) {
+                            next_rem >= 4 && next_room >= 4 && engine.df_end - engine.df_begin >= df_min_ctx) {
                             // Transition MTP -> DFlash2:
                             // MTP KV cache is valid through `pos`; stage `pos + 1 .. pos + retained` in mtp_defer.
                             {
@@ -1779,7 +1785,9 @@ private:
             fprintf(stderr, "qwen4: sequence store off (no host staging or QZ_KV_STORE=0)\n");
             return;
         }
-        if (qz_env_int("QZ_KV_POOL", 1) != 0 && !engine.df_cache) {
+        // the drafter's own prefill path maps no pages: with the drafter, the pool only when
+        // batching is on (then every prefill takes the store's path, which maps them)
+        if (qz_env_int("QZ_KV_POOL", 1) != 0 && (!engine.df_cache || q40_yield_enabled())) {
             const int n = engine.C[0].pool_pages - 1;
             const int cap = qz_env_int("QZ_KV_POOL_PAGES", n);
             seq.init_pool(std::max(1, std::min(n, cap)), n);
@@ -1833,7 +1841,9 @@ private:
             pf_prev = b;
         };
 
-        if (engine.df_cache) {
+        // with batching on, the store's path below (its parks and restores, the batch's
+        // enters); the drafter's context restarts there at the restored row
+        if (engine.df_cache && max_batch() < 2) {
             // DFlash2 prefix reuse: only restore a snapshot when the draft KV ring
             // still holds every row needed for the new prompt's sliding window.
             // The match runs on the row keys, not the token ids: every image row has
@@ -1929,6 +1939,10 @@ private:
         qz_pcache::slot * csn = carried_slot(&k);
         const qz_pcache::slot * pre = prefix.match(k, n);   // the failure path's n_cached
         const int pre_start = pre ? pre->pos : 0;
+        // the drafter's context window: empty at the restored row (its rows below may be
+        // another sequence's: a batch's, a parked one's), the chunks and then the decode's
+        // MTP rounds refill it; until it holds enough, the switch stays on MTP
+        if (engine.df_cache) engine.restore_df(pre_start, pre_start);
         qz_pcache::hooks h;
         h.reset = [&] { reset(); };   // engine.toks cleared inside
         h.restored = [&] {   // the blobs are stream-ordered before the chunks; a carried

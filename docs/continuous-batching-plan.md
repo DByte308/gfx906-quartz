@@ -115,6 +115,20 @@ Status (2026-12-10): piece 1 done. Two 300-token streams and an image request ar
 1 s: one batch for the whole 2.6 s (past the 2 s quantum), the encode between rounds,
 the streams' largest gap 0.09 s, all equal their solo runs.
 
+Piece 4 done (pieces 2-3 wait for the loop to replace `generate()`: a resume always
+restores a host snapshot today, so an in-VRAM hand-off needs a new live-resident path in
+the prefix cache and the carried round, for 50-80 ms a transition). With the DFlash2
+drafter loaded, Qwen4 batches (it did not at all before: `use_batch`, `max_batch()` and the
+page pool were off with the drafter). With batching on every prefill takes the store's
+path; the drafter's context window restarts at the restored row and refills from the
+chunks and the MTP rounds, and the switch promotes to DFlash2 only once it holds
+`QZ_Q4SW_MIN_CTX` rows (128). The switch loop yields at its round boundary. Gates: two
+streams + an image joiner, one batch, largest gap 0.18 s; a stream alone after the batch
+resumes on MTP and is back on DFlash2 128 rows later. Exactness: the batch gives the MTP
+path's tokens; with the drafter, solo also runs wider rounds (DFlash2, prompt lookup) whose
+rows differ in the last bits, so a batched stream can differ from its solo run at a near
+tie, as on Qwen3.8.
+
 ### Phase 5 - Qwen3.8 onto the loop
 
 Joiners, interleaved prefill, images, S = 1 on DSpine/MTP without parking.
