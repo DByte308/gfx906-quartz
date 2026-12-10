@@ -2394,6 +2394,11 @@ struct q4p_engine : q4c_engine {
                     gemm_part(c, b.PA, l.ssm_out, m, Mp);
                 } else {
                     const int first_sparse = std::max(p0, QSA_FIRST);
+                    static const int tmp_noidx = qz_env_int("QZ_TMP_NOIDX", 0);
+                    const bool sparse_attention = this->sparse_attention && !tmp_noidx;
+                    if (tmp_noidx == 2) { gemm(c, b.P2K, l.wq, b.QG, QR_HQL * 2 * HD, QR_HQL * 2 * HD, m, Mp); gemm(c, b.P2K, l.wk, b.KR, HD, HD, m, Mp); gemm(c, b.P2K, l.wv, b.VR, HD, HD, m, Mp);
+                        k4_attn_prep<><<<m * (QR_HQL + 1), HD, 0, b.st>>>(b.QG, b.KR, b.VR, l.qn, l.kn, b.Q16, K.kc[il], K.vc[il], p0, hp.rope_base, hp.eps, mm ? mm->rope3[lc] : nullptr, K.ptab_d);
+                        pf_quant<<<m, 256, 0, b.st>>>(b.AO, QR_HQL * HD, QR_HQL * HD, b.PA.q, b.PA.s, Mp, 0); gemm_part(c, b.PA, l.wo, m, Mp); continue; }
                     if (sparse_attention) {
                         QR_CHECK(hipEventRecord(b.ev_sh0, b.st));
                         QR_CHECK(hipStreamWaitEvent(b.aux, b.ev_sh0, 0));

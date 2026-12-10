@@ -303,6 +303,16 @@ GDN with per-row states kept for the rollback, the whole round in a HIP graph. T
 drafter context for DFlash2 (its ring is the live sequence's only), a batched propose
 across streams, and rows given by acceptance.
 
+Wide verify, piece 1 (attention, 2026-12-10): not from the prefill kernels but from the
+graph verifier's (`qwen4_verify_graph.h`), which already run small rounds split-K. The
+wide kernels (`qwen4_wide.h`, `q4w_attn`) take each row's own position and args (its
+slot's page table, rope shift, buffers), rows grouped by stream (at most 8 a stream: the
+indexer scoring shares a stream's key tiles), and call the same device functions.
+`QZ_Q4_MSCHK=4` reruns the last attention layer of a T8 round through them with the rows
+as 1, 2 and 8 streams on separate page tables: every row's output bit-equal to the graph
+verifier's, at pos 276 (dense) and 4116 (indexed). 8 rows: 0.04 ms a layer at 276, 0.14-0.18
+at 4116 (the prefill path: ~3.5 ms a layer).
+
 ## Earlier phase notes (Qwen3.8 and Inkling, slice path)
 
 ### Qwen3.8 (now step C)

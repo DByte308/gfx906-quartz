@@ -3,6 +3,7 @@
 
 #include "qwen4_cycle.h"
 #include "qwen4_verify_graph.h"
+#include "qwen4_wide.h"
 
 constexpr int Q4_BMAX = 8;
 constexpr int Q4_BRHIST = 256;

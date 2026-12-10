@@ -609,7 +609,7 @@ void q4_ctx::mschk(int anchor, int pos) {
     }
     // QZ_Q4_MSCHK=3: where q4_verify's time goes, per section kind, for T = 2, 3 (one
     // stream) and S = 2..4 batched streams with distinct tokens (head card's grid barriers)
-    if (mschk_mode >= 3) {
+    if (mschk_mode == 3) {
         int khz = 0;
         E.on(H);
         QR_CHECK(hipDeviceGetAttribute(&khz, hipDeviceAttributeWallClockRate, qz_dev_of(H)));
@@ -702,6 +702,84 @@ void q4_ctx::mschk(int anchor, int pos) {
             batch_resident = false;
             E.batch_bound_S = 0;
         }
+    }
+    // QZ_Q4_MSCHK=4: the wide verify's attention (qwen4_wide.h) against the graph verifier's.
+    // A T8 round leaves the last attention layer's inputs in the row buffers; the wide
+    // kernels rerun that layer's attention with the 8 rows as 1, 2 and 8 streams, each
+    // stream on its own copy of the page table, and every row's ao must be bit-equal.
+    if (mschk_mode == 4 && E.Y[0].v8_ws && E.Y[1].v8_ws && pos + 8 < E.capacity) {
+        int il = NL - 1;
+        while (il >= 0 && E.C[0].ly[il].recr) --il;
+        restore();
+        int best[Q4_TMAX];
+        E.verify(8, vt, pos, 0, best);
+        for (int c = 0; c < QZ_NC; ++c) { E.on(c); QR_CHECK(hipDeviceSynchronize()); }
+        const size_t na = (size_t) QR_HQL * HD;
+        std::vector<float> ref((size_t) QZ_NC * 8 * na), got(na);
+        for (int c = 0; c < QZ_NC; ++c) {
+            E.on(c);
+            for (int t = 0; t < 8; ++t)
+                QR_CHECK(hipMemcpy(ref.data() + ((size_t) c * 8 + t) * na, E.Y[c].rows[t].ao, na * sizeof(float), hipMemcpyDeviceToHost));
+        }
+        const int n_logical = (int) E.C[0].ptab_h.size();
+        q4c_args * wA[QZ_NC] = {};
+        q4w_meta * wM[QZ_NC] = {};
+        int * pt[QZ_NC][8] = {};
+        for (int c = 0; c < QZ_NC; ++c) {
+            E.on(c);
+            QR_CHECK(hipMalloc((void **) &wA[c], 8 * sizeof(q4c_args)));
+            QR_CHECK(hipMalloc((void **) &wM[c], sizeof(q4w_meta)));
+            for (int k = 0; k < 8; ++k) {
+                QR_CHECK(hipMalloc((void **) &pt[c][k], n_logical * sizeof(int)));
+                QR_CHECK(hipMemcpy(pt[c][k], E.Y[c].h.ptab, n_logical * sizeof(int), hipMemcpyDeviceToDevice));
+            }
+        }
+        const bool sp = E.sparse_attention && pos + 7 >= QSA_FIRST;
+        const int ns = std::min(E.Y[0].ncu, Q4_FL_NS);
+        constexpr int NS_SP_MAX = (QSA_KEEP * CRATIO + CRATIO - 1 + Q4_FL_TP - 1) / Q4_FL_TP;
+        const int ns_sp = (sp && E.Y[0].h.index_gather && NS_SP_MAX < ns) ? NS_SP_MAX : ns;
+        char b[96];
+        std::string wl;
+        int wbad = 0;
+        for (int NS : {1, 2, 8}) {
+            q4w_meta m{};
+            m.R = 8; m.NS = NS;
+            for (int t = 0; t < 8; ++t) m.pos[t] = pos + t;
+            for (int k = 0; k <= NS; ++k) m.sb[k] = k * 8 / NS;
+            double ms = 0;
+            for (int c = 0; c < QZ_NC; ++c) {
+                E.on(c);
+                q4c_args A[8];
+                for (int t = 0; t < 8; ++t) { A[t] = E.Y[c].rows[t]; A[t].ptab = pt[c][t * NS / 8]; }
+                QR_CHECK(hipMemcpy(wA[c], A, sizeof A, hipMemcpyHostToDevice));
+                QR_CHECK(hipMemcpy(wM[c], &m, sizeof m, hipMemcpyHostToDevice));
+                for (int t = 0; t < 8; ++t) QR_CHECK(hipMemset(E.Y[c].rows[t].ao, 0, na * sizeof(float)));
+                QR_CHECK(hipDeviceSynchronize());
+                const auto a = std::chrono::steady_clock::now();
+                q4w_attn(wA[c], wM[c], m, il, sp && E.C[c].ly[il].index.raw, E.Y[c].ncu, ns_sp, 0, false);   // the query is done
+                QR_CHECK(hipDeviceSynchronize());
+                ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a).count();
+            }
+            std::string r;
+            for (int c = 0; c < QZ_NC; ++c) {
+                E.on(c);
+                for (int t = 0; t < 8; ++t) {
+                    QR_CHECK(hipMemcpy(got.data(), E.Y[c].rows[t].ao, na * sizeof(float), hipMemcpyDeviceToHost));
+                    const bool eq = !memcmp(got.data(), ref.data() + ((size_t) c * 8 + t) * na, na * sizeof(float));
+                    if (!eq) { ++wbad; r += "c" + std::to_string(c) + "r" + std::to_string(t) + " "; }
+                }
+            }
+            snprintf(b, sizeof b, " NS%d:%s(%.2f ms)", NS, r.empty() ? "= " : r.c_str(), ms / QZ_NC);
+            wl += b;
+        }
+        for (int c = 0; c < QZ_NC; ++c) {
+            E.on(c);
+            QR_CHECK(hipFree(wA[c])); QR_CHECK(hipFree(wM[c]));
+            for (int k = 0; k < 8; ++k) QR_CHECK(hipFree(pt[c][k]));
+        }
+        qz_stamp(stderr);
+        fprintf(stderr, "q4 wide attn #%d pos %d layer %d%s: %s%s\n", req_id, pos, il, sp ? " sparse" : "",
+                wbad ? "DIFF" : "ok", wl.c_str());
     }
     restore();
     for (int c = 0; c < QZ_NC; ++c) {
