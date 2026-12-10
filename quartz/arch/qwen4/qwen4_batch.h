@@ -193,7 +193,8 @@ void q4_ctx::decode_batch(qz_req * const * rs, int n) {
         }
         int best_toks[Q4_BMAX] = {};
         const auto pf0 = std::chrono::steady_clock::now();
-        engine.batch_step(S, slots, vtoks, poses, prev1, prev2, any_smp ? nullptr : best_toks);
+        engine.batch_step(S, slots, vtoks, poses, prev1, prev2, any_smp ? nullptr : best_toks,
+                          any_smp ? topk : nullptr, any_smp ? topk_h : nullptr);
         pf_step += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pf0).count();
         pf_n++;
         if (engine.use_mtp) {
@@ -211,7 +212,7 @@ void q4_ctx::decode_batch(qz_req * const * rs, int n) {
         int32_t picks[Q4_BMAX] = {};
         if (any_smp) {
             for (int j = 0; j < S; ++j)
-                picks[j] = L[j]->smp ? sample(L[j]->sp, j) : engine.best_token(j);
+                picks[j] = L[j]->smp ? sample_pinned(L[j]->sp, j) : engine.best_token(j);
         } else {
             for (int j = 0; j < S; ++j) picks[j] = best_toks[j];
         }

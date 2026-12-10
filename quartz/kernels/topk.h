@@ -12,18 +12,17 @@ __device__ __forceinline__ unsigned qz_fkey(float v) {   // float order as unsig
     const unsigned u = __float_as_uint(v);
     return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
 }
-// block (b, t) writes the exact top QZ_TOPK of chunk b of row t as logit / id
-// pairs, by radix select. The id -1 pads a short chunk.
-static __global__ void qz_topk_rows(const float * y, int n, int id0, float2 * out) {
-    __shared__ unsigned hist[256];
-    __shared__ unsigned s_prefix, s_need;
-    __shared__ int s_gt, s_eq;
-    const int t = blockIdx.y, b = blockIdx.x;
+struct qz_topk_ptrs {
+    const float * p[8];
+};
+
+__device__ __forceinline__ void qz_topk_row_body(
+        const float * row, int n, int id0, float2 * o,
+        unsigned * hist, unsigned & s_prefix, unsigned & s_need, int & s_gt, int & s_eq) {
+    const int b = blockIdx.x;
     const int chunk = (n + gridDim.x - 1) / gridDim.x;
     const int i0 = b * chunk, i1 = min(n, i0 + chunk);
     const int total = max(0, min(QZ_TOPK, i1 - i0));
-    const float * row = y + (size_t) t * n;
-    float2 * o = out + ((size_t) t * gridDim.x + b) * QZ_TOPK;
     if (threadIdx.x == 0) { s_prefix = 0; s_need = total; s_gt = 0; s_eq = 0; }
     __syncthreads();
     for (int d = 3; d >= 0 && total > 0; d--) {
@@ -63,4 +62,27 @@ static __global__ void qz_topk_rows(const float * y, int n, int id0, float2 * ou
         }
     }
     for (int i = total + threadIdx.x; i < QZ_TOPK; i += blockDim.x) o[i] = make_float2(-INFINITY, __int_as_float(-1));
+}
+
+// block (b, t) writes the exact top QZ_TOPK of chunk b of row t as logit / id
+// pairs, by radix select. The id -1 pads a short chunk.
+static __global__ void qz_topk_rows(const float * y, int n, int id0, float2 * out) {
+    __shared__ unsigned hist[256];
+    __shared__ unsigned s_prefix, s_need;
+    __shared__ int s_gt, s_eq;
+    const int t = blockIdx.y, b = blockIdx.x;
+    qz_topk_row_body(y + (size_t) t * n, n, id0,
+                     out + ((size_t) t * gridDim.x + b) * QZ_TOPK,
+                     hist, s_prefix, s_need, s_gt, s_eq);
+}
+
+// Non-contiguous row pointers variant: runs all nrows in parallel across dim3(QZ_TOPK_NB, nrows).
+static __global__ void qz_topk_rows_ptrs(qz_topk_ptrs ptrs, int n, int id0, float2 * out) {
+    __shared__ unsigned hist[256];
+    __shared__ unsigned s_prefix, s_need;
+    __shared__ int s_gt, s_eq;
+    const int t = blockIdx.y, b = blockIdx.x;
+    qz_topk_row_body(ptrs.p[t], n, id0,
+                     out + ((size_t) t * gridDim.x + b) * QZ_TOPK,
+                     hist, s_prefix, s_need, s_gt, s_eq);
 }

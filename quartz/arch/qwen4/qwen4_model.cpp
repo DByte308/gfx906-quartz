@@ -333,6 +333,7 @@ public:
             if (img_dev[c]) (void) qz_dfree(img_dev[c]);
             if (irow_dev[c]) (void) qz_dfree(irow_dev[c]);
             if (rope3_dev[c]) (void) qz_dfree(rope3_dev[c]);
+            if (topk_h[c]) (void) hipHostFree(topk_h[c]);
         }
         if (vis) qwen3vl::qz_vision_free(vis);
     }
@@ -442,7 +443,9 @@ public:
         for (int lc = 0; lc < 2; ++lc) {
             const int c = Q4_HEAD0 + lc;
             engine.on(c);
-            topk[lc] = engine.alloc<float2>((size_t) Q4_TMAX * QZ_TOPK_NB * QZ_TOPK, false);
+            const size_t tk_n = (size_t) Q4_TMAX * QZ_TOPK_NB * QZ_TOPK;
+            topk[lc] = engine.alloc<float2>(tk_n, false);
+            QR_CHECK(hipHostMalloc(&topk_h[lc], tk_n * sizeof(float2)));
         }
         return true;
     }
@@ -744,8 +747,9 @@ public:
             // Speculative sampling over a lookup round's drafts: each draft is a point-mass
             // proposal, so row r keeps it with probability p(d) and otherwise draws from p
             // without d. Returns the accepted count; *target is the round's next token.
-            const auto pl_accept_sampled = [&](int T_run, const int * vtoks, int * target) -> int {
-                read_topk_rows(sampler, T_run);
+            const auto pl_accept_sampled = [&](int T_run, const int * vtoks, int * target, bool preloaded = false) -> int {
+                if (preloaded) load_topk_pinned(sampler, T_run);
+                else           read_topk_rows(sampler, T_run);
                 std::uniform_real_distribution<double> uniform(0.0, 1.0);
                 std::vector<float> p;
                 int ids[QZ_TOPK];
@@ -878,9 +882,9 @@ public:
                         if (T_run == 0) {
                             if (!win.grow(seq, pos, T_mtp - 1)) { why = -1; break; }
                             if (smp) {
-                                engine.launch_mtp(prev_n_acc, prev_cu, anchor, pos, draft_hid, 1, nullptr);
-                                vtoks[1] = sample(draft_sampler);
-                                engine.verify(T_mtp, vtoks, pos, prev_n_acc, nullptr);
+                                engine.launch_mtp(prev_n_acc, prev_cu, anchor, pos, draft_hid, 1, nullptr, topk, topk_h);
+                                vtoks[1] = sample_pinned(draft_sampler);
+                                engine.verify(T_mtp, vtoks, pos, prev_n_acc, nullptr, topk, topk_h);
                             } else {
                                 engine.mtp_and_verify(T_mtp, prev_n_acc, prev_cu, anchor, pos, draft_hid, vtoks + 1, vbest);
                             }
@@ -888,7 +892,8 @@ public:
                             if (!win.grow(seq, pos, T_run - 1)) { why = -1; break; }
                             if (smp && !pl_round) vtoks[1] = sample(draft_sampler);   // the head's logits
                             round_draft = T_run - 1;
-                            engine.verify(T_run, vtoks, pos, prev_n_acc, smp ? nullptr : vbest);
+                            engine.verify(T_run, vtoks, pos, prev_n_acc, smp ? nullptr : vbest,
+                                          smp ? topk : nullptr, smp ? topk_h : nullptr);
                         }
                         ++st.decode_cycles;
                         tot_mtp_prop += round_draft;
@@ -897,12 +902,13 @@ public:
                         int m = 0;
                         int target = 0;
                         if (smp && pl_round) {
-                            m = pl_accept_sampled(T_run, vtoks, &target);
+                            m = pl_accept_sampled(T_run, vtoks, &target, true);
                         } else if (smp) {
-                            const qz_spec_out result = accept(sampler, draft_sampler, vtoks[1]);
+                            load_topk_pinned(sampler, 2);
+                            const qz_spec_out result = accept(sampler, draft_sampler, vtoks[1], true);
                             if (result.accepted) {
                                 m = 1;
-                                target = sample(sampler, 1);
+                                target = sampler.sample_row(1);
                             } else {
                                 target = result.id;
                             }
@@ -1386,9 +1392,9 @@ public:
                         // the plain round: the fused MTP + verify (greedy), the head's draw (sampled)
                         if (!win.grow(seq, pos, T - 1)) { why = -1; break; }
                         if (smp) {
-                            engine.launch_mtp(prev_n_acc, prev_cu, anchor, pos, draft_hid, 1, nullptr);
-                            vtoks[1] = sample(draft_sampler);
-                            engine.verify(T, vtoks, pos, prev_n_acc, nullptr);
+                            engine.launch_mtp(prev_n_acc, prev_cu, anchor, pos, draft_hid, 1, nullptr, topk, topk_h);
+                            vtoks[1] = sample_pinned(draft_sampler);
+                            engine.verify(T, vtoks, pos, prev_n_acc, nullptr, topk, topk_h);
                         } else {
                             engine.mtp_and_verify(T, prev_n_acc, prev_cu, anchor, pos, draft_hid, vtoks + 1, vbest);
                         }
@@ -1398,14 +1404,15 @@ public:
                         if (smp && !pl_round) vtoks[1] = sample(draft_sampler);   // the head's logits
                         round_draft = T_run - 1;
                         if (pl_round) ++pl_hits;
-                        engine.verify(T_run, vtoks, pos, prev_n_acc, smp ? nullptr : vbest);
+                        engine.verify(T_run, vtoks, pos, prev_n_acc, smp ? nullptr : vbest,
+                                      smp ? topk : nullptr, smp ? topk_h : nullptr);
                     }
                     ++st.decode_cycles;
                     proposals += round_draft;
                     engine.toks.push_back(anchor);
                     if (smp && pl_round) {
                         int target = 0;
-                        const int m = pl_accept_sampled(T_run, vtoks, &target);
+                        const int m = pl_accept_sampled(T_run, vtoks, &target, true);
                         prev_n_acc = m;
                         accepted += m;
                         pl_acc += m;
@@ -1419,7 +1426,8 @@ public:
                         for (int c = 0; c < 2; ++c) draft_hid[c] = engine.Y[Q4_HEAD0 + c].rows[m].R;
                         next = target;
                     } else if (smp) {
-                        const qz_spec_out result = accept(sampler, draft_sampler, vtoks[1]);
+                        load_topk_pinned(sampler, 2);
+                        const qz_spec_out result = accept(sampler, draft_sampler, vtoks[1], true);
                         prev_n_acc = result.accepted ? 1 : 0;
                         if (result.accepted) {
                             engine.toks.push_back(vtoks[1]);
@@ -1428,7 +1436,7 @@ public:
                             ++accepted;
                             why = emit(vtoks[1]);
                             if (why || st.n_gen == max_new) break;
-                            next = sample(sampler, 1);
+                            next = sampler.sample_row(1);
                         } else {
                             for (int lc = 0; lc < 2; ++lc) draft_hid[lc] = engine.Y[Q4_HEAD0 + lc].rows[0].R;
                             next = result.id;
@@ -1569,6 +1577,7 @@ private:
     std::atomic<bool> aborted{false};
     bool failed = false;
     float2 * topk[2] = {};
+    float2 * topk_h[2] = {};
 
     qz_pcache prefix;
     std::vector<uint64_t> df_keys;   // the DFlash2 path's row keys of the last prompt
@@ -2065,8 +2074,8 @@ private:
         return TS[best];
     }
 
-    qz_spec_out accept(qz_sampler & sampler, qz_sampler & proposal, int draft) {
-        read_topk(sampler, 0);
+    qz_spec_out accept(qz_sampler & sampler, qz_sampler & proposal, int draft, bool preloaded = false) {
+        if (!preloaded) read_topk(sampler, 0);
         std::vector<float> p, q;
         const int np = sampler.row_chain(0, p);
         const int nq = proposal.row_chain(0, q);
@@ -2090,24 +2099,33 @@ private:
         return qz_spec_row(ids, p.data(), np, draft, probability(draft), qv, u, residual);
     }
 
-    void read_topk_rows(qz_sampler & sampler, int nrows) {
+    void load_topk_pinned(qz_sampler & sampler, int nrows, int row_off = 0) {
+        const size_t stride = (size_t) QZ_TOPK_NB * QZ_TOPK;
+        const size_t cnt = (size_t) nrows * stride;
         for (int lc = 0; lc < 2; ++lc) {
-            const int c = Q4_HEAD0 + lc;
-            engine.on(c);
-            for (int r = 0; r < nrows; ++r) {
-                const float * logits = r == 0 ? engine.C[c].logits : engine.Y[c].rows[r].logits;
-                qz_topk_rows<<<QZ_TOPK_NB, 256, 0, engine.P[c].st>>>(
-                        logits, engine.nvl, lc * engine.nvl,
-                        topk[lc] + (size_t) r * QZ_TOPK_NB * QZ_TOPK);
-                QR_CHECK(hipGetLastError());
-            }
-        }
-        for (int lc = 0; lc < 2; ++lc) {
-            const int c = Q4_HEAD0 + lc;
-            engine.on(c);
             auto & candidates = sampler.tk[lc];
-            candidates.resize((size_t) nrows * QZ_TOPK_NB * QZ_TOPK);
-            QR_CHECK(hipMemcpyAsync(candidates.data(), topk[lc], candidates.size() * sizeof(float2),
+            candidates.resize(cnt);
+            memcpy(candidates.data(), topk_h[lc] + (size_t) row_off * stride, cnt * sizeof(float2));
+        }
+    }
+
+    int sample_pinned(qz_sampler & sampler, int row_off = 0) {
+        load_topk_pinned(sampler, 1, row_off);
+        return sampler.sample_row(0);
+    }
+
+    void read_topk_rows(qz_sampler & sampler, int nrows) {
+        const size_t cnt = (size_t) nrows * QZ_TOPK_NB * QZ_TOPK;
+        for (int lc = 0; lc < 2; ++lc) {
+            const int c = Q4_HEAD0 + lc;
+            engine.on(c);
+            qz_topk_ptrs ptrs{};
+            for (int r = 0; r < nrows; ++r)
+                ptrs.p[r] = r == 0 ? engine.C[c].logits : engine.Y[c].rows[r].logits;
+            qz_topk_rows_ptrs<<<dim3(QZ_TOPK_NB, nrows), 256, 0, engine.P[c].st>>>(
+                    ptrs, engine.nvl, lc * engine.nvl, topk[lc]);
+            QR_CHECK(hipGetLastError());
+            QR_CHECK(hipMemcpyAsync(topk_h[lc], topk[lc], cnt * sizeof(float2),
                                     hipMemcpyDeviceToHost, engine.P[c].st));
         }
         for (int lc = 0; lc < 2; ++lc) {
@@ -2115,6 +2133,7 @@ private:
             engine.on(c);
             QR_CHECK(hipStreamSynchronize(engine.P[c].st));
         }
+        load_topk_pinned(sampler, nrows);
     }
 
     void read_topk(qz_sampler & sampler, int row) {
