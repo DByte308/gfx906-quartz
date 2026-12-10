@@ -705,6 +705,175 @@ Steady state (`q4_dfbench`, defaults against `QZ_Q4_WIDE_DF=0`):
 | 4 | 306 | 331 (+8%) |
 | 8 | 361 | 411 (+14%) |
 
+#### Piece 6: ISA round (2026-12-10)
+
+The batched drafter uses lane-paired GEMVs and a buffered chunk top-32 for two or
+more streams (`5082cb7`). The wide verifier stages the sparse indexer's
+activations in LDS, pairs rows across even and odd lanes in the mix and dense
+projections, and reads the vocabulary weights once per block for all 16 rows.
+The wide MoE down grid distributes its 512 output tiles over 60 blocks per row
+half, with nine tiles in 32 blocks and eight in the rest (`6765144`).
+
+##### Serving and full-round measurements
+
+Both benchmarks use two gfx906 cards and warm graphs. Serving throughput is
+client wall-clock throughput from `q4_dfbench.py`.
+
+| Streams | Brief baseline (t/s) | Baseline rerun (t/s) | Drafter change alone (t/s) | Both changes, two runs (t/s) |
+|---:|---:|---:|---:|---:|
+| 2 | 251 | 250 | 263 | 262 / 261 |
+| 4 | 331 | 338 | 347 | 354 / 356 |
+| 8 | 411 | 408 | 431 | 431 / 438 |
+
+| Drafting streams | Baseline graph pass (ms) | Final graph pass (ms) | Final direct layers / vocab / select (ms) | Top-32 within vocab (ms) |
+|---:|---:|---:|---:|---:|
+| 1 | ~1.3 | ~1.3 | 0.83 / 0.42 / 0.07 | fused |
+| 2 | ~1.9 | ~1.75 | 1.17 / 0.57 / 0.08 | 0.07 |
+| 4 | ~3.3 | ~2.7 | 1.68 / 0.97 / 0.08 | 0.13 |
+| 8 | 6.10–6.22 | 4.48–4.51 | 2.35 / 2.04 / 0.09 | 0.28 |
+
+MSCHK 7 originally timed the replay only. The `2x8(R9)` replay contains nine
+rows because one stream switches to a single row. The diagnostic now also
+times warm first rounds from restored slot state with private KV tail pages.
+These are medians of five launches, with setup and graph capture outside
+the timed interval. The paired scratch builds for this table differ in the
+wide changes. Both contain the same drafter kernels, and MSCHK disables the
+drafter.
+
+| MSCHK 7 shape | Pos 276 before (ms) | Pos 276 after (ms) | Pos 4116 before (ms) | Pos 4116 after (ms) |
+|---|---:|---:|---:|---:|
+| `2x8(R16)` | 20.26 / 20.31 | 19.55 / 19.57 | 21.93 / 21.98 | 21.03 / 21.19 |
+| `4x4(R16)` | 20.29 / 20.28 | 19.69 / 19.62 | 22.11 / 22.11 | 21.27 / 21.26 |
+| `8x2(R16)` | 19.55 / 19.53 | 19.00 / 19.09 | 21.59 / 21.60 | 20.78 / 21.05 |
+| `1+3+4+8(R16)` | 20.47 / 20.58 | 19.88 / 19.79 | 22.46 / 22.56 | 21.59 / 21.57 |
+| `2x8(R9)` replay | 16.77 / 16.83 | 16.08 / 16.18 | 18.08 / 18.08 | 17.31 / 17.27 |
+
+The best measured 8-stream graph pass was 4.48 ms (goal 3.5 ms), the
+`2x8(R16)` round at pos 4116 took 21.03 ms (goal 18 ms), and 8-stream serving
+reached 438 t/s (goal 460 t/s). At eight streams the serving run still spends
+about 21 ms per wide step, about 4.5 ms per draft pass, and about 0.65 ms
+per round on ring fill.
+
+##### Wide kernel timings and ISA
+
+Times are card 0 totals for 16 rows at pos 4116. Each dense projection is
+bracketed by HIP events in the MSCHK 6 direct-launch loop. Event insertion
+affects group totals, so these kernel times are reported separately from
+the graph timings. MoE uses the unmodified MSCHK 4 timing at the same position.
+Weight payload includes the stored Q8 scales and counts a matrix once, so
+GB/s is effective weight bandwidth. It excludes activations and cache rereads.
+ISA counts apply to the listed kernels, with zero VGPR and SGPR spills in
+each wide variant. Waves are the approximate resident waves per SIMD at the
+launch configurations, with the 576-thread MoE down group averaging 6.75
+waves/SIMD at three resident blocks before the short-block mask.
+
+| Kernel | VGPR / SGPR before → after | LDS bytes before → after | Waves/SIMD before → after | Weight MB | ms before → after | GB/s before → after |
+|---|---|---|---|---:|---|---|
+| `k_w_hc_di` | 62 / 36 → 63 / 41 | 576 → 576 | 4 → 4 | 183 | 1.941 → 2.003 | 94 → 91 |
+| `k_w_hc_up` | 77 / 44 → 64 / 44 | 3,520 → 3,520 | 3 → 4 | 180 | 2.603 → 2.467 | 69 → 73 |
+| `k_w_gemv_2k<0>` (QKVZ) | 63 / 33 → 53 / 33 | 18,496 → 18,496 | 4 → 4 | 401 | 1.963 → 1.083 | 204 → 370 |
+| `k_w_gemv_2k<1>` (SSM out) | 63 / 33 → 53 / 33 | 18,496 → 18,496 | 4 → 4 | 134 | 0.690 → 0.602 | 194 → 222 |
+| `k_w_gemv_2k<1>` (attention out) | 63 / 33 → 53 / 33 | 18,496 → 18,496 | 4 → 4 | 44.6 | 0.231 → 0.208 | 193 → 214 |
+| `k_w_gemv_2k<2>` (query) | 63 / 33 → 53 / 33 | 18,496 → 18,496 | 4 → 4 | 89.1 | 0.340 → 0.296 | 262 → 301 |
+| `k_w_gemv_2k<3>` (PLE key) | 63 / 33 → 53 / 33 | 18,496 → 18,496 | 4 → 4 | 17.8 | 0.050 → 0.044 | 356 → 405 |
+| `k_w_gemv_2k<4>` (PLE value) | 63 / 33 → 53 / 33 | 18,496 → 18,496 | 4 → 4 | 4.5 | 0.023 → 0.021 | 194 → 212 |
+| `k_w_wkv_idx<true>` | 64 / 86 → 60 / 28 | 0 → 8,320 | 4 → 4 | 63.6 | 0.790 → 0.632 | 80 → 101 |
+| `k_w_wkv_idx<false>` (pos 276) | 64 / 84 → 61 / 28 | 0 → 8,320 | 4 → 4 | 21.6 | 0.468 → 1.159 | 46 → 19 |
+| `k_w_vocab` | 64 / 49 → 64 / 50 | 19,456 → 38,912 | 4 → 4 | 270 | 0.521 → 0.424 | 519 → 637 |
+| `k_v8_moe_geue_wide<16>` | 46 / 44 → 46 / 44 | 32,768 → 32,768 | 4 → 4 | ~3,369 | 5.40 → 5.42 | 624 → 622 |
+| `k_v8_moe_down_wide<16>` | 37 / 46 → 36 / 46 | 19,720 → 19,720 | 6 → 6.75 | ~1,707 | 3.80 → 3.42 | 449 → 499 |
+
+MSCHK 4 gave 11.94 → 11.58 ms for MoE at pos 276 and 11.70 → 11.36 ms
+at pos 4116. The down kernel fell from 3.91 to 3.49 ms at pos 276. The
+wide MoE activation, expert deduplication and sum order are the same in
+both builds.
+
+The mix reductions use fewer `ds_bpermute` instructions (8 → 4 static
+sites for down, 35 → 19 for up). Up still reads per-row residuals and applies
+the gates, and its 128 blocks leave a tail on 60 CUs. Dense projections halve
+the permute sites (8 → 4 in QKVZ) and still issue LDS reads and dot products
+per output pair. Sparse index projection exchanges per-wave activation
+loads for LDS tiles and two barriers per tile. The dense-context key-only
+index projection has just 16 index blocks across 60 CUs, so the staging
+cost shows up there. The vocabulary head reaches about 637 GB/s of nominal
+weight payload and still computes all per-row dots. MoE gate/up and down
+account for 8.84 ms of the isolated 11.36 ms sparse MoE timing. Gate/up
+already streams ~3.4 GB at ~620 GB/s. Down still stages activations per
+block and waits on prefetched weights in the expert loop. The grid change
+reduces its tail with the same 24 static dot instruction sites. TP2 exchange
+and sparse attention also remain on the round's critical path.
+
+##### Batched drafter kernel timings and ISA
+
+Eight active streams, direct launches on card 0. Each layer entry sums five
+launches. Per-kernel times are medians across passes sampled by HIP events.
+The baseline selects the fused vocab and per-stream layer kernels with
+`QZ_DF_VMS=0 QZ_DF_GMS=0`. Those kernel bodies and metadata match the original
+build. Payload includes Q8 scales and counts a matrix once, even when
+several blocks load it. Top-32 payload is the FP32 logits it scans.
+
+| Projection | VGPR / SGPR before → after | LDS bytes before → after | Waves/SIMD before → after | VGPR spills before → after | Payload MB | ms before → after | GB/s before → after |
+|---|---|---|---|---|---:|---|---|
+| Attention conv | 68 / 52 → 72 / 50 | 18,432 → 65,536 | 3 → 2 | 0 → 0 | 5.6 | 0.155 → 0.203 | 36 → 27 |
+| Q/K/V | 68 / 52 → 72 / 50 | 18,432 → 65,536 | 3 → 3 | 0 → 0 | 13.9 | 0.316 → 0.234 | 44 → 60 |
+| Attention out | 52 / 52 → 58 / 48 | 9,216 → 36,864 | 4 → 4 | 0 → 0 | 11.1 | 0.268 → 0.187 | 42 → 60 |
+| FFN conv | 68 / 52 → 72 / 50 | 18,432 → 65,536 | 3 → 2 | 0 → 0 | 5.6 | 0.148 → 0.196 | 38 → 28 |
+| FFN gate/up | 68 / 52 → 72 / 50 | 18,432 → 65,536 | 3 → 3 | 0 → 0 | 66.8 | 0.778 → 0.709 | 86 → 94 |
+| FFN down | 60 / 52 → 64 / 52 | 27,648 → 55,296 | 4 → 4 | 0 → 0 | 33.4 | 0.495 → 0.316 | 68 → 106 |
+| Vocabulary | 78 / 91 → 64 / 48 | 20,060 → 65,536 | 3 → 4 | 0 → 2 | 270.2 | 3.274 → 1.690 | 83 → 160 |
+| Chunk top-32 | fused → 25 / 76 | fused → 1,024 | fused → 9 | fused → 0 | 27.8 | fused → 0.272 | fused → 102 |
+
+The four-stream vocabulary GEMV drops from 72 to 32 static LDS-read sites
+and from 32 to 8 permute sites compared with the earlier four-stream
+prototype. A full eight-stream pass still needs two groups of four, each
+streaming the vocab weights. The GEMV is limited by the per-output dots,
+LDS traffic and four waves/SIMD. The ISA also emits scratch stores for
+the two reported VGPR spills. Buffered top-32 uses about 0.27 ms over
+27.8 MB of logits, with its remaining time spent in comparisons and
+selection. For the layers, the four-stream gate/up and Q/K/V variants fill
+64 KiB of LDS and fit one 12-wave block per CU. The two conv projections
+use the eight-wave variant with the same LDS footprint, dropping to two
+waves/SIMD and taking about 0.05 ms longer each. The two-stream down variant
+uses 54 KiB and one 16-wave block per CU, so it processes four groups
+for eight streams. Layer times also include attention scanning, quantization
+and TP2 exchanges. The measured layer and vocab stages together account
+for about 4.4 ms of the direct eight-stream pass.
+
+##### Iterations and checks
+
+- Drafter V1 used a low-register multi-stream head with the old top-32, about
+  3.03 ms for the 8-stream vocab stage. V2 used 16-wave GEMVs and buffered top-32,
+  bringing the stage to about 2.49 ms (0.27 ms for top-32). V3's first batched
+  layer GEMVs left layers at ~2.7 ms and were replaced by the lane-paired version.
+- Drafter V4 reduced the vocab stage to ~2.11 ms with lane pairing, but failed
+  proposal equality due to a scale vector clobber. V5 fixed the clobber and
+  paired the layer GEMVs (about 2.4 ms layers and 2.05 ms vocab). V6 packs the
+  second-half weights' FP16 scales and enables both batched variants by default.
+  The compiled four-stream vocab variant still reports two VGPR spills.
+- Wide W1 paired mix lanes and staged index activations, with projection
+  timings still sensitive to the launch geometry. W2 tried the 60 × 1024
+  single-pass layout for dense projections and vocab. W3 packed the remaining
+  scales after a VGPR spill. W4 kept the single-pass vocabulary head and
+  returned the dense projections to 120 × 512 with lane pairing (53 VGPRs,
+  zero spills), reducing the projection tail. The MoE down grid change is
+  included in W4.
+- MSCHK 1, 2, 4, 6 and 7 passed at positions 276 and 4116. All eight MSCHK 7
+  shapes matched the graph verifier in the first round and after replay.
+  The MTP serving gate passed. With `QZ_DF_BCHK=1`, every checked batched
+  proposal matched solo. The serving comparison reported differences for the
+  same three requests with wide drafting on and off (`greedy 0`,
+  `Z beside aborts` and `Z beside an image arrival`). Sampled repeats matched.
+  The gate and throughput logs contained no GPU faults.
+- The fused fallback gate also passed with profiling enabled after gating
+  the split-head top-32 timer on the launch that records it. Before the fix,
+  querying the unrecorded event left an invalid-resource error for the next
+  HIP graph capture.
+- Comparing the gfx906 disassembly and code-object metadata against
+  `133bbf5` gave zero ISA and metadata differences for all 15 solo drafter,
+  70 verifier and 21 megakernel entry points. Nested-template names from the
+  disassembler and demangler were normalized, and each named entry point
+  had an instruction body in both dumps.
+
 #### Later optimizations (parked 2026-12-10; after the wide round and DFlash2 work)
 
 Not on the critical path; each needs its own bit check and before/after timing.
@@ -744,11 +913,12 @@ New uses of the wide round:
   every row committed (n_rep = all rows). Needs piece 4's round.
 
 Left over in the wide kernels:
-- **MoE down:** 128 blocks on 60 CUs (52 CUs run 2, 8 run 3: a 1.4x tail) on 1.71 GB of
-  unique weights.
-- **GDN qkvz** (`k_w_gemv_2k`): at the `120 x 512` VALU/LDS floor, 1.52x for 2x the rows.
-- **Indexer projection in `k_w_wkv_idx`:** reads `mx[0..15]` twice (0.70 ms against
-  0.42).
+- **MoE down:** each 576-thread block has eight or nine output tiles. The remaining
+  cost includes ~1.71 GB of unique weights and activation staging for both row halves.
+- **GDN QKVZ** (`k_w_gemv_2k`): the lane-paired `120 x 512` launch still issues LDS
+  loads and dot products per output pair.
+- **Indexer projection in `k_w_wkv_idx`:** the LDS path improves sparse projections.
+  The short-context key-only projection uses fewer CUs and still pays for tile barriers.
 - **Mix:** 243 launches a round. Fewer, fused kernels, once the round is a HIP graph.
 - **Exchange:** 80 TP2 exchanges at 2x the payload (1.6 ms).
 - **GDN at 8x2:** 64 blocks on 60 CUs; uneven stream shapes (1+3+4+8) 10% slower than

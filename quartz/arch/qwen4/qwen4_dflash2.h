@@ -2509,7 +2509,9 @@ struct q4_df_fast {
         if (prof_live) (void) hipEventRecord(prof_ev[1], st);
         // Multi-stream vocab head (on by default for NS >= 2; QZ_DF_VMS=0 falls back to fused)
         static const bool vms = qz_env_int("QZ_DF_VMS", 1) != 0;
-        if (vms && NS > 1 && B.logits) {
+        const bool split_vocab = vms && NS > 1 && B.logits;
+        if (prof_live) prof_split_vocab = split_vocab;
+        if (split_vocab) {
             static const int zb_env = qz_env_int("QZ_DF_VZB", 0);
             static const int vblk_env = qz_env_int("QZ_DF_VBLK", 0);
             const int zb = zb_env > 0 ? zb_env : (NS <= 2 ? 2 : 4);
@@ -2563,6 +2565,7 @@ struct q4_df_fast {
     // QZ_DF_PROF: the batched pass timed on card 0 (direct launches): layers, vocab, select
     hipEvent_t prof_ev[5] = {};
     bool prof_live = false;
+    bool prof_split_vocab = false;
     double prof_ms[DFF_NSB + 1][4] = {};
     int prof_n[DFF_NSB + 1] = {};
 
@@ -2664,7 +2667,7 @@ struct q4_df_fast {
             for (int c = 0; c < 2; ++c) { (void) hipSetDevice(qz_dev_of(c)); (void) hipStreamSynchronize(C[c].st); }
             float t[4] = {};
             for (int i = 0; i < 3; ++i) (void) hipEventElapsedTime(&t[i], prof_ev[i], prof_ev[i + 1]);
-            if (NS > 1) (void) hipEventElapsedTime(&t[3], prof_ev[4], prof_ev[2]);
+            if (prof_split_vocab) (void) hipEventElapsedTime(&t[3], prof_ev[4], prof_ev[2]);
             for (int i = 0; i < 4; ++i) prof_ms[NS][i] += t[i];
             if (++prof_n[NS] % 20 == 0)
                 fprintf(stderr, "qwen4 dflash2 batched pass, %d streams: layers %.3f vocab %.3f (top-32 %.3f) select %.3f ms (card 0, direct)\n", NS,

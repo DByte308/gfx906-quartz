@@ -1954,7 +1954,7 @@ void q4_ctx::mschk(int anchor, int pos) {
     // count (n_rep, rows replayed). Every row's final residual R and picked token must equal
     // the graph verifier's T8 round on that stream's tokens (rows past the stream's are
     // causal, so the first T match), and its second round at the same n_rep. Then the
-    // round's time per shape (the graph, median of 5).
+    // replay round's time per shape and the first round's for 16-row shapes (graph, median of 5).
     if (mschk_mode == 7 && E.Y[0].v8_ws && E.Y[1].v8_ws && E.use_batch && pos + 24 < E.capacity && n > 64) {
         const auto own_tail = [&](int j) {
             for (int lp = pos >> 6; lp <= (pos + 23) >> 6 && lp < (int) bs[j].tab.size(); ++lp) {
@@ -2007,13 +2007,34 @@ void q4_ctx::mschk(int anchor, int pos) {
             }
             int R2 = 0;
             for (int j = 0; j < NS; ++j) { for (int t = 0; t < nrow2[j]; ++t) tk2[R2 + t] = r2[j][t]; R2 += nrow2[j]; }
-            restore();
-            bool ok = true;
-            for (int j = 0; j < NS && ok; ++j) { take_slot(j, pos); ok = own_tail(j); }
-            if (!ok) { for (int j = 0; j < NS; ++j) if (bs[j].on) clear_slot(j); wl += std::string(" ") + sh.name + ":nopages"; continue; }
-            // round 1
+            // Time the full-width first round as well as the replay round. Each timed
+            // launch starts from fresh slot state and private KV tail pages.
             for (int j = 0; j < NS; ++j) { pos0[j] = pos; pr1[j] = p1; pr2[j] = p2; nrep[j] = 0; }
-            E.wide_round(NS, slots, nrow, tk1, pos0, pr1, pr2, nrep, best);
+            const int warm_reps = R == QW_G ? 5 : 0;
+            std::vector<double> first_ms;
+            bool ok = true;
+            for (int rep = 0; rep <= warm_reps && ok; ++rep) {
+                if (rep > 0)
+                    for (int j = 0; j < NS; ++j) clear_slot(j);
+                restore();
+                for (int j = 0; j < NS && ok; ++j) { take_slot(j, pos); ok = own_tail(j); }
+                if (!ok) break;
+                const auto a0 = std::chrono::steady_clock::now();
+                E.wide_round(NS, slots, nrow, tk1, pos0, pr1, pr2, nrep, best);
+                if (rep > 0)
+                    first_ms.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a0).count());
+            }
+            if (!ok) {
+                for (int j = 0; j < NS; ++j) if (bs[j].on) clear_slot(j);
+                ++wbad;
+                wl += std::string(" ") + sh.name + ":nopages";
+                continue;
+            }
+            if (!first_ms.empty()) {
+                std::sort(first_ms.begin(), first_ms.end());
+                snprintf(b, sizeof b, " %s(R%d) %.2f", sh.name, R, first_ms[first_ms.size() / 2]);
+                wt += b;
+            }
             for (int r = 0; r < R; ++r) w1[r] = {rhash(E.Y[H].w_rows[r].R), 0.f, best[r], true};
             // round 2: each stream at its accepted count
             for (int j = 0; j < NS; ++j) {
