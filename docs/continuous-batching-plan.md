@@ -258,6 +258,25 @@ After A-E: DFlash2 (or MTP first) drafts per stream inside the batch rounds, as 
 gets 1 token a round against ~2.5 solo with DFlash2 (sampled, 400 tokens: 2 streams 117 t/s
 each, 4 streams 64-76 each, solo 210).
 
+Priced 2026-12-10 (`QZ_Q4_MSCHK=2`, pos 4116, ms per round; Bd = distinct streams):
+solo T2 7.98, T4 10.46, T8 15.04, one MTP draft 0.71; batch Bd2 8.26, Bd4 11.60, Bd6 15.07,
+Bd8 19.07 (8 rows is the megakernel's cap). Solo MTP takes ~1.95 tokens a round (the
+draft almost always accepted); DFlash2 3.0-3.4 at ~16.7 ms a round, so its drafter is
+~2 ms a stream, and the solo switch often goes back to MTP.
+
+| streams | plain rows (t/s) | + 1 MTP draft each (t/s) | + DFlash2, T4 each (t/s) |
+|---|---|---|---|
+| 2 | 8.26 ms (242) | 11.6 + ~1 ms (~310, +28%) | ~18 + 4 ms (~245, +0%) |
+| 3 | 9.98 ms (300) | 15.1 + ~1 ms (~365, +21%) | no rows |
+| 4 | 11.60 ms (345) | 19.1 + ~1 ms (~390, +12%) | no rows |
+| 5-8 | | no rows left | |
+
+A draft row costs about what a stream row costs (~1.7 ms), so the draft that pays is the
+one accepted almost every time: MTP's first. DFlash2's deeper rows give ~0.3-0.5 tokens
+each for the same row cost plus its drafter. Both need the batched verify to take several
+rows per stream (each slot's rows causal in its own block, its GDN state staged per row
+and rolled back to the accepted row, as the solo T2 verify does), bit-equal to solo T2.
+
 ## Earlier phase notes (Qwen3.8 and Inkling, slice path)
 
 ### Qwen3.8 (now step C)
