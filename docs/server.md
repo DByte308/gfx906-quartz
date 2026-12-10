@@ -1,9 +1,9 @@
 # Server
 
 `quartz/server/quartz_server.py` is an OpenAI-compatible HTTP server. Every
-request joins the engine's queue. Concurrent requests take turns in 2 s slices, and
-the ones that are decoding share their rounds, 2-3 on Qwen3.8 and up to 8 on Inkling
-([concurrent serving](concurrent-serving.md)). Qwen4 runs them one at a time, in order.
+request joins the engine's queue. Concurrent requests batch continuously: the ones
+that are decoding share their rounds, 2-3 on Qwen3.8 and up to 8 on Inkling and Qwen4,
+and a new one joins between rounds ([concurrent serving](concurrent-serving.md)).
 
 ## Endpoints
 

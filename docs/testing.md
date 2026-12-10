@@ -47,9 +47,8 @@ two tokens have almost the same score. A difference that starts at such a
 token is not a bug.
 
 Qwen4 greedy output is bit-identical with MTP 2 (the default), MTP 3 and
-`QZ_QWEN4_MTP=0`, and with `QZ_QWEN4_YIELD=1` under forced slices
-(`QZ_SCHED_QUANTUM_ROUNDS=4` with a second request): run them and compare them
-with each other as well as across builds. `QZ_Q4_FAST=1` is the exception: it
+`QZ_QWEN4_MTP=0`, and when a second request makes it stop and batch (without the
+DFlash2 drafter): run them and compare them with each other as well as across builds. `QZ_Q4_FAST=1` is the exception: it
 can differ at near-ties. Most of its long-context switches are bit-identical
 and can be A/B'd the same way: `QZ_QWEN4_TILESKIP=0`, `QZ_QWEN4_SCOREGEMM=0`
 (and `QZ_QWEN4_SCORECHK=1`, which counts the indexer scores that differ). The
@@ -59,17 +58,14 @@ other token at a near tie, so check a change there by recall on a long prompt
 
 ## Concurrent requests
 
-Send the prompts concurrently (each from its own client): a request that has to
-wait behind another is sliced, and from its second slice on it can be batched.
-To get a solo reference, send the same prompts again one after the other, each
-once the previous has finished. A batched greedy stream gives
-exactly the tokens of a solo run on the DSpine verify, so start the server with
-`QZ_NO_SWITCH=1`: with the switch, solo decode can also run on the MTP cycle,
-which may take the other token at a near tie. With time-based slices, the
-batches follow timing. To compare two builds with concurrent requests, fix the
-slice boundaries with `QZ_SCHED_QUANTUM_ROUNDS=16` (and a large
-`QZ_SCHED_QUANTUM_MS`): the same requests then batch the same way on every run,
-and the two builds must give the same tokens.
+Send the prompts concurrently (each from its own client): they batch, a new one
+joining the running ones between rounds. To get a solo reference, send the same
+prompts again one after the other, each once the previous has finished. A
+batched greedy stream gives exactly the tokens of a solo run on the DSpine
+verify, so start the server with `QZ_NO_SWITCH=1`: with the switch, solo decode
+can also run on the MTP cycle, which may take the other token at a near tie.
+Where a request moves between solo and a batch follows the arrival times; send
+the requests with fixed delays between them to compare two builds.
 
 On Inkling the switch does not matter: its decode step and its verify rows are
 bit-identical, so a batched greedy stream gives its solo tokens either way. The

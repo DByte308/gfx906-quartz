@@ -224,14 +224,8 @@ static bool q40_toks_are(const std::vector<int32_t> & toks, const int32_t * prom
     return (int) toks.size() == n && std::equal(toks.begin(), toks.end(), prompt);
 }
 
-// time slicing (stop 5), the decode-end snapshots and batched decode, read once: on
-// unless QZ_QWEN4_YIELD=0
-static bool q40_yield_enabled() {
-    static const bool on = qz_env_int("QZ_QWEN4_YIELD", 1) != 0;
-    return on;
-}
 
-// The carried round (greedy MTP, with time slicing on): the yield's snapshot also holds the
+// The carried round (greedy MTP): a stop's snapshot also holds the
 // decode loop's state after its last round - the loop scalars and the staged rows the
 // next round reads - so the resume re-enters the loop there. A resumed request that
 // recomputes a row instead cannot be bit-exact: the row would run as `step` where the
@@ -301,12 +295,11 @@ public:
     void abort() override { aborted = true; }
     bool enter_aborted() const { return enter_abort && enter_abort->load(); }   // a batch joiner's own abort
     void clear_abort() override { aborted = false; }
-    // time slicing (on unless QZ_QWEN4_YIELD=0): the decode loops and the
-    // batched prefill's chunk boundaries end the generate with stop 5, a decode-end
-    // snapshot taken; without it requests run to completion (today's behaviour)
-    bool supports_yield() const override { return q40_yield_enabled(); }
+    // a stop for a joiner: the decode loops and the batched prefill's chunk boundaries
+    // end the generate with stop 5, a decode-end snapshot taken
+    bool supports_yield() const override { return true; }
     int max_batch() const override {
-        return (q40_yield_enabled() && engine.use_batch && seq.npg > 0 && !prefix.slots.empty()) ? Q4_BMAX : 1;
+        return (engine.use_batch && seq.npg > 0 && !prefix.slots.empty()) ? Q4_BMAX : 1;
     }
     bool batchable(const qz_req & r) const override {
         if (max_batch() < 2 || (r.n_images && !vis) || r.max_new < 1 || r.n_prompt < 1 || r.n_prompt + 1 >= engine.capacity) return false;
@@ -315,7 +308,7 @@ public:
     }
     void decode_batch(qz_req * const * rs, int n) override;   // qwen4_batch.h
     bool batch_joins() const override { return true; }      // an enter between rounds (its prefill included)
-    bool batch_steps() const override { return true; }      // no quantum ends a batch; encodes run between rounds
+    bool batch_steps() const override { return true; }      // encodes run between rounds
     void take_slot(int sl, int end);
     bool grow_slot(int sl, int upto);
     void clear_slot(int sl, bool upload = true);
@@ -409,7 +402,7 @@ public:
     bool load(const char * model, const qz_gguf & gguf, const char * draft, const qz_gguf & dg) {
         engine.use_mtp = q40_mtp_enabled();
         engine.use_verify = (draft != nullptr) || (engine.use_mtp && pl_max_t_cfg() > Q4_MTP_TMAX);
-        engine.use_batch = q40_yield_enabled() && qz_env_int("QZ_KV_POOL", 1) != 0 && qz_env_int("QZ_SCHED_BATCH", 1) != 0;
+        engine.use_batch = qz_env_int("QZ_KV_POOL", 1) != 0 && qz_env_int("QZ_SCHED_BATCH", 1) != 0;
         if (!engine.load(model, gguf) || !engine.pf_alloc()) return false;
         if (draft) {
             engine.df_cache = std::make_unique<q4_df_cache>();
@@ -438,7 +431,7 @@ public:
             }
         }
         if (q40_prefix_enabled()) {
-            if (q40_yield_enabled() && engine.use_mtp) round_init();   // the carried round's blob
+            if (engine.use_mtp) round_init();   // the carried round's blob
             qz_blob state;
             state.bytes = QR_RECURRENT * sizeof(float);
             qz_blob hidden;
@@ -632,7 +625,7 @@ public:
             st.prefill_ms = std::chrono::duration<double, std::milli>(decode - start).count();
             if (next < 0) {
                 const bool ab = aborted || enter_aborted();
-                const bool yl = !ab && q40_yield_enabled() && yield_flag.load();
+                const bool yl = !ab && yield_flag.load();
                 res.yielded = yl;   // a yield mid-prefill: the chunks done are its progress
                 return finish(ab ? 2 : yl ? 5 : -1);
             }
@@ -888,7 +881,7 @@ public:
                     if ((why = flush())) break;
                     // the round boundary (the anchor emitted, not fed): a yield ends here as
                     // the MTP loop's does; the exit below commits the pending rows
-                    if (q40_yield_enabled() && yield_flag.load()) { why = 5; break; }
+                    if (yield_flag.load()) { why = 5; break; }
                     const int anchor = next;
                     const int pos = (int) engine.toks.size();
                     const int rem = max_new - st.n_gen;
@@ -1402,7 +1395,7 @@ public:
                     // yield here carries the round, the resume re-enters the loop (not after a
                     // prompt-lookup round wider than the carried rows). An image request's
                     // resume rebuilds its image rows and rope in generate.
-                    if (q40_yield_enabled() && prev_n_acc < Q4_MTP_TMAX && yield_flag.load()) { why = 5; break; }
+                    if (prev_n_acc < Q4_MTP_TMAX && yield_flag.load()) { why = 5; break; }
                     const int32_t anchor = next;
                     const int pos = (int) engine.toks.size();
                     last_pos = pos;
@@ -1504,7 +1497,7 @@ public:
                     if (why) break;
                     // the round boundary: the emitted token's row is the continuation's last
                     // prompt row, recomputed by the resume's step.
-                    if (q40_yield_enabled() && yield_flag.load()) { why = 5; break; }
+                    if (yield_flag.load()) { why = 5; break; }
                 }
             }
             if (why == 5) res.yielded = true;   // the swap-out parks the sequence for the resume
@@ -1517,7 +1510,7 @@ public:
             // the persistent state first and the resume recomputes the last row. The plain
             // path with the MTP layer on (max_new <= 1) takes none: its decoded rows have no
             // MTP entries for the prefill tail, so the swap-out saves the prefill's snapshots.
-            if (q40_yield_enabled() && !prefix.slots.empty() && (why == 0 || why == 1 || why == 5) &&
+            if (!prefix.slots.empty() && (why == 0 || why == 1 || why == 5) &&
                 (!gen.empty() || stop_tok) && (mtp_ran || !engine.use_mtp)) {
                 const auto commit_tail = [&]() -> bool {
                     const int f = n_prompt + (int) gen.size() - (stop_tok ? 0 : 1);
@@ -1792,7 +1785,7 @@ private:
         swap_hk.boundary = message_start;
         swap_hk.images = true;   // image rows keyed by content; generate rebuilds the image rope at a resume
         // a yielded sequence resumes exact only from its own rows (no page binds at phase 1)
-        if (q40_yield_enabled()) swap_hk.min_host_rows = 1;
+        swap_hk.min_host_rows = 1;
         swap_hk.restore_blob = [this](int i, const char * b, int, qz_pcache::slot & sn) {
             const size_t rb = QR_RECURRENT * sizeof(float);
             const size_t hb = engine.use_mtp ? HCD * sizeof(float) : 0;
@@ -1806,9 +1799,7 @@ private:
             fprintf(stderr, "qwen4: sequence store off (no host staging or QZ_KV_STORE=0)\n");
             return;
         }
-        // the drafter's own prefill path maps no pages: with the drafter, the pool only when
-        // batching is on (then every prefill takes the store's path, which maps them)
-        if (qz_env_int("QZ_KV_POOL", 1) != 0 && (!engine.df_cache || q40_yield_enabled())) {
+        if (qz_env_int("QZ_KV_POOL", 1) != 0) {
             const int n = engine.C[0].pool_pages - 1;
             const int cap = qz_env_int("QZ_KV_POOL_PAGES", n);
             seq.init_pool(std::max(1, std::min(n, cap)), n);
@@ -1943,7 +1934,7 @@ private:
         // overwrites its rows, then the deepest stored history back if it beats the
         // resident snapshots (qz_seq_enter), so pc.prefill's match finds both.
         const int end = n - 1;
-        const std::atomic<int> * yfl = q40_yield_enabled() ? &yield_flag : nullptr;
+        const std::atomic<int> * yfl = &yield_flag;
         if (hand.on) {   // the batch's last stream: its own continuation takes the slot as is
             if (hand.req == req_id && batch_cap < 0 && end == hand.f && (int) k.size() == n &&
                 (int) hand.keys.size() == n && std::equal(hand.keys.begin(), hand.keys.end(), k.begin()))
@@ -1959,8 +1950,6 @@ private:
             qz_seq_begin(seq, prefix, swap_hk, res, k, req_id);
         }
         qz_seq_enter(seq, prefix, swap_hk, k, n, owner_req);
-        if (!q40_yield_enabled())   // today's owner rule (0 without a session id): slot
-            prefix.owner = owner_req.empty() ? 0 : qz_pcache::owner_hash(owner_req.data(), owner_req.size());
         // a yield's snapshot can carry the round it stopped before: only this request's
         // exact continuation resumes it, every other carried slot is dropped
         qz_pcache::slot * csn = carried_slot(&k);

@@ -77,7 +77,7 @@ starts the process again:
 | Symptom | Cause and fix |
 |---|---|
 | Decode stalls for 100 ms or more, now and then | KFD evicted the process's queues: the kernel migrated a host page the GPUs map (`evicted_ms` in `/sys/class/kfd/kfd/proc/<pid>/stats_*` grows). It follows memory pressure, such as a full page cache. The loader keeps the weights out of the cache (`QZ_KEEP_PAGECACHE` unset); leave free memory, and check other heavy readers. |
-| A short request waits while a long one runs | Requests take turns in 2 s slices (`QZ_SCHED_QUANTUM_MS`), and a long prompt's prefill shares them chunk by chunk, so a short request's first token can wait a few slices. `QZ_SCHED_LOG=1` shows the turns. |
+| A short request waits while a long one runs | Requests run FIFO with no time slices. A batchable request joins the running ones between rounds (it waits only for a free batch slot); one that cannot batch, or any request while every slot is busy, waits for a running request to end. `QZ_SCHED_LOG=1` shows the joins and stops. |
 | Image requests fail | Images need `--mmproj` and must be base64 `data:` URLs. |
 | The drafter is not used | `--drafter` is missing, or (Qwen) batched prefill is off for lack of memory; the start log says so. |
 | Decode on prose is slower with the drafter | Drafts are accepted less on prose. The drafter switch, on by default, avoids that (Qwen runs DSpine only inside its triggers, and both models leave the drafter when it falls behind); check that `QZ_NO_SWITCH` is not set. |

@@ -70,20 +70,21 @@ Edit that file and rebuild to add or remove triggers.
 
 ### Sessions and concurrent requests
 
-Qwen3.8 and Inkling keep several conversations on the cards at once and serve concurrent
-requests by time slicing and batched decode ([concurrent serving](concurrent-serving.md)).
-Qwen4 runs one request at a time and keeps prefix checkpoints for the resident sequence.
+The three models keep several conversations on the cards at once and serve concurrent
+requests by continuous batching ([concurrent serving](concurrent-serving.md)).
 
 | Variable | Default | Effect |
 |---|---|---|
-| `QZ_QWEN4_YIELD` | `1` | Qwen4 joins time slicing and batched decode (with the DFlash2 drafter too; a stream back to solo returns to DFlash2 once the drafter holds `QZ_Q4SW_MIN_CTX` rows, 128): a request yields at a round boundary or between prefill chunks and resumes from the sequence store, with the same greedy tokens as an unsliced run (a yielded MTP round is carried in the snapshot and resumed, not recomputed). `0`: Qwen4 runs requests one at a time. Needs the prefix cache (`QZ_QWEN4_PREFIX`) |
 | `QZ_QWEN4_PREFIX` | on | Store up to six Qwen4 recurrent-state checkpoints in pinned host memory and reuse the matching KV and QSA rows already on the cards. `0` disables the cache for A/B tests |
 | `QZ_KV_STORE` | on | The sequence store. A sequence another prompt is about to overwrite parks its KV pages and recurrent state, and comes back when a later prompt extends it. `0` keeps one resident sequence (the prefix cache alone) and turns off batched decode |
 | `QZ_KV_POOL` | `1` | Parked sequences keep their KV pages in VRAM (a refcounted page pool) until the space is needed. `0` moves every parked sequence to host memory and turns off batched decode |
 | `QZ_KV_HOST_GB` | `16` | Host memory for sequences paged out of VRAM; when it is full, stored entries are dropped to make room. `0` turns the sequence store off |
-| `QZ_SCHED_QUANTUM_MS` | `2000` | Time slice. A running request that used its quantum while another waits ends its slice at the next decode round or prefill chunk and goes to the back of the queue; it resumes from where it stopped, invisibly to the client. `0` runs every request to completion |
-| `QZ_SCHED_BATCH` | `1` | Requests that are decoding share one verify round (Qwen 2-3, Inkling up to 8 requests in rounds of up to `QZ_INK_WMAX` rows, Qwen4 up to 8 requests of one row each with `QZ_QWEN4_YIELD=1`, joining between rounds). `0` turns batching off (time slicing only) |
+| `QZ_SCHED_BATCH` | `1` | Continuous batching: requests that are decoding share one verify round (Qwen 2-3, Inkling up to 8 requests in rounds of up to `QZ_INK_WMAX` rows, Qwen4 up to 8 requests of one row each), and a new request joins a running batch between its rounds. `0` turns batching off: requests run one at a time, FIFO |
 | `QZ_Q4_PF_SUB` | `1024` | Qwen4: a request entering a running batch prefills in pieces of this many rows (a multiple of 64) while another stream decodes, with one batch round before each piece, so the running streams wait one piece at a time instead of the whole prompt. Smaller: smoother decode for the others, slower prefill for the joiner (8k-token joiner: 512 = 0.3 s largest gap, 1.55x the prefill time; 1024 = 0.45 s, 1.25x; 2048 = 0.8 s, 1.1x) |
+| `QZ_Q35_PF_SUB` | `1024` | Qwen3.8: the same for a request entering a running batch. Its prefill runs about 700 t/s, so a 1024-row piece is about 1.3 s between the running streams' rounds; `256` makes it 0.44 s at about 1.3x the prefill time |
+| `QZ_INK_PF_SUB` | `1024` | Inkling: the same for a request entering a running batch |
+| `QZ_Q35_GHOST` | `1` | Qwen3.8: a lone stream decodes during a joiner's prefill through the 2-stream verify with a ghost copy of itself (its outputs dropped). `0`: it waits for the prefill |
+| `QZ_BATCH_HAND` | `1` | When one stream is left in a batch, it continues alone from its batch slot, its state moved on the cards. `0`: it is parked through the sequence store and resumed |
 | `QZ_INK_SLOTS` | `8` | Inkling: batch slots allocated at start (2048-row SWA rings, 160 MB per slot and card), the most requests one batch takes; the start-up memory check counts them. `0` or `1`: no batching, and that memory left to the context |
 
 ### Testing and logs
@@ -111,10 +112,9 @@ Qwen4 runs one request at a time and keeps prefix checkpoints for the resident s
 | `QZ_INK_BROWS` | unset | Inkling: `2`..`8` fixes each batched stream's rows (within the round's row cap, `QZ_INK_WMAX`). Unset, they follow each stream's acceptance and the measured round times |
 | `QZ_INK_WMAX` | `48` | Inkling: the most rows one batched round verifies (at most 64). Rounds over 8 rows run in the wide verify, faster with many streams; its greedy output is not bit-equal to solo ([concurrent serving](concurrent-serving.md#output)). `8`: every round in the verify megakernel, batched greedy equal to solo |
 | `QZ_INK_NOGRAPH` | off | Inkling: the wide verify launches its kernels directly instead of through its HIP graphs |
-| `QZ_INK_BPROF` | off | Inkling: after each batch slice, the round's ms per part (drafts, verify, picks, commit, drafter fill, page growth); syncs between parts |
+| `QZ_INK_BPROF` | off | Inkling: after each batch, the round's ms per part (drafts, verify, picks, commit, drafter fill, page growth); syncs between parts |
 | `QZ_INK_MSCHK` | off | Inkling: the multi-stream verify's unit test. The first request is copied into batch slot 1 after 8 tokens; every round of later requests also runs a 2-stream verify and checks its rows bit-equal to the solo verify's and slot 1's picks against its own run. No batching. `2`: the same through the wide verify (slot 1 adds 8 rows), checked with a tolerance: per row the largest logit difference, and every top-1 flip against the solo row's margin (a flip whose margin is over twice the row's difference is reported as a clear flip, not rounding) |
-| `QZ_SCHED_LOG` | off | One `qz_sched:` line per prefill, slice end (`yield`), `resume`, batch slice and finished request, with ids, positions and times |
-| `QZ_SCHED_QUANTUM_ROUNDS` | `0` | End a slice after every N emitted chunks instead of by time, so slice boundaries are the same on every run (A/B tests of the time slicing and batches) |
+| `QZ_SCHED_LOG` | off | One `qz_sched:` line per prefill, stop for a joiner (`yield`), `resume`, batch, hand-off and finished request, with ids, positions and times |
 | `QZ_KV_POOL_PAGES` | all | Cap the VRAM pages the pool hands out, to test the page-out path |
 | `QZ_VIRT` | `1` | `2` runs two cards per GPU, each on alternate CUs (CU-masked streams), so `QZ_TP=4` runs on two GPUs. Correct, not fast. Needs P2P. Not for Qwen4: its decode kernels give wrong output on the 30-CU halves |
 
@@ -135,7 +135,7 @@ Output tokens, decode speed, tokens per round, decode mode (`mtp`, `dspine`, `df
 or `plain` for Qwen, `plain` or `dspark` for Inkling), prompt tokens, tokens taken from the
 prefix cache, prefill time, and the finish reason when it is not `stop`.
 
-A batch slice adds one line when `QZ_SCHED_LOG` is set:
+A batch adds one line when `QZ_SCHED_LOG` is set:
 
 ```
 qz_sched: batch S=3 (mtp, 2 sampled) ids 4 2 3: enter 77.3 ms, 360 rounds (0 in enters), tokens 1201(3.34/rnd, stop 5) 1149(3.33/rnd, stop 1) 1231(3.42/rnd, stop 5), run 20939.6 ms (171.0 t/s over the slice; 58.16 ms/rnd, 57.90 in round), leave 101.9 ms
@@ -144,8 +144,8 @@ qz_sched: batch S=3 (mtp, 2 sampled) ids 4 2 3: enter 77.3 ms, 360 rounds (0 in 
 Streams (`+N joined`: requests that joined between rounds), how many are sampled, the
 request ids, the time to bring them in, the rounds and how many of them ran while a
 request was entering (Qwen4: during a joiner's prefill), each stream's tokens, tokens per
-round and stop (5: its slice ended, it continues), the decode time, the batch's total
-speed over the whole slice, the time per round, and the time to park them again.
+round and stop (5: it left the batch and continues alone), the decode time, the batch's total
+speed over the whole batch, the time per round, and the time to park them again.
 
 On a machine with GPUs other than gfx906, a `devices:` line at start names the
 gfx906 cards the server kept.

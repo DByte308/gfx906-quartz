@@ -45,7 +45,7 @@ between them is recommended; without it they exchange through host memory and it
 | **Persistent decode** | One kernel per card runs the whole model for each round |
 | **Batched prefill** | 2048-token chunks |
 | **Prefix cache** | Recurrent state snapshots in host memory |
-| **Concurrent requests** | Requests take turns in 2 s slices; each conversation's KV pages and state stay parked between turns; 2-3 decoding requests share one verify round ([concurrent serving](docs/concurrent-serving.md)) |
+| **Concurrent requests** | Continuous batching: 2-3 decoding requests share one verify round and a new one joins between rounds; each conversation's KV pages and state stay parked between turns ([concurrent serving](docs/concurrent-serving.md)) |
 | **Vision** | Image input through the projector |
 
 <picture>
@@ -75,7 +75,7 @@ between them is recommended; without it they exchange through host memory and it
 | **Batched prefill** | 2048-token chunks, grouped expert GEMMs |
 | **Prefix cache** | Conv history snapshots in host memory; a snapshot is used while its sliding-window rows are still on the cards |
 | **Vision** | Image input at the image's own resolution, up to 4096 tokens |
-| **Concurrent requests** | Requests take turns in 2 s slices; each conversation's KV pages, conv history and sliding window stay parked between turns; up to 8 decoding requests share one verify round of up to 48 rows, each with its own DSpark drafts ([concurrent serving](docs/concurrent-serving.md)) |
+| **Concurrent requests** | Continuous batching: up to 8 decoding requests share one verify round of up to 48 rows, each with its own DSpark drafts, and a new one joins between rounds; each conversation's KV pages, conv history and sliding window stay parked between turns ([concurrent serving](docs/concurrent-serving.md)) |
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/bench/inkling-2-mini-dark.svg">
@@ -110,7 +110,7 @@ The forward pass quartz implements is in [docs/inkling2.md](docs/inkling2.md).
 | **Context** | Default 262,144 tokens (engine supports up to 1M as VRAM allows) |
 | **Images** | With `--mmproj`: the qwen3vl_merger encoder, images in chat as on Qwen3.8 (8..4096 tokens each) |
 | **Four cards** | Experimental (`make tp4`): two TP2 pairs in a pipeline, plain or MTP only; not yet validated on four physical GPUs |
-| **Concurrent serving** | On by default (`QZ_QWEN4_YIELD=0` turns it off), with or without the DFlash2 drafter: time slicing, a sequence store, and batched decode of up to 8 requests, greedy or sampled, with or without images (one row each; greedy is bit-identical to solo); a new request joins a running batch between rounds. 1 / 4 / 6 / 8 streams: about 200 / 322 / 348 / 376 tok/s in total ([concurrent serving](docs/concurrent-serving.md)) |
+| **Concurrent serving** | With or without the DFlash2 drafter: a sequence store and continuous batching of up to 8 requests, greedy or sampled, with or without images (one row each; greedy is bit-identical to solo); a new request joins a running batch between rounds. 1 / 4 / 6 / 8 streams: about 200 / 322 / 348 / 376 tok/s in total ([concurrent serving](docs/concurrent-serving.md)) |
 
 <img src="docs/images/bench/qwen4-35b-a3b.jpg" alt="Qwen4-35B-A3B Q8_0 on 2x MI50: session prompt processing, token generation, and context up to 264K tokens" width="880">
 
@@ -191,9 +191,8 @@ The server listens on `127.0.0.1:8090` (`--host 0.0.0.0` exposes it). With no ke
 set it answers every request, so keep it behind a firewall or a reverse proxy, or
 set an access key (`QZ_API_KEY_FILE`; [server](docs/server.md)). It also serves a
 web UI (chat and a monitor) at `/`, and the monitor's numbers at `GET /stats`. Concurrent
-requests take turns in time slices and decode together in batches
-([concurrent serving](docs/concurrent-serving.md)); on Qwen4 too unless
-`QZ_QWEN4_YIELD=0`, which runs them one at a time.
+requests decode together in batches, a new one joining between rounds
+([concurrent serving](docs/concurrent-serving.md)).
 
 If it does not start, see [Troubleshooting](docs/troubleshooting.md).
 
@@ -251,7 +250,7 @@ endpoints and request fields.
 - [Troubleshooting](docs/troubleshooting.md): start-up failures
 - [Architecture](docs/architecture.md): how a request becomes tokens on two cards
 - [Server](docs/server.md): endpoints, request fields, responses, traces
-- [Concurrent serving](docs/concurrent-serving.md): the request queue, time slicing, parked sequences, batched decode
+- [Concurrent serving](docs/concurrent-serving.md): the request queue, parked sequences, continuous batching
 - [Testing](docs/testing.md): checking a change
 - [Adding a model](docs/adding-a-model.md): the per-architecture layout
 - [Inkling-2-Mini](docs/inkling2.md): the forward pass quartz implements

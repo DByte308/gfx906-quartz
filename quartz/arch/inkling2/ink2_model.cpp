@@ -211,8 +211,8 @@ struct ink2_ctx : qz_ctx {
     }
     int max_ctx() const override { return E.ctx; }
     void abort() override { abort_flag = true; }
-    // time slicing: a text request ends its generate on the scheduler's yield flag (stop 5)
-    // at the next decode round or prefill chunk; image requests run to completion
+    // a stop for a joiner: the generate ends on the scheduler's yield flag (stop 5) at the
+    // next decode round or prefill chunk
     bool supports_yield() const override { return true; }
     // the batched decode (ink2_batch.h): one plain verify row per stream, each sequence in
     // a batch slot (its own conv history, SWA rings and page table) beside the live one
@@ -254,7 +254,7 @@ struct ink2_ctx : qz_ctx {
         return r.greedy || qz_sampling_from_c(&r.smp, m);
     }
     bool batch_joins() const override { return true; }   // an enter between rounds (its prefill included)
-    bool batch_steps() const override { return true; }   // a step loop: no quantum ends the batch
+    bool batch_steps() const override { return true; }   // a step loop: encodes run between its rounds
     void decode_batch(qz_req * const * rs, int n) override;   // ink2_batch.h
     void take_slot(int sl, const int32_t * prompt, int P);
     bool grow_slot(int sl, int upto);

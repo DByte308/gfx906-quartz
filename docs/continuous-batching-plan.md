@@ -228,6 +228,29 @@ Status (2026-12-10): done.
 
 ### E - remove the slice machinery (was phase 7)
 
+### E status (2026-12-10): time slicing removed
+
+- Gone: the quantum and its watchdog thread, round-robin requeues, `QZ_SCHED_QUANTUM_MS`,
+  `QZ_SCHED_QUANTUM_ROUNDS`, `QZ_QWEN4_YIELD` (and Qwen4's one-at-a-time fallback).
+- FIFO: a batch and its joiners take only the batchable requests contiguous from the head;
+  a request that cannot batch is never passed over. No clock preempts anything.
+- What stays, as an event: a solo request stops at its next round when a batchable request
+  reaches the head (it goes back to the front and the two batch) or an encode is queued.
+  The solo decode is still each arch's generate loop, so moving solo -> batch needs that
+  stop (stop 5, the continuation, its park/restore ~5 ms on Qwen4). Removing it means
+  rewriting the three solo decode loops as steps of the batch loop (not planned).
+- Fixed on the way: a park with the vision projector loaded took up to 1 s (a fresh
+  `MADV_HUGEPAGE` mapping per park, and THP defrag "madvise" compacted on its faults); the
+  store no longer asks for huge pages and keeps up to 4 freed blocks of the same length.
+  9 on 8 slots with vision: 4.9 -> 2.7 s, the slowest park 1070 -> 28 ms.
+- Seeded sampling: repeatable when the requests arrive the same way (now that FIFO fixes
+  the order). Across different arrivals it differs: solo samples speculatively and the
+  batch one token a round. Making both the same draws needs a sampler redesign
+  (position-keyed noise shared by drafter and target).
+- Gates: Qwen4 (`q4_rules.py`, vision on: 9 on 8 slots, aborts, seeded repeat, an image
+  arriving while a request decodes alone), Qwen3.8 (`q35_steps.py`: only the known batch
+  vs solo near ties), Inkling (`ink_steps.py`, `QZ_INK_WMAX=8`: all equal solo).
+
 ## Performance track: drafts in Qwen4 batches
 
 After A-E: DFlash2 (or MTP first) drafts per stream inside the batch rounds, as Qwen3.8

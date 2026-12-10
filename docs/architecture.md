@@ -136,8 +136,8 @@ forward pass is in [inkling2.md](inkling2.md).
   replace the image placeholder in the prefill, without the embedding norm.
   Image prompts decode like text, DSpark included.
 - **Memory** is checked before the load by `ink2_preflight.h`.
-- **Concurrent requests** take 2 s slices, park in the sequence store between
-  slices and turns, and up to 8 decoding requests share one multi-stream
+- **Concurrent requests** batch continuously (a new one joins between rounds), park
+  in the sequence store between turns, and up to 8 decoding requests share one multi-stream
   verify, each with its own DSpark drafts, drafted together (`ink2_dsbatch.h`).
   A round of up to 8 rows runs in the verify kernel; 9 to 48 rows
   (`QZ_INK_WMAX`) run in the wide verify (`ink2_wide.h`: prefill-style GEMMs and
@@ -222,9 +222,9 @@ against `qwen4_hparams.h` and prints what the file carries when they differ.
   drafter's confidences and the measured round times (`QZ_QWEN4_DFLASH2_DYN`).
   A DFlash2 stretch is judged only once it holds `QZ_Q4SW_WIN` tokens, so short
   T=2 rounds cannot end it early.
-- **Sequence store, time slicing and batched decode**, on by default and with the
-  DFlash2 drafter too ([concurrent serving](concurrent-serving.md)). `QZ_QWEN4_YIELD=0`
-  runs requests one at a time.
+- **Sequence store and continuous batching**, with the DFlash2 drafter too
+  ([concurrent serving](concurrent-serving.md)). `QZ_SCHED_BATCH=0` runs requests one
+  at a time.
 - **Images** (`--mmproj`) use the `qwen3vl_merger` encoder split over both cards,
   with M-RoPE positions in prefill and a per-request RoPE shift in decode. In a batch
   each slot keeps its request's shift and prompt positions, and every row ropes at its

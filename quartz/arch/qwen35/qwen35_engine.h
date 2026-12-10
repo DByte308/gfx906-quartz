@@ -175,8 +175,8 @@ public:
                      const std::vector<int32_t> & stop, qz_emit_fn emit, void * user,
                      qz_gen_stats * out);
     volatile int abort_flag = 0;          // set from another thread to end generate()
-    // time slicing: the scheduler's yield request, set while this generate
-    // runs; null when this run must not yield (an image request). Read where abort_flag
+    // the scheduler's stop request (a joiner arrived, or an encode is queued), set while
+    // this generate runs. Read where abort_flag
     // is read in the decode loops: a set flag ends the loop like max_new would, with
     // stop 5, so the decode-end snapshot makes the later resume exact.
     const std::atomic<int> * yflag = nullptr;

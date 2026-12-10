@@ -143,7 +143,7 @@ struct q35_ctx : qz_ctx {
         return mvb_ok() && pf_ok && (r.greedy || qz_sampling_from_c(&r.smp, ms)) && (r.images.empty() || vis) && r.n_prompt >= 32;
     }
     bool batch_joins() const override { return true; }   // an enter between rounds (its prefill included)
-    bool batch_steps() const override { return true; }   // a step loop: no quantum ends the batch
+    bool batch_steps() const override { return true; }   // a step loop: encodes run between its rounds
     void decode_batch(qz_req * const * rs, int n) override;   // mvs_batch.h
     int    vision_attach(const char * mmproj) override;
     int    image_add(const void * bytes, size_t n, int * nx, int * ny) override;

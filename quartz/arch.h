@@ -24,11 +24,11 @@ struct qz_ctx {
     // submit: the caller's thread never touches owner_req, which the engine thread reads
     std::mutex owner_mu;
     std::string owner_next;
-    // time slicing: the scheduler's yield request. Set while a request runs
-    // (the watchdog when its quantum is used up and another request waits, or the emit
-    // wrapper's rounds knob); the arch reads it where it reads the abort flag and ends
-    // the generate cleanly with stop 5. Cleared under the scheduler's mutex when the
-    // next request starts, like the abort flag.
+    // the scheduler's stop request for the running solo request: a batchable request
+    // reached the head of the queue (the two then decode as a batch) or exclusive work
+    // (an image encode) is queued. The arch reads it where it reads the abort flag and
+    // ends the generate cleanly with stop 5; the core resumes it as a continuation.
+    // Cleared under the scheduler's mutex when the next request starts, like the abort flag.
     std::atomic<int> yield_flag{0};
     // set by the batch driver while a request enters a running batch (core/batch.h): one
     // round of the running streams, false when none runs. An arch whose prefill runs in
@@ -83,7 +83,7 @@ struct qz_ctx {
     // whether this arch ends a generate on the yield flag (stop 5). False: every
     // request runs to completion.
     virtual bool supports_yield() const { return false; }
-    // batched decode: how many requests share one decode quantum, and which
+    // batched decode: how many requests decode together, and which
     // requests may be in a batch. max_batch() > 1 is what enables batching at all;
     // batchable() is the whole rule (an arch whose batch entry cannot run a prefill
     // takes only resumed requests, slice > 0). decode_batch
@@ -98,9 +98,8 @@ struct qz_ctx {
     // whether decode_batch takes joiners: a queued batchable request enters between rounds
     // into a free slot (its prefill runs in its enter, after begin() already ran)
     virtual bool batch_joins() const { return false; }
-    // whether a batch runs as a step loop: no quantum ends it (a queued request joins
-    // between rounds, or waits for a slot), and exclusive work runs between its rounds
-    // instead of ending it. Needs batch_joins.
+    // whether a batch runs as a step loop: exclusive work runs between its rounds instead
+    // of ending it. Needs batch_joins.
     virtual bool batch_steps() const { return false; }
     virtual int    vision_attach(const char *) { return -1; }
     virtual int    image_add(const void *, size_t, int *, int *) { return -1; }

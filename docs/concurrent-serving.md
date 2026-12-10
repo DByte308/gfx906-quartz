@@ -1,16 +1,16 @@
 # Concurrent serving
 
-An agent and its subagents send several requests at once. quartz serves them together
-on Qwen3.8, Inkling and Qwen4 (on Qwen4 `QZ_QWEN4_YIELD=0` turns off its time slicing,
-sequence store and batched decode):
+An agent and its subagents send several requests at once. quartz serves them together on
+Qwen3.8, Inkling and Qwen4:
 
-- **Time slicing.** Requests take turns in 2 s slices, so one long prefill or answer does
-  not hold the others for its whole length.
+- **Continuous batching.** Requests that are decoding share one verify round: 2-3 on
+  Qwen3.8, up to 8 on Inkling, up to 8 on Qwen4. A new request joins a running batch
+  between its rounds, and its prefill runs in pieces between those rounds, so the running
+  streams keep decoding. Image requests batch too.
 - **Sequence store.** Each conversation keeps its KV pages and recurrent state between
-  turns and between slices, so a resumed request does not prefill again.
-- **Batched decode.** When several requests are decoding, they share one verify round:
-  2-3 on Qwen3.8, up to 8 on Inkling, up to 8 on Qwen4. On Qwen4 a new request joins a
-  running batch between its rounds.
+  turns, so its next turn does not prefill again.
+- **No time slices.** Requests run FIFO: a request keeps running until it ends. With all
+  batch slots busy, a new request waits for one to free.
 
 ## The queue
 
@@ -18,39 +18,34 @@ sequence store and batched decode):
 the requests. The C API submits a request and waits for it (`qz_submit`, `qz_wait`,
 `qz_abort_id` in `capi.h`); the old blocking calls are a submit plus a wait. The server
 runs one thread per HTTP request, each blocked in its own wait, and a client that
-disconnects aborts only its own request.
+disconnects aborts only its own request (a request entering a batch stops its prefill).
 
 The emit callback runs on the engine thread.
 
-## Time slicing
+## Scheduling
 
-A running request that has used its quantum (`QZ_SCHED_QUANTUM_MS`, 2000) while another
-request waits **yields**:
+The queue is FIFO. When the head of the queue is batchable and the next request is too,
+up to `max_batch()` of them, contiguous from the head, start as one batch; otherwise the
+head runs alone. A request that cannot batch (an unsupported sampler chain, a prompt that
+fills the context, `QZ_SCHED_BATCH=0`) is never passed over: requests behind it wait.
 
-1. The arch ends the generate at the next decode round or prefill chunk, as if it had
-   reached `max_tokens`: the pending rows are committed and a snapshot is taken.
-2. The request goes to the back of the queue.
-3. When its turn comes, it resumes as a continuation: its prompt plus every token it has
-   emitted, and the rest of its `max_tokens`. The sequence store binds the parked
-   sequence, so only the last row is computed again.
+A request decoding alone **stops for a joiner**: when a batchable request reaches the head
+of the queue, or an image encode is queued, the running request ends its generate at its
+next decode round or prefill chunk, as if it had reached `max_tokens` (its pending rows
+committed, a snapshot taken). It goes back to the front of the queue and continues as a
+continuation: its prompt plus every token it has emitted, and the rest of its
+`max_tokens`. The sequence store binds the parked sequence, so only the last row is
+computed again. The client sees one uninterrupted answer, and the stats are summed. An
+arch opts in with `supports_yield()`; the three models stop from every decode loop and
+between prefill chunks, image requests included (the continuation rebuilds the image rows
+and RoPE positions; an image row is keyed by its image's content).
 
-The client sees one uninterrupted answer, and the stats are summed over the slices. A
-greedy request gives the same tokens as an unsliced run. A sampled request keeps its
-sampler's distribution, but each slice reseeds it, so its draws differ from an unsliced
-run with the same seed.
-
-An arch opts in with `supports_yield()`. Qwen yields from every decode loop (MTP, DSpine,
-the switch, plain) and between prefill chunks. Inkling yields after a round's anchor (DSpark
-or a single step) and between prefill chunks; its resume computes the last row with the
-decode step, which is bit-identical to a verify row. Qwen4 yields
-at a round boundary or between prefill chunks; after an MTP round the snapshot also carries
-the round's pending state (the lazy GDN/PLE replay rows, the hidden rows the next draft
-reads, the next token), and the resume re-enters the decode loop there instead of
-recomputing a row, so the rounds line up with an unsliced run. Image requests yield too:
-the resume rebuilds the image rows and RoPE positions from the request's images, and the
-sequence store keeps Qwen4's image sequences (an image row is keyed by its image's
-content). An image encode runs between slices, so the running slice (a batch included)
-yields as soon as one is queued.
+A batch runs as a step loop (`batch_steps()`): no clock ends it. Between rounds it takes
+queued batchable requests while it has free slots, and runs queued exclusive work (an image
+encode) without ending. When one stream is left, it **continues alone from its batch slot**:
+the slot's pages and state become the live sequence on the cards, with no trip through host
+memory (`qz_pcache::hooks::adopt`; `QZ_BATCH_HAND=0` parks it instead). If another request
+needs the engine first, the slot is parked as any leaving stream's.
 
 ## Sequence store
 
@@ -75,9 +70,9 @@ What a sequence carries differs per model:
 - **Siblings.** A new subagent that shares its siblings' system prompt binds a parked
   sibling's pages up to where they diverge.
 - **Eviction.** When space runs out, entries of finished requests that have been idle for
-  a minute go first, then the least recently used. A yielded request is always saved,
-  however few rows it has of its own, because it will resume.
-- **Prefill progress.** A request that yields mid-prefill is saved at its last chunk
+  a minute go first, then the least recently used. A request that stopped for a joiner is
+  always saved, however few rows it has of its own, because it will resume.
+- **Prefill progress.** A request that stops mid-prefill is saved at its last chunk
   even when the next prompt extends every row of it (a sibling with the same head).
   The entry of any request that will resume (a yield in decode or mid-prefill) is
   replaced by a later save that extends it only when that save comes from the same
@@ -93,45 +88,38 @@ What a sequence carries differs per model:
 ## Batched decode
 
 The scheduler hands 2 or more requests (up to the arch's `max_batch()`) to the arch as one
-**batch slice**. The slice's driver is model agnostic (`core/batch.h`): each request enters
-through the arch's own generate, which restores its sequence and stops before decoding;
-rounds run while 2 or more streams remain; a stream that ends leaves at once, parked, and
-its request completes; the last one standing yields and resumes solo. A model whose batch
-takes joiners (Qwen4) also enters queued requests between rounds while it has free slots,
-new ones included (the prefill runs in the enter); the time slice then only counts the
-requests that cannot join, and a request decoding alone yields at its next round when one
-it can batch with arrives.
+**batch**. Its driver is model agnostic (`core/batch.h`): each request enters through the
+arch's own generate, which restores its sequence (or prefills it) and stops before
+decoding; a round runs every stream; a stream that ends leaves at once, parked, and its
+request completes; queued batchable requests join between rounds while slots are free.
+Requests that continue enter before new ones, so they are already decoding when a new
+prompt prefills.
 
-On Qwen4 a joiner's prefill does not stop the batch. While another stream decodes, each
-prefill chunk runs in pieces of `QZ_Q4_PF_SUB` rows (1024) with one batch round before each
-piece, so the running streams wait for one piece at a time (about 0.45 s for an 8k-token
-joiner, instead of the whole prefill). A single running stream decodes there too, on the
-decode step's kernel bound to its batch slot. Requests that continue a slice enter before
-new ones, so they are already decoding when a new prompt prefills. A stream that ends
-during an enter completes at once; its sequence is parked after the enter. The pieces
-cost the joiner prefill speed (about 1.25x its prefill time at 1024 rows).
+A joiner's prefill does not stop the batch. While a stream decodes, each prefill chunk
+runs in pieces (`QZ_Q4_PF_SUB`, `QZ_Q35_PF_SUB`, `QZ_INK_PF_SUB`: 1024 rows) with one batch
+round before each piece, so the running streams wait for one piece at a time (about 0.45 s
+for an 8k-token joiner on Qwen4, about 1.3 s per piece on Qwen3.8, whose prefill runs
+about 700 t/s). A single running stream decodes there too. A stream that ends during an
+enter completes at once; its sequence is parked after the enter. The pieces cost the
+joiner some prefill speed (about 1.25x its prefill time at 1024 rows on Qwen4).
 
-Image requests batch on Qwen4 like text ones. A batch slot keeps its request's image RoPE
-shift and the prompt rows' (t, y, x) positions, which the decode's QSA pools read, and
-every row of the batched verify ropes at its own request's shift. An image request's
-prefill runs in pieces between batch rounds like any joiner's. A batched image stream
-gives its solo greedy tokens, with text or image streams beside it. Each stream emits
-with the solo rules (`max_tokens`, stop ids, a refused callback). The arch supplies the
-round and the moves into and out of its batch slots.
+Image requests batch like text ones on the three models. A batch slot keeps its request's
+image RoPE shift (and on Qwen4 the prompt rows' (t, y, x) positions, which the decode's QSA
+pools read), and every row of the batched verify ropes at its own request's shift. Each
+stream emits with the solo rules (`max_tokens`, stop ids, a refused callback). The arch
+supplies the round and the moves into and out of its batch slots.
 
 ### Qwen
 
 `arch/qwen35/mvs_batch.h`. 2-3 requests batch when:
 
-- the requests are past their first slice (a new request always gets a solo slice first,
-  which carries its prefill);
 - the link is P2P, the target has an MTP layer, the page pool is on, and decode is not
   plain (`QZ_PLAIN`);
-- each request is greedy, or uses a sampler chain the host sampler supports, has no
-  images, and has a prompt of at least 32 tokens;
+- each request is greedy, or uses a sampler chain the host sampler supports, has a prompt
+  of at least 32 tokens, and has no images unless the projector is loaded;
 - `QZ_SCHED_BATCH` is not `0`.
 
-A batch slice runs in three steps:
+A batch runs in three steps:
 
 1. **Enter.** Each request binds its sequence and computes its last prompt row, then
    moves into a batch slot: its page table, its recurrent state and its anchor token.
@@ -148,9 +136,12 @@ A batch slice runs in three steps:
    - **Growth.** A stream's KV pages grow from the pool as it advances.
 3. **Leave.** A stream that ends (a stop, `max_tokens`, an abort, a refused callback)
    leaves between rounds. Its pending rows are committed, it is parked, and its request
-   completes at once: it does not wait for the others. The slice ends on the quantum,
-   or when fewer than 2 streams remain; the streams still running continue later as
-   continuations.
+   completes at once: it does not wait for the others.
+
+The verify takes 2 or 3 streams. A lone stream (one left while a joiner prefills) runs the
+2-stream verify with a **ghost**: a fresh copy of its state, replay ring and page table in
+a spare slot, with private copies of the pages the round writes; the ghost's outputs are
+dropped (`QZ_Q35_GHOST=0` turns it off, and the stream then waits for the prefill).
 
 DSpine does not draft in batches: with 4 rows per stream it cut DSpine's deep drafts
 short, and MTP accepted more per round. DSpine still drafts for a request that decodes
@@ -161,7 +152,8 @@ afterwards but never changes the output.
 
 `arch/inkling2/ink2_batch.h`. Up to 8 requests batch (`QZ_INK_SLOTS`, 8 batch slots
 allocated at start) when the page pool is on and each request is greedy or uses a
-supported sampler chain and has no images. The link may be P2P or host memory.
+supported sampler chain, and has no images unless the projector is loaded. The link may be
+P2P or host memory. The round takes any stream count, one included.
 
 1. **Enter.** The request restores its sequence and prefills up to its last prompt row,
    then moves into a batch slot: its conv history and SWA window are copied into the
@@ -200,19 +192,19 @@ supported sampler chain and has no images. The link may be P2P or host memory.
 
 Each row of the multi-stream verify does the same arithmetic, in the same order, as the
 solo DSpine verify. A batched greedy stream gives exactly its solo DSpine tokens, whatever
-the batch size, its slot or where the slices fall. Every row's top logit is bit-equal to
-the solo run's.
+the batch size or its slot. Every row's top logit is bit-equal to the solo run's.
 
 Solo decode has two kernel paths: the DSpine verify and the MTP cycle megakernel, which
 the drafter switch uses when MTP is faster. These differ in summation order, so at a near
 tie between the two top logits, a solo run can give different text depending on which
 path decoded that token. A batched stream matches the DSpine path.
 
-To compare batched with solo, start the server with `QZ_NO_SWITCH=1`, and use
-`QZ_SCHED_QUANTUM_ROUNDS` so the slice boundaries don't depend on timing.
+To compare batched with solo, start the server with `QZ_NO_SWITCH=1`. Where a request
+moves between solo and the batch depends on when the others arrive.
 
-On Qwen4 a batched greedy stream gives exactly its solo tokens at every batch size, with
-greedy or sampled streams beside it. A sampled stream draws one token per round from its
+On Qwen4 a batched greedy stream gives exactly its solo MTP tokens at every batch size,
+with greedy or sampled streams beside it. With the DFlash2 drafter, solo decode also runs
+wider verify rounds, which can take the other token at a near tie. A sampled stream draws one token per round from its
 row's logits with its own sampler and seed, so a seeded request repeats, but its tokens
 differ from a solo run, where MTP accepts drafts by speculative sampling. The distribution
 is the same.
@@ -265,17 +257,17 @@ where drafts are accepted; essays accept few drafts, so they gain little.
 
 ## Logs
 
-`QZ_SCHED_LOG=1` prints one `qz_sched:` line per prefill, yield, resume, batch slice and
-finished request ([configuration](configuration.md#log)).
+`QZ_SCHED_LOG=1` prints one `qz_sched:` line per prefill, stop for a joiner, resume, batch,
+hand-off and finished request ([configuration](configuration.md#log)).
 
 ## Limits
 
-- A request that yields right after a drafter switch may not leave a snapshot at its last
-  position, so its resume recomputes a few hundred rows.
-- Prefill slices take turns like decode slices, so a short request's first token can wait
-  behind other requests' prefill chunks.
+- With all batch slots busy, or a request that cannot batch at the head of the queue, new
+  requests wait: there is no time sharing beyond the slot count.
+- A request that stops for a joiner right after a drafter switch may not leave a snapshot
+  at its last position, so its resume recomputes a few hundred rows.
+- A sampled request with a seed repeats when it runs the same way, but its draws depend on
+  where it moved between solo (speculative sampling) and a batch (one draw a round).
 - Qwen's verify gives each stream 4 rows. A stream in a long run of accepted drafts would go
   faster alone on DSpine.
 - Inkling's sampled streams draft one at a time.
-- On Qwen3.8 and Inkling, requests that finish within their first 2 s slice never batch:
-  a new request decodes alone first.

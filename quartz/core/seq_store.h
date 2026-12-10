@@ -514,13 +514,28 @@ private:
     // bound (103 GB anonymous on a 16 GB pool, saves then stalled for minutes in page
     // reclaim). Each block now owns its mapping, so RSS follows `live`. The mapped
     // length is kept per block: munmap never trusts the caller's size.
+    // A few freed blocks are kept mapped for a block of the very same length: a batch
+    // stream's park is the blobs alone, the same length every time, and a fresh mapping's
+    // first touch faults in (with transparent huge pages, compacts) every page - up to a
+    // second per park once host memory is tight. Exact lengths and a cap keep RSS bounded.
     std::unordered_map<void *, size_t> maps;
+    std::vector<std::pair<void *, size_t>> spare;   // freed mappings, kept resident
+    static constexpr int SPARE_MAX = 4;
     void * pool_alloc(size_t n) {
         const size_t hp = (size_t) 2 << 20;
         const size_t cn = (std::max<size_t>(n, 1) + hp - 1) / hp * hp;
+        for (size_t i = 0; i < spare.size(); i++)
+            if (spare[i].second == cn) {
+                void * p = spare[i].first;
+                spare.erase(spare.begin() + (long) i);
+                maps[p] = cn;
+                return p;
+            }
         void * p = mmap(nullptr, cn, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
         if (p == MAP_FAILED) return nullptr;
-        madvise(p, cn, MADV_HUGEPAGE);
+        // no MADV_HUGEPAGE: with THP defrag "madvise" (the usual default) a fault there
+        // compacts memory synchronously, and a park stalled for up to a second once host
+        // memory was tight (the vision projector loaded)
         maps[p] = cn;
         return p;
     }
@@ -528,7 +543,11 @@ private:
         auto it = maps.find(p);
         if (it == maps.end()) return;   // not a live block: the accounting stays as it is
         live -= n;
-        munmap(p, it->second);
+        if ((int) spare.size() >= SPARE_MAX) {   // the oldest spare goes back
+            munmap(spare.front().first, spare.front().second);
+            spare.erase(spare.begin());
+        }
+        spare.push_back({ p, it->second });
         maps.erase(it);
     }
 
