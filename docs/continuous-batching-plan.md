@@ -507,6 +507,55 @@ Updated 16-row round projection (pos 4116, sparse, card 0):
 - MoE (40 layers, piece 2c): **11.68 ms** (8-row: 7.65 ms)
 - **Projected 16-row round total: ~24.5 ms** (under the ~26 ms target needed for the 2×8 DFlash2 throughput gain, vs 2 × 15.0 ms = 30.0 ms for two sequential 8-row rounds). Note: standalone dense + GDN is 1.45–1.47× (0.4–0.5 ms above the 1.40× piece-3 target) due to the `120 × 512` VALU/LDS floor on `qkvz` and 2× `mx` traffic on sparse `wkv_idx`, while the full 16-row round stays comfortably below 26 ms.
 
+#### Later optimizations (parked 2026-12-10; after the wide round and DFlash2 work)
+
+Not on the critical path; each needs its own bit check and before/after timing.
+
+Back-ports from the wide kernels to the non-wide paths. Start these only once the wide
+pieces stop using the `VT = 8` kernels as their reference, since the wide checks compare
+against those kernels' compiled code.
+- **Experts down at 8 rows** (`k_v8_moe_down<8>`, the solo graph verifier, so solo DFlash2
+  too). Round 2 found in the shared design:
+  - a register copy in the prefetch (`w1 = w2`) that forces `s_waitcnt vmcnt(0)` on every
+    weight load;
+  - workspace reads (`ws->umask / uslot / wts`) compiled to `flat_load`.
+
+  The 8-row kernel reads 867 MB in 2.57 ms (337 GB/s), while gate/up reaches ~630. Apply
+  the ping-pong prefetch, the metadata in LDS and the grid sizing of `k_v8_moe_down_wide`.
+  Expected ~1.5 ms over 40 layers, ~1 ms off a T8 round.
+- **Router at 8 rows** (`k_v8_moe_gsus_router<8>`, 1.28 ms at ~100 GB/s). Apply what
+  `k_v8_moe_gsus_router_wide` does (16 rows in 1.30 ms): activations staged in LDS, the
+  rows' `mixed` pointers hoisted to SGPRs, fewer VGPRs, a grid with no second-wave tail.
+  Expected ~0.7-0.9 ms, ~0.5 ms off a T8 round.
+
+  These two together: ~1.5 ms off the 17.8 ms T8 round (~8%), for solo DFlash2 and for any
+  8-row round.
+- **The same patterns elsewhere:** the batch megakernel (`q4_verify`) and the decode
+  cycle (`q4_cycle`) run their own `cy_*` MoE code, not these kernels. Read their ISA for
+  the same defects (generic `flat_load` of workspace fields, `vmcnt(0)` after each
+  prefetch, per-row pointer chases in the inner loop).
+- **The other 8-row graph-verifier kernels:** piece 3's fixes (`glc=1` weight loads,
+  same-CU paired `120 x 512` GEMV grids, `qz_sptr` row pointers in SGPRs) may apply to
+  `k_v8_gemv_2k`, `k_v8_hc_di / hc_up`, `k_v8_vocab` at 8 rows.
+
+New uses of the wide round:
+- **Short prefill chunks.** A stream's rows in the wide round are consecutive positions,
+  i.e. a prefill chunk. Prefill at small M costs 84 ms for 8 tokens at pos 4116 (half of
+  it attention scanning the context); a 16-row wide round is ~25 ms. Route chunks of at
+  most 16 tokens (a follow-up turn or a tool result on a long conversation) through it,
+  every row committed (n_rep = all rows). Needs piece 4's round.
+
+Left over in the wide kernels:
+- **MoE down:** 128 blocks on 60 CUs (52 CUs run 2, 8 run 3: a 1.4x tail) on 1.71 GB of
+  unique weights.
+- **GDN qkvz** (`k_w_gemv_2k`): at the `120 x 512` VALU/LDS floor, 1.52x for 2x the rows.
+- **Indexer projection in `k_w_wkv_idx`:** reads `mx[0..15]` twice (0.70 ms against
+  0.42).
+- **Mix:** 243 launches a round. Fewer, fused kernels, once the round is a HIP graph.
+- **Exchange:** 80 TP2 exchanges at 2x the payload (1.6 ms).
+- **GDN at 8x2:** 64 blocks on 60 CUs; uneven stream shapes (1+3+4+8) 10% slower than
+  even ones.
+
 ## Earlier phase notes (Qwen3.8 and Inkling, slice path)
 
 ### Qwen3.8 (now step C)
