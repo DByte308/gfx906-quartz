@@ -277,6 +277,32 @@ each for the same row cost plus its drafter. Both need the batched verify to tak
 rows per stream (each slot's rows causal in its own block, its GDN state staged per row
 and rolled back to the accepted row, as the solo T2 verify does), bit-equal to solo T2.
 
+Why Inkling's drafts pay in a batch and this pricing says Qwen4's would not: the table
+assumes the 8-row megakernel (~1.7 ms a row). Inkling runs rounds over 8 rows in a wide
+verify built from its prefill kernels (`ink2_wide.h`: small-M GEMMs, grouped MoE, its own
+split flash attention, a small-M router, HIP graphs per shape), where a row costs far less,
+so 8 streams can each draft ~6 rows; it also drafts every stream in one DSpark pass
+(`ink2_dsbatch.h`), keeps each slot's drafter context in the page pool, and gives rows to
+the streams whose drafts are accepted. With 8-row rounds only, Inkling's drafts gain
+little too (4 streams 237 t/s vs 232 at 2).
+
+Qwen4's prefill chunk at small M (`QZ_Q4_MSCHK=2` P shapes, `QZ_Q4_PFPROF`), ms:
+
+| rows | at pos 276 | at pos 4116 | PLE | GDN (30 layers) | attention (10) | exchanges | MoE (40) |
+|---|---|---|---|---|---|---|---|
+| 8 | 53.9 | 84.1 | 0.6 | 15.1 | 40.6 | 3.0 | 23.6 |
+| 64 | 74.3 | 104.4 | 0.6 | 18.3 | 43.0 (12.0 at 276) | 3.0 | 38.0 |
+
+A row costs ~0.36 ms (0.26 of it MoE), a fifth of the megakernel's, but the fixed cost is
+4x a whole 8-row batch round (19 ms): attention runs `p4_flash2` on (m + 63) / 64 x 8 = 8
+blocks, each scanning the whole context (it grows with the position); MoE ~0.6 ms a layer
+at 8 rows (~5x its weight traffic: single-block sort and tile kernels, a long launch chain);
+GDN ~0.5 ms a layer. A Qwen4 wide verify (as Inkling's) needs those fixed costs near the
+megakernel's: split-K small-M attention (with the QSA indexer), a short small-M MoE chain,
+GDN with per-row states kept for the rollback, the whole round in a HIP graph. Then a slot
+drafter context for DFlash2 (its ring is the live sequence's only), a batched propose
+across streams, and rows given by acceptance.
+
 ## Earlier phase notes (Qwen3.8 and Inkling, slice path)
 
 ### Qwen3.8 (now step C)

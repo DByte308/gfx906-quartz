@@ -2320,6 +2320,21 @@ struct q4p_engine : q4c_engine {
         const int c0 = stage * 2;
         const int lb = q4_layer_begin(c0), le = q4_layer_end(c0);
         auto sync0 = [&]() { on(c0); QR_CHECK(hipStreamSynchronize(P[c0].st)); };
+        // QZ_Q4_PFPROF: card c0's stream time per section kind, summed over the layers
+        // (events between sections, no syncs; printed once per chunk)
+        static const bool pfprof = qz_env_on("QZ_Q4_PFPROF");
+        std::vector<hipEvent_t> pev;
+        std::vector<int> pkind;
+        auto mark = [&](int kind) {
+            if (!pfprof) return;
+            on(c0);
+            hipEvent_t e;
+            QR_CHECK(hipEventCreate(&e));
+            QR_CHECK(hipEventRecord(e, P[c0].st));
+            pev.push_back(e);
+            pkind.push_back(kind);
+        };
+        mark(-1);
         bool pre_normed = false;
         for (int il = lb; il < le; il++) {
             if (il == PLE_LAYER) {
@@ -2358,6 +2373,7 @@ struct q4p_engine : q4c_engine {
                 }
                 break;
             }
+            mark(0);   // PLE
             // ---- attention / GDN block
             for (int lc = 0; lc < 2; lc++) {
                 const int c = c0 + lc;
@@ -2415,7 +2431,9 @@ struct q4p_engine : q4c_engine {
                 sync0();
                 drows(nm(dump.dflash2_taps ? "dflash2_tap" : "hc_mixed", il), 0, P[c0].MIX, D, m);
             }
+            mark(recr ? 1 : 2);   // GDN / attention
             exchange_combine(stage, m, C[c0].ly[il].hc_norm[1], C[c0 + 1].ly[il].hc_norm[1], Mp);
+            mark(3);   // exchange
             if (dump.full()) {
                 sync0();
                 drows(nm(recr ? "linear_attn_out" : "attn_output", il), 0, P[c0].BLK, D, m);
@@ -2454,14 +2472,27 @@ struct q4p_engine : q4c_engine {
                                                    qz_link == QZ_LINK_P2P ? P[q4_peer(c)].PEER[xb] : nullptr);
             }
             if (dump.full()) { sync0(); drows(nm("hc_mixed", il), 1, P[c0].MIX, D, m); drows_i(nm("ffn_moe_topk", il), 0, P[c0].IDS, NE_USED, m); }
+            mark(4);   // MoE
             const bool fuse_next = (il + 1 < le) && (il + 1 != PLE_LAYER);
             exchange_combine(stage, m, fuse_next ? C[c0].ly[il + 1].hc_norm[0] : nullptr, fuse_next ? C[c0 + 1].ly[il + 1].hc_norm[0] : nullptr, Mp);
+            mark(3);
             pre_normed = fuse_next;
             if (dump.full()) {
                 sync0();
                 drows(nm("ffn_out", il), 0, P[c0].BLK, D, m);
                 drows(nm("l_last", il), 0, P[c0].R, HCD, m);
             }
+        }
+        if (pfprof && pev.size() > 1) {
+            sync0();
+            double t[5] = {};
+            for (size_t i = 1; i < pev.size(); ++i) {
+                float ms = 0;
+                QR_CHECK(hipEventElapsedTime(&ms, pev[i - 1], pev[i]));
+                if (pkind[i] >= 0) t[pkind[i]] += ms;
+            }
+            fprintf(stderr, "q4 pfprof m %d p0 %d: ple %.2f gdn %.2f attn %.2f exch %.2f moe %.2f ms\n", m, p0, t[0], t[1], t[2], t[3], t[4]);
+            for (hipEvent_t e : pev) (void) hipEventDestroy(e);
         }
     }
 
