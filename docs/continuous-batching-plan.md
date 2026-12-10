@@ -1,0 +1,111 @@
+# Continuous batching everywhere: plan
+
+Goal: (1) no time slices: no quantum, no yield, no requeue; (2) continuous batching for
+every request on every model; (3) image requests in batches.
+
+## Target design: the step loop
+
+One engine thread runs a loop of steps over a fixed set of slots (Qwen4: 8).
+
+- **Admit.** A queued request takes a free slot when one is free and the page pool has
+  room for it. Otherwise it waits in the queue (FIFO). Nothing is preempted: a request
+  keeps its slot until it ends.
+- **Prefill.** At most one slot prefills at a time, one chunk per step (a row budget, e.g.
+  512-2048 rows). The decoding slots wait at most one chunk, never a whole prompt.
+- **Decode.** One round for every decoding slot: S = 1 runs the solo fast path (MTP,
+  DFlash2, switch); S >= 2 runs the batched verify.
+- **Emit / end.** Tokens go out per stream with the solo rules. A stream that ends parks its
+  sequence in the store (for the next turn of its conversation) and frees its slot.
+- **Exclusive work** (image encode, vision attach) runs between steps, never blocked by a
+  batch.
+
+What stays: the sequence store and prefix cache (between turns of a conversation), page
+pool, per-slot state. What goes: the quantum, the watchdog's yields, `yield_flag`,
+`supports_yield`, stop 5 requeues, `QZ_SCHED_QUANTUM_MS` / `_ROUNDS`, `QZ_QWEN4_YIELD`,
+the "solo first slice" rule, park/resume on solo <-> batch transitions.
+
+Trade-off accepted: with all slots busy, a new request waits for a slot to free (no time
+sharing beyond the slot count).
+
+## Phases
+
+Qwen4 first, then Qwen3.8, then Inkling. Each phase ends with a short GPU gate (one server
+start, 1-2 min).
+
+### Phase 1 - Qwen4: interleaved prefill
+
+A joiner's prefill runs in chunks between batch rounds instead of all at once in its enter.
+Today the prefilling request works on the live state (`C.recurrent`, the live page table)
+and the batch on slot state (`slot_recr`, `slot_ptab`), so the two can alternate: one
+prefill chunk on live, one batch round on the slots, until the prompt is done; then
+`take_slot` moves it into the batch.
+
+Gate: greedy batch == solo with a long joiner; the running streams' largest gap between
+tokens is about one chunk, not the whole prefill.
+
+Status (2026-12-10): done. `qz_ctx::batch_tick` (core/batch.h) runs one round of the
+running streams during an enter and says whether one ran; Qwen4's chunk hook splits a
+chunk into `QZ_Q4_PF_SUB` rows (default 1024) only while a stream decodes; `batch_step`
+runs S = 1 on the 1-row cycle; continuations enter before new requests; a stream that
+ends during an enter completes at once (`batch_left` hold) and parks after it. Gates
+passed, all exact: 1 and 4 decoding streams plus an 8k joiner, a stream ending during an
+enter, a joiner or a running stream whose client leaves, a joiner with a partial prefix
+hit, yields cutting enters (`QZ_SCHED_QUANTUM_ROUNDS=24`).
+
+| Piece | Joiner's enter | Running stream's largest gap |
+|---|---|---|
+| none (before) | ~2.7 s | 4.1 s |
+| 512 | 4.2 s | 0.29 s |
+| 1024 | 3.4 s | 0.45 s |
+| 2048 | 2.95 s | 0.77 s |
+
+Left: the pieces cost prefill speed (a sync per piece, smaller GEMMs); with slices still
+on, rounds in enters move slice boundaries and with them a seeded sampled stream's
+reseeds (phase 4 removes both).
+
+### Phase 2 - Qwen4: images in the batch
+
+- Per-slot `rope_shift` and `rope3` (the image positions) in the batch rows, instead of the
+  engine-wide `set_mm`; `rope3` lives with the sequence (slot, park blob).
+- Image rows held on the cards for the request's whole prefill, so an image request
+  prefills in chunks and no longer needs `req_img` (never yield).
+- `batchable()` accepts images.
+
+Gate: an image request decoding in a batch gives its solo greedy tokens; text streams
+beside it unchanged.
+
+### Phase 3 - Qwen4: solo <-> batch without parking
+
+The last stream standing moves slot -> live on the cards and continues on the solo fast
+path; a solo stream moves live -> slot (its pending MTP round committed) when a second one
+arrives. No host park/resume on transitions. Then DFlash2: batching allowed with a
+drafter; S = 1 uses DFlash2/switch, and a stream back to solo rebuilds its drafter context.
+
+Gate: transitions in both directions bit-exact (greedy), no park in the log.
+
+### Phase 4 - core: the step loop
+
+`core/sched.h` + `core/batch.h` become the step loop above, for an arch that opts in
+(Qwen4). Admission by slots and pages, per-slot abort, exclusive work between steps. The
+slice path stays for Qwen3.8 and Inkling until they move.
+
+Gate: batch_exact (greedy), sampled seeded repeat, abort during prefill and decode, 9
+requests on 8 slots.
+
+### Phase 5 - Qwen3.8 onto the loop
+
+Joiners, interleaved prefill, images, S = 1 on DSpine/MTP without parking.
+
+### Phase 6 - Inkling onto the loop
+
+The same, with DSpark per stream and the wide verify.
+
+### Phase 7 - remove the slice machinery
+
+Delete everything listed under "what goes", rewrite docs/concurrent-serving.md and the
+configuration entries.
+
+## Open choices
+
+- Prefill chunk per step: smaller = smoother decode for the others, slower first token.
+- Admission when the page pool is short: wait, or admit with a smaller context reserve.

@@ -1937,8 +1937,27 @@ private:
             // the history the chunk extends is this prompt's: a toks of the same length can
             // be another request's (the previous resident's), so the contents are compared
             if (!q40_toks_are(engine.toks, prompt, a)) engine.toks.assign(prompt, prompt + a);
-            engine.chunk(prompt + a, a, b - a, 0, mm);
-            ++st.prefill_cycles;
+            // entering a running batch: while a stream decodes, the chunk runs in pieces
+            // of QZ_Q4_PF_SUB rows (a multiple of 64) with one batch round before each, so
+            // the running streams wait one piece at a time. The core's chunk ends (its
+            // snapshots) do not move. An abort or yield was checked above: a started
+            // chunk ends.
+            static const int sub = std::max(64, qz_env_int("QZ_Q4_PF_SUB", 1024) / 64 * 64);
+            bool ticking = false;
+            if (batch_tick) {
+                sync_prefill();   // the batch's persistent kernel needs every CU
+                ticking = batch_tick();
+            }
+            for (int x = a; x < b;) {
+                const int y = ticking ? std::min(b, x + sub) : b;
+                engine.chunk(prompt + x, x, y - x, 0, mm);
+                ++st.prefill_cycles;
+                x = y;
+                if (ticking && x < b) {
+                    sync_prefill();
+                    ticking = batch_tick();
+                }
+            }
             return 0;
         };
         h.sync = [&] { sync_prefill(); };

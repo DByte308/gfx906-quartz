@@ -96,7 +96,16 @@ its request completes; the last one standing yields and resumes solo. A model wh
 takes joiners (Qwen4) also enters queued requests between rounds while it has free slots,
 new ones included (the prefill runs in the enter); the time slice then only counts the
 requests that cannot join, and a request decoding alone yields at its next round when one
-it can batch with arrives. Each stream emits
+it can batch with arrives.
+
+On Qwen4 a joiner's prefill does not stop the batch. While another stream decodes, each
+prefill chunk runs in pieces of `QZ_Q4_PF_SUB` rows (1024) with one batch round before each
+piece, so the running streams wait for one piece at a time (about 0.45 s for an 8k-token
+joiner, instead of the whole prefill). A single running stream decodes there too, on the
+decode step's kernel bound to its batch slot. Requests that continue a slice enter before
+new ones, so they are already decoding when a new prompt prefills. A stream that ends
+during an enter completes at once; its sequence is parked after the enter. The pieces
+cost the joiner prefill speed (about 1.25x its prefill time at 1024 rows). Each stream emits
 with the solo rules (`max_tokens`, stop ids, a refused callback). The arch supplies the
 round and the moves into and out of its batch slots.
 

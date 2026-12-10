@@ -28,10 +28,12 @@ inline bool qz_batch_log() { static const bool on = qz_env_on("QZ_SCHED_LOG"); r
 // one batch stream; an arch's stream type derives from it
 struct qz_bstream {
     qz_req * r = nullptr;
+    int rid = 0;                      // r->id, for the log once r may be gone
     int slot = -1, set = -1;          // its batch slot (moves down as streams leave), its index in the slice
     int pos = 0, anchor = 0;          // its next round's first row and token
     int tpos = 0, tn = 0;             // its last round: rows tpos .. tpos + tn - 1
     bool end = false;
+    bool done = false;                // its request completed (during an enter), the park still to come
     int stop = 0;                     // qz_stats::stop once end
     int32_t stop_id = 0;              // the stop id that ended it (stop 1)
     std::vector<int32_t> gen;         // emitted this slice
@@ -97,20 +99,9 @@ void qz_batch_run(qz_ctx * c, qz_req * const * rs, int n, std::vector<S> & B, co
     B.assign(n, S{});
     std::vector<S *> L;   // the running streams, L[j] in slot j
     int joined = 0;
-    // ENTER
-    for (int k = 0; k < n; k++) {
-        S & b = B[k];
-        qz_req & r = *rs[k];
-        b.r = &r;
-        if (r.abort) { b.stop = 2; r.st.stop = 2; continue; }
-        const int j = (int) L.size();
-        b.set = k;
-        if (!ops.enter(b, j)) { b.set = -1; continue; }
-        b.slot = j;
-        L.push_back(&b);
-    }
-    if (ops.begin) ops.begin();
-    const auto t1 = clk::now();
+    int rounds = 0, ticks = 0;
+    double rd_ms = 0;   // inside ops.round
+    clk::time_point t1 = t0;   // the enters' end
     // a stream's result as its generate fills it (st, rc), at its leave
     double lv_ms = 0;
     auto fill = [&](S & b) {
@@ -126,6 +117,57 @@ void qz_batch_run(qz_ctx * c, qz_req * const * rs, int n, std::vector<S> & B, co
         o.dspine = false;
         r.rc = b.stop == -1 ? -1 : 0;
     };
+    // a round during an enter (the arch's prefill calls it between its pieces) of the
+    // running streams that have not ended; false when none runs. One that ends here
+    // completes at once (its request held alive, sched.batch_left hold) and parks after
+    // the enter; one out of room (stop 5, a yield) leaves after the enter as a whole
+    auto tick = [&]() -> bool {
+        std::vector<S *> R;
+        const bool ab = aborted();
+        for (S * b : L) {
+            if (b->end) continue;
+            if (b->r->abort || ab) { b->end = true; b->stop = 2; continue; }
+            if (!ops.room(*b)) { b->end = true; b->stop = 5; continue; }
+            R.push_back(b);
+        }
+        for (S * b : L)
+            if (b->end && !b->done && b->stop != 5) { fill(*b); b->done = true; c->sched.batch_left(b->r, true); }
+        if (R.empty()) return false;
+        const auto r0 = clk::now();
+        ops.round(R);
+        rd_ms += ms(r0, clk::now());
+        rounds++;
+        ticks++;
+        for (S * b : R)
+            if (b->end && b->stop != 5) { fill(*b); b->done = true; c->sched.batch_left(b->r, true); }
+        return true;
+    };
+    auto enter = [&](S & b, int j) {
+        c->batch_tick = tick;
+        const bool ok = ops.enter(b, j);
+        c->batch_tick = nullptr;
+        return ok;
+    };
+    // ENTER: continuations first (a resume is cheap), then new requests, whose prefill
+    // then runs with the others already decoding (batch_tick)
+    std::vector<int> order;
+    for (int pass = 0; pass < 2; pass++)
+        for (int k = 0; k < n; k++)
+            if ((rs[k]->slice > 0) == (pass == 0)) order.push_back(k);
+    for (int k : order) {
+        S & b = B[k];
+        qz_req & r = *rs[k];
+        b.r = &r;
+        b.rid = r.id;
+        if (r.abort) { b.stop = 2; r.st.stop = 2; continue; }
+        const int j = (int) L.size();
+        b.set = k;
+        if (!enter(b, j)) { b.set = -1; continue; }
+        b.slot = j;
+        L.push_back(&b);
+    }
+    if (ops.begin) ops.begin();
+    t1 = clk::now();
     // leaves every ended stream (its request's slice ends right then); the streams above
     // move down a slot
     auto drop_ended = [&] {
@@ -133,8 +175,8 @@ void qz_batch_run(qz_ctx * c, qz_req * const * rs, int n, std::vector<S> & B, co
         for (size_t j = 0; j < L.size();) {
             if (!L[j]->end) { j++; continue; }
             ops.leave(*L[j]);
-            fill(*L[j]);
-            c->sched.batch_left(L[j]->r);
+            if (L[j]->done) c->sched.batch_release(L[j]->r);   // completed during an enter
+            else { fill(*L[j]); c->sched.batch_left(L[j]->r); }
             for (size_t k = j + 1; k < L.size(); k++) {
                 ops.swap((int) k - 1, (int) k);
                 L[k]->slot = (int) k - 1;
@@ -156,13 +198,14 @@ void qz_batch_run(qz_ctx * c, qz_req * const * rs, int n, std::vector<S> & B, co
             B.emplace_back();
             S & b = B.back();
             b.r = rp;
+            b.rid = rp->id;
             int set = 0;
             for (bool used = true; used; ) {
                 used = false;
                 for (S * x : L) if (x->set == set) { used = true; set++; break; }
             }
             b.set = set;
-            if (rp->abort || !ops.enter(b, (int) L.size())) {
+            if (rp->abort || !enter(b, (int) L.size())) {
                 b.set = -1;
                 if (rp->abort) { rp->st.stop = 2; rp->rc = 0; }
                 c->sched.batch_left(rp);
@@ -175,8 +218,6 @@ void qz_batch_run(qz_ctx * c, qz_req * const * rs, int n, std::vector<S> & B, co
         if (ops.begin) ops.begin();
     };
     // RUN
-    int rounds = 0;
-    double rd_ms = 0;   // inside ops.round
     for (;;) {
         // a yield ends the slice after its first round at the earliest: a batch slice that
         // made no progress would come straight back (the members stay batchable)
@@ -206,12 +247,16 @@ void qz_batch_run(qz_ctx * c, qz_req * const * rs, int n, std::vector<S> & B, co
         fprintf(stderr, "qz_sched: batch S=%d%s (%s) ids", n,
                 joined ? (std::string("+") + std::to_string(joined) + " joined").c_str() : "",
                 ops.tag ? ops.tag().c_str() : "");
-        for (S & b : B) fprintf(stderr, " %d", b.r->id);
-        fprintf(stderr, ": enter %.1f ms, %d rounds, tokens", ms(t0, t1), rounds);
+        for (S & b : B) fprintf(stderr, " %d", b.rid);
+        fprintf(stderr, ": enter %.1f ms, %d rounds (%d in enters), tokens", ms(t0, t1), rounds, ticks);
         for (S & b : B) fprintf(stderr, " %d(%.2f/rnd, stop %d)", (int) b.gen.size(),
                                 b.rounds ? (double) b.rows / b.rounds : 0.0, b.stop);
-        fprintf(stderr, ", run %.1f ms (%.1f t/s; %.2f ms/rnd, %.2f in round%s), leave %.1f ms\n", run_ms,
-                run_ms > 0 ? ntok * 1000.0 / run_ms : 0.0, rounds ? run_ms / rounds : 0.0, rounds ? rd_ms / rounds : 0.0,
+        // rounds also run inside the enters (a joiner's prefill): the rate counts the
+        // whole slice, the ms per round only the run's own rounds
+        const double all_ms = ms(t0, t2) - lv_ms;
+        const int run_rounds = rounds - ticks;
+        fprintf(stderr, ", run %.1f ms (%.1f t/s over the slice; %.2f ms/rnd, %.2f in round%s), leave %.1f ms\n", run_ms,
+                all_ms > 0 ? ntok * 1000.0 / all_ms : 0.0, run_rounds ? run_ms / run_rounds : 0.0, rounds ? rd_ms / rounds : 0.0,
                 ops.prof ? ops.prof().c_str() : "", lv_ms);
     }
 }

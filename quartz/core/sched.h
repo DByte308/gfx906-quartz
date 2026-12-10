@@ -220,18 +220,28 @@ struct qz_sched {
     // and rc filled: that member's slice ends now rather than when the whole batch slice
     // returns, so a finished request's caller (an agent waiting on its tool call) is not
     // held behind the streams still decoding. The engine thread, outside mu.
-    void batch_left(qz_req * rp) {
+    // hold: the request completes now but the driver still reads it (its park comes
+    // later): it stays alive until batch_release
+    void batch_left(qz_req * rp, bool hold = false) {
         std::lock_guard<std::mutex> lk(mu);
         for (auto it = curb.begin(); it != curb.end(); ++it) {
             if (it->get() != rp) continue;
             const std::shared_ptr<qz_req> b = *it;
             curb.erase(it);
+            if (hold) held.push_back(b);
             b->cb = b->cb0;
             b->user = b->user0;
             b->bend = true;
             end_slice_locked(b, b->rc);
             return;
         }
+    }
+
+    void batch_release(qz_req * rp) {
+        std::shared_ptr<qz_req> last;   // freed after the lock
+        std::lock_guard<std::mutex> lk(mu);
+        for (auto it = held.begin(); it != held.end(); ++it)
+            if (it->get() == rp) { last = *it; held.erase(it); return; }
     }
 
 private:
@@ -249,6 +259,7 @@ private:
     std::deque<qz_fn *> fns;                // exclusive() closures, in order
     std::shared_ptr<qz_req> cur;            // the RUNNING solo one, if any
     std::vector<std::shared_ptr<qz_req>> curb;   // the RUNNING batch members
+    std::vector<std::shared_ptr<qz_req>> held;   // left early (batch_left hold), not yet parked
     std::thread th;
     std::thread wdog;                       // the quantum watchdog
     std::chrono::steady_clock::time_point slice_t0;   // when the running slice started

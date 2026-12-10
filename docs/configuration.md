@@ -83,6 +83,7 @@ Qwen4 runs one request at a time and keeps prefix checkpoints for the resident s
 | `QZ_KV_HOST_GB` | `16` | Host memory for sequences paged out of VRAM; when it is full, stored entries are dropped to make room. `0` turns the sequence store off |
 | `QZ_SCHED_QUANTUM_MS` | `2000` | Time slice. A running request that used its quantum while another waits ends its slice at the next decode round or prefill chunk and goes to the back of the queue; it resumes from where it stopped, invisibly to the client. `0` runs every request to completion |
 | `QZ_SCHED_BATCH` | `1` | Requests that are decoding share one verify round (Qwen 2-3, Inkling up to 8 requests in rounds of up to `QZ_INK_WMAX` rows, Qwen4 up to 8 requests of one row each with `QZ_QWEN4_YIELD=1`, joining between rounds). `0` turns batching off (time slicing only) |
+| `QZ_Q4_PF_SUB` | `1024` | Qwen4: a request entering a running batch prefills in pieces of this many rows (a multiple of 64) while another stream decodes, with one batch round before each piece, so the running streams wait one piece at a time instead of the whole prompt. Smaller: smoother decode for the others, slower prefill for the joiner (8k-token joiner: 512 = 0.3 s largest gap, 1.55x the prefill time; 1024 = 0.45 s, 1.25x; 2048 = 0.8 s, 1.1x) |
 | `QZ_INK_SLOTS` | `8` | Inkling: batch slots allocated at start (2048-row SWA rings, 160 MB per slot and card), the most requests one batch takes; the start-up memory check counts them. `0` or `1`: no batching, and that memory left to the context |
 
 ### Testing and logs
@@ -137,12 +138,14 @@ prefix cache, prefill time, and the finish reason when it is not `stop`.
 A batch slice adds one line when `QZ_SCHED_LOG` is set:
 
 ```
-qz_sched: batch S=3 (mtp, 2 sampled) ids 4 2 3: enter 77.3 ms, 360 rounds, tokens 1201(3.34/rnd, stop 5) 1149(3.33/rnd, stop 1) 1231(3.42/rnd, stop 5), run 20939.6 ms (171.0 t/s), leave 101.9 ms
+qz_sched: batch S=3 (mtp, 2 sampled) ids 4 2 3: enter 77.3 ms, 360 rounds (0 in enters), tokens 1201(3.34/rnd, stop 5) 1149(3.33/rnd, stop 1) 1231(3.42/rnd, stop 5), run 20939.6 ms (171.0 t/s over the slice; 58.16 ms/rnd, 57.90 in round), leave 101.9 ms
 ```
 
-Streams, how many are sampled, the request ids, the time to bring them in, the rounds,
-each stream's tokens, tokens per round and stop (5: its slice ended, it continues), the
-decode time with the batch's total speed, and the time to park them again.
+Streams (`+N joined`: requests that joined between rounds), how many are sampled, the
+request ids, the time to bring them in, the rounds and how many of them ran while a
+request was entering (Qwen4: during a joiner's prefill), each stream's tokens, tokens per
+round and stop (5: its slice ended, it continues), the decode time, the batch's total
+speed over the whole slice, the time per round, and the time to park them again.
 
 On a machine with GPUs other than gfx906, a `devices:` line at start names the
 gfx906 cards the server kept.

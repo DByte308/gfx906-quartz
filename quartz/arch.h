@@ -30,7 +30,12 @@ struct qz_ctx {
     // the generate cleanly with stop 5. Cleared under the scheduler's mutex when the
     // next request starts, like the abort flag.
     std::atomic<int> yield_flag{0};
-    int req_slice = 0;          // the running request's slice count (engine thread only)
+    // set by the batch driver while a request enters a running batch (core/batch.h): one
+    // round of the running streams, false when none runs. An arch whose prefill runs in
+    // pieces calls it between them, so the batch decodes during a joiner's prefill
+    // (engine thread only)
+    std::function<bool()> batch_tick;
+    int req_slice = 0;         // the running request's slice count (engine thread only)
     int req_id = 0;             // the running request's id (engine thread only)
     int req_emitted = 0;        // tokens its earlier slices emitted (the continuation's tail; engine thread only)
     // the engine's request queue (docs/concurrent-serving.md): one engine thread

@@ -674,6 +674,9 @@ struct q4c_engine : qr_engine {
                 else    hipLaunchKernelGGL((q4_verify<TT, false, true>), dim3(Q.ncu), dim3(CY_T), 0, 0, Q.bst, Q.batch_verify, Q.batch_d, 0, 0, ob);
             };
             switch (S) {
+                // one stream (a batch whose others prefill or ended): the decode step's
+                // cycle over the slot-bound row, bit-equal to a verify row (QZ_Q4_MSCHK)
+                case 1: hipLaunchKernelGGL((q4_cycle<1, false>), dim3(Q.ncu), dim3(CY_T), 0, 0, Q.bst, Q.batch_verify, batch, poses[0], 0); break;
                 case 2: go(std::integral_constant<int, 2>{}); break;
                 case 3: go(std::integral_constant<int, 3>{}); break;
                 case 4: go(std::integral_constant<int, 4>{}); break;
@@ -689,7 +692,8 @@ struct q4c_engine : qr_engine {
             QR_CHECK(hipDeviceSynchronize());
             qz_xerr_check(c, Y[c].h.xerr, (long long) poses[0]);
         }
-        if (best_out) {
+        if (best_out && S == 1) best_out[0] = best_token(0);   // the cycle leaves its pick in the row's best
+        else if (best_out) {
             on(Q4_HEAD0);
             QR_CHECK(hipMemcpy(best_out, Y[Q4_HEAD0].out_drafts, (size_t) S * sizeof(int), hipMemcpyDeviceToHost));
         }
