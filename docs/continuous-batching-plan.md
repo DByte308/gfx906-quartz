@@ -918,6 +918,22 @@ host sampling ~3-4 ms, the ring fill ~0.6 ms. Below 8 streams the wide round's b
 candidates' read (one top-k launch per row and card, then a host sync), and a cheaper wide
 round for a few rows.
 
+Then the candidates' read went to one top-k launch a card for all sampled rows
+(`qz_topk_rows_tab`, the rows' logits by a pointer table, same kernel body) and one copy to
+a pinned buffer: 0.26 ms for candidates and 0.23 ms of host sampling per round, where it had
+been ~3-4 ms. A batch megakernel round's sampled streams read theirs the same way (it had
+been one launch and one sync per stream, ~2.3 ms at 8 streams); the tokens are the same
+candidates and draws. With `QZ_DF_BCHK=1` each sampled wide row's best candidate equals
+that row's argmax (no row mixed up).
+
+| Streams | Temp 1 off (t/s) | Temp 1 on (t/s) | Greedy on (t/s) |
+|---:|---:|---:|---:|
+| 2 | 221 | 222 | 271 |
+| 4 | 270 | 297 | 342 |
+| 8 | 335 | 402 | 436 |
+
+At 8 sampled streams a round now takes ~27.5 ms (wide step ~21 ms, drafter pass ~4.4 ms).
+
 #### Later optimizations (parked 2026-12-10; after the wide round and DFlash2 work)
 
 Not on the critical path; each needs its own bit check and before/after timing.

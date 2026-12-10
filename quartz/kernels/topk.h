@@ -14,7 +14,7 @@ __device__ __forceinline__ unsigned qz_fkey(float v) {   // float order as unsig
 }
 // block (b, t) writes the exact top QZ_TOPK of chunk b of row t as logit / id
 // pairs, by radix select. The id -1 pads a short chunk.
-static __global__ void qz_topk_rows(const float * y, int n, int id0, float2 * out) {
+__device__ __forceinline__ void qz_topk_block(const float * row, int n, int id0, float2 * out) {
     __shared__ unsigned hist[256];
     __shared__ unsigned s_prefix, s_need;
     __shared__ int s_gt, s_eq;
@@ -22,7 +22,6 @@ static __global__ void qz_topk_rows(const float * y, int n, int id0, float2 * ou
     const int chunk = (n + gridDim.x - 1) / gridDim.x;
     const int i0 = b * chunk, i1 = min(n, i0 + chunk);
     const int total = max(0, min(QZ_TOPK, i1 - i0));
-    const float * row = y + (size_t) t * n;
     float2 * o = out + ((size_t) t * gridDim.x + b) * QZ_TOPK;
     if (threadIdx.x == 0) { s_prefix = 0; s_need = total; s_gt = 0; s_eq = 0; }
     __syncthreads();
@@ -63,4 +62,13 @@ static __global__ void qz_topk_rows(const float * y, int n, int id0, float2 * ou
         }
     }
     for (int i = total + threadIdx.x; i < QZ_TOPK; i += blockDim.x) o[i] = make_float2(-INFINITY, __int_as_float(-1));
+}
+static __global__ void qz_topk_rows(const float * y, int n, int id0, float2 * out) {
+    qz_topk_block(y + (size_t) blockIdx.y * n, n, id0, out);
+}
+// the same for rows anywhere: row t at rows.p[t]
+#define QZ_TOPK_TAB 16
+struct qz_topk_tab { const float * p[QZ_TOPK_TAB]; };
+static __global__ void qz_topk_rows_tab(qz_topk_tab rows, int n, int id0, float2 * out) {
+    qz_topk_block(rows.p[blockIdx.y], n, id0, out);
 }

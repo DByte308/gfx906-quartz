@@ -275,10 +275,12 @@ void q4_ctx::decode_batch(qz_req * const * rs, int n) {
     // batch's rounds of that kind take, within 0.7x .. 1.5x), and the rest of each kind of
     // round (the picks: each sampled row's candidates and the host's sampling)
     double k_mega = 1, k_wide = 1, k_pass = 1;
-    const auto t_mega = [](int S) { return 5.3 + 1.7 * S + 0.3 * S; };
-    const auto t_wide = [](int R, int S) { return 12.3 + 0.45 * R + 0.6 + 0.15 * R + 0.1 * S; };
+    const auto t_mega = [](int S) { return 5.3 + 1.7 * S + 0.4; };
+    const auto t_wide = [](int R, int S) { return 12.3 + 0.45 * R + 0.6 + 0.05 * R + 0.1 * S; };
     const auto t_pass = [](int n) { return 1.2 + 0.42 * n; };
     long cost_mega = 0;
+    double pick_read_ms = 0, pick_host_ms = 0;   // sampled wide rounds: candidates, host sampling
+    long pick_n = 0, pick_chk = 0, pick_bad = 0;
 
     ops.round = [&](std::vector<q4_bstream *> & L) {
         const auto rt0 = std::chrono::steady_clock::now();
@@ -492,16 +494,46 @@ void q4_ctx::decode_batch(qz_req * const * rs, int n) {
         // each stream's accepted drafts: its rows' picks against its drafts
         int acc[Q4_BMAX] = {}, picks[QW_G] = {};
         if (any_smp && !wide) {   // the batch megakernel: one row a stream
+            int k = 0, sr0[Q4_BMAX], sn[Q4_BMAX];
+            qz_sampler * ss[Q4_BMAX];
             for (int j = 0; j < S; ++j)
-                picks[r0[j]] = L[j]->smp ? sample(L[j]->sp, j) : engine.best_token(j);
+                if (L[j]->smp) { ss[k] = &L[j]->sp; sr0[k] = j; sn[k] = 1; ++k; }
+            read_topk_wide(k, ss, sr0, sn);
+            for (int j = 0; j < S; ++j)
+                picks[r0[j]] = L[j]->smp ? L[j]->sp.sample_row(0) : engine.best_token(j);
         } else {
             if (any_smp) {   // the sampled streams' rows' candidates
                 int k = 0, sr0[Q4_BMAX], sn[Q4_BMAX];
                 qz_sampler * ss[Q4_BMAX];
                 for (int j = 0; j < S; ++j)
                     if (L[j]->smp) { ss[k] = &L[j]->sp; sr0[k] = r0[j]; sn[k] = nrow[j]; ++k; }
+                const auto c0 = std::chrono::steady_clock::now();
                 read_topk_wide(k, ss, sr0, sn);
+                pick_read_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - c0).count();
+                pick_n++;
+                static const bool bchk = qz_env_on("QZ_DF_BCHK");
+                if (bchk) {   // each sampled row's best candidate is that row's argmax (its candidates' row)
+                    constexpr int RW = QZ_TOPK_NB * QZ_TOPK;
+                    for (int i = 0; i < k; ++i)
+                        for (int t = 0; t < sn[i]; ++t) {
+                            float bv = -INFINITY;
+                            int bi = -1;
+                            for (int lc = 0; lc < 2; ++lc)
+                                for (int q = 0; q < RW; ++q) {
+                                    const float2 cd = ss[i]->tk[lc][(size_t) t * RW + q];
+                                    int id;
+                                    memcpy(&id, &cd.y, sizeof id);
+                                    if (id >= 0 && (cd.x > bv || (cd.x == bv && id < bi))) { bv = cd.x; bi = id; }
+                                }
+                            pick_chk++;
+                            if (bi != best_toks[sr0[i] + t]) {
+                                pick_bad++;
+                                fprintf(stderr, "qwen4 batch: sampled row %d's candidates' best %d, its argmax %d\n", sr0[i] + t, bi, best_toks[sr0[i] + t]);
+                            }
+                        }
+                }
             }
+            const auto h0 = std::chrono::steady_clock::now();
             for (int j = 0; j < S; ++j) {
                 int m = 0;
                 if (L[j]->smp) {   // rejection sampling against the drafter's distribution (as solo)
@@ -549,6 +581,7 @@ void q4_ctx::decode_batch(qz_req * const * rs, int n) {
                 picks[r0[j] + m] = best_toks[r0[j] + m];
                 df_acc += m;
             }
+            if (any_smp) pick_host_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - h0).count();
         }
         if (engine.use_mtp) {   // the accepted drafts' hidden pairs, then the last row's
             for (int j = 0; j < S; ++j) {
@@ -670,6 +703,11 @@ void q4_ctx::decode_batch(qz_req * const * rs, int n) {
             snprintf(d, sizeof d, ", %ld of %d rounds wide (%ld plain by the time model: x%.2f wide, x%.2f plain, x%.2f pass)",
                      wide_rounds, pf_n, cost_mega, k_wide, k_mega, k_pass);
             o += d;
+            if (pick_n) {
+                snprintf(d, sizeof d, ", sampled picks %.2f + %.2f ms (candidates + host) a wide round%s", pick_read_ms / pick_n, pick_host_ms / pick_n,
+                         pick_chk ? (pick_bad ? ", CANDIDATE ROWS DIFFER" : ", candidate rows = argmax") : "");
+                o += d;
+            }
             o += " | pass ms by streams:";
             for (int n = 1; n <= Q4_BMAX; ++n)
                 if (df_cnt_n[n] > 1) { snprintf(d, sizeof d, " %d:%.2f", n, df_ms_n[n] / (df_cnt_n[n] - 1)); o += d; }

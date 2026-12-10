@@ -346,6 +346,7 @@ public:
             if (img_dev[c]) (void) qz_dfree(img_dev[c]);
             if (irow_dev[c]) (void) qz_dfree(irow_dev[c]);
             if (rope3_dev[c]) (void) qz_dfree(rope3_dev[c]);
+            if (topk_h[c]) (void) hipHostFree(topk_h[c]);
         }
         if (vis) qwen3vl::qz_vision_free(vis);
     }
@@ -456,6 +457,7 @@ public:
             const int c = Q4_HEAD0 + lc;
             engine.on(c);
             topk[lc] = engine.alloc<float2>((size_t) std::max(Q4_TMAX, QW_G) * QZ_TOPK_NB * QZ_TOPK, false);   // a wide round's rows
+            QR_CHECK(hipHostMalloc(&topk_h[lc], (size_t) QW_G * QZ_TOPK_NB * QZ_TOPK * sizeof(float2), hipHostMallocPortable));
         }
         return true;
     }
@@ -1591,6 +1593,7 @@ private:
     std::atomic<bool> aborted{false};
     bool failed = false;
     float2 * topk[2] = {};
+    float2 * topk_h[2] = {};   // pinned: a wide round's candidates (read_topk_wide)
 
     qz_pcache prefix;
     std::vector<uint64_t> df_keys;   // the DFlash2 path's row keys of the last prompt
@@ -2169,30 +2172,35 @@ private:
         }
     }
 
-    // a wide round's candidates: k samplers, sampler i its rows r0[i] .. r0[i] + n[i] - 1 (as
-    // its rows 0 .. n[i] - 1, as read_topk_rows gives them)
+    // a batch round's candidates (a wide round's rows, or the batch megakernel's: row j
+    // stream j): k samplers, sampler i its rows r0[i] .. r0[i] + n[i] - 1 (as its rows
+    // 0 .. n[i] - 1, as read_topk_rows gives them). One launch and one copy a card
     void read_topk_wide(int k, qz_sampler * const * sp, const int * r0, const int * n) {
+        static_assert(QW_G <= QZ_TOPK_TAB, "a wide round's rows in one top-k launch");
+        constexpr size_t RW = (size_t) QZ_TOPK_NB * QZ_TOPK;
+        int nr = 0;
+        for (int i = 0; i < k; ++i) nr += n[i];
+        if (!nr) return;
         for (int lc = 0; lc < 2; ++lc) {
             const int c = Q4_HEAD0 + lc;
             engine.on(c);
+            qz_topk_tab tab{};
+            int t = 0;
             for (int i = 0; i < k; ++i)
-                for (int t = 0; t < n[i]; ++t) {
-                    const int r = r0[i] + t;
-                    qz_topk_rows<<<QZ_TOPK_NB, 256, 0, engine.P[c].st>>>(
-                            engine.Y[c].w_rows[r].logits, engine.nvl, lc * engine.nvl,
-                            topk[lc] + (size_t) r * QZ_TOPK_NB * QZ_TOPK);
-                    QR_CHECK(hipGetLastError());
+                for (int r = 0; r < n[i]; ++r) {
+                    const int row = r0[i] + r;   // the verify rows' (row 0: the head's) before wide_init
+                    tab.p[t++] = row == 0 ? engine.C[c].logits : row < Q4_TMAX ? engine.Y[c].rows[row].logits : engine.Y[c].w_rows[row].logits;
                 }
-            for (int i = 0; i < k; ++i) {
-                auto & candidates = sp[i]->tk[lc];
-                candidates.resize((size_t) n[i] * QZ_TOPK_NB * QZ_TOPK);
-                QR_CHECK(hipMemcpyAsync(candidates.data(), topk[lc] + (size_t) r0[i] * QZ_TOPK_NB * QZ_TOPK,
-                                        candidates.size() * sizeof(float2), hipMemcpyDeviceToHost, engine.P[c].st));
-            }
+            qz_topk_rows_tab<<<dim3(QZ_TOPK_NB, nr), 256, 0, engine.P[c].st>>>(tab, engine.nvl, lc * engine.nvl, topk[lc]);
+            QR_CHECK(hipGetLastError());
+            QR_CHECK(hipMemcpyAsync(topk_h[lc], topk[lc], nr * RW * sizeof(float2), hipMemcpyDeviceToHost, engine.P[c].st));
         }
         for (int lc = 0; lc < 2; ++lc) {
-            engine.on(Q4_HEAD0 + lc);
-            QR_CHECK(hipStreamSynchronize(engine.P[Q4_HEAD0 + lc].st));
+            const int c = Q4_HEAD0 + lc;
+            engine.on(c);
+            QR_CHECK(hipStreamSynchronize(engine.P[c].st));
+            for (int i = 0, t = 0; i < k; t += n[i], ++i)
+                sp[i]->tk[lc].assign(topk_h[lc] + t * RW, topk_h[lc] + (t + n[i]) * RW);
         }
     }
 
