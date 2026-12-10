@@ -1392,9 +1392,9 @@ public:
                         // the plain round: the fused MTP + verify (greedy), the head's draw (sampled)
                         if (!win.grow(seq, pos, T - 1)) { why = -1; break; }
                         if (smp) {
-                            engine.launch_mtp(prev_n_acc, prev_cu, anchor, pos, draft_hid, 1, nullptr, topk, topk_h);
-                            vtoks[1] = sample_pinned(draft_sampler);
-                            engine.verify(T, vtoks, pos, prev_n_acc, nullptr, topk, topk_h);
+                            engine.mtp_and_verify_sampled(T, prev_n_acc, prev_cu, anchor, pos, draft_hid,
+                                                          *sampler.smp, topk, topk_h);
+                            vtoks[1] = engine.draft_dist_h->drafts[0];
                         } else {
                             engine.mtp_and_verify(T, prev_n_acc, prev_cu, anchor, pos, draft_hid, vtoks + 1, vbest);
                         }
@@ -1427,7 +1427,9 @@ public:
                         next = target;
                     } else if (smp) {
                         load_topk_pinned(sampler, 2);
-                        const qz_spec_out result = accept(sampler, draft_sampler, vtoks[1], true);
+                        const qz_spec_out result = (T_run == 0)
+                                ? accept_row_dist(sampler, 0, *engine.draft_dist_h, 0)
+                                : accept(sampler, draft_sampler, vtoks[1], true);
                         prev_n_acc = result.accepted ? 1 : 0;
                         if (result.accepted) {
                             engine.toks.push_back(vtoks[1]);
@@ -2072,6 +2074,28 @@ private:
         for (int i = 1; i < 4; ++i)
             if (TS[i] <= max_fit_T && e[i] / MS[i] > e[best] / MS[best]) best = i;
         return TS[best];
+    }
+
+    qz_spec_out accept_row_dist(qz_sampler & sampler, int row, const q4_draft_dist & dist, int step) {
+        std::vector<float> p;
+        const int np = sampler.row_chain(row, p);
+        if (np == 1) p.assign(1, 1.0f);
+        const int nq = dist.n[step];
+        const auto probability = [&](int token) -> double {
+            for (int j = 0; j < nq; ++j)
+                if (dist.ids[step][j] == token) return (double) dist.probs[step][j];
+            return 0.0;
+        };
+        int ids[QZ_TOPK];
+        double qv[QZ_TOPK];
+        for (int i = 0; i < np; ++i) {
+            ids[i] = sampler.cand[i].second;
+            qv[i] = probability(ids[i]);
+        }
+        std::uniform_real_distribution<double> uniform(0.0, 1.0);
+        const double u = uniform(sampler.rng);
+        const double residual = uniform(sampler.rng);
+        return qz_spec_row(ids, p.data(), np, dist.drafts[step], probability(dist.drafts[step]), qv, u, residual);
     }
 
     qz_spec_out accept(qz_sampler & sampler, qz_sampler & proposal, int draft, bool preloaded = false) {

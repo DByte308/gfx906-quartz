@@ -4166,13 +4166,15 @@ __global__ void __launch_bounds__(CY_T) q4_mtp_cycle(
     const float eps = A.eps;
     unsigned int xs = *(volatile unsigned int *) A.xseq;
 
-    for (int step = 0; step < (MT == 2 ? 1 : n_draft); ++step) {
+    for (int step = 0; step < (n_draft <= 0 ? 1 : (MT == 2 ? 1 : n_draft)); ++step) {
     tid = tid_k;
     asm volatile ("" : "+v"(tid));
     wave = tid >> 6; lane = tid & 63;
     const int cur_cu = (step == 0) ? n_cu : 0;
     const int nrows = 1 + cur_cu;
-    const int cur_tok = (step == 0) ? draft_tok : *(volatile int *) &out_drafts[step - 1];
+    const int cur_tok = (step == 0)
+            ? (draft_tok >= 0 ? draft_tok : *(volatile int *) &out_drafts[-draft_tok - 1])
+            : *(volatile int *) &out_drafts[step - 1];
     const int cur_pos = draft_pos + step;
     const float * cur_hid = (step == 0) ? draft_hidden : Mp[1].R;
 
@@ -5027,7 +5029,7 @@ __global__ void __launch_bounds__(CY_T) q4_mtp_cycle(
     mix3_1(false);
     float bv = -INFINITY; int bi = 0x7fffffff;
     cy_vocab_gemv<1>(A.out_w, A.nvl, s_aq, s_as, [&](int, int r, float v) {
-        if (!out_drafts) A.logits[r] = v;
+        if (!out_drafts || n_draft <= 0) A.logits[r] = v;
         if (v > bv || (v == bv && r < bi)) { bv = v; bi = r; }
     });
     #pragma unroll
@@ -5049,7 +5051,7 @@ __global__ void __launch_bounds__(CY_T) q4_mtp_cycle(
         A.best_i[1 + blockIdx.x] = s_bi[0];
     }
     bar();
-    if (out_drafts) {
+    if (out_drafts && n_draft > 0) {
         xs++;
         if (blockIdx.x == 0 && tid == 0) {
             float v = A.best_v[1]; int i = A.best_i[1];
@@ -5087,7 +5089,7 @@ __global__ void __launch_bounds__(CY_T) q4_mtp_cycle(
     }
     } // end for (step = 0 .. n_draft - 1)
     if (blockIdx.x == 0 && tid == 0) {
-        if (batch_out && hp_d && out_drafts) {
+        if (batch_out && hp_d && out_drafts && n_draft > 0) {
             constexpr int ND_MAX = (MT == 2) ? 1 : (MT - 1);
             const int nd = (MT == 2) ? 1 : n_draft;
             batch_out->tok[0] = draft_tok;
@@ -5106,6 +5108,219 @@ __global__ void __launch_bounds__(CY_T) q4_mtp_cycle(
             }
         }
         *(volatile unsigned int *) A.xseq = xs;
+    }
+}
+
+struct q4_draft_dist {
+    int n[Q4_MTP_TMAX - 1];
+    int drafts[Q4_MTP_TMAX - 1];
+    int ids[Q4_MTP_TMAX - 1][QZ_TOPK];
+    float probs[Q4_MTP_TMAX - 1][QZ_TOPK];
+};
+
+__device__ __forceinline__ double q4_splitmix_u01(uint64_t seed, uint64_t offset) {
+    uint64_t x = seed + offset + 0x9E3779B97F4A7C15ull;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
+    x = x ^ (x >> 31);
+    return (double) ((x >> 11) & ((1ull << 53) - 1ull)) * (1.0 / 9007199254740992.0);
+}
+
+// Lightweight 1-block on-device sampled MTP step: merges local top-64 from qz_topk_rows,
+// exchanges 512 B over the existing P2P mailbox, applies the exact qz_sampling chain,
+// draws a deterministic draft token, copies A.R -> Mp[1].R for chaining, and on the final
+// step populates batch_d (and P2P-pushes it to stage 0 on 4-card) with ZERO host sync.
+__global__ void __launch_bounds__(256) q4_mtp_sample_step(
+        const q4c_args * Mp, const float2 * topk_in,
+        qz_sampling sp, int anchor, int draft_pos, int step, int n_draft,
+        int * out_drafts, q4_draft_dist * dist_out,
+        q4c_batch * batch_out, const hparams * hp_d, int prev1, int prev2,
+        q4c_batch * batch_peer = nullptr, unsigned int * batch_flag_dst = nullptr,
+        unsigned int batch_flag_seq = 0) {
+    constexpr int NCAND = QZ_TOPK_NB * QZ_TOPK;
+    __shared__ float2 s_cand[NCAND];
+    __shared__ float2 s_loc[QZ_TOPK];
+    __shared__ float s_wv[4];
+    __shared__ int s_wi[4];
+    __shared__ int s_widx[4];
+    const int tid = threadIdx.x, wave = tid >> 6, lane = tid & 63;
+    for (int i = tid; i < NCAND; i += 256) s_cand[i] = topk_in[i];
+    __syncthreads();
+
+    // Only extract top k_lim when top_k precedes top_p (exact for default [top_k, top_p, min_p, temp] order).
+    int k_lim = QZ_TOPK;
+    if (sp.top_k > 0 && sp.top_k < QZ_TOPK) {
+        for (int oi = 0; oi < sp.n_order; ++oi) {
+            if (sp.order[oi] == 2) { k_lim = sp.top_k; break; }
+            if (sp.order[oi] == 3) break;
+        }
+    }
+    if (tid < QZ_TOPK) s_loc[tid] = make_float2(-INFINITY, __int_as_float(-1));
+    __syncthreads();
+
+    // Extract exact sorted local top-k_lim with total-order tie-breaking (val desc, id asc).
+    for (int k = 0; k < k_lim; ++k) {
+        float bv = -INFINITY;
+        int bi = 0x7fffffff;
+        int bidx = -1;
+        for (int j = tid; j < NCAND; j += 256) {
+            const float2 e = s_cand[j];
+            const int id = __float_as_int(e.y);
+            if (id >= 0 && (e.x > bv || (e.x == bv && id < bi))) {
+                bv = e.x; bi = id; bidx = j;
+            }
+        }
+        #pragma unroll
+        for (int o = 32; o > 0; o >>= 1) {
+            const float ov = __shfl_xor(bv, o, 64);
+            const int oi = __shfl_xor(bi, o, 64);
+            const int oidx = __shfl_xor(bidx, o, 64);
+            if (oidx >= 0 && (bidx < 0 || ov > bv || (ov == bv && oi < bi))) {
+                bv = ov; bi = oi; bidx = oidx;
+            }
+        }
+        if (lane == 0) { s_wv[wave] = bv; s_wi[wave] = bi; s_widx[wave] = bidx; }
+        __syncthreads();
+        if (tid == 0) {
+            float gv = -INFINITY;
+            int gi = 0x7fffffff, gidx = -1;
+            for (int w = 0; w < 4; ++w) {
+                if (s_widx[w] >= 0 && (gidx < 0 || s_wv[w] > gv || (s_wv[w] == gv && s_wi[w] < gi))) {
+                    gv = s_wv[w]; gi = s_wi[w]; gidx = s_widx[w];
+                }
+            }
+            if (gidx >= 0) {
+                s_loc[k] = s_cand[gidx];
+                s_cand[gidx] = make_float2(-INFINITY, __int_as_float(-1));
+            } else {
+                s_loc[k] = make_float2(-INFINITY, __int_as_float(-1));
+            }
+        }
+        __syncthreads();
+    }
+
+    const auto & A = Mp[0];
+    const unsigned int xs = *(volatile unsigned int *) A.xseq + 1;
+    float * px = A.xin_px + (size_t) (xs & 1) * D;
+    if (tid < QZ_TOPK) {
+        px[2 * tid]     = s_loc[tid].x;
+        px[2 * tid + 1] = s_loc[tid].y;
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        __threadfence_system();
+        __hip_atomic_store(A.xflag_px, xs, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        cy_wait_flag(A, xs);
+        __builtin_amdgcn_buffer_wbinvl1();
+        const float * pm = A.xin_mine + (size_t) (xs & 1) * D;
+
+        // 2-pointer merge of local & peer sorted top-64 into global top-64.
+        float cv[QZ_TOPK];
+        int cid[QZ_TOPK] = {};
+        int n = 0, ia = 0, ib = 0;
+        float av = s_loc[0].x; int aid = __float_as_int(s_loc[0].y);
+        float bv = __builtin_nontemporal_load(pm); int bid = __float_as_int(__builtin_nontemporal_load(pm + 1));
+        while (n < QZ_TOPK && ((ia < QZ_TOPK && aid >= 0) || (ib < QZ_TOPK && bid >= 0))) {
+            const bool a_ok = (ia < QZ_TOPK && aid >= 0);
+            const bool b_ok = (ib < QZ_TOPK && bid >= 0);
+            if (a_ok && (!b_ok || av > bv || (av == bv && aid < bid))) {
+                cv[n] = av; cid[n] = aid; ++n; ++ia;
+                if (ia < QZ_TOPK) { av = s_loc[ia].x; aid = __float_as_int(s_loc[ia].y); }
+            } else {
+                cv[n] = bv; cid[n] = bid; ++n; ++ib;
+                if (ib < QZ_TOPK) {
+                    bv = __builtin_nontemporal_load(pm + 2 * ib);
+                    bid = __float_as_int(__builtin_nontemporal_load(pm + 2 * ib + 1));
+                }
+            }
+        }
+
+        // Exact qz_sampler::row_chain filter order.
+        float probs[QZ_TOPK];
+        for (int k = 0; k < sp.n_order && n > 0; ++k) {
+            switch (sp.order[k]) {
+                case 2:
+                    if (sp.top_k > 0 && sp.top_k < n) n = sp.top_k;
+                    break;
+                case 3:
+                    if (sp.top_p < 1.0f) {
+                        const float max_l = cv[0];
+                        float sum = 0.0f;
+                        for (int i = 0; i < n; ++i) { probs[i] = expf(cv[i] - max_l); sum += probs[i]; }
+                        float cum = 0.0f;
+                        int last = n;
+                        for (int i = 0; i < n; ++i) {
+                            cum += probs[i] / sum;
+                            if (cum >= sp.top_p && i + 1 >= sp.min_keep) { last = i + 1; break; }
+                        }
+                        n = last;
+                    }
+                    break;
+                case 4:
+                    if (sp.min_p > 0.0f) {
+                        const float min_l = cv[0] + logf(sp.min_p);
+                        int i = 1;
+                        for (; i < n; ++i) if (cv[i] < min_l && i >= sp.min_keep) break;
+                        n = i;
+                    }
+                    break;
+                case 7:
+                    if (sp.temp <= 0.0f) n = 1;
+                    else for (int i = 0; i < n; ++i) cv[i] /= sp.temp;
+                    break;
+                default:
+                    break;
+            }
+        }
+
+        int win = cid[0];
+        if (n <= 1) {
+            n = 1;
+            probs[0] = 1.0f;
+        } else {
+            const float max_l = cv[0];
+            double sum = 0.0;
+            for (int i = 0; i < n; ++i) { probs[i] = expf(cv[i] - max_l); sum += (double) probs[i]; }
+            const double inv_s = 1.0 / sum;
+            for (int i = 0; i < n; ++i) probs[i] = (float) ((double) probs[i] * inv_s);
+            const double u = q4_splitmix_u01(sp.seed, (uint64_t) (draft_pos + step) * 16ull + (uint64_t) step);
+            double cum = 0.0;
+            win = cid[n - 1];
+            for (int i = 0; i < n; ++i) {
+                cum += (double) probs[i];
+                if (u < cum) { win = cid[i]; break; }
+            }
+        }
+        out_drafts[step] = win;
+        if (dist_out) {
+            dist_out->drafts[step] = win;
+            dist_out->n[step] = n;
+            for (int i = 0; i < n; ++i) {
+                dist_out->ids[step][i] = cid[i];
+                dist_out->probs[step][i] = probs[i];
+            }
+        }
+        if (step + 1 == n_draft && batch_out && hp_d) {
+            batch_out->tok[0] = anchor;
+            q40_ple_rows(anchor, prev1, prev2, *hp_d, batch_out->rows[0].r);
+            for (int k = 0; k < n_draft && k < Q4_MTP_TMAX - 1; ++k) {
+                const int tk = out_drafts[k];
+                batch_out->tok[k + 1] = tk;
+                const int p1 = (k == 0) ? anchor : out_drafts[k - 1];
+                const int p2 = (k == 0) ? prev1 : (k == 1 ? anchor : out_drafts[k - 2]);
+                q40_ple_rows(tk, p1, p2, *hp_d, batch_out->rows[k + 1].r);
+            }
+            if (batch_peer && batch_flag_dst && batch_flag_seq) {
+                *batch_peer = *batch_out;
+                __threadfence_system();
+                __hip_atomic_store(batch_flag_dst, batch_flag_seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+            }
+        }
+        *(volatile unsigned int *) A.xseq = xs;
+    }
+    if (step + 1 < n_draft) {
+        for (int i = tid; i < HCD; i += 256) Mp[1].R[i] = A.R[i];
     }
 }
 
