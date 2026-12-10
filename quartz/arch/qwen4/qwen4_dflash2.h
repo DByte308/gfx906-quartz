@@ -460,6 +460,256 @@ __global__ void __launch_bounds__(64 * NW, MIN_W) dff_gemv_isa8x2(
     }
 }
 
+// Multi-stream (NS >= 2) layer GEMV: ZB streams share each weight load, paired in even/odd
+// lanes (dff_isa_dot8x2_pair) to halve v_cvt, v_mul, v_fma, scale reads, and dff_tsum_even.
+// Exact same per-row dot + fma + reduction order as dff_gemv_isa8x2; solo kernel untouched.
+template <int STRIDE_B, bool HAS_LSF>
+__device__ __forceinline__ void dff_isa_dot8x2_pair(
+        const qz_v4u & w0, const qz_v4u & w1, float sw0, float sw1,
+        unsigned int lds_a0, unsigned int lds_a1,
+        unsigned int lds_s_lo, const float * __restrict__ as_g, int nu,
+        bool odd_lane, float (&acc)[8][2], bool first) {
+    uint4 s4, a0, a1;
+    if constexpr (HAS_LSF) {
+        asm volatile(
+            "ds_read_b128 %0, %3 offset:0\n\t"
+            "ds_read_b128 %1, %4 offset:0\n\t"
+            "ds_read_b128 %2, %5 offset:0\n\t"
+            "s_waitcnt lgkmcnt(1)\n\t"
+            : "=&v"(s4), "=&v"(a0), "=&v"(a1)
+            : "v"(lds_s_lo), "v"(lds_a0), "v"(lds_a1)
+            : "memory");
+    } else {
+        asm volatile(
+            "ds_read_b128 %0, %2 offset:0\n\t"
+            "ds_read_b128 %1, %3 offset:0\n\t"
+            "s_waitcnt lgkmcnt(1)\n\t"
+            : "=&v"(a0), "=&v"(a1)
+            : "v"(lds_a0), "v"(lds_a1)
+            : "memory");
+    }
+
+    auto step_t = [&, lds_a0, lds_a1, lds_s_lo](auto T_c, auto NEXT_OFF_c, auto LOAD_S_HI_c, float sat) {
+        constexpr int T = decltype(T_c)::value;
+        constexpr int NEXT_OFF = decltype(NEXT_OFF_c)::value;
+        constexpr bool LOAD_S_HI = decltype(LOAD_S_HI_c)::value;
+        int d0_0, d1_0, d0_1, d1_1;
+        float sc0, sc1;
+        asm volatile(
+            "v_dot4_i32_i8 %0, %2, %6, 0\n\t"
+            "v_dot4_i32_i8 %1, %10, %6, 0\n\t"
+            "v_dot4_i32_i8 %0, %3, %7, %0\n\t"
+            "v_dot4_i32_i8 %1, %11, %7, %1\n\t"
+            "v_dot4_i32_i8 %0, %4, %8, %0\n\t"
+            "v_dot4_i32_i8 %1, %12, %8, %1\n\t"
+            "v_dot4_i32_i8 %0, %5, %9, %0\n\t"
+            "v_dot4_i32_i8 %1, %13, %9, %1\n\t"
+            : "=&v"(d0_0), "=&v"(d1_0)
+            : "v"(w0.x), "v"(w0.y), "v"(w0.z), "v"(w0.w),
+              "v"(a0.x), "v"(a0.y), "v"(a0.z), "v"(a0.w),
+              "v"(w1.x), "v"(w1.y), "v"(w1.z), "v"(w1.w));
+        if constexpr (NEXT_OFF > 0) {
+            asm volatile(
+                "ds_read_b128 %0, %1 offset:%2\n\t"
+                "s_waitcnt lgkmcnt(1)\n\t"
+                : "=&v"(a0) : "v"(lds_a0), "n"(NEXT_OFF) : "memory");
+        } else {
+            asm volatile("s_waitcnt lgkmcnt(0)\n\t" ::: "memory");
+        }
+        asm volatile(
+            "v_dot4_i32_i8 %0, %6, %10, 0\n\t"
+            "v_dot4_i32_i8 %1, %14, %10, 0\n\t"
+            "v_dot4_i32_i8 %0, %7, %11, %0\n\t"
+            "v_dot4_i32_i8 %1, %15, %11, %1\n\t"
+            "v_dot4_i32_i8 %0, %8, %12, %0\n\t"
+            "v_dot4_i32_i8 %1, %16, %12, %1\n\t"
+            "v_dot4_i32_i8 %0, %9, %13, %0\n\t"
+            "v_dot4_i32_i8 %1, %17, %13, %1\n\t"
+            "v_add_u32_dpp %4, %4, %4 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf\n\t"
+            "v_add_u32_dpp %5, %5, %5 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf\n\t"
+            "v_mul_f32 %2, %18, %20\n\t"
+            "v_mul_f32 %3, %19, %20\n\t"
+            "v_add_u32_dpp %0, %0, %0 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf\n\t"
+            "v_add_u32_dpp %1, %1, %1 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf\n\t"
+            : "=&v"(d0_1), "=&v"(d1_1), "=&v"(sc0), "=&v"(sc1),
+              "+v"(d0_0), "+v"(d1_0)
+            : "v"(w0.x), "v"(w0.y), "v"(w0.z), "v"(w0.w),
+              "v"(a1.x), "v"(a1.y), "v"(a1.z), "v"(a1.w),
+              "v"(w1.x), "v"(w1.y), "v"(w1.z), "v"(w1.w),
+              "v"(sw0), "v"(sw1), "v"(sat));
+        const int d0 = odd_lane ? d0_1 : d0_0;
+        const int d1 = odd_lane ? d1_1 : d1_0;
+        if (first) {
+            acc[T][0] = (float)d0 * sc0;
+            acc[T][1] = (float)d1 * sc1;
+        } else {
+            acc[T][0] = __builtin_fmaf((float)d0, sc0, acc[T][0]);
+            acc[T][1] = __builtin_fmaf((float)d1, sc1, acc[T][1]);
+        }
+        if constexpr (HAS_LSF && LOAD_S_HI) {
+            const unsigned lds_s_hi = lds_s_lo ^ 16u;
+            asm volatile("ds_read_b128 %0, %1 offset:0\n\t" : "=&v"(s4) : "v"(lds_s_hi) : "memory");
+        }
+        if constexpr (NEXT_OFF > 0) {
+            asm volatile(
+                "ds_read_b128 %0, %1 offset:%2\n\t"
+                "s_waitcnt lgkmcnt(1)\n\t"
+                : "=&v"(a1) : "v"(lds_a1), "n"(NEXT_OFF) : "memory");
+        }
+    };
+
+    const float * sp = reinterpret_cast<const float *>(&s4);
+    auto get_s = [&](int t) -> float {
+        if constexpr (HAS_LSF) return sp[t & 3];
+        else return as_g[(size_t)t * nu];
+    };
+    step_t(std::integral_constant<int, 0>{}, std::integral_constant<int, 1 * STRIDE_B>{}, std::false_type{}, get_s(0));
+    step_t(std::integral_constant<int, 1>{}, std::integral_constant<int, 2 * STRIDE_B>{}, std::false_type{}, get_s(1));
+    step_t(std::integral_constant<int, 2>{}, std::integral_constant<int, 3 * STRIDE_B>{}, std::false_type{}, get_s(2));
+    step_t(std::integral_constant<int, 3>{}, std::integral_constant<int, 4 * STRIDE_B>{}, std::true_type{},  get_s(3));
+    step_t(std::integral_constant<int, 4>{}, std::integral_constant<int, 5 * STRIDE_B>{}, std::false_type{}, get_s(4));
+    step_t(std::integral_constant<int, 5>{}, std::integral_constant<int, 6 * STRIDE_B>{}, std::false_type{}, get_s(5));
+    step_t(std::integral_constant<int, 6>{}, std::integral_constant<int, 7 * STRIDE_B>{}, std::false_type{}, get_s(6));
+    step_t(std::integral_constant<int, 7>{}, std::integral_constant<int, 0>{},            std::false_type{}, get_s(7));
+}
+
+template <int ZB, int NW, int NU, int MIN_BLK, bool HAS_LSF>
+__global__ void __launch_bounds__(64 * NW, MIN_BLK) dff_gemv_isa8x2_ms(
+        const unsigned char * __restrict__ a_vals, const float * __restrict__ a_scal,
+        int K, dff_segs G, int ngr, int NS) {
+    static_assert((ZB & 1) == 0, "ZB must be even for lane-paired dot");
+    constexpr int NC = (2 * NU) / 64;
+    constexpr int STRIDE_B = 2 * NU * 16;
+    const int ny = (NS + ZB - 1) / ZB;
+    const int zg = (int)blockIdx.x % ny;
+    const int bx = (int)blockIdx.x / ny;
+    const int nb = (int)gridDim.x / ny;
+    const int z0 = zg * ZB;
+    const int nz = min(ZB, NS - z0);
+
+    __shared__ uint4 lsa[ZB][DFF_T * 2 * NU];
+    __shared__ float lsf[HAS_LSF ? ZB : 1][HAS_LSF ? (NU * DFF_T) : 1];
+
+    const int tid = threadIdx.x, lane = tid & 63, wave = tid >> 6;
+    for (int z = 0; z < nz; ++z) {
+        const uint4 * av4 = reinterpret_cast<const uint4 *>(a_vals + (size_t)(z0 + z) * DFF_SG);
+        for (int i = tid; i < DFF_T * 2 * NU; i += 64 * NW) lsa[z][i] = av4[i];
+        if constexpr (HAS_LSF) {
+            const float * as = a_scal + (size_t)(z0 + z) * DFF_SS;
+            for (int i = tid; i < DFF_T * NU; i += 64 * NW) {
+                const int t = i / NU, u = i % NU;
+                const int ts = (z & 1) ? (t ^ 4) : t;
+                lsf[z][u * DFF_T + ts] = as[(size_t)t * NU + u];
+            }
+        }
+    }
+    __syncthreads();
+
+    const int zi = lane & 1;
+    const bool odd_lane = zi != 0;
+    const unsigned lds_a0_base = (unsigned)(size_t)&lsa[0][lane];
+    const unsigned lds_s_lo_base = HAS_LSF ? (unsigned)(size_t)&lsf[zi][(lane >> 1) * DFF_T + zi * 4] : 0u;
+    const int np = (nz + 1) >> 1;
+    const int stride_w = nb * NW;
+
+    for (int gw = __builtin_amdgcn_readfirstlane(bx * NW + wave); gw < ngr; gw += stride_w) {
+        int seg = 0;
+        #pragma unroll
+        for (int j = 1; j < 3; ++j) if (j < G.n && gw >= G.s[j].b0) seg = j;
+        const char * w_vals = G.s[seg].w;
+        const __half * w_scal = G.s[seg].ws;
+        const int N = G.s[seg].N;
+        float * y_base = G.s[seg].y;
+        const int r0 = (gw - G.s[seg].b0) * 2;
+
+        const __amdgpu_buffer_rsrc_t rw = __builtin_amdgcn_make_buffer_rsrc(
+            (void *)w_vals, (short)0, (int64_t)N * K, 0x00027000);
+        const __amdgpu_buffer_rsrc_t rs = __builtin_amdgcn_make_buffer_rsrc(
+            (void *)w_scal, (short)0, (int64_t)N * NU * 2, 0x00027000);
+
+        const int rr0 = min(r0, N - 1);
+        const int rr1 = min(r0 + 1, N - 1);
+        const unsigned wo0 = (unsigned)rr0 * (unsigned)K;
+        const unsigned wo1 = (unsigned)rr1 * (unsigned)K;
+        const unsigned so0 = (unsigned)rr0 * (unsigned)(NU * 2);
+        const unsigned so1 = (unsigned)rr1 * (unsigned)(NU * 2);
+
+        if constexpr (ZB == 2) {
+            // Single stream pair: stream weight chunks one at a time -> <= 64 VGPRs, 0 spills!
+            float acc[8][2];
+            const unsigned la0 = lds_a0_base;
+            const unsigned la1 = la0 + (unsigned)(DFF_T * 2 * NU * 16);
+            const unsigned ls_lo = lds_s_lo_base;
+            const float * as_z = a_scal + (size_t)(z0 + zi) * DFF_SS + (lane >> 1);
+            #pragma unroll
+            for (int c_idx = 0; c_idx < NC; ++c_idx) {
+                const int hl = c_idx * 64 + lane;
+                const int u = hl >> 1;
+                const qz_v4u w0 = __builtin_bit_cast(qz_v4u, __builtin_amdgcn_raw_buffer_load_b128(rw, wo0 + (unsigned)(hl * 16), 0, 0));
+                const qz_v4u w1 = __builtin_bit_cast(qz_v4u, __builtin_amdgcn_raw_buffer_load_b128(rw, wo1 + (unsigned)(hl * 16), 0, 0));
+                const unsigned short sh0 = __builtin_amdgcn_raw_buffer_load_b16(rs, so0 + (unsigned)(u * 2), 0, 0);
+                const unsigned short sh1 = __builtin_amdgcn_raw_buffer_load_b16(rs, so1 + (unsigned)(u * 2), 0, 0);
+                dff_isa_dot8x2_pair<STRIDE_B, HAS_LSF>(
+                    w0, w1, __half2float(__ushort_as_half(sh0)), __half2float(__ushort_as_half(sh1)),
+                    la0 + (unsigned)(c_idx * 1024), la1 + (unsigned)(c_idx * 1024),
+                    HAS_LSF ? (ls_lo + (unsigned)(c_idx * 32 * DFF_T * 4)) : 0u,
+                    as_z + c_idx * 32, NU, odd_lane, acc, c_idx == 0);
+            }
+            float fv[16];
+            #pragma unroll
+            for (int i = 0; i < 16; ++i) fv[i] = acc[i >> 1][i & 1];
+            const float val = dff_tsum_even<16>(fv, lane);
+            const int z_out = z0 + zi;
+            if ((lane & 2) == 0 && z_out < NS) {
+                const int k = lane >> 2;
+                const int vt = k >> 1, vs = k & 1;
+                if (r0 + vs < N) y_base[(size_t)z_out * DFF_T * N + (size_t)vt * N + r0 + vs] = val;
+            }
+        } else {
+            struct WB { qz_v4u w0, w1; float sw0, sw1; };
+            WB wb[NC];
+            #pragma unroll
+            for (int c_idx = 0; c_idx < NC; ++c_idx) {
+                const int hl = c_idx * 64 + lane;
+                const int u = hl >> 1;
+                wb[c_idx].w0 = __builtin_bit_cast(qz_v4u, __builtin_amdgcn_raw_buffer_load_b128(rw, wo0 + (unsigned)(hl * 16), 0, 0));
+                wb[c_idx].w1 = __builtin_bit_cast(qz_v4u, __builtin_amdgcn_raw_buffer_load_b128(rw, wo1 + (unsigned)(hl * 16), 0, 0));
+                const unsigned short sh0 = __builtin_amdgcn_raw_buffer_load_b16(rs, so0 + (unsigned)(u * 2), 0, 0);
+                const unsigned short sh1 = __builtin_amdgcn_raw_buffer_load_b16(rs, so1 + (unsigned)(u * 2), 0, 0);
+                wb[c_idx].sw0 = __half2float(__ushort_as_half(sh0));
+                wb[c_idx].sw1 = __half2float(__ushort_as_half(sh1));
+            }
+            #pragma unroll 1
+            for (int zp = 0; zp < np; ++zp) {
+                float acc[8][2];
+                const unsigned la0 = lds_a0_base + (unsigned)((2 * zp) * (DFF_T * 2 * NU * 16));
+                const unsigned la1 = la0 + (unsigned)(DFF_T * 2 * NU * 16);
+                const unsigned ls_lo = HAS_LSF ? (lds_s_lo_base + (unsigned)((2 * zp) * (NU * DFF_T * 4))) : 0u;
+                const int z_s = min(z0 + 2 * zp + zi, NS - 1);
+                const float * as_z = a_scal + (size_t)z_s * DFF_SS + (lane >> 1);
+                #pragma unroll
+                for (int c_idx = 0; c_idx < NC; ++c_idx) {
+                    dff_isa_dot8x2_pair<STRIDE_B, HAS_LSF>(
+                        wb[c_idx].w0, wb[c_idx].w1, wb[c_idx].sw0, wb[c_idx].sw1,
+                        la0 + (unsigned)(c_idx * 1024), la1 + (unsigned)(c_idx * 1024),
+                        HAS_LSF ? (ls_lo + (unsigned)(c_idx * 32 * DFF_T * 4)) : 0u,
+                        as_z + c_idx * 32, NU, odd_lane, acc, c_idx == 0);
+                }
+                float fv[16];
+                #pragma unroll
+                for (int i = 0; i < 16; ++i) fv[i] = acc[i >> 1][i & 1];
+                const float val = dff_tsum_even<16>(fv, lane);
+                const int z_out = z0 + 2 * zp + zi;
+                if ((lane & 2) == 0 && z_out < NS) {
+                    const int k = lane >> 2;
+                    const int vt = k >> 1, vs = k & 1;
+                    if (r0 + vs < N) y_base[(size_t)z_out * DFF_T * N + (size_t)vt * N + r0 + vs] = val;
+                }
+            }
+        }
+    }
+}
+
 // =========================================================================
 // 4. Fused Q (8 heads) + K (1 head) Per-Head RMSNorm + Precomputed RoPE
 //    Grid: dim3(9, DFF_T) blocks of 64 threads (uses rope_cs computed ONCE!).
@@ -1146,23 +1396,130 @@ __global__ void __launch_bounds__(256, 3) dff_vocab_gemv_top32(
 // exact per-chunk top-32 lists as dff_vocab_gemv_top32.
 inline constexpr int DFF_VOC_RPB = ((DFF_VL + DFF_VOC_BLK - 1) / DFF_VOC_BLK + 7) & ~7; // 696 rows a chunk
 
-template <int ZB>
-__global__ void __launch_bounds__(256, 2) dff_vocab_gemv_ms(
+// Even/odd lane-paired variant of dff_isa_dot7x2 for batched multi-stream vocab GEMV (NS >= 2).
+// Computes 2 streams (z_even in even lanes, z_odd in odd lanes) per call, cutting v_cvt, v_mul,
+// v_fma, scale ds_read_b128, and dff_tsum_even reductions in HALF while remaining 100% bit-exact.
+__device__ __forceinline__ void dff_isa_dot7x2_pair(
+        const qz_v4u & w0, const qz_v4u & w1, float sw0, float sw1,
+        unsigned int lds_a0, unsigned int lds_a1,
+        unsigned int lds_s_lo,
+        bool odd_lane, float (&fv)[16], bool first) {
+    uint4 s4, a0, a1;
+    asm volatile(
+        "ds_read_b128 %0, %3 offset:0\n\t"
+        "ds_read_b128 %1, %4 offset:0\n\t"
+        "ds_read_b128 %2, %5 offset:0\n\t"
+        "s_waitcnt lgkmcnt(1)\n\t"
+        : "=&v"(s4), "=&v"(a0), "=&v"(a1)
+        : "v"(lds_s_lo), "v"(lds_a0), "v"(lds_a1)
+        : "memory");
+
+    auto step_t = [&, lds_a0, lds_a1, lds_s_lo](auto T_c, auto NEXT_OFF_c, auto LOAD_S_HI_c, float sat) {
+        constexpr int T = decltype(T_c)::value;
+        constexpr int NEXT_OFF = decltype(NEXT_OFF_c)::value;
+        constexpr bool LOAD_S_HI = decltype(LOAD_S_HI_c)::value;
+        int d0_0, d1_0, d0_1, d1_1;
+        float sc0, sc1;
+        asm volatile(
+            "v_dot4_i32_i8 %0, %2, %6, 0\n\t"
+            "v_dot4_i32_i8 %1, %10, %6, 0\n\t"
+            "v_dot4_i32_i8 %0, %3, %7, %0\n\t"
+            "v_dot4_i32_i8 %1, %11, %7, %1\n\t"
+            "v_dot4_i32_i8 %0, %4, %8, %0\n\t"
+            "v_dot4_i32_i8 %1, %12, %8, %1\n\t"
+            "v_dot4_i32_i8 %0, %5, %9, %0\n\t"
+            "v_dot4_i32_i8 %1, %13, %9, %1\n\t"
+            : "=&v"(d0_0), "=&v"(d1_0)
+            : "v"(w0.x), "v"(w0.y), "v"(w0.z), "v"(w0.w),
+              "v"(a0.x), "v"(a0.y), "v"(a0.z), "v"(a0.w),
+              "v"(w1.x), "v"(w1.y), "v"(w1.z), "v"(w1.w));
+        if constexpr (NEXT_OFF > 0) {
+            asm volatile(
+                "ds_read_b128 %0, %1 offset:%2\n\t"
+                "s_waitcnt lgkmcnt(1)\n\t"
+                : "=&v"(a0) : "v"(lds_a0), "n"(NEXT_OFF) : "memory");
+        } else {
+            asm volatile("s_waitcnt lgkmcnt(0)\n\t" ::: "memory");
+        }
+        asm volatile(
+            "v_dot4_i32_i8 %0, %6, %10, 0\n\t"
+            "v_dot4_i32_i8 %1, %14, %10, 0\n\t"
+            "v_dot4_i32_i8 %0, %7, %11, %0\n\t"
+            "v_dot4_i32_i8 %1, %15, %11, %1\n\t"
+            "v_dot4_i32_i8 %0, %8, %12, %0\n\t"
+            "v_dot4_i32_i8 %1, %16, %12, %1\n\t"
+            "v_dot4_i32_i8 %0, %9, %13, %0\n\t"
+            "v_dot4_i32_i8 %1, %17, %13, %1\n\t"
+            "v_add_u32_dpp %4, %4, %4 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf\n\t"
+            "v_add_u32_dpp %5, %5, %5 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf\n\t"
+            "v_mul_f32 %2, %18, %20\n\t"
+            "v_mul_f32 %3, %19, %20\n\t"
+            "v_add_u32_dpp %0, %0, %0 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf\n\t"
+            "v_add_u32_dpp %1, %1, %1 quad_perm:[1,0,3,2] row_mask:0xf bank_mask:0xf\n\t"
+            : "=&v"(d0_1), "=&v"(d1_1), "=&v"(sc0), "=&v"(sc1),
+              "+v"(d0_0), "+v"(d1_0)
+            : "v"(w0.x), "v"(w0.y), "v"(w0.z), "v"(w0.w),
+              "v"(a1.x), "v"(a1.y), "v"(a1.z), "v"(a1.w),
+              "v"(w1.x), "v"(w1.y), "v"(w1.z), "v"(w1.w),
+              "v"(sw0), "v"(sw1), "v"(sat));
+        const int d0 = odd_lane ? d0_1 : d0_0;
+        const int d1 = odd_lane ? d1_1 : d1_0;
+        if (first) {
+            fv[2 * T]     = (float)d0 * sc0;
+            fv[2 * T + 1] = (float)d1 * sc1;
+        } else {
+            fv[2 * T]     = __builtin_fmaf((float)d0, sc0, fv[2 * T]);
+            fv[2 * T + 1] = __builtin_fmaf((float)d1, sc1, fv[2 * T + 1]);
+        }
+        if constexpr (LOAD_S_HI) {
+            const unsigned lds_s_hi = lds_s_lo ^ 16u;
+            asm volatile("ds_read_b128 %0, %1 offset:0\n\t" : "=&v"(s4) : "v"(lds_s_hi) : "memory");
+        }
+        if constexpr (NEXT_OFF > 0) {
+            asm volatile(
+                "ds_read_b128 %0, %1 offset:%2\n\t"
+                "s_waitcnt lgkmcnt(1)\n\t"
+                : "=&v"(a1) : "v"(lds_a1), "n"(NEXT_OFF) : "memory");
+        }
+        if constexpr (LOAD_S_HI) {
+            // Keep s4.w live past s_waitcnt lgkmcnt(1) so RA cannot overlap a live VGPR with s4.w
+            asm volatile("" :: "v"(s4.w));
+        }
+    };
+
+    const float * sp = reinterpret_cast<const float *>(&s4);
+    step_t(std::integral_constant<int, 0>{}, std::integral_constant<int, 2048>{},  std::false_type{}, sp[0]);
+    step_t(std::integral_constant<int, 1>{}, std::integral_constant<int, 4096>{},  std::false_type{}, sp[1]);
+    step_t(std::integral_constant<int, 2>{}, std::integral_constant<int, 6144>{},  std::false_type{}, sp[2]);
+    step_t(std::integral_constant<int, 3>{}, std::integral_constant<int, 8192>{},  std::true_type{},  sp[3]);
+    step_t(std::integral_constant<int, 4>{}, std::integral_constant<int, 10240>{}, std::false_type{}, sp[0]);
+    step_t(std::integral_constant<int, 5>{}, std::integral_constant<int, 12288>{}, std::false_type{}, sp[1]);
+    step_t(std::integral_constant<int, 6>{}, std::integral_constant<int, 0>{},     std::false_type{}, sp[2]);
+}
+
+template <int ZB, int NW = 4, int MIN_BLK = 1>
+__global__ void __launch_bounds__(64 * NW, MIN_BLK) dff_vocab_gemv_ms(
         const unsigned char * __restrict__ a_vals, const float * __restrict__ a_scal, int NS,
         const char * __restrict__ wv, const __half * __restrict__ ws, int N,
         float * __restrict__ out, size_t out_z) {
+    static_assert((ZB & 1) == 0, "ZB must be even for lane-paired dot");
     __shared__ uint4 lsa[ZB][DFF_P * 128];
     __shared__ float lsf[ZB][64 * 8];
     const int tid = threadIdx.x, wave = tid >> 6, lane = tid & 63;
-    const int z0 = blockIdx.y * ZB;
+    const int ny = (NS + ZB - 1) / ZB;
+    const int zg = (int)blockIdx.x % ny;
+    const int bx = (int)blockIdx.x / ny;
+    const int nb = (int)gridDim.x / ny;
+    const int z0 = zg * ZB;
     const int nz = min(ZB, NS - z0);
     for (int z = 0; z < nz; ++z) {
         const uint4 * av4 = reinterpret_cast<const uint4 *>(a_vals + (size_t)(z0 + z) * DFF_SG);
         const float * as = a_scal + (size_t)(z0 + z) * DFF_SS;
-        for (int i = tid; i < DFF_P * 128; i += 256) lsa[z][i] = av4[i];
-        for (int i = tid; i < DFF_P * 64; i += 256) {
+        for (int i = tid; i < DFF_P * 128; i += 64 * NW) lsa[z][i] = av4[i];
+        for (int i = tid; i < DFF_P * 64; i += 64 * NW) {
             const int t = i >> 6, u = i & 63;
-            lsf[z][u * 8 + t] = as[(size_t)t * 64 + u];
+            const int ts = (z & 1) ? (t ^ 4) : t;
+            lsf[z][u * 8 + ts] = as[(size_t)t * 64 + u];
         }
     }
     __syncthreads();
@@ -1173,6 +1530,11 @@ __global__ void __launch_bounds__(256, 2) dff_vocab_gemv_ms(
         (void *)ws, (short)0, (int64_t)N * 128, 0x00027000);
     const unsigned voff_l0 = (unsigned)(lane * 16);
     const unsigned soff_l0 = (unsigned)((lane >> 1) * 2);
+    const int zi = lane & 1;
+    const bool odd_lane = zi != 0;
+    const unsigned lds_a0_base = (unsigned)(size_t)&lsa[0][lane];
+    const unsigned lds_s_lo_base = (unsigned)(size_t)&lsf[zi][(lane >> 1) * 8 + zi * 4];
+    const int np = (nz + 1) >> 1;
 
     struct WB { qz_v4u w0, w1; unsigned short sh0, sh1; };
     auto ld_c = [&](int r, int c_idx, WB & b) {
@@ -1186,51 +1548,92 @@ __global__ void __launch_bounds__(256, 2) dff_vocab_gemv_ms(
         b.sh1 = __builtin_amdgcn_raw_buffer_load_b16(rs, (unsigned)r1 * 128u + so, 0, 0);
     };
 
-    for (int pr = blockIdx.x * 4 + wave; pr * 2 < N; pr += gridDim.x * 4) {
+    for (int pr = bx * NW + wave; pr * 2 < N; pr += nb * NW) {
         const int r = pr * 2;
         WB cur, nxt;
         ld_c(r, 0, cur);
         ld_c(r, 1, nxt);
-        const float sw0 = __half2float(__ushort_as_half(cur.sh0)), sw1 = __half2float(__ushort_as_half(cur.sh1));
-        const float nw0 = __half2float(__ushort_as_half(nxt.sh0)), nw1 = __half2float(__ushort_as_half(nxt.sh1));
-        #pragma unroll
-        for (int z = 0; z < ZB; ++z) {
-            if (z >= nz) break;
+        const unsigned sh_cur = (unsigned)cur.sh0 | ((unsigned)cur.sh1 << 16);
+        const unsigned sh_nxt = (unsigned)nxt.sh0 | ((unsigned)nxt.sh1 << 16);
+        #pragma unroll 1
+        for (int zp = 0; zp < np; ++zp) {
             float fv[16];
-            dff_isa_dot7x2(cur.w0, cur.w1, sw0, sw1, (unsigned)(size_t)&lsa[z][lane],
-                           (unsigned)(size_t)&lsf[z][(lane >> 1) * 8], fv, true);
-            dff_isa_dot7x2(nxt.w0, nxt.w1, nw0, nw1, (unsigned)(size_t)&lsa[z][64 + lane],
-                           (unsigned)(size_t)&lsf[z][(32 + (lane >> 1)) * 8], fv, false);
+            const unsigned la0 = lds_a0_base + (unsigned)((2 * zp) * (DFF_P * 128 * 16));
+            const unsigned la1 = la0 + (unsigned)(DFF_P * 128 * 16);
+            const unsigned ls_lo = lds_s_lo_base + (unsigned)((2 * zp) * (64 * 8 * 4));
+            const float sw0 = __half2float(__ushort_as_half((unsigned short)(sh_cur & 0xffffu)));
+            const float sw1 = __half2float(__ushort_as_half((unsigned short)(sh_cur >> 16)));
+            dff_isa_dot7x2_pair(cur.w0, cur.w1, sw0, sw1, la0, la1, ls_lo, odd_lane, fv, true);
+            const float nw0 = __half2float(__ushort_as_half((unsigned short)(sh_nxt & 0xffffu)));
+            const float nw1 = __half2float(__ushort_as_half((unsigned short)(sh_nxt >> 16)));
+            dff_isa_dot7x2_pair(nxt.w0, nxt.w1, nw0, nw1, la0 + 64u * 16u, la1 + 64u * 16u,
+                                ls_lo + 32u * 8u * 4u, odd_lane, fv, false);
             fv[14] = 0.f; fv[15] = 0.f;
             const float val = dff_tsum_even<16>(fv, lane);
             const int k = lane >> 2;
-            if ((lane & 3) == 0 && k < 14) {
+            const int z_out = z0 + 2 * zp + zi;
+            if ((lane & 2) == 0 && k < 14 && z_out < NS) {
                 const int vt = k >> 1, rr = r + (k & 1);
-                if (rr < N) out[(size_t)(z0 + z) * out_z + (size_t)vt * N + rr] = val;
+                if (rr < N) out[(size_t)z_out * out_z + (size_t)vt * N + rr] = val;
             }
         }
     }
 }
 
-// grid (DFF_VOC_BLK, DFF_P, NS), one wave: chunk blockIdx.x's top-32 of row blockIdx.y of
-// stream blockIdx.z, sorted, in dff_vocab_gemv_top32's layout
-__global__ void __launch_bounds__(64) dff_logit_top32(
+// grid ((DFF_VOC_BLK+3)/4, DFF_P, NS), 4 waves/block (256 threads): each wave handles one
+// chunk's exact top-32 of row blockIdx.y of stream blockIdx.z, in dff_vocab_gemv_top32's layout.
+// 4 waves/block raises CU occupancy from 16 waves/CU (16-block/CU cap) to 32-40 waves/CU.
+__global__ void __launch_bounds__(256) dff_logit_top32(
         const float * __restrict__ logits, float * __restrict__ pv, int * __restrict__ pi, int id0) {
-    const int blk = blockIdx.x, vt = blockIdx.y, z = blockIdx.z, lane = threadIdx.x;
+    __shared__ float sc_v[4][DFF_TOP];
+    __shared__ int   sc_i[4][DFF_TOP];
+    const int wave = threadIdx.x >> 6, lane = threadIdx.x & 63;
+    const int blk = blockIdx.x * 4 + wave;
+    if (blk >= DFF_VOC_BLK) return;
+    const int vt = blockIdx.y, z = blockIdx.z;
     const float * L = logits + ((size_t)z * DFF_P + vt) * DFF_VL;
     const int r0 = blk * DFF_VOC_RPB, r1 = min(r0 + DFF_VOC_RPB, DFF_VL);
     float v = -INFINITY;
     int id = 0x7fffffff;
     if (r0 + lane < r1) { v = L[r0 + lane]; id = id0 + r0 + lane; }
     dff_bitonic64_desc(v, id, lane);
-    for (int off = r0 + 64; off < r1; off += DFF_TOP) {
+
+    int cnt = 0;
+    auto flush = [&]() {
         if (lane >= DFF_TOP) {
-            const int r = off + (lane - DFF_TOP);
-            if (r < r1) { v = L[r]; id = id0 + r; }
-            else        { v = -INFINITY; id = 0x7fffffff; }
+            const int ci = lane - DFF_TOP;
+            if (ci < cnt) { v = sc_v[wave][ci]; id = sc_i[wave][ci]; }
+            else          { v = -INFINITY; id = 0x7fffffff; }
         }
         dff_bitonic64_desc(v, id, lane);
+        cnt = 0;
+    };
+
+    for (int off = r0 + 64; off < r1; off += 64) {
+        const float cutoff = __shfl(v, DFF_TOP - 1, 64);
+        const int cutoff_id = __shfl(id, DFF_TOP - 1, 64);
+        const int r = off + lane;
+        const bool in_bounds = r < r1;
+        const float val = in_bounds ? L[r] : -INFINITY;
+        const int rid = id0 + r;
+        const bool hit = in_bounds && dff_tk_better(val, rid, cutoff, cutoff_id);
+        const uint64_t mask = __ballot(hit);
+        if (!mask) continue;
+        const int k = __popcll(mask);
+        const int pos = __popcll(mask & ((1ULL << lane) - 1));
+        if (cnt + k > DFF_TOP && cnt > 0) flush();
+        if (k <= DFF_TOP) {
+            if (hit) { sc_v[wave][cnt + pos] = val; sc_i[wave][cnt + pos] = rid; }
+            cnt += k;
+        } else {
+            if (hit && pos < DFF_TOP) { sc_v[wave][pos] = val; sc_i[wave][pos] = rid; }
+            cnt = DFF_TOP;
+            flush();
+            if (hit && pos >= DFF_TOP) { sc_v[wave][pos - DFF_TOP] = val; sc_i[wave][pos - DFF_TOP] = rid; }
+            cnt = k - DFF_TOP;
+        }
     }
+    if (cnt > 0) flush();
     if (lane < DFF_TOP) {
         const size_t o = (size_t)z * DFF_P * DFF_TK_NCH * DFF_TOP + ((size_t)vt * DFF_TOP + lane) * DFF_VOC_BLK + blk;
         pv[o] = v;
@@ -1963,8 +2366,27 @@ struct q4_df_fast {
             B.x, B.norm, B.aq, B.as);
 
         constexpr int NW = 4;
+        static const bool gms = qz_env_int("QZ_DF_GMS", 1) != 0;
         auto make_seg = [](const qz_dev_tensor * t, float * y, int b0) -> dff_seg {
             return {static_cast<const char *>(t->vals), static_cast<const __half *>(t->scal), y, (int)t->ne1, b0};
+        };
+        auto launch_gemv64 = [&](const dff_segs & G, int ngr, int solo_blk) {
+            if (NS > 1 && gms) {
+                if (NS <= 2) {
+                    const int nb = min((ngr + 15) / 16, 60);
+                    dff_gemv_isa8x2_ms<2, 16, 64, 1, true><<<nb, 1024, 0, st>>>(B.aq, B.as, DFF_D, G, ngr, NS);
+                } else if (ngr <= 256) {
+                    const int ny = (NS + 3) / 4;
+                    const int nb = min((ngr + 7) / 8, 60 / ny);
+                    dff_gemv_isa8x2_ms<4, 8, 64, 1, false><<<nb * ny, 512, 0, st>>>(B.aq, B.as, DFF_D, G, ngr, NS);
+                } else {
+                    const int ny = (NS + 3) / 4;
+                    const int nb = min((ngr + 11) / 12, 60 / ny);
+                    dff_gemv_isa8x2_ms<4, 12, 64, 1, false><<<nb * ny, 768, 0, st>>>(B.aq, B.as, DFF_D, G, ngr, NS);
+                }
+            } else {
+                dff_gemv_isa8x2<4, 64, 0, 3, true><<<solo_blk * NS, 256, 0, st>>>(B.aq, B.as, DFF_D, G, ngr, NS);
+            }
         };
 
         int site = 0;
@@ -1976,8 +2398,7 @@ struct q4_df_fast {
             {
                 dff_segs G{{make_seg(lp.attn_conv_proj, B.coeff, 0)}, 1};
                 const int ngr = (DFF_DYN + 1) / 2;
-                dff_gemv_isa8x2<4, 64, 0, 3, true><<<((ngr + NW - 1) / NW) * NS, 256, 0, st>>>(
-                    B.aq, B.as, DFF_D, G, ngr, NS);
+                launch_gemv64(G, ngr, (ngr + NW - 1) / NW);
             }
 
             // 3. Fused attn conv_in + quant
@@ -1990,8 +2411,7 @@ struct q4_df_fast {
                 const int b2 = b1 + DFF_HD / 2;
                 const int ngr = b2 + DFF_HD / 2;
                 dff_segs G{{make_seg(lp.q, B.q, b0), make_seg(lp.k, B.k, b1), make_seg(lp.v, B.v, b2)}, 3};
-                dff_gemv_isa8x2<4, 64, 0, 3, true><<<((ngr + NW - 1) / NW) * NS, 256, 0, st>>>(
-                    B.aq, B.as, DFF_D, G, ngr, NS);
+                launch_gemv64(G, ngr, (ngr + NW - 1) / NW);
             }
 
             // 5. Fused Q/K norm + precomputed RoPE
@@ -2010,8 +2430,15 @@ struct q4_df_fast {
                 const int pb = site & 1;
                 dff_segs G{{make_seg(lp.o, B.part, 0)}, 1};
                 const int ngr = (DFF_D + 1) / 2;
-                dff_gemv_isa8x2<4, 32, 0, 4, false><<<(180) * NS, 256, 0, st>>>(
-                    B.aq, B.as, DFF_HQL * DFF_HD, G, ngr, NS);
+                if (NS > 1 && gms) {
+                    const int ny = (NS + 3) / 4;
+                    const int nb = min((ngr + 15) / 16, 60 / ny);
+                    dff_gemv_isa8x2_ms<4, 16, 32, 1, true><<<nb * ny, 1024, 0, st>>>(
+                        B.aq, B.as, DFF_HQL * DFF_HD, G, ngr, NS);
+                } else {
+                    dff_gemv_isa8x2<4, 32, 0, 4, false><<<(180) * NS, 256, 0, st>>>(
+                        B.aq, B.as, DFF_HQL * DFF_HD, G, ngr, NS);
+                }
                 constexpr int N4 = (DFF_T * DFF_D) / 4;
                 dff_pcopy4_xflag<<<dim3(1, 1, NS), 512, 0, st>>>(
                     reinterpret_cast<float4 *>(P.peer_part[pb]),
@@ -2030,8 +2457,7 @@ struct q4_df_fast {
             {
                 dff_segs G{{make_seg(lp.ffn_conv_proj, B.coeff, 0)}, 1};
                 const int ngr = (DFF_DYN + 1) / 2;
-                dff_gemv_isa8x2<4, 64, 0, 3, true><<<((ngr + NW - 1) / NW) * NS, 256, 0, st>>>(
-                    B.aq, B.as, DFF_D, G, ngr, NS);
+                launch_gemv64(G, ngr, (ngr + NW - 1) / NW);
             }
 
             // 10. Fused FFN conv_in + quant
@@ -2043,8 +2469,7 @@ struct q4_df_fast {
                 const int b1 = DFF_FFL / 2;
                 const int ngr = b1 + DFF_FFL / 2;
                 dff_segs G{{make_seg(lp.gate, B.gate, b0), make_seg(lp.up, B.up, b1)}, 2};
-                dff_gemv_isa8x2<4, 64, 0, 3, true><<<(180) * NS, 256, 0, st>>>(
-                    B.aq, B.as, DFF_D, G, ngr, NS);
+                launch_gemv64(G, ngr, 180);
             }
 
             // 12. Fused SwiGLU + quant (3072 elems/row)
@@ -2055,8 +2480,15 @@ struct q4_df_fast {
                 const int pb = site & 1;
                 dff_segs G{{make_seg(lp.down, B.part, 0)}, 1};
                 const int ngr = (DFF_D + 1) / 2;
-                dff_gemv_isa8x2<8, 96, 0, 2, false><<<(120) * NS, 512, 0, st>>>(
-                    B.aq, B.as, DFF_FFL, G, ngr, NS);
+                if (NS > 1 && gms) {
+                    const int ny = (NS + 1) / 2;
+                    const int nb = min((ngr + 15) / 16, 60 / ny);
+                    dff_gemv_isa8x2_ms<2, 16, 96, 1, true><<<nb * ny, 1024, 0, st>>>(
+                        B.aq, B.as, DFF_FFL, G, ngr, NS);
+                } else {
+                    dff_gemv_isa8x2<8, 96, 0, 2, false><<<(120) * NS, 512, 0, st>>>(
+                        B.aq, B.as, DFF_FFL, G, ngr, NS);
+                }
                 constexpr int N4 = (DFF_T * DFF_D) / 4;
                 dff_pcopy4_xflag<<<dim3(1, 1, NS), 512, 0, st>>>(
                     reinterpret_cast<float4 *>(P.peer_part[pb]),
@@ -2075,27 +2507,29 @@ struct q4_df_fast {
         }
 
         if (prof_live) (void) hipEventRecord(prof_ev[1], st);
-        // QZ_DF_VMS=1, the batched pass: ZB streams a weight load (QZ_DF_VZB, 2), then the
-        // chunks' top-32. Same proposals; not faster yet (the head is bound by each stream's
-        // dots and reductions, not the weight reads): the structure for the ISA round
-        static const bool vms = qz_env_on("QZ_DF_VMS");
+        // Multi-stream vocab head (on by default for NS >= 2; QZ_DF_VMS=0 falls back to fused)
+        static const bool vms = qz_env_int("QZ_DF_VMS", 1) != 0;
         if (vms && NS > 1 && B.logits) {
-            static const int zb = qz_env_int("QZ_DF_VZB", 2);
-            static const int vblk = qz_env_int("QZ_DF_VBLK", 240);
-            const auto gemv = [&](const char * wv, const __half * ws, int N, float * out, size_t oz, int nb) {
-                if (zb >= 4)
-                    dff_vocab_gemv_ms<4><<<dim3(nb, (NS + 3) / 4), 256, 0, st>>>(B.aq, B.as, NS, wv, ws, N, out, oz);
-                else if (zb == 3)
-                    dff_vocab_gemv_ms<3><<<dim3(nb, (NS + 2) / 3), 256, 0, st>>>(B.aq, B.as, NS, wv, ws, N, out, oz);
-                else
-                    dff_vocab_gemv_ms<2><<<dim3(nb, (NS + 1) / 2), 256, 0, st>>>(B.aq, B.as, NS, wv, ws, N, out, oz);
+            static const int zb_env = qz_env_int("QZ_DF_VZB", 0);
+            static const int vblk_env = qz_env_int("QZ_DF_VBLK", 0);
+            const int zb = zb_env > 0 ? zb_env : (NS <= 2 ? 2 : 4);
+            const auto gemv = [&](const char * wv, const __half * ws, int N, float * out, size_t oz, int nb_cap) {
+                if (zb >= 4) {
+                    const int ny = (NS + 3) / 4;
+                    const int nblks = nb_cap > 0 ? min(nb_cap, (N / 2 + 15) / 16) : (vblk_env > 0 ? vblk_env : 60 / ny);
+                    dff_vocab_gemv_ms<4, 16, 1><<<nblks * ny, 1024, 0, st>>>(B.aq, B.as, NS, wv, ws, N, out, oz);
+                } else {
+                    const int ny = (NS + 1) / 2;
+                    const int nblks = nb_cap > 0 ? min(nb_cap, (N / 2 + 7) / 8) : (vblk_env > 0 ? vblk_env : 120 / ny);
+                    dff_vocab_gemv_ms<2, 8, 2><<<nblks * ny, 512, 0, st>>>(B.aq, B.as, NS, wv, ws, N, out, oz);
+                }
             };
-            gemv(out_v, out_s, DFF_VL, B.logits, (size_t)DFF_P * DFF_VL, vblk);
+            gemv(out_v, out_s, DFF_VL, B.logits, (size_t)DFF_P * DFF_VL, 0);
             if (c == 0)
                 gemv(static_cast<const char *>(b.sel_hidden->vals), static_cast<const __half *>(b.sel_hidden->scal),
-                     DFF_RANK, B.sel_gate, (size_t)DFF_P * DFF_RANK, DFF_RANK / 8);
+                     DFF_RANK, B.sel_gate, (size_t)DFF_P * DFF_RANK, DFF_RANK / 16);
             if (prof_live) (void) hipEventRecord(prof_ev[4], st);
-            dff_logit_top32<<<dim3(DFF_VOC_BLK, DFF_P, NS), 64, 0, st>>>(B.logits, B.tk_pv, B.tk_pi, c * DFF_VL);
+            dff_logit_top32<<<dim3((DFF_VOC_BLK + 3) / 4, DFF_P, NS), 256, 0, st>>>(B.logits, B.tk_pv, B.tk_pi, c * DFF_VL);
         } else {
             // 15. Fused Vocab Head ISA GEMV + Per-Block Top-32 (180 blocks x 256 threads = 12 waves/CU = 3 waves/SIMD!)
             dff_vocab_gemv_top32<<<DFF_VOC_BLK * NS, 256, 0, st>>>(
