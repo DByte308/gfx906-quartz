@@ -149,6 +149,19 @@ the host and needs a yield. The steps:
 - Gate: one short run, greedy exact against solo refs, no park and no host snapshot in the
   log at either transition.
 
+Status (2026-12-10): batch -> solo done. The batch's last stream (`qz_bstream::hand`) keeps
+its slot instead of parking (its MTP rows flushed as the park does); its continuation's
+store-path prefill adopts it (`adopt_hand`: the slot's pages become the live table, its
+recurrent state and MTP hidden copied on the cards, then `prefill_tail` as any resume);
+any other request or batch first parks it (`park_hand`). Gate: A 300 + B 100 greedy, A
+continues alone from its slot at 186, both equal their solo runs; with the drafter the
+same hand-off runs clean.
+
+Solo -> batch, measured: the yield's snapshot is ~70 MB (35 MB a card), ~5 ms down and back;
+the 69 ms batch enter is mostly the joiner's prefill and first round. The host trip is not
+worth a live-resident path in the prefix cache; what goal 1 needs there is structural (the
+solo generate stopped for the joiner without a requeue), which is step B.
+
 ### B - Qwen4: the loop's own rules (phase 4's gate)
 
 Admission by slots and pages, abort per stream, no quantum anywhere for Qwen4 (a solo

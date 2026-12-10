@@ -320,6 +320,24 @@ public:
     void clear_slot(int sl, bool upload = true);
     void mschk(int anchor, int pos);   // QZ_Q4_MSCHK: one row through every verify shape (qwen4_batch.h)
     void flush_slot_mtp(q4_bstream & b);
+    // a batch slot's sequence into the store (its pages and its recurrent / MTP blob)
+    bool park_slot(int sl, const std::vector<int32_t> & prompt, const std::string & owner, int id,
+                   const std::vector<int32_t> & gen, int stop, int32_t stop_id, bool can,
+                   const std::vector<uint64_t> * keys);
+    // the batch's last stream handed its slot over to decode alone (qwen4_batch.h): its
+    // continuation's generate takes the slot as the live state, in VRAM (adopt_hand);
+    // any other use of the engine first parks it as the stream's leave would have
+    struct q4_hand {
+        bool on = false;
+        int req = 0, sl = -1, f = 0;          // its request, slot, claim row (the state is through f - 1)
+        std::vector<uint64_t> keys;           // the continuation's row keys, 0 .. f
+        std::vector<int32_t> prompt, gen;     // for the park
+        std::vector<uint64_t> pkeys;          // the prompt rows' keys, for the park
+        std::string owner;
+    } hand;
+    void park_hand();
+    int adopt_hand(const int32_t * prompt, int n, const std::vector<uint64_t> & k, qz_stats & st,
+                   const q4_mm_view * mm);
 
     ~q4_ctx() override {
         for (int c = 0; c < QZ_NC; ++c) {
@@ -604,6 +622,7 @@ public:
             std::vector<uint64_t> keys(n_prompt);
             for (int q = 0; q < n_prompt; q++)
                 keys[q] = irow.empty() || irow[q] < 0 ? (uint64_t) (uint32_t) prompt[q] : row_hash[irow[q]];
+            if (hand.on && (hand.req != req_id || batch_cap >= 0)) park_hand();
             seq.live_rows = (int) prefix.keys.size();
             if (batch_cap >= 0) cap_keys = keys;   // the batch stream parks under these (image rows)
             win.init(n_prompt, batch_cap >= 0 ? 0 : max_new, batch_cap >= 0 ? 0 : Q4_TMAX - 1, max_ctx());
@@ -1923,6 +1942,12 @@ private:
         // resident snapshots (qz_seq_enter), so pc.prefill's match finds both.
         const int end = n - 1;
         const std::atomic<int> * yfl = q40_yield_enabled() ? &yield_flag : nullptr;
+        if (hand.on) {   // the batch's last stream: its own continuation takes the slot as is
+            if (hand.req == req_id && batch_cap < 0 && end == hand.f && (int) k.size() == n &&
+                (int) hand.keys.size() == n && std::equal(hand.keys.begin(), hand.keys.end(), k.begin()))
+                return adopt_hand(prompt, n, k, st, mm);
+            park_hand();
+        }
         if (batch_resident) {
             batch_resident = false;
             res.live_ok = false;

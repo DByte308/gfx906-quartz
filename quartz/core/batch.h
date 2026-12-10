@@ -34,6 +34,8 @@ struct qz_bstream {
     int tpos = 0, tn = 0;             // its last round: rows tpos .. tpos + tn - 1
     bool end = false;
     bool done = false;                // its request completed (during an enter), the park still to come
+    bool hand = false;                // the batch's last stream, leaving to decode alone: the arch may
+                                      // keep its slot as the live state instead of parking it
     int stop = 0;                     // qz_stats::stop once end
     int32_t stop_id = 0;              // the stop id that ended it (stop 1)
     std::vector<int32_t> gen;         // emitted this slice
@@ -238,7 +240,7 @@ void qz_batch_run(qz_ctx * c, qz_req * const * rs, int n, std::vector<S> & B, co
         rounds++;
     }
     // the last stream (or none): a yield, the core resumes it solo
-    for (S * b : L) { b->end = true; b->stop = 5; }
+    for (S * b : L) { b->end = true; b->stop = 5; b->hand = L.size() == 1 && !aborted(); }
     drop_ended();
     ops.restore();
     const auto t2 = clk::now();

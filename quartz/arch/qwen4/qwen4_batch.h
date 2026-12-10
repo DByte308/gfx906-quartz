@@ -110,8 +110,90 @@ void q4_ctx::flush_slot_mtp(q4_bstream & b) {
     b.hist_p0 = b.pos;
 }
 
+bool q4_ctx::park_slot(int sl, const std::vector<int32_t> & prompt, const std::string & owner, int id,
+                       const std::vector<int32_t> & gen, int stop, int32_t stop_id, bool can,
+                       const std::vector<uint64_t> * keys) {
+    return qz_seq_park(seq, swap_hk, prompt, owner, id, gen, stop, stop_id, can, bs[sl].tab,
+                       [&](int i, void * dst) {
+        QR_CHECK(hipSetDevice(qz_dev_of(i)));
+        const size_t rb = QR_RECURRENT * sizeof(float);
+        const size_t hb = engine.use_mtp ? HCD * sizeof(float) : 0;
+        char * hd = (char *) dst;
+        QR_CHECK(hipMemcpyAsync(hd, engine.Y[i].slot_recr[sl], rb, hipMemcpyDeviceToHost, engine.P[i].st));
+        if (engine.use_mtp) {
+            if (q4_owns_head(i))
+                QR_CHECK(hipMemcpyAsync(hd + rb, engine.Y[i].slot_mtp_h[sl], hb, hipMemcpyDeviceToHost, engine.P[i].st));
+            else
+                memset(hd + rb, 0, hb);
+        }
+        if (round_dev[0]) memset(hd + rb + hb, 0, sizeof(q4_round_hdr));
+        QR_CHECK(hipStreamSynchronize(engine.P[i].st));
+    }, keys);
+}
+
+// the hand-off parked after all, as the stream's leave would have: another request (or a
+// batch) needs the engine before its continuation came
+void q4_ctx::park_hand() {
+    if (!hand.on) return;
+    hand.on = false;
+    sync_prefill();
+    const bool saved = park_slot(hand.sl, hand.prompt, hand.owner, hand.req, hand.gen, 5, 0, true, &hand.pkeys);
+    if (qz_batch_log()) {
+        qz_stamp(stderr);
+        fprintf(stderr, "qz_sched: qwen4 hand-off of id %d parked%s\n", hand.req, saved ? "" : " - FAILED, its resume recomputes");
+    }
+    clear_slot(hand.sl);
+}
+
+// the continuation of the batch's last stream: the slot becomes the live state - its
+// pages the live table, its recurrent state and MTP hidden copied on the cards - exactly
+// what its park and the store's restore would have left, then the prompt's last row as
+// any resume computes it (prefill_tail)
+int q4_ctx::adopt_hand(const int32_t * prompt, int n, const std::vector<uint64_t> & k, qz_stats & st,
+                       const q4_mm_view * mm) {
+    const int end = n - 1, sl = hand.sl;
+    hand.on = false;
+    sync_prefill();
+    q4_bslot & m = bs[sl];
+    seq.release_live(0);
+    for (int lp = 0; lp < (int) m.tab.size() && lp < (int) seq.tab.size(); ++lp)
+        if (m.tab[lp] >= 0) { seq.tab[lp] = m.tab[lp]; m.tab[lp] = -1; }   // its references move
+    seq.dirty = true;
+    seq.commit();
+    for (int c = 0; c < QZ_NC; ++c) {
+        engine.on(c);
+        QR_CHECK(hipMemcpy(engine.C[c].recurrent, engine.Y[c].slot_recr[sl], QR_RECURRENT * sizeof(float),
+                           hipMemcpyDeviceToDevice));
+        if (engine.use_mtp && q4_owns_head(c))
+            QR_CHECK(hipMemcpy(engine.C[c].mtp_hidden, engine.Y[c].slot_mtp_h[sl], HCD * sizeof(float),
+                               hipMemcpyDeviceToDevice));
+    }
+    clear_slot(sl);   // no references left in it
+    batch_resident = false;
+    res.live_ok = false;
+    res.yielded = false;
+    res.req = req_id;
+    prefix.owner = owner_req.empty() ? qz_pcache::owner_of(k, swap_hk.boundary)
+                                     : qz_pcache::owner_hash(owner_req.data(), owner_req.size());
+    prefix.keys = k;
+    const int32_t * hs = std::find(prompt + 1, prompt + n, message_start);
+    prefix.head = hs < prompt + n ? (int) (hs - prompt) : -1;
+    engine.toks.assign(prompt, prompt + end);
+    seq.live_rows = end;
+    if (engine.df_cache) engine.restore_df(end, end);
+    st.n_cached = end;
+    bool mapped = false;
+    if (!win.map(seq, mapped, end)) { prefix.drop(); return -1; }
+    if (qz_batch_log()) {
+        qz_stamp(stderr);
+        fprintf(stderr, "qz_sched: qwen4 id %d continues alone from its batch slot at %d (no park)\n", req_id, end);
+    }
+    return prefill_tail(prompt, end, st, mm);
+}
+
 void q4_ctx::decode_batch(qz_req * const * rs, int n) {
     q4_ctx * c = this;
+    park_hand();   // its slot may be taken below
     qz_batch_ops<q4_bstream> ops;
     double pf_step = 0;   // QZ_SCHED_LOG: ms in batch_step, rounds
     int pf_n = 0;
@@ -247,25 +329,23 @@ void q4_ctx::decode_batch(qz_req * const * rs, int n) {
             const int f = r.n_prompt + (int) b.gen.size() + (b.stop == 1 ? 1 : 0) - 1;
             const int n_logical = (int) engine.C[0].ptab_h.size();
             const bool can = f == b.pos && f >= 0 && (f >> 6) < n_logical && bs[sl].tab[f >> 6] >= 0;
-            const bool saved = qz_seq_park(seq, swap_hk, r.prompt, r.owner, r.id, b.gen, b.stop, b.stop_id,
-                                           can, bs[sl].tab,
-                                           [&](int i, void * dst) {
-                QR_CHECK(hipSetDevice(qz_dev_of(i)));
-                const size_t rb = QR_RECURRENT * sizeof(float);
-                const size_t hb = engine.use_mtp ? HCD * sizeof(float) : 0;
-                char * hd = (char *) dst;
-                QR_CHECK(hipMemcpyAsync(hd, engine.Y[i].slot_recr[sl], rb,
-                                        hipMemcpyDeviceToHost, engine.P[i].st));
-                if (engine.use_mtp) {
-                    if (q4_owns_head(i))
-                        QR_CHECK(hipMemcpyAsync(hd + rb, engine.Y[i].slot_mtp_h[sl], hb,
-                                                hipMemcpyDeviceToHost, engine.P[i].st));
-                    else
-                        memset(hd + rb, 0, hb);
-                }
-                if (round_dev[0]) memset(hd + rb + hb, 0, sizeof(q4_round_hdr));
-                QR_CHECK(hipStreamSynchronize(engine.P[i].st));
-            }, &b.keys);
+            if (b.hand && b.stop == 5 && can && (int) b.keys.size() == r.n_prompt) {
+                // the last stream decodes on alone: its slot stays as it is and its
+                // continuation takes it as the live state (adopt_hand), nothing to the host
+                park_hand();
+                hand.on = true;
+                hand.req = r.id;
+                hand.sl = sl;
+                hand.f = f;
+                hand.keys = b.keys;
+                for (int32_t g : b.gen) hand.keys.push_back((uint64_t) (uint32_t) g);
+                hand.prompt = r.prompt;
+                hand.gen = b.gen;
+                hand.pkeys = b.keys;
+                hand.owner = r.owner;
+                return;
+            }
+            const bool saved = park_slot(sl, r.prompt, r.owner, r.id, b.gen, b.stop, b.stop_id, can, &b.keys);
             if (!saved && qz_batch_log()) {
                 qz_stamp(stderr);
                 fprintf(stderr, "qz_sched: qwen4 batch id %d not parked (claim %d, pos %d)\n", r.id, f, b.pos);
