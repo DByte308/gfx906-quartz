@@ -958,6 +958,27 @@ park gives coherent answers. Against a server without the store (`QZ_KV_STORE=0`
 first turn recomputed in prefill) 4 of 6 differ by a word: the first turn's rows come
 from batch decode there, not prefill.
 
+#### Sampled acceptance (2026-12-10)
+
+The scheduler log line now gives sampled drafts' acceptance by draft index and, at each
+rejection, where the target's token ranked among the drafter's candidates. 8 streams at
+temperature 1 (prose, 256 tokens, three runs per setting):
+
+| `QZ_DF_QSCALE` | t/s | First-draft acceptance | Rejected token: drafter's #1 / #2 / #3 / #4 / #5+ / none |
+|---|---|---|---|
+| 1.0 | 404 / 408 / 396 | 0.72-0.74 | 0.16-0.20 / 0.29-0.31 / 0.14-0.15 / 0.09 / 0.10-0.13 / 0.17 |
+| 0.8 | 340 / 410 / 351 | 0.71-0.75 | 0.15-0.17 / 0.29-0.32 / 0.12-0.15 / 0.06-0.07 / 0.13-0.16 / 0.17-0.21 |
+| 1.25 | 404 / 365 / 392 | 0.71 | 0.22-0.25 / 0.21-0.25 / 0.12-0.13 / 0.08 / 0.10-0.14 / 0.19-0.23 |
+
+- **Calibration:** the drafter's distribution is about as close to the target's at 1.0
+  as at 0.8 or 1.25; no gain.
+- **Branching** (a sibling row with the drafter's next candidate at the first draft):
+  it would recover a rejected first draft about 0.28 x 0.3 = 0.08 tokens a row, while
+  the same row as a stream's next chained draft gives about 0.72 x 0.6 = 0.43. At 8
+  streams the 16 rows are the limit (about one draft a stream), so chains beat branches.
+- **The lever is rows:** cheaper wide-round rows, or more than 16 a round. A 24-row round
+  at ~0.45 ms a row would cost ~+13% for ~+23% tokens at 8 streams (estimated).
+
 #### Later optimizations (parked 2026-12-10; after the wide round and DFlash2 work)
 
 Not on the critical path; each needs its own bit check and before/after timing.

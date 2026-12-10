@@ -282,6 +282,7 @@ void q4_ctx::decode_batch(qz_req * const * rs, int n) {
     long cost_mega = 0;
     double pick_read_ms = 0, pick_host_ms = 0;   // sampled wide rounds: candidates, host sampling
     long pick_n = 0, pick_chk = 0, pick_bad = 0;
+    long smp_try[8] = {}, smp_acc[8] = {}, smp_rank[6] = {};   // sampled drafts: tried / accepted by index; a rejection's token rank
 
     ops.round = [&](std::vector<q4_bstream *> & L) {
         const auto rt0 = std::chrono::steady_clock::now();
@@ -390,7 +391,8 @@ void q4_ctx::decode_batch(qz_req * const * rs, int n) {
                     for (int oi = 0; oi < b.ms.n_order; ++oi) f.order[oi] = b.ms.order[oi];
                     std::uniform_real_distribution<float> uf(0.0f, 1.0f);
                     for (int r = 0; r < DFF_P; ++r) f.u[r] = uf(b.sp.rng);
-                    f.q_temp_scale = 1.0f;
+                    static const float qs = getenv("QZ_DF_QSCALE") ? (float) atof(getenv("QZ_DF_QSCALE")) : 1.0f;
+                    f.q_temp_scale = qs;   // the drafter's temperature over the stream's (QZ_DF_QSCALE, 1)
                     f.q_unfiltered = 0;
                     sc[nd] = &f;
                     any_sc = true;
@@ -565,7 +567,15 @@ void q4_ctx::decode_batch(qz_req * const * rs, int n) {
                         const double u = uniform(sp.rng);
                         const double u2 = uniform(sp.rng);
                         const qz_spec_out out = qz_spec_row(ids, p.data(), np, d, q_of(d), qv, u, u2);
-                        if (!out.accepted) { target = out.id; break; }
+                        smp_try[std::min(r, 7)]++;
+                        if (!out.accepted) {   // where the target's token sits in the drafter's candidates
+                            int rk = 0;
+                            while (rk < nq && qids[rk] != out.id) ++rk;
+                            smp_rank[rk < 4 ? rk : rk < nq ? 4 : 5]++;
+                            target = out.id;
+                            break;
+                        }
+                        smp_acc[std::min(r, 7)]++;
                         ++m;
                     }
                     if (m == n_draft) target = sp.sample_row(n_draft);
@@ -718,6 +728,15 @@ void q4_ctx::decode_batch(qz_req * const * rs, int n) {
             if (pick_n) {
                 snprintf(d, sizeof d, ", sampled picks %.2f + %.2f ms (candidates + host) a wide round%s", pick_read_ms / pick_n, pick_host_ms / pick_n,
                          pick_chk ? (pick_bad ? ", CANDIDATE ROWS DIFFER" : ", candidate rows = argmax") : "");
+                o += d;
+            }
+            if (smp_try[0]) {
+                o += " | sampled accept by draft:";
+                for (int r = 0; r < 8 && smp_try[r]; ++r) { snprintf(d, sizeof d, " %.2f", (double) smp_acc[r] / smp_try[r]); o += d; }
+                const long nr = smp_rank[0] + smp_rank[1] + smp_rank[2] + smp_rank[3] + smp_rank[4] + smp_rank[5];
+                snprintf(d, sizeof d, "; rejected token = drafter's #1 %.2f #2 %.2f #3 %.2f #4 %.2f #5+ %.2f none %.2f (%ld)",
+                         (double) smp_rank[0] / nr, (double) smp_rank[1] / nr, (double) smp_rank[2] / nr, (double) smp_rank[3] / nr,
+                         (double) smp_rank[4] / nr, (double) smp_rank[5] / nr, nr);
                 o += d;
             }
             o += " | pass ms by streams:";
