@@ -174,6 +174,10 @@ public:
         // Optional: the request was aborted (the chunk never started, the state is as
         // the last chunk left it). The snapshots at or before the aborted chunk stay.
         std::function<bool()> aborted;
+        // Optional: the arch takes the whole history but the last row from state it holds
+        // in VRAM (a batch slot it kept: no park, no restore). True: it did, and the state
+        // is as a restore of a snapshot at P - 1 leaves it before h.restored.
+        std::function<bool()> adopt;
         // Optional: a per-chunk progress line (rows done, rows in the prompt, this
         // chunk's tok/s, seconds since the prefill started). Unset: the built-in line.
         std::function<void(int, int, double, double)> prog;
@@ -186,9 +190,10 @@ public:
                 int chunk, int tail, const hooks & h) {
         using clk = std::chrono::steady_clock;
         const auto t0 = clk::now();
-        slot * use = match(k, P, h.valid);
+        slot * use = nullptr;
         int start = 0;
-        if (use) { restore(*use); h.restored(); start = use->pos; }
+        if (h.adopt && h.adopt()) { h.restored(); start = P - 1; }
+        else if ((use = match(k, P, h.valid))) { restore(*use); h.restored(); start = use->pos; }
         else { h.reset(); forget_all(); }
         keys = k;
         head = -1;

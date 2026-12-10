@@ -187,6 +187,23 @@ Status (2026-12-10): done, except the seeded sampled repeat.
 
 ### C - Qwen3.8 onto the loop (was phase 5)
 
+Status (2026-12-10): done.
+- `batch_steps`: no quantum ends a Qwen3.8 batch; an image encode runs between its rounds; a
+  4th batchable request waits for one of the 3 slots.
+- A joiner's own abort reaches its prefill (`enter_aborted`, also between its pieces).
+- The last stream keeps its slot and its continuation adopts it (`qz_pcache::hooks::adopt`, a
+  core hook: the cache starts at P - 1 as a restore there would; Qwen3.8 binds the slot's
+  pages as the live table and copies its GDN state on the cards). Any other run parks it
+  first. `QZ_BATCH_HAND=0` turns the hand-off off (every arch).
+- Gate (`q35_steps.py`, one start): A 300 + B 100: A continues alone from its slot, and its
+  text equals the park path's (`QZ_BATCH_HAND=0`) for both streams. Both differ from the
+  all-solo run at a near tie (solo DSpine's wide rounds vs the batch's MTP, as Qwen4 with
+  its drafter). Z beside a decode abort and a joiner abort mid-prefill equals its solo run.
+  An image request arriving during a 2-stream batch: encoded between rounds, joins, answers.
+- Open: a long joiner arriving while one stream decodes alone stalls it for the whole
+  prefill (the verify needs 2+ streams, so no rounds run during the enter). Before, the
+  quantum alternated them.
+
 ### D - Inkling onto the loop (was phase 6)
 
 ### E - remove the slice machinery (was phase 7)

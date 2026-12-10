@@ -105,6 +105,18 @@ struct q35_ctx : qz_ctx {
                       int * ptab_d[QZ_NC] = {}; float * dn[QZ_NC] = {}, * cs[QZ_NC] = {}; } mvs[4];
     int mvs_cap = -1;   // >= 0: qz_run stops after the prefill and captures into this slot
     std::vector<uint64_t> cap_keys;   // that capture's prompt row keys (an image row: its content hash), for the park
+    // the batch's last stream kept its slot to decode on alone (mvs_batch.h): its
+    // continuation's prefill adopts the slot as the live state (pcache hooks::adopt); any
+    // other run first parks it as the stream's leave would have (qz_mvb_park_hand)
+    struct q35_hand {
+        bool on = false;
+        int req = 0, s = -1, f = 0;           // its request, slot, claim row
+        std::vector<uint64_t> keys;           // the continuation's row keys 0 .. f
+        std::vector<int32_t> prompt, gen;     // for the park
+        std::vector<uint64_t> pkeys;
+        std::string owner;
+    } hand;
+    bool enter_aborted() const { return enter_abort && enter_abort->load(); }   // a batch joiner's own abort
 
     ~q35_ctx() override;
     void info(qz_model_info * out) const override;
@@ -131,6 +143,7 @@ struct q35_ctx : qz_ctx {
         return mvb_ok() && pf_ok && (r.greedy || qz_sampling_from_c(&r.smp, ms)) && (r.images.empty() || vis) && r.n_prompt >= 32;
     }
     bool batch_joins() const override { return true; }   // an enter between rounds (its prefill included)
+    bool batch_steps() const override { return true; }   // a step loop: no quantum ends the batch
     void decode_batch(qz_req * const * rs, int n) override;   // mvs_batch.h
     int    vision_attach(const char * mmproj) override;
     int    image_add(const void * bytes, size_t n, int * nx, int * ny) override;
@@ -586,6 +599,8 @@ static bool qz_sched_log() { static const bool on = qz_env_on("QZ_SCHED_LOG"); r
 // prompt through the batched prefill and decode, or the engine's own path. rc as in
 // generate. mm and row_hash carry the prompt's images; null means text only.
 static void qz_mvs_take(q35_ctx * c, const std::vector<int32_t> & p);
+static void qz_mvb_park_hand(q35_ctx * c);
+static bool qz_mvb_adopt_hand(q35_ctx * c, const std::vector<uint64_t> & k, int P);
 static int qz_run(q35_ctx * c, const std::vector<int32_t> & p, int max_new, const std::vector<int32_t> & s,
                   qz_emit_cb cb, void * user, qz_gen_stats * st,
                   const qz_mm_view * mm = nullptr, const std::vector<uint64_t> * row_hash = nullptr) {
@@ -601,6 +616,9 @@ static int qz_run(q35_ctx * c, const std::vector<int32_t> & p, int max_new, cons
     c->eng.set_rope_shift(mm ? mm->shift : 0);
     if (c->ds.on) c->ds.set_rope_shift(mm ? mm->shift : 0);
     const std::vector<uint64_t> k = qz_keys(p, mm, row_hash);
+    if (c->hand.on && (c->hand.req != c->req_id || c->mvs_cap >= 0 || (int) k.size() != P ||
+                       c->hand.f != P - 1 || c->hand.keys != k))
+        qz_mvb_park_hand(c);
     qz_seq_store & ss = c->seq;
     ss.live_rows = (int) c->pc.keys.size();
     // phase 2: the rows this request writes go on pages private to the live table: the
@@ -622,6 +640,7 @@ static int qz_run(q35_ctx * c, const std::vector<int32_t> & p, int max_new, cons
     // resident snapshots
     qz_seq_begin(c->seq, c->pc, c->swap_hk, c->res, k, c->req_id);
     if (!c->pf_ok || (P < c->pf_min && !mm)) {
+        qz_mvb_park_hand(c);   // the engine's own path: no adopt there
         qz_cache_drop(c);   // the engine's own path resets the arena
         if (mm) { if (st) st->stop = -1; return -1; }   // image rows need the batched prefill
         if (ss.npg) {   // the engine writes the whole prompt: fresh pages from row 0
@@ -711,6 +730,7 @@ static int qz_run(q35_ctx * c, const std::vector<int32_t> & p, int max_new, cons
             int y = ticking ? std::min(b, x + sub) : b;
             if (mid > 0 && y == a + mid) y = std::min(b, y + 64);   // the snapshot row inside a piece
             const int m = mid > 0 && a + mid > x && a + mid < y ? a + mid - x : -1;   // the staged snapshot's piece
+            if (c->enter_aborted()) return -1;   // a joiner's own abort, between its pieces
             if (c->pf.run(c->eng, p.data() + x, x, y - x, p[y], m, md, mc, mm)) return -1;
             if (ds_on) { c->eng.sync2(); c->ds.fill_prefill(c->pf.feat, c->pf.Mmax, x, y - x); }
             x = y;
@@ -719,7 +739,8 @@ static int qz_run(q35_ctx * c, const std::vector<int32_t> & p, int max_new, cons
         return 0;
     };
     h.sync = [&] { c->eng.sync2(); };
-    h.aborted = [&] { return c->eng.abort_flag != 0 ||   // 0b: an abort or a yield
+    h.adopt = [&] { return c->hand.on && qz_mvb_adopt_hand(c, k, P); };
+    h.aborted = [&] { return c->eng.abort_flag != 0 || c->enter_aborted() ||   // 0b: an abort or a yield
                              (c->eng.yflag && c->eng.yflag->load() != 0); };   // keeps the cache
     // 0c: the owner of this request's snapshots, then the deepest stored history back
     // if it beats the resident snapshots
@@ -730,7 +751,7 @@ static int qz_run(q35_ctx * c, const std::vector<int32_t> & p, int max_new, cons
         fprintf(stderr, "qz_sched: prefill P=%d cached=%d %.1f ms\n", P, start,
                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count());
     if (start < 0) {   // an abort or a yield is not a failure: the cache keeps its
-        const bool ab = c->eng.abort_flag;   // snapshots, the live state is stale
+        const bool ab = c->eng.abort_flag || c->enter_aborted();   // snapshots, the live state is stale
         const bool yl = !ab && c->eng.yflag && c->eng.yflag->load() != 0;
         c->res.yielded = yl;
         c->last_cached = std::max(first_row, 0);   // a yield's slice still reports its cached rows

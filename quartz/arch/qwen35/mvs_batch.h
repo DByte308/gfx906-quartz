@@ -442,6 +442,67 @@ static void qz_mvb_slot_clear(q35_ctx * c, int s) {
     m.on = false;
 }
 
+// slot s's sequence into the store: its pages and its GDN state blob
+static bool qz_mvb_park_slot(q35_ctx * c, int s, const std::vector<int32_t> & prompt, const std::string & owner,
+                             int id, const std::vector<int32_t> & gen, int stop, int32_t stop_id, bool can,
+                             const std::vector<uint64_t> * keys) {
+    q35_ctx::mvs_slot & m = c->mvs[s];
+    const size_t dnb = qz_dn_bytes(c->eng), csb = qz_cs_bytes(c->eng);
+    return qz_seq_park(c->seq, c->swap_hk, prompt, owner, id, gen, stop, stop_id, can, m.tab, [&](int i, void * dst) {
+        CHECK(hipSetDevice(qz_dev_of(i)));
+        CHECK(hipMemcpy(dst, m.dn[i], dnb, hipMemcpyDeviceToHost));
+        CHECK(hipMemcpy((char *) dst + dnb, m.cs[i], csb, hipMemcpyDeviceToHost));
+    }, keys);
+}
+
+// the hand-off parked after all, as the stream's leave would have: another run (or a
+// batch) needs the engine before its continuation came
+static void qz_mvb_park_hand(q35_ctx * c) {
+    q35_ctx::q35_hand & h = c->hand;
+    if (!h.on) return;
+    h.on = false;
+    c->eng.sync2();
+    const bool saved = qz_mvb_park_slot(c, h.s, h.prompt, h.owner, h.req, h.gen, 5, 0, true, &h.pkeys);
+    CHECK(hipSetDevice(qz_dev_of(0)));
+    if (qz_batch_log()) {
+        qz_stamp(stderr);
+        fprintf(stderr, "qz_sched: qwen35 hand-off of id %d parked%s\n", h.req, saved ? "" : " - FAILED, its resume recomputes");
+    }
+    qz_mvb_slot_clear(c, h.s);
+}
+
+// the continuation of the batch's last stream (pcache hooks::adopt): the slot becomes the
+// live state - its pages the live table, its GDN state copied on the cards - as the park
+// and a restore at P - 1 would have left it
+static bool qz_mvb_adopt_hand(q35_ctx * c, const std::vector<uint64_t> & k, int P) {
+    q35_ctx::q35_hand & h = c->hand;
+    if (!h.on || h.f != P - 1 || h.keys != k) return false;
+    h.on = false;
+    qz_engine & e = c->eng;
+    qz_seq_store & ss = c->seq;
+    q35_ctx::mvs_slot & m = c->mvs[h.s];
+    e.sync2();
+    ss.release_live(0);
+    for (size_t lp = 0; lp < m.tab.size() && lp < ss.tab.size(); lp++)
+        if (m.tab[lp] >= 0) { ss.tab[lp] = m.tab[lp]; m.tab[lp] = -1; }   // its references move
+    ss.dirty = true;
+    ss.commit();
+    const size_t dnb = qz_dn_bytes(e), csb = qz_cs_bytes(e);
+    for (int i = 0; i < QZ_NC; i++) {
+        CHECK(hipSetDevice(qz_dev_of(i)));
+        CHECK(hipMemcpy(e.C[i].dn_all, m.dn[i], dnb, hipMemcpyDeviceToDevice));
+        CHECK(hipMemcpy(e.C[i].cs_all, m.cs[i], csb, hipMemcpyDeviceToDevice));
+    }
+    CHECK(hipSetDevice(qz_dev_of(0)));
+    qz_mvb_slot_clear(c, h.s);   // no references left in it
+    ss.live_rows = P - 1;
+    if (qz_batch_log()) {
+        qz_stamp(stderr);
+        fprintf(stderr, "qz_sched: qwen35 id %d continues alone from its batch slot at %d (no park)\n", h.req, P - 1);
+    }
+    return true;
+}
+
 // LEAVE: commit, park from the slot, free it. Returns whether the entry was stored.
 static bool qz_mvb_leave(q35_ctx * c, mvb_stream & b) {
     qz_req & r = *b.r;
@@ -454,12 +515,25 @@ static bool qz_mvb_leave(q35_ctx * c, mvb_stream & b) {
         const int f = (int) r.prompt.size() + (int) b.gen.size() + (b.stop == 1 ? 1 : 0) - 1;
         // the pending rows (the last round's accepted prefix) into the slot state first
         qz_mvb_commit(c, b, std::min(std::max(f - b.tpos, 0), b.tn));
-        const size_t dnb = qz_dn_bytes(c->eng), csb = qz_cs_bytes(c->eng);
-        saved = qz_seq_park(c->seq, c->swap_hk, r.prompt, r.owner, r.id, b.gen, b.stop, b.stop_id,
-                           (f >> 6) < (int) m.tab.size(), m.tab, [&](int i, void * dst) {
-            CHECK(hipMemcpy(dst, m.dn[i], dnb, hipMemcpyDeviceToHost));
-            CHECK(hipMemcpy((char *) dst + dnb, m.cs[i], csb, hipMemcpyDeviceToHost));
-        }, &b.keys);
+        const bool can = (f >> 6) < (int) m.tab.size();
+        if (b.hand && b.stop == 5 && can && (int) b.keys.size() == (int) r.prompt.size()) {
+            // the last stream decodes on alone: the slot stays as it is, its continuation
+            // adopts it (nothing to the host)
+            q35_ctx::q35_hand & h = c->hand;
+            qz_mvb_park_hand(c);
+            h.on = true;
+            h.req = r.id;
+            h.s = b.slot;
+            h.f = f;
+            h.keys = b.keys;
+            for (int32_t g : b.gen) h.keys.push_back((uint64_t) (uint32_t) g);
+            h.prompt = r.prompt;
+            h.gen = b.gen;
+            h.pkeys = b.keys;
+            h.owner = r.owner;
+            return true;
+        }
+        saved = qz_mvb_park_slot(c, b.slot, r.prompt, r.owner, r.id, b.gen, b.stop, b.stop_id, can, &b.keys);
         if (!saved) {
             qz_stamp(stderr);
             fprintf(stderr, "qz_sched: batch id %d not parked (claim %d): its resume recomputes\n", r.id, f);
@@ -479,6 +553,7 @@ void q35_ctx::decode_batch(qz_req * const * rs, int n) {
     int par = 0;
     const int lim = c->max_ctx() - 1;
     qz_batch_ops<mvb_stream> ops;
+    qz_mvb_park_hand(c);   // its slot may be taken below
     ops.enter = [&](mvb_stream & b, int j) {
         qz_req & r = *b.r;
         mvs_cap = j;
