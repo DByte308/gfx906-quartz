@@ -391,6 +391,55 @@ Weight bytes and achieved bandwidth (40 layers, 1 card, pos 4116):
   target because `gu` (3.37 GB at 638 GB/s) and `down` (1.71 GB at 375 GB/s) alone take 9.83 ms,
   and bit-exactness forbids split-K.
 
+Wide verify, piece 2c (ISA-driven router and down optimization, 2026-12-10): reworked the
+16-row `router` (`k_v8_moe_gsus_router_wide`) and `down` (`k_v8_moe_down_wide`) kernels via
+gfx906 ISA inspection (`llvm-objdump` / `llvm-readelf` on `qwen4_model.o`), reaching
+**11.58–11.68 ms** at pos 4116 (below the 12.0 ms must target; -2.16 ms / -15.7% vs piece 2b).
+All bit checks (`q4 wide moe ... ok R16:= R12:=`, `q4 mschk ... ok`, `q4 wide attn ... ok`)
+pass at pos 276 and 4116, and all five 8-row MoE kernels (`VT = 8`) compile to 100%
+instruction-for-instruction identical ISA and metadata.
+
+Per-kernel timings before / after (40 layers, card 0, ms; two runs each):
+
+| pos | rows | state (run) | nu | router | topk | gu | quant | down | total |
+|---|---|---|---|---|---|---|---|---|---|
+| 276 | 8 | before (r1 / r2) | 40.2 | 1.28 / 1.28 | 0.55 / 0.55 | 2.90 / 2.90 | 0.43 / 0.43 | 2.60 / 2.60 | 7.76 / 7.75 |
+| 276 | 8 | after (r1 / r2) | 40.2 | 1.27 / 1.28 | 0.55 / 0.55 | 2.90 / 2.89 | 0.42 / 0.42 | 2.60 / 2.60 | 7.75 / 7.74 |
+| 276 | 16 | before (r1 / r2) | 79.2 | 2.69 / 2.69 | 0.69 / 0.69 | 6.06 / 5.44 | 0.51 / 0.51 | 4.60 / 4.62 | 14.54 / 13.95 |
+| 276 | 16 | after (r1 / r2) | 79.2 | 1.29 / 1.94 | 0.69 / 0.70 | 5.48 / 5.74 | 0.46 / 0.46 | 4.45 / 3.92 | 12.37 / 12.76 |
+| 4116 | 8 | before (r1 / r2) | 37.9 | 1.28 / 1.28 | 0.55 / 0.55 | 2.79 / 2.80 | 0.43 / 0.43 | 2.57 / 2.57 | 7.62 / 7.63 |
+| 4116 | 8 | after (r1 / r2) | 37.9 | 1.28 / 1.29 | 0.55 / 0.56 | 2.80 / 2.80 | 0.42 / 0.43 | 2.58 / 2.58 | 7.63 / 7.66 |
+| 4116 | 16 | before (r1 / r2) | 75.6 | 2.72 / 2.71 | 0.70 / 0.70 | 5.29 / 5.30 | 0.51 / 0.52 | 4.56 / 4.57 | 13.78 / 13.79 |
+| 4116 | 16 | after (r1 / r2) | 75.6 | 1.30 / 1.33 | 0.70 / 0.71 | 5.35 / 5.37 | 0.47 / 0.47 | 3.76 / 3.80 | 11.58 / 11.68 |
+
+ISA metadata and achieved bandwidth (pos 4116, 16 rows, 40 layers, card 0):
+
+| kernel | state | grid × block | VGPRs | SGPRs | LDS (B) | waves/SIMD | spills | unique bytes | ms (r1/r2) | GB/s |
+|---|---|---|---|---|---|---|---|---|---|---|
+| router | before | 97 × 256 | 136 | 84 | 0 | 1 | 0 | 128.8 MB | 2.72 / 2.71 | 47.4 |
+| router | after (`_wide`) | 97 × 512 | 64 | 84 | 18,432 | 4 | 0 | 128.8 MB | 1.30 / 1.33 | 98.0 |
+| down | before (`_wide`) | (128,2) × 256 | 46 | 42 | 19,720 | 5 (3 blk/CU) | 0 | 1,707 MB | 4.56 / 4.57 | 374 |
+| down | after (`_wide`) | (64,2) × 512 | 37 | 46 | 19,720 | 6 (3 blk/CU) | 0 | 1,707 MB | 3.76 / 3.80 | 452 |
+
+Iteration log (pos 4116, 16 rows; all iterations `ok R16:= R12:=`):
+- `D1`: single-pass `512 × 64`, 2 KB LDS (`s_down`), `aq`/`as` global — 27 VGPRs, 2 KB LDS, 8 w/SIMD; `qz_sptr` on `ws->` emitted 16 `flat_load`s + serialized `vmcnt(0)` stalls -> 9.04 ms (reverted).
+- `D2`: `512 × 64`, 5.6 KB LDS (metadata + `s_down`), `buffer_load` for `aq`/`as` — 32 VGPRs, 5.6 KB LDS, 3 w/SIMD; 1 `flat_load`, `if (do_pf)` branch still forced `vmcnt(0)` -> 6.56 ms (reverted).
+- `D3`: D2 + 4-expert batched `buffer_load_dwordx4` — 35 VGPRs, 5.6 KB LDS; 4× loads issued back-to-back, but 65k `aq`/`as` VMEM loads/layer (3.35 GB L1/L2 traffic) stalled `while (m)` -> 6.62 ms (reverted).
+- `D4`: single-pass `128 × 256`, 32,768 B LDS (`s_aq` only), `r_down[16]`, 4-batch — 53 VGPRs, 32 KB LDS (2 blk/CU = 8 w/CU); `ws->umask`/`uslot`/`wts` compiled to serialized `global_load`s + 8-block tail -> 11.89 ms (reverted).
+- `D5`: `(64,2) × 512` (128 blocks), 19.25 KB LDS (all acts + metadata in LDS), 4-batch — 44 VGPRs (5 w/SIMD = 2 blk/CU = 120 cap + 8-block 2nd-wave tail) -> 4.73 ms (reverted).
+- `D6`: `(64,2) × 512`, 19.25 KB LDS, 2-batch + `__launch_bounds__(512, 3)` — 34 VGPRs (7 w/SIMD = 3 blk/CU = 180 cap ≥ 128, zero 2nd-wave tail) -> 3.83 ms (kept).
+- `D7`: `(86,2) × 384` (172 blocks) to reduce CU imbalance — 34 VGPRs, 19.25 KB LDS; 6 waves/block uneven on 4 SIMDs + 34% more prologue LDS copies -> 4.89 ms (reverted).
+- `D8` (final `down`): D6 + unconditional ping-pong 1-ahead prefetch (`k+2 < nu` peeled) — 37 VGPRs, 46 SGPRs, 19,720 B LDS, 0 spills; true `s_waitcnt vmcnt(2)` overlaps HBM loads with `ds_read`+`v_dot4`+DPP -> **3.69–3.80 ms** (kept).
+- `R1`: `k_v8_moe_gsus_router_wide`, `193 × 256` (2×8 row halves on adjacent waves), hoisted `xbuf[8]` — 64 VGPRs, 0 LDS, but 14 VGPR spills + 16 waterfall loops (`s_cbranch_execnz`) from non-scalarized `Ap[idx].mixed` -> 3.25 ms (reverted).
+- `R2`: R1 + `qz_sptr` on `xbuf[8]` + cache hint 0 — 61 VGPRs, 84 SGPRs, 0 spills, 0 waterfall loops, 4 w/SIMD; `mixed` (16 KB/k-step × 2 waves/CU = 32 KB) still thrashed 16 KB L1 -> 2.26 ms (kept).
+- `R3`: homogeneous `193 × 256` blocks + 18 KB LDS union (`s_aq`+`s_as` for `gs`/`us`, `s_x[8][128]` per k-step for `router`) — 84 VGPRs, 18.4 KB LDS, 10 spills -> 1.72 ms (kept; total 11.98 ms).
+- `R4` (final `router`): `97 × 512` blocks (`32 gs/us + 64 router + 1 sgw` ≤ 120 cap at 2 blk/CU, zero 2nd-wave tail), 18.4 KB LDS union (16× reuse in `gs`/`us`, 8× in `router`), `asm` barrier per row in `gs`/`us` -> 64 VGPRs, 84 SGPRs, 0 spills, 4 w/SIMD -> **1.29–1.33 ms** (kept; total **11.58–11.68 ms**).
+
+What bounds each kernel at the end:
+- `router` (1.30 ms, 98 GB/s): now matches 8-row `router` (1.28 ms). Bound by per-layer kernel launch/sync and cooperative LDS staging + fp32 FMA compute across 97 blocks (weights are 3.2 MB/layer, fitting in the 4 MB L2 across the two 8-row halves).
+- `down` (3.76–3.80 ms, 452 GB/s): on `QZ_Q4_MSCHK=4`, Set A (`nu = 37.9`) and Set B (`nu = 37.9`) are nearly disjoint (`nu = 75.6` union), so unique weight traffic is 1,707 MB (2.67 ms at 640 GB/s). During the 60-CU phase D8 runs at ~635 GB/s; the remaining 1.406× factor (`2.67 × 1.406 = 3.75 ms`) is the geometric load imbalance of 128 blocks on 60 CUs (52 CUs get 2 blocks, 8 CUs get 3 blocks) under the non-split-K bit-exactness constraint.
+- `gu` (5.35 ms, 630 GB/s): HBM2 bandwidth-bound (3,369 MB unique). Together `gu` + `down` + `topk` + `quant` + `router` = 11.58–11.68 ms (vs 15.26 ms for two 8-row launches, -24%).
+
 ## Earlier phase notes (Qwen3.8 and Inkling, slice path)
 
 ### Qwen3.8 (now step C)

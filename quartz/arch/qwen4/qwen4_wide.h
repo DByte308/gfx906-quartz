@@ -234,7 +234,7 @@ static inline void q4w_moe(const q4c_args * Ap, q4_vws<VT> * ws, int il, int nr,
     constexpr int FSL = FFS / 2;
     auto mk = [&](int k) { if (mark) mark(k); };
     if constexpr (VT > 8) {
-        hipLaunchKernelGGL((k_v8_moe_gsus_router<VT, WS>), dim3(((FSL / 2) + NE + 1 + 3) / 4), dim3(256), 0, st, Ap, ws, il, nr);
+        hipLaunchKernelGGL((k_v8_moe_gsus_router_wide<VT, WS>), dim3(97), dim3(512), 0, st, Ap, ws, il, nr);
         mk(0);
         hipLaunchKernelGGL((k_v8_moe_topk_dedup<VT, WS>), dim3(1), dim3(VT * 64), 0, st, Ap, ws, nr);
         mk(1);
@@ -242,7 +242,7 @@ static inline void q4w_moe(const q4c_args * Ap, q4_vws<VT> * ws, int il, int nr,
         mk(2);
         hipLaunchKernelGGL(k_v8_moe_quant<WS>, dim3(nr), dim3(512), 0, st, Ap, ws);
         mk(3);
-        hipLaunchKernelGGL((k_v8_moe_down_wide<VT, WS>), dim3(128, 2), dim3(256), 0, st, Ap, ws, il, nr);
+        hipLaunchKernelGGL((k_v8_moe_down_wide<VT, WS>), dim3(64, 2), dim3(512), 0, st, Ap, ws, il, nr);
         mk(4);
     } else {
         hipLaunchKernelGGL((k_v8_moe_gsus_router<VT, WS>), dim3(((FSL / 2) + NE + 1 + 3) / 4), dim3(256), 0, st, Ap, ws, il, nr);
