@@ -619,12 +619,35 @@ Where the rest is (next):
   dot order, so the same values), then a per-chunk top-32. About 2 ms of an 8-stream
   round.
 - the drafter layers' GEMVs, the same way (2.7 ms at 8 streams, direct).
-- rows by acceptance: 8 streams x 2 rows accept 0.76 of 1, while 4 x 4 leave half
-  unused. Share the 16 rows by each stream's recent acceptance.
-- 2 streams lose 3%: a 16-row round (20 ms) for ~2.9 tokens a stream.
 - a stream that runs a megakernel round falls behind in its drafter ring and stops
   drafting, so `QZ_Q4_WIDE_DF` runs every round wide. Mixing the two needs the ring
   filled from the megakernel's rows (it has no taps).
+
+#### Piece 5c: rows by acceptance (2026-12-10)
+
+A stream keeps its drafts' acceptance (`dacc_s / dacc_t`: accepted and tried drafts,
+decayed by 0.9 a round, with a prior of 0.6 over two drafts). Each round, every drafting
+stream gets its first draft. The rest of the 16 rows then go one at a time to the stream
+whose next draft is likeliest accepted (its rate to the power of the draft's index).
+Allocation stops when that falls under `QZ_Q4_DF_MIN` (0.3), so a round can have fewer
+than 16 rows.
+
+Steady state (`q4_dfbench`, t/s):
+
+| streams | batch megakernel | 5b (16 / S rows) | 5c greedy only, 0.3 | 5c greedy, 0.15 | 5c greedy, 0.45 | 5c first draft first, 0.3 |
+|---|---|---|---|---|---|---|
+| 2 | 233 | 226 | 250 | 249 | 232 | 247 |
+| 4 | 310 | 349 | 343 | 345 | 296 | 339 |
+| 8 | 364 | 408 | 394 | 400 | 356 | 401 (414 vs 418 in the batch's own rate) |
+
+- 2 streams now beat the megakernel: rounds of ~8 rows in place of 16.
+- 4 streams are within noise of 5b, and the threshold at 0.3 is the best of the three.
+- Without the first-draft floor, 8 streams lost ~3%: a stream with two drafts outbid
+  another's first, and accepted rates are not geometric (a first draft is accepted more
+  often than the stream's average).
+
+Gate (drafter on, `QZ_DF_BCHK=1`): the proposals are equal, with the same three near-tie
+differences from solo as before.
 
 #### Later optimizations (parked 2026-12-10; after the wide round and DFlash2 work)
 

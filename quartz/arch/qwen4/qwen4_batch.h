@@ -25,6 +25,7 @@ struct q4_bstream : qz_bstream {
     std::vector<int32_t> hist_toks;   // buffered tokens awaiting batched mtp_fill
     std::vector<uint64_t> keys;       // the prompt rows' keys (an image row: its content hash), for the park
     int pend = 0;                     // its drafts accepted in its last wide round (replayed next)
+    float dacc_s = 0, dacc_t = 0;     // its drafts' acceptance (decayed: accepted, tried), for its rows
 };
 
 void q4_ctx::take_slot(int sl, int end) {
@@ -282,23 +283,46 @@ void q4_ctx::decode_batch(qz_req * const * rs, int n) {
             nrep[j] = b.pend;
             if (b.smp) any_smp = true;
         }
-        // the rows: each stream's anchor, then its drafts when it drafts this round
-        const int tmax = df_batch && !any_smp ? std::min(Q4_TMAX, QW_G / S) : 1;
-        int R = 0;
+        // the rows: each stream's anchor, then its drafts when it drafts this round. The 16
+        // rows go: a first draft to every drafting stream, then draft by draft to the stream
+        // whose next draft is likeliest accepted (its rate to the power of the draft's
+        // index), while that is QZ_Q4_DF_MIN (0.3) or more
+        static const float df_min = getenv("QZ_Q4_DF_MIN") ? (float) atof(getenv("QZ_Q4_DF_MIN")) : 0.3f;
+        const int tmax = df_batch && !any_smp ? Q4_TMAX : 1;
+        int cap[Q4_BMAX];
+        float rate[Q4_BMAX], gain[Q4_BMAX];
         for (int j = 0; j < S; ++j) {
             q4_bstream & b = *L[j];
-            r0[j] = R;
-            vtoks[R] = b.anchor;
+            nrow[j] = 1;
             int T = tmax;
             if (T >= 2) {
                 const int rem = b.r->max_new - (int) b.gen.size();
                 T = std::min({T, rem, engine.capacity - 1 - b.pos});
                 const q4_bslot & m = bs[b.set];
                 if (m.dfe != b.pos || m.dfe - m.dfb < 16) T = 1;   // its ring does not hold the rows before it
-                if (T >= 2 && !grow_slot(b.set, std::min(b.pos + T, engine.capacity - 1))) T = 1;
             }
-            nrow[j] = T;
-            R += T;
+            cap[j] = std::max(1, T);
+            rate[j] = (b.dacc_s + 0.6f * 2.f) / (b.dacc_t + 2.f);   // a prior of 0.6 over two drafts
+            gain[j] = rate[j];
+        }
+        int left = QW_G - S;
+        for (int j = 0; j < S && left > 0; ++j)   // every drafting stream its first draft first
+            if (cap[j] >= 2 && gain[j] >= df_min) { nrow[j] = 2; gain[j] *= rate[j]; --left; }
+        for (; left > 0; --left) {
+            int bj = -1;
+            for (int j = 0; j < S; ++j)
+                if (nrow[j] < cap[j] && gain[j] >= df_min && (bj < 0 || gain[j] > gain[bj])) bj = j;
+            if (bj < 0) break;
+            nrow[bj]++;
+            gain[bj] *= rate[bj];
+        }
+        int R = 0;
+        for (int j = 0; j < S; ++j) {
+            q4_bstream & b = *L[j];
+            if (nrow[j] >= 2 && !grow_slot(b.set, std::min(b.pos + nrow[j], engine.capacity - 1))) nrow[j] = 1;
+            r0[j] = R;
+            vtoks[R] = b.anchor;
+            R += nrow[j];
         }
         // the drafting streams' proposals, one batched drafter pass (QZ_DF_BCHK=1: each also
         // solo, compared)
@@ -393,6 +417,10 @@ void q4_ctx::decode_batch(qz_req * const * rs, int n) {
                 int m = 0;
                 while (m < nrow[j] - 1 && best_toks[r0[j] + m] == vtoks[r0[j] + 1 + m]) ++m;
                 acc[j] = m;
+                if (nrow[j] >= 2) {   // drafts tried: up to the first rejected
+                    L[j]->dacc_s = 0.9f * L[j]->dacc_s + (float) m;
+                    L[j]->dacc_t = 0.9f * L[j]->dacc_t + (float) std::min(m + 1, nrow[j] - 1);
+                }
                 for (int k = 0; k < m; ++k) picks[r0[j] + k] = vtoks[r0[j] + 1 + k];
                 picks[r0[j] + m] = best_toks[r0[j] + m];
                 df_acc += m;
