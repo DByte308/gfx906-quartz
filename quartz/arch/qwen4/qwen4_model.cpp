@@ -307,8 +307,6 @@ public:
         return r.greedy || qz_sampling_from_c(&r.smp, m);
     }
     void decode_batch(qz_req * const * rs, int n) override;   // qwen4_batch.h
-    bool batch_joins() const override { return true; }      // an enter between rounds (its prefill included)
-    bool batch_steps() const override { return true; }      // encodes run between rounds
     void take_slot(int sl, int end);
     bool grow_slot(int sl, int upto);
     void clear_slot(int sl, bool upload = true);
@@ -1934,7 +1932,7 @@ private:
         // overwrites its rows, then the deepest stored history back if it beats the
         // resident snapshots (qz_seq_enter), so pc.prefill's match finds both.
         const int end = n - 1;
-        const std::atomic<int> * yfl = &yield_flag;
+        const std::atomic<int> * const yfl = &yield_flag;
         if (hand.on) {   // the batch's last stream: its own continuation takes the slot as is
             if (hand.req == req_id && batch_cap < 0 && end == hand.f && (int) k.size() == n &&
                 (int) hand.keys.size() == n && std::equal(hand.keys.begin(), hand.keys.end(), k.begin()))
@@ -1966,7 +1964,7 @@ private:
         };
         bool mapped = false;
         h.chunk = [&](int a, int b, int) {
-            if (aborted || enter_aborted() || (yfl && yfl->load())) return -1;   // 0b: an abort or a yield keeps the cache
+            if (aborted || enter_aborted() || yfl->load()) return -1;   // 0b: an abort or a yield keeps the cache
             if (!win.map(seq, mapped, a)) return -1;
             // the history the chunk extends is this prompt's: a toks of the same length can
             // be another request's (the previous resident's), so the contents are compared
@@ -1999,7 +1997,7 @@ private:
             qz_stamp(stderr);
             fprintf(stderr, "#%d prefill %d/%d %.0f t/s %.1f s\n", req_id, b, total, tps, tot_s);
         };
-        h.aborted = [&] { return aborted || enter_aborted() || (yfl && yfl->load()); };
+        h.aborted = [&] { return aborted || enter_aborted() || yfl->load(); };
         h.shrink = [&](int a, int b) {   // today's boundary: the first message start in
             const int limit = std::min(b, (a / P4_M + 1) * P4_M);   // (a, the next P4_M multiple)
             const int ms = (int) (std::find(prompt + a + 1, prompt + limit, message_start) - prompt);

@@ -14,6 +14,7 @@
 // transitions happen under `mu` and the waiters wait on the request's cv with it, so an
 // abort can never land on a request other than its target. A per-request abort only ends
 // that stream; QZ_SCHED_BATCH=0 turns batching off.
+// A request's run between two such stops is a slice (r->slice counts the continuations).
 #pragma once
 #include "capi.h"
 #include "core/devices.h"
@@ -88,13 +89,11 @@ struct qz_sched {
     std::function<void()> yield_ctx, clear_yield_ctx;
     std::function<bool()> can_yield_ctx;
     // the arch's batched decode. max_batch() > 1 enables batching; batchable()
-    // is the arch's say per request; decode_batch runs one slice of 2..max_batch()
+    // is the arch's say per request; decode_batch runs one batch of 2..max_batch()
     // requests together and fills each one's st / rc.
     std::function<int()> max_batch_ctx;
     std::function<bool(const qz_req &)> batchable_ctx;
     std::function<void(qz_req * const *, int)> decode_batch_ctx;
-    std::function<bool()> joins_ctx;
-    std::function<bool()> steps_ctx;   // the arch's batch_steps
 
     qz_sched() {
         batch_on = qz_env_int("QZ_SCHED_BATCH", 1);            // 0 = off
@@ -157,7 +156,7 @@ struct qz_sched {
     // stop 2 as before. A request that already ended changes nothing: clear_abort runs
     // when the next one turns RUNNING, so a late flag cannot hit it. A batch member
     // of the running batch only gets its own flag, which ends that stream (the batch
-    // loop reads it between rounds); the others keep their slice.
+    // loop reads it between rounds); the others keep running.
     void abort_id(int id) {
         std::lock_guard<std::mutex> lk(mu);
         auto it = live.find(id);
@@ -190,10 +189,9 @@ struct qz_sched {
         if (!started) { if (clear_abort) clear_abort(); lk.unlock(); f(); return; }   // no submits yet: the caller is the engine
         qz_fn t{std::move(f)};
         fns.push_back(&t);
-        // the running solo request (or a batch that does not run exclusive work between
-        // its rounds) stops at its next round for it
-        if (((cur && cur->yld) || (!curb.empty() && !steps())) && can_yield_ctx && can_yield_ctx() && yield_ctx)
-            yield_ctx();
+        // the running solo request stops at its next round for it (a batch runs it between
+        // its rounds)
+        if (cur && cur->yld && can_yield_ctx && can_yield_ctx() && yield_ctx) yield_ctx();
         work_cv.notify_one();
         t.cv.wait(lk, [&] { return t.done; });
     }
@@ -213,7 +211,7 @@ struct qz_sched {
     }
 
     // the arch's decode_batch, right after a stream left the batch with its st
-    // and rc filled: that member's slice ends now rather than when the whole batch slice
+    // and rc filled: that member's slice ends now rather than when the whole batch
     // returns, so a finished request's caller (an agent waiting on its tool call) is not
     // held behind the streams still decoding. The engine thread, outside mu.
     // hold: the request completes now but the driver still reads it (its park comes
@@ -371,17 +369,15 @@ private:
         r->cv.notify_all();
     }
 
-    // whether the request may be in a batch slice: the arch's batchable(). nb: the arch
+    // whether the request may be in a batch: the arch's batchable(). nb: the arch
     // refused the batch once.
     bool batchable_req(const qz_req & r) const {
         return batch_on && !r.nb && batchable_ctx && batchable_ctx(r);
     }
-    bool joins() const { return batch_on && joins_ctx && joins_ctx(); }
-    bool steps() const { return joins() && steps_ctx && steps_ctx(); }
 
 public:
-    // a step-loop batch between rounds (engine thread): the queued exclusive() closures run
-    // now, as they would between slices
+    // a batch between rounds (engine thread): the queued exclusive() closures run now, as
+    // they would between requests
     void run_fns() {
         for (;;) {
             qz_fn * fn = nullptr;
@@ -403,7 +399,7 @@ public:
     std::vector<qz_req *> take_joiners(int room) {
         std::vector<qz_req *> out;
         std::lock_guard<std::mutex> lk(mu);
-        if (!joins() || room <= 0) return out;
+        if (!batch_on || room <= 0) return out;
         while (!queue.empty() && (int) out.size() < room && batchable_req(*queue.front())) {   // FIFO
             const std::shared_ptr<qz_req> b = queue.front();
             queue.pop_front();
@@ -434,7 +430,7 @@ private:
         for (;;) {
             qz_fn * fn = nullptr;
             std::shared_ptr<qz_req> r;
-            std::vector<std::shared_ptr<qz_req>> batch;   // the batch slice's members
+            std::vector<std::shared_ptr<qz_req>> batch;   // the batch's members
             {
                 std::unique_lock<std::mutex> lk(mu);
                 work_cv.wait(lk, [&] { return stopping || !fns.empty() || !queue.empty(); });
@@ -496,8 +492,8 @@ private:
             }
             (void) hipSetDevice(qz_dev_of(0));
             if (!batch.empty()) {
-                // one batched slice. The same emit wrapper as the solo generate
-                // (emitted, the rounds knob); each member's end is the solo one's.
+                // one batch. The same emit wrapper as the solo generate (emitted); each
+                // member's end is the solo one's.
                 for (const auto & b : batch) {
                     b->cb0 = b->cb;
                     b->user0 = b->user;
@@ -518,7 +514,7 @@ private:
                 continue;
             }
             int rc = 0;
-            {   // the generate emits through the wrapper (emitted, the rounds knob)
+            {   // the generate emits through the wrapper (emitted)
                 r->cb0 = r->cb;
                 r->user0 = r->user;
                 r->ew_sched = this;

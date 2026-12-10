@@ -40,7 +40,7 @@ arch opts in with `supports_yield()`; the three models stop from every decode lo
 between prefill chunks, image requests included (the continuation rebuilds the image rows
 and RoPE positions; an image row is keyed by its image's content).
 
-A batch runs as a step loop (`batch_steps()`): no clock ends it. Between rounds it takes
+A batch runs as a step loop: no clock ends it. Between rounds it takes
 queued batchable requests while it has free slots, and runs queued exclusive work (an image
 encode) without ending. When one stream is left, it **continues alone from its batch slot**:
 the slot's pages and state become the live sequence on the cards, with no trip through host

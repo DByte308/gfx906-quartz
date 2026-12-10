@@ -253,8 +253,6 @@ struct ink2_ctx : qz_ctx {
         qz_sampling m;
         return r.greedy || qz_sampling_from_c(&r.smp, m);
     }
-    bool batch_joins() const override { return true; }   // an enter between rounds (its prefill included)
-    bool batch_steps() const override { return true; }   // a step loop: encodes run between its rounds
     void decode_batch(qz_req * const * rs, int n) override;   // ink2_batch.h
     void take_slot(int sl, const int32_t * prompt, int P);
     bool grow_slot(int sl, int upto);
@@ -436,7 +434,7 @@ struct ink2_ctx : qz_ctx {
         bool did_last = false;
         // a yield ends the prefill at a chunk boundary like an abort (the cache keeps the
         // chunks done)
-        const std::atomic<int> * yfl = nullptr;
+        const std::atomic<int> * const yfl = &yield_flag;   // image requests too: the continuation rebuilds the image rows
         // a resumed slice computes its last prompt row with the decode step, as the
         // unsliced run computed that row (a verify row or a step, bit-identical), so the
         // slices give the unsliced tokens
@@ -457,7 +455,7 @@ struct ink2_ctx : qz_ctx {
         wnd.init(n_prompt, max_new, VR, E.ctx);
         bool mapped = false;
         h.chunk = [&](int a, int b, int mid) {
-            if ((yfl && yfl->load()) || enter_aborted()) return -1;
+            if (yfl->load() || enter_aborted()) return -1;
             if (!wnd.map(seq, mapped, a)) return -1;
             if (!step_last && b == n_prompt - 1 && n_prompt - a <= PF_M) {
                 ring_mark(a, n_prompt - 1);
@@ -496,7 +494,7 @@ struct ink2_ctx : qz_ctx {
         };
         h.sync = [&] { sync2(); };
         h.valid = [&](int s) { return ring_valid(s); };
-        h.aborted = [&] { return abort_flag.load() || enter_aborted() || (yfl && yfl->load()); };   // 0b: an abort or a yield keeps the cache
+        h.aborted = [&] { return abort_flag.load() || enter_aborted() || yfl->load(); };   // 0b: an abort or a yield keeps the cache
         std::vector<uint64_t> keys(prompt, prompt + n_prompt);
         h.adopt = [&] { return hand.on && adopt_hand(keys, n_prompt); };
         std::vector<int> irow;
@@ -505,7 +503,6 @@ struct ink2_ctx : qz_ctx {
             EPF.irow = irow.data(); for (int c = 0; c < QZ_NC; c++) EPF.img[c] = img_dev[c];
         }
         struct unset { ink2_pf & f; ~unset() { f.irow = nullptr; } } un{EPF};
-        yfl = &yield_flag;   // image requests too: the resume rebuilds the image rows
         // the resident sequence into the store before its rows are overwritten, then the
         // resets, the request's owner tag and the deepest stored history back if it
         // beats the resident snapshots
@@ -514,7 +511,7 @@ struct ink2_ctx : qz_ctx {
         qz_seq_enter(seq, pc, swap_hk, keys, n_prompt, owner_req);
         const int start = pc.prefill(prompt, n_prompt, keys, END_MESSAGE, PF_M, tail, h);
         if (start < 0) {   // an abort or a yield is not a failure: the cache kept what was written
-            st.stop = abort_flag || enter_aborted() ? 2 : yfl && yfl->load() ? 5 : -1;
+            st.stop = abort_flag || enter_aborted() ? 2 : yfl->load() ? 5 : -1;
             res.yielded = st.stop == 5;
             return fin(st.stop == 2 || st.stop == 5 ? 0 : -1);
         }
@@ -733,7 +730,7 @@ struct ink2_ctx : qz_ctx {
             if (emit(anc)) break;
             // a yield ends here like max_new: the anchor is emitted and its row is the
             // continuation's last prompt row, computed again by the resume's step
-            if (yfl && yfl->load()) { st.stop = 5; break; }
+            if (yfl->load()) { st.stop = 5; break; }
             if (mk.on && mk.req < 0 && dsr && spec && !pend && st.n_gen >= 8) {   // QZ_INK_MSCHK: take
                 const int sink = E.C[0].pool_pages - 1;
                 std::vector<int> & t = E.spt_h[1];

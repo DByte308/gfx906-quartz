@@ -1,15 +1,17 @@
-// The batched decode's driver (docs/concurrent-serving.md), model agnostic: one batch slice
-// of the scheduler for 2 .. max_batch() requests. The arch supplies the pieces that touch
-// its engine (qz_batch_ops): enter, room, round, leave, move, restore.
-// ENTER: each request's continuation goes through the arch's normal generate with a
-// capture slot set (the store / cache restore, the prompt's last rows, then the end state
-// into batch slot j instead of decoding). RUN: rounds over the running streams, each
-// emitting with the solo semantics (qz_bemit: max_new, stop ids, a refused callback),
-// per-stream abort, a yield after the first round, the arch's room check (pages, context).
-// A stream that ends leaves between rounds (its request completes at once:
-// sched.batch_left) and the ones above it move down a slot. LEAVE: the arch commits the
-// stream's pending rows and parks the sequence (the store entry a later solo or batched
-// resume binds). The last stream standing yields: the core resumes it solo.
+// The batched decode's driver (docs/concurrent-serving.md), model agnostic: one batch of
+// the scheduler, from 2 up to max_batch() requests, a step loop. The arch supplies the
+// pieces that touch its engine (qz_batch_ops): enter, room, round, leave, swap, restore.
+// ENTER: each request goes through the arch's normal generate with a capture slot set
+// (the store / cache restore or its prefill, then the end state into batch slot j instead
+// of decoding). RUN: rounds over the running streams, each emitting with the solo
+// semantics (qz_bemit: max_new, stop ids, a refused callback), per-stream abort, the
+// arch's room check (pages, context); between rounds queued batchable requests join
+// (their prefill runs in pieces with rounds between: batch_tick) and exclusive work (an
+// image encode) runs. A stream that ends leaves between rounds (its request completes at
+// once: sched.batch_left) and the ones above it move down a slot. LEAVE: the arch commits
+// the stream's pending rows and parks the sequence (the store entry a later turn binds).
+// The last stream standing leaves with hand set: the arch keeps its slot, which its
+// continuation adopts as the live state, and the core resumes it solo.
 #pragma once
 
 #include "arch.h"
@@ -29,7 +31,7 @@ inline bool qz_batch_log() { static const bool on = qz_env_on("QZ_SCHED_LOG"); r
 struct qz_bstream {
     qz_req * r = nullptr;
     int rid = 0;                      // r->id, for the log once r may be gone
-    int slot = -1, set = -1;          // its batch slot (moves down as streams leave), its index in the slice
+    int slot = -1, set = -1;          // its batch slot (moves down as streams leave), its index in the batch
     int pos = 0, anchor = 0;          // its next round's first row and token
     int tpos = 0, tn = 0;             // its last round: rows tpos .. tpos + tn - 1
     bool end = false;
@@ -38,7 +40,7 @@ struct qz_bstream {
                                       // keep its slot as the live state instead of parking it
     int stop = 0;                     // qz_stats::stop once end
     int32_t stop_id = 0;              // the stop id that ended it (stop 1)
-    std::vector<int32_t> gen;         // emitted this slice
+    std::vector<int32_t> gen;         // emitted in this batch
     int rounds = 0, rows = 0;         // rounds run, rows accepted
 };
 
@@ -74,11 +76,11 @@ inline int qz_batch_generate(qz_ctx * c, qz_req & r, qz_stats & st) {
 }
 
 template <class S> struct qz_batch_ops {
-    // request b.r (b.set its index in the slice) into batch slot j: true when it runs in the batch, else its slice result
-    // is in b.stop, r.st and r.rc (a prefill abort, yield or failure)
+    // request b.r (b.set its index in the batch) into batch slot j: true when it runs in the batch, else its result
+    // is in b.stop, r.st and r.rc (a prefill abort, stop or failure)
     std::function<bool(S & b, int j)> enter;
     std::function<void()> begin;                       // after the enters (optional)
-    std::function<bool(S & b)> room;                   // its next round fits (pages, context); false: it yields
+    std::function<bool(S & b)> room;                   // its next round fits (pages, context); false: it leaves (stop 5) and continues solo
     std::function<void(std::vector<S *> & L)> round;   // one round of the running streams, L[j] in slot j
     int min_round = 1;                                 // the fewest streams round() takes (a tick with fewer runs none)
     std::function<void(S & b)> leave;                  // commit, park, free its slot
@@ -88,7 +90,7 @@ template <class S> struct qz_batch_ops {
     std::function<std::string()> prof;                 // QZ_SCHED_LOG: the arch's round breakdown (optional)
 };
 
-// one batch slice: B holds a default stream per request
+// one batch: B holds a default stream per request
 template <class S>
 void qz_batch_run(qz_ctx * c, qz_req * const * rs, int n, std::vector<S> & B, const qz_batch_ops<S> & ops,
                   const std::function<bool()> & aborted) {
@@ -123,7 +125,7 @@ void qz_batch_run(qz_ctx * c, qz_req * const * rs, int n, std::vector<S> & B, co
     // a round during an enter (the arch's prefill calls it between its pieces) of the
     // running streams that have not ended; false when none runs. One that ends here
     // completes at once (its request held alive, sched.batch_left hold) and parks after
-    // the enter; one out of room (stop 5, a yield) leaves after the enter as a whole
+    // the enter; one out of room (stop 5) leaves after the enter as a whole
     auto tick = [&]() -> bool {
         std::vector<S *> R;
         const bool ab = aborted();
@@ -153,9 +155,9 @@ void qz_batch_run(qz_ctx * c, qz_req * const * rs, int n, std::vector<S> & B, co
         c->batch_tick = nullptr;
         return ok;
     };
-    // ENTER: requests that decode first (a resume is cheap), then those still in their
-    // prefill (new ones, or one that yielded before its first token), whose prefill then
-    // runs with the others already decoding (batch_tick)
+    // ENTER: requests that decode first (a continuation is cheap), then those still in
+    // their prefill (new ones, or one that stopped before its first token), whose prefill
+    // then runs with the others already decoding (batch_tick)
     std::vector<int> order;
     for (int pass = 0; pass < 2; pass++)
         for (int k = 0; k < n; k++)
@@ -174,8 +176,8 @@ void qz_batch_run(qz_ctx * c, qz_req * const * rs, int n, std::vector<S> & B, co
     }
     if (ops.begin) ops.begin();
     t1 = clk::now();
-    // leaves every ended stream (its request's slice ends right then); the streams above
-    // move down a slot
+    // leaves every ended stream (its request completes, or continues, right then); the
+    // streams above move down a slot
     auto drop_ended = [&] {
         const auto a = clk::now();
         for (size_t j = 0; j < L.size();) {
@@ -193,9 +195,9 @@ void qz_batch_run(qz_ctx * c, qz_req * const * rs, int n, std::vector<S> & B, co
     };
     // between rounds: queued batchable requests join while slots are free (continuous
     // batching). A joiner takes a batch index no running stream uses; one whose enter
-    // fails (a prefill abort or yield) ends its slice at once.
+    // fails (a prefill abort or failure) ends at once.
     auto join = [&] {
-        if (!c->batch_joins() || (int) L.size() >= mb || B.size() + mb > B.capacity()) return;
+        if ((int) L.size() >= mb || B.size() + mb > B.capacity()) return;
         const std::vector<qz_req *> J = c->sched.take_joiners(mb - (int) L.size());
         if (J.empty()) return;
         for (qz_req * rp : J) {
@@ -225,16 +227,15 @@ void qz_batch_run(qz_ctx * c, qz_req * const * rs, int n, std::vector<S> & B, co
     };
     // RUN
     for (;;) {
-        // a yield ends the slice after its first round at the earliest: a batch slice that
-        // made no progress would come straight back (the members stay batchable)
-        const bool ab = aborted(), yl = rounds > 0 && c->yield_flag.load() != 0;
+        // a stream out of room (pages, context) leaves with stop 5 and continues solo
+        const bool ab = aborted();
         for (S * b : L) {
             if (b->r->abort || ab) { b->end = true; b->stop = 2; }
-            else if (yl || !ops.room(*b)) { b->end = true; b->stop = 5; }
+            else if (!ops.room(*b)) { b->end = true; b->stop = 5; }
         }
         drop_ended();
-        if (c->batch_steps()) c->sched.run_fns();   // an image encode between rounds
-        if (!ab && !(rounds > 0 && c->yield_flag.load() != 0)) {
+        c->sched.run_fns();   // an image encode between rounds
+        if (!ab) {
             join();
             drop_ended();   // a stream can end in a joiner's prefill ticks (completed there:
                             // its caller may be gone), it must not run another round
@@ -245,7 +246,7 @@ void qz_batch_run(qz_ctx * c, qz_req * const * rs, int n, std::vector<S> & B, co
         rd_ms += ms(r0, clk::now());
         rounds++;
     }
-    // the last stream (or none): a yield, the core resumes it solo
+    // the last stream (or none) continues solo, from its slot (hand)
     for (S * b : L) { b->end = true; b->stop = 5; b->hand = L.size() == 1 && !aborted() && qz_env_int("QZ_BATCH_HAND", 1) != 0; }
     drop_ended();
     ops.restore();
@@ -263,10 +264,10 @@ void qz_batch_run(qz_ctx * c, qz_req * const * rs, int n, std::vector<S> & B, co
         for (S & b : B) fprintf(stderr, " %d(%.2f/rnd, stop %d)", (int) b.gen.size(),
                                 b.rounds ? (double) b.rows / b.rounds : 0.0, b.stop);
         // rounds also run inside the enters (a joiner's prefill): the rate counts the
-        // whole slice, the ms per round only the run's own rounds
+        // whole batch, the ms per round only the run's own rounds
         const double all_ms = ms(t0, t2) - lv_ms;
         const int run_rounds = rounds - ticks;
-        fprintf(stderr, ", run %.1f ms (%.1f t/s over the slice; %.2f ms/rnd, %.2f in round%s), leave %.1f ms\n", run_ms,
+        fprintf(stderr, ", run %.1f ms (%.1f t/s over the batch; %.2f ms/rnd, %.2f in round%s), leave %.1f ms\n", run_ms,
                 all_ms > 0 ? ntok * 1000.0 / all_ms : 0.0, run_rounds ? run_ms / run_rounds : 0.0, rounds ? rd_ms / rounds : 0.0,
                 ops.prof ? ops.prof().c_str() : "", lv_ms);
     }

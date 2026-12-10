@@ -1,7 +1,7 @@
 // The swap policy around the sequence store (kv sessions phase 1-2), shared by the archs:
 // which resident sequence is saved when a new request takes the engine (qz_seq_swap_out),
 // which stored entry a prompt restores and at which restore point (qz_seq_swap_in), and
-// how a batched stream's sequence parks from its slot at the slice's leave (qz_seq_park).
+// how a batched stream's sequence parks from its slot at its leave (qz_seq_park).
 // qz_seq_store's own algorithms (eviction, pages, ensure) stay in core/seq_store.h; the
 // arch supplies the policy's model pieces through qz_seq_swap_hooks.
 #pragma once

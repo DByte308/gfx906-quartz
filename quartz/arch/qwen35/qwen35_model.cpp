@@ -126,8 +126,8 @@ struct q35_ctx : qz_ctx {
                   qz_stats * out, const qz_sampling_c * smp) override;
     void abort() override { eng.abort_flag = 1; }
     void clear_abort() override { eng.abort_flag = 0; }
-    // text requests yield (the decode loops and the batched prefill's chunk
-    // boundaries); image requests ignore the flag (qz_run nulls eng.yflag for them).
+    // a request stops on the yield flag (the decode loops and the batched prefill's chunk
+    // boundaries), image requests too: the continuation rebuilds the image rows
     bool supports_yield() const override { return true; }
     // the batched decode of 2-3 text requests, greedy or sampled: the multi-stream verify (its
     // contexts: ds.vf), the p2p link, drafts from the MTP layer, and the sequence pool (a
@@ -142,8 +142,6 @@ struct q35_ctx : qz_ctx {
         qz_sampling ms;
         return mvb_ok() && pf_ok && (r.greedy || qz_sampling_from_c(&r.smp, ms)) && (r.images.empty() || vis) && r.n_prompt >= 32;
     }
-    bool batch_joins() const override { return true; }   // an enter between rounds (its prefill included)
-    bool batch_steps() const override { return true; }   // a step loop: encodes run between its rounds
     void decode_batch(qz_req * const * rs, int n) override;   // mvs_batch.h
     int    vision_attach(const char * mmproj) override;
     int    image_add(const void * bytes, size_t n, int * nx, int * ny) override;
@@ -606,7 +604,7 @@ static int qz_run(q35_ctx * c, const std::vector<int32_t> & p, int max_new, cons
                   const qz_mm_view * mm = nullptr, const std::vector<uint64_t> * row_hash = nullptr) {
     const int P = (int) p.size();
     c->last_cached = 0;
-    // this run yields where it reads the abort flag (image requests too: the resume
+    // this run stops where it reads the abort flag (image requests too: the continuation
     // rebuilds the image rows). A fresh request has no slice snapshot to supersede.
     c->eng.yflag = &c->yield_flag;
     if (c->req_slice == 0) c->res.y_prev = -1;
