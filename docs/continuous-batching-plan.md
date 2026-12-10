@@ -507,6 +507,47 @@ Updated 16-row round projection (pos 4116, sparse, card 0):
 - MoE (40 layers, piece 2c): **11.68 ms** (8-row: 7.65 ms)
 - **Projected 16-row round total: ~24.5 ms** (under the ~26 ms target needed for the 2×8 DFlash2 throughput gain, vs 2 × 15.0 ms = 30.0 ms for two sequential 8-row rounds). Note: standalone dense + GDN is 1.45–1.47× (0.4–0.5 ms above the 1.40× piece-3 target) due to the `120 × 512` VALU/LDS floor on `qkvz` and 2× `mx` traffic on sparse `wkv_idx`, while the full 16-row round stays comfortably below 26 ms.
 
+#### Wide verify, piece 4: the round (2026-12-10)
+
+`q4w_enqueue` (`qwen4_wide.h`) chains the pieces in the graph verifier's order (embedding,
+PLE, per sublayer the mix, GDN or attention, MoE, the exchange, then the head) over R <= 16
+rows from NS streams. `q4c_engine::wide_round` binds each row to its stream's slot (page
+table, rope, recurrent state, replay buffers), fills the meta (positions, tokens, PLE rows,
+n_rep per stream, flash splits per row: the stream's own, 33 once indexed or 60), and
+launches one HIP graph per card per shape (R, NS, indexed), or the kernels directly
+sublayer by sublayer across the cards. Each row's flash splits follow its stream's choice
+in the graph verifier (`q4w_meta.nsr`).
+
+`QZ_Q4_MSCHK=7`: streams are slots holding copies of the live sequence at the anchor, with
+private tail pages and their own tokens. Two rounds, the second at each stream's own
+accepted count (rows replayed). Every row's final residual and picked token equal to the
+graph verifier's T8 round on that stream's tokens: `ok` for 2x8, 4x4, 8x2, 1+3+4+8, 8x1,
+2x1, 4x1, 6x1, at pos 276 and 4116 (two runs). Modes 1 and 2 still `ok`.
+
+Measured round (graph, ms, wall clock with the host side):
+
+| rows (streams x rows) | pos 276 | pos 4116 | batch megakernel, same streams (4116) | solo T8 (4116) |
+|---|---|---|---|---|
+| 2 x 1 | 10.65 | 11.55 | Bd2 8.27 | |
+| 4 x 1 | 12.32 | 13.34 | Bd4 11.62 | |
+| 6 x 1 | 13.79 | 14.77 | Bd6 15.22 | |
+| 8 x 1 | 15.26 | 16.26 | Bd8 19.20 | |
+| 16 (2x8, 4x4, 8x2, 1+3+4+8) | 20.3-20.7 | 21.9-22.2 | | 14.98 |
+
+The 16-row round is ~22 ms, under the ~25 ms projection. A row costs ~0.7-0.8 ms (the
+megakernel ~1.7), on a fixed ~10 ms. Without drafts it already beats the megakernel from
+6 streams (8 streams: 492 t/s against 417). With DFlash2 at 8 streams x 2 rows (~1.85
+tokens a stream, the drafter ~3-4 ms): ~8 x 1.85 / 25.5 ms ~ 580 t/s, against 417 today.
+
+Serving: `QZ_Q4_WIDE=k` runs batch rounds of k streams or more as wide rounds (one row a
+stream until DFlash2). The batch gate (9 greedy requests at once against their solo
+outputs, aborts, seeded sampling twice) passes with `QZ_Q4_WIDE=2`. Off by default; 6 is
+where it starts paying without drafts.
+
+Next, piece 5 (DFlash2 in batches): the drafter's context per slot (its taps: the wide
+`k_w_hc_up` takes a tap index, unused so far), one drafter pass for all streams, rows per
+stream by acceptance within 16, and the accept / rollback per stream (n_rep, pos).
+
 #### Later optimizations (parked 2026-12-10; after the wide round and DFlash2 work)
 
 Not on the critical path; each needs its own bit check and before/after timing.

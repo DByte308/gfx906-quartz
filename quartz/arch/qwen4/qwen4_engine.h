@@ -38,6 +38,15 @@ struct q4c_card {
     hipStream_t v8_st = nullptr;
     hipGraphExec_t v8_graph[4] = {nullptr, nullptr, nullptr, nullptr}; // [0..1]=T8 dense/sparse, [2..3]=T4 dense/sparse
     int ncu = 0;
+    // the wide round (q4w_*, docs/continuous-batching-plan.md): allocated on first use
+    q4c_args w_rows[QW_G]{};          // each row's buffers (rows 0 .. Q4_TMAX - 1: the verify rows')
+    q4c_args w_args[QW_G]{};          // the bound args (row buffers + its slot's)
+    int w_bound[QW_G] = {};           // the slot each row is bound to (-1 none)
+    q4c_args * w_args_d = nullptr;
+    q4w_ws * w_ws = nullptr;
+    q4w_meta * w_meta_d = nullptr, * w_meta_h = nullptr;
+    int * w_best_d = nullptr, * w_best_h = nullptr;
+    std::vector<std::pair<int, hipGraphExec_t>> w_graph;   // by shape key
 };
 
 struct q4c_engine : qr_engine {
@@ -126,6 +135,10 @@ struct q4c_engine : qr_engine {
             }
             for (int sl = 0; sl < Q4_BMAX; ++sl)
                 if (Y[c].slot_rope3[sl]) { on(c); (void) qz_dfree(Y[c].slot_rope3[sl]); Y[c].slot_rope3[sl] = nullptr; }
+            for (auto & g : Y[c].w_graph) { on(c); (void) hipGraphExecDestroy(g.second); }
+            Y[c].w_graph.clear();
+            if (Y[c].w_meta_h) { (void) hipHostFree(Y[c].w_meta_h); Y[c].w_meta_h = nullptr; }
+            if (Y[c].w_best_h) { (void) hipHostFree(Y[c].w_best_h); Y[c].w_best_h = nullptr; }
         }
     }
 
@@ -665,6 +678,182 @@ struct q4c_engine : qr_engine {
             }
         }
         batch_bound_S = 0;   // the rows rebind to the slot's rope
+        wide_unbind();
+    }
+
+    // ---- the wide round ----
+    bool wide_on = false;
+    bool wide_graphs = true;
+
+    // the 16 rows' buffers on every card: the verify rows', then QW_G - Q4_TMAX more as they
+    // are allocated (the same sizes)
+    void wide_init() {
+        if (wide_on) return;
+        wide_graphs = !qz_env_on("QZ_NO_GRAPHS") && qz_link == QZ_LINK_P2P;
+        for (int c = 0; c < QZ_NC; ++c) {
+            on(c);
+            auto & Q = Y[c];
+            const auto & K = C[c];
+            const int nvl = Q.h.nvl;
+            for (int t = 0; t < QW_G; ++t) {
+                Q.w_bound[t] = -1;
+                if (t < Q4_TMAX) { Q.w_rows[t] = Q.rows[t]; continue; }
+                auto & S = Q.w_rows[t];
+                S = Q.rows[1];
+                S.R = alloc<float>(HCD, false);
+                S.inv = alloc<float>(HC, false);
+                S.li = alloc<float>(HCR + HC, false);
+                S.inj = alloc<float>(HC, false);
+                S.mixed = alloc<float>(D, false);
+                S.y = alloc<float>((size_t) K.ly[q4_layer_begin(c)].qkvz.N + 2 * QR_HVL, false);
+                S.conv = alloc<float>(QR_CCHL, false);
+                S.fo = alloc<float>(QR_HVL * SS, false);
+                S.qg = alloc<float>((size_t) QR_HQL * 2 * HD, false);
+                S.kr = alloc<float>(HD, false);
+                S.vr = alloc<float>(HD, false);
+                S.ao = alloc<float>((size_t) QR_HQL * HD, false);
+                S.part = alloc<float>(D, false);
+                S.aq8k = alloc<int8_t>(HCD, false);
+                S.as8k = alloc<float>(HCD / 32, false);
+                S.q16 = alloc<__half>((size_t) QR_HQL * HD, false);
+                S.fl_pm = alloc<float>((size_t) QR_HQL * Q4_FL_NS, true);
+                S.fl_pl = alloc<float>((size_t) QR_HQL * Q4_FL_NS, true);
+                S.fl_pacc = alloc<float>((size_t) QR_HQL * Q4_FL_NS * HD, true);
+                if (sparse_attention) {
+                    S.index_q = alloc<float>(NIDX * IDXD, false);
+                    S.index_scores = alloc<float>(capacity / CRATIO, false);
+                    S.index_keep = alloc<uint8_t>(capacity / CRATIO, false);
+                    S.index_list = alloc<int>(capacity / CRATIO + 1, false);
+                }
+                S.logits_r = alloc<float>(NE, false);
+                S.g = alloc<float>(CY_ACT, false);
+                S.u = alloc<float>(CY_ACT, false);
+                S.sg = alloc<float>(1, false);
+                S.emb = alloc<float>(D, false);
+                S.key = alloc<float>(HCD, false);
+                S.val = alloc<float>(D, false);
+                S.logits = q4_owns_head(c) ? alloc<float>(nvl, false) : nullptr;
+                S.best_v = alloc<float>(Q.ncu + 1, false);
+                S.best_i = alloc<int>(Q.ncu + 1, false);
+            }
+            Q.w_args_d = alloc<q4c_args>(QW_G, false);
+            Q.w_ws = alloc<q4w_ws>(1, true);
+            Q.w_meta_d = alloc<q4w_meta>(1, true);
+            Q.w_best_d = alloc<int>(QW_G, true);
+            QR_CHECK(hipHostMalloc(&Q.w_meta_h, sizeof(q4w_meta), hipHostMallocDefault));
+            QR_CHECK(hipHostMalloc(&Q.w_best_h, QW_G * sizeof(int), hipHostMallocDefault));
+        }
+        wide_on = true;
+    }
+
+    // drop the wide round's bindings (a slot's table or image rope changed)
+    void wide_unbind() {
+        for (int c = 0; c < QZ_NC; ++c)
+            for (int t = 0; t < QW_G; ++t) Y[c].w_bound[t] = -1;
+    }
+
+    // One wide round: NS streams, stream s on slot slots[s] with nrow[s] rows (its anchor
+    // and drafts: toks[sb[s] ..], positions pos0[s] ..), prev1 / prev2 the two tokens before
+    // its anchor, n_rep[s] its rows accepted in its previous round (replayed first). Rows
+    // past nrow[s] - 1 are staged for the next round's replay. best_out: each row's argmax
+    // (else each row's logits). R = sum nrow <= QW_G, every nrow[s] <= Q4_TMAX.
+    void wide_round(int NS, const int * slots, const int * nrow, const int * toks, const int * pos0,
+                    const int * prev1, const int * prev2, const int * n_rep, int * best_out) {
+        wide_init();
+        q4w_meta & m = *Y[0].w_meta_h;
+        m = q4w_meta{};
+        m.NS = NS;
+        int R = 0;
+        bool sp_any = false;
+        constexpr int NS_SP_MAX = (QSA_KEEP * CRATIO + CRATIO - 1 + Q4_FL_TP - 1) / Q4_FL_TP;
+        const int ns = Y[0].ncu < Q4_FL_NS ? Y[0].ncu : Q4_FL_NS;
+        int row_slot[QW_G];
+        for (int s = 0; s < NS; ++s) {
+            const int T = nrow[s];
+            if (T < 1 || T > Q4_TMAX || R + T > QW_G) throw qr_error{};
+            m.sb[s] = R;
+            m.n_rep[s] = n_rep[s];
+            const bool sp = sparse_attention && (pos0[s] + T - 1) >= QSA_FIRST;
+            sp_any |= sp;
+            const int nsr = (sp && Y[0].h.index_gather && NS_SP_MAX < ns) ? NS_SP_MAX : ns;
+            for (int t = 0; t < T; ++t) {
+                const int r = R + t;
+                m.pos[r] = pos0[s] + t;
+                m.tok[r] = toks[r];
+                m.nsr[r] = nsr;
+                const int p1 = t >= 1 ? toks[r - 1] : prev1[s];
+                const int p2 = t >= 2 ? toks[r - 2] : (t == 1 ? prev1[s] : prev2[s]);
+                q40_ple_rows(toks[r], p1, p2, hp, m.rows[r].r);
+                row_slot[r] = slots[s];
+            }
+            R += T;
+        }
+        m.sb[NS] = R;
+        m.R = R;
+        m.write_best = best_out ? 1 : 0;
+        for (int c = 0; c < QZ_NC; ++c) {
+            on(c);
+            auto & Q = Y[c];
+            bool re = false;
+            for (int r = 0; r < R; ++r) {
+                if (Q.w_bound[r] == row_slot[r]) continue;
+                const int sl = row_slot[r];
+                q4c_args & dst = Q.w_args[r];
+                dst = Q.w_rows[r];
+                dst.ptab = Q.slot_ptab_d[sl];
+                dst.rope_shift = slot_rope_shift[sl];
+                dst.rope3 = slot_rope3_n[sl] ? Q.slot_rope3[sl] : nullptr;
+                dst.rope3_n = slot_rope3_n[sl];
+                bind_slot_recr(c, sl, dst);
+                Q.w_bound[r] = sl;
+                re = true;
+            }
+            if (re) QR_CHECK(hipMemcpy(Q.w_args_d, Q.w_args, (size_t) R * sizeof(q4c_args), hipMemcpyHostToDevice));
+            if (c > 0) *Q.w_meta_h = m;
+            QR_CHECK(hipMemcpyAsync(Q.w_meta_d, Q.w_meta_h, sizeof(q4w_meta), hipMemcpyHostToDevice, Q.v8_st));
+        }
+        const auto launch_of = [&](int c) {
+            q4w_launch k;
+            k.Ah = &Y[c].h; k.Ap = Y[c].w_args_d; k.ws = Y[c].w_ws; k.wm = Y[c].w_meta_d;
+            k.R = R; k.NS = NS; k.sp = sp_any; k.ncu = Y[c].ncu; k.ob = Y[c].w_best_d; k.st = Y[c].v8_st;
+            return k;
+        };
+        const int key = R | (NS << 8) | ((sp_any ? 1 : 0) << 16);
+        bool use_gr = wide_graphs;
+        hipGraphExec_t ge[QZ_NC] = {};
+        for (int c = 0; c < QZ_NC && use_gr; ++c) {
+            auto & Q = Y[c];
+            for (auto & g : Q.w_graph) if (g.first == key) ge[c] = g.second;
+            if (ge[c]) continue;
+            on(c);
+            const q4w_launch k = launch_of(c);
+            const hipError_t err = qz_graph_capture(Q.v8_st, hipStreamCaptureModeThreadLocal, ge[c], [&] {
+                q4w_enqueue(k);
+                return hipGetLastError();
+            });
+            if (err != hipSuccess) {
+                fprintf(stderr, "qwen4 wide: graph capture failed on card %d (%s); running direct\n", c, hipGetErrorString(err));
+                wide_graphs = use_gr = false;
+                break;
+            }
+            Q.w_graph.push_back({key, ge[c]});
+        }
+        if (use_gr) {
+            for (int c = 0; c < QZ_NC; ++c) { on(c); QR_CHECK(hipGraphLaunch(ge[c], Y[c].v8_st)); }
+        } else {   // sublayer by sublayer across the cards: neither queue fills while the other waits
+            q4w_launch k[QZ_NC];
+            for (int c = 0; c < QZ_NC; ++c) k[c] = launch_of(c);
+            for (int part = -1; part <= 2 * NL; ++part)
+                for (int c = 0; c < QZ_NC; ++c) { on(c); q4w_enqueue_part(k[c], part); }
+            QR_CHECK(hipGetLastError());
+        }
+        if (best_out) {
+            on(0);
+            QR_CHECK(hipMemcpyAsync(Y[0].w_best_h, Y[0].w_best_d, (size_t) R * sizeof(int), hipMemcpyDeviceToHost, Y[0].v8_st));
+        }
+        for (int c = 0; c < QZ_NC; ++c) { on(c); QR_CHECK(hipStreamSynchronize(Y[c].v8_st)); }
+        for (int c = 0; c < QZ_NC; ++c) { on(c); qz_xerr_check(c, Y[c].h.xerr, (long long) pos0[0]); }
+        if (best_out) memcpy(best_out, Y[0].w_best_h, (size_t) R * sizeof(int));
     }
 
     void bind_slot_recr(int c, int sl, q4c_args & dst) const {

@@ -19,6 +19,8 @@ struct q4w_meta {
     int tok[QW_MAX] = {};        // input token per row
     q4c_rows rows[QW_MAX] = {};  // PLE n-gram table rows per row
     int write_best = 0;          // 1 = argmax exchange, 0 = write full logits
+    int nsr[QW_MAX] = {};        // the row's flash splits (0: the launch's ns); its stream's
+                                 // in the graph verifier: Q4_FL_NS, or fewer once indexed
 };
 
 // ---- attention block (after the K/V and indexer projections) ----
@@ -168,6 +170,7 @@ __global__ void __launch_bounds__(512) k_w_flash(const q4c_args * Ap, const q4w_
     const int t = blockIdx.y;
     const q4c_args & A = Ap[t];
     const int pos = wm->pos[t];
+    if (wm->nsr[t] > 0) ns = wm->nsr[t];
     const bool use_sp = L.index.raw && pos >= QSA_FIRST;
     const uint8_t * keep_t = use_sp ? A.index_keep : nullptr;
     const int * list_t = (use_sp && A.index_gather) ? A.index_list : nullptr;
@@ -183,6 +186,7 @@ __global__ void __launch_bounds__(256) k_w_flash_reduce(const q4c_args * Ap, con
     const int t = u / QR_HQL, h = u % QR_HQL;
     const q4c_args & A = Ap[t];
     const int pos = wm->pos[t];
+    if (wm->nsr[t] > 0) ns = wm->nsr[t];
     const bool row_g = Ap[0].L[il].index.raw && A.index_gather && pos >= QSA_FIRST;
     const int npv = row_g ? A.index_list[0] * CRATIO + (pos + 1) % CRATIO : (pos + 1);
     const int ntile = (npv + Q4_FL_TP - 1) / Q4_FL_TP;
@@ -1164,4 +1168,108 @@ __global__ void __launch_bounds__(512) k_w_gdn_quant(const q4c_args * Ap, q4w_ws
         if (tid < 2 * QR_HVL)
             L.gdn_rep_ba[(size_t) (local_t - 1) * 2 * QR_HVL + tid] = Ap[t].y[NQ + tid];
     }
+}
+
+// ---- The wide round: 40 layers and the head over R <= QW_G rows from NS streams ----
+// The graph verifier's sequence (q4_vg_enqueue) with the wide kernels; per card, the rows'
+// args Ap (each its slot's page table, rope shift, recurrent state and replay buffers), the
+// meta wm (positions, streams, n_rep per stream, tokens, PLE rows, flash splits per row).
+// part -1: the embedding; part 0 .. 2 NL - 1: sublayer part (PLE before part 2 PLE_LAYER),
+// its exchange included; part 2 NL: the head (its mix, the vocabulary, the argmax).
+// Every row bit-equal to the graph verifier's for its stream (QZ_Q4_MSCHK=7).
+struct q4w_launch {
+    const q4c_args * Ah;   // host copy of row 0's args (the layers' weights)
+    const q4c_args * Ap;   // device: the R rows' args
+    q4w_ws * ws;
+    const q4w_meta * wm;   // device
+    int R = 0, NS = 0;
+    bool sp = false;       // any row past QSA_FIRST (the indexer's query projections)
+    int ncu = 60;
+    int * ob = nullptr;    // the picked tokens (write_best)
+    hipStream_t st = 0;
+};
+
+static inline void q4w_enqueue_part(const q4w_launch & k, int part) {
+    const q4c_args & Ah = *k.Ah;
+    const q4c_args * Ap = k.Ap;
+    q4w_ws * ws = k.ws;
+    const q4w_meta * wm = k.wm;
+    const int R = k.R, NS = k.NS;
+    hipStream_t st = k.st;
+    if (part < 0) {
+        hipLaunchKernelGGL(k_w_embed, dim3(D / 256, R), dim3(256), 0, st, Ap, ws, wm);
+        return;
+    }
+    const int sub_i = part;
+    const bool is_head = (sub_i == 2 * NL);
+    const int il = sub_i >> 1, slot = sub_i & 1;
+    if (!is_head && slot == 0 && il == PLE_LAYER) {
+        hipLaunchKernelGGL(k_w_ple_commit, dim3(HCD / 256, NS), dim3(256), 0, st, Ap, wm);
+        hipLaunchKernelGGL(k_w_ple_gather, dim3(R * PLE_HEADS), dim3(PLE_DIM), 0, st, Ap, wm);
+        hipLaunchKernelGGL((k_v8_quant_d<1, q4w_ws>), dim3(R), dim3(512), 0, st, Ap, ws, -1);
+        hipLaunchKernelGGL((k_w_gemv_2k<3>), dim3(120), dim3(512), 0, st, Ap, ws,
+                           (const char *) Ah.ple_key.v, Ah.ple_key.s, HCD, R);
+        hipLaunchKernelGGL((k_w_gemv_2k<4>), dim3(120), dim3(512), 0, st, Ap, ws,
+                           (const char *) Ah.ple_value.v, Ah.ple_value.s, D, R);
+        hipLaunchKernelGGL(k_w_ple_gate, dim3(R), dim3(512), 0, st, Ap, ws);
+        hipLaunchKernelGGL(k_w_ple_conv, dim3(HCD / 256, NS), dim3(256), 0, st, Ap, ws, wm);
+    }
+    const q4c_layer & L = Ah.L[is_head ? 0 : il];
+    const float * nw = is_head ? Ah.head_norm : L.hc_norm[slot];
+    const qw & di = is_head ? Ah.head_down : L.hc_di[slot];
+    const qw & up = is_head ? Ah.head_up   : L.hc_up[slot];
+    const bool pre_q = sub_i > 0 && sub_i != 2 * PLE_LAYER;
+    if (!pre_q)
+        hipLaunchKernelGGL(k_v8_prequant, dim3(R), dim3(512), 0, st, Ap, nw);
+    hipLaunchKernelGGL(k_w_hc_di, dim3(120), dim3(512), 0, st, Ap, (const char *) di.v, di.s, di.ldv, di.N, R);
+    hipLaunchKernelGGL(k_w_quant_hcr, dim3(2), dim3(512), 0, st, Ap, ws, !is_head ? 1 : 0, R);
+    hipLaunchKernelGGL(k_w_hc_up, dim3(2 * (D / 32)), dim3(256), 0, st, Ap, ws, nw,
+                       (const char *) up.v, up.s, up.ldv, -1, R);
+    if (is_head) {
+        hipLaunchKernelGGL(k_w_vocab, dim3(120), dim3(512), 0, st, Ap, ws, wm, R);
+        hipLaunchKernelGGL(k_w_argmax, dim3(1), dim3(QW_G * 64), 0, st, Ap, ws, wm, k.ob, R, 60);
+        return;
+    }
+    if (slot == 0) {
+        if (L.recr) {
+            constexpr int NQ = QR_CCHL + QR_HVL * SS;
+            hipLaunchKernelGGL((k_w_gemv_2k<0>), dim3(120), dim3(512), 0, st, Ap, ws, (const char *) L.qkvz.v, L.qkvz.s, NQ, R);
+            hipLaunchKernelGGL(k_w_ba, dim3(2 * ((2 * QR_HVL + 3) / 4)), dim3(256), 0, st, Ap, ws, il, R);
+            hipLaunchKernelGGL(k_w_conv1d, dim3((QR_CCHL + 255) / 256, NS), dim3(256), 0, st, Ap, wm, il);
+            hipLaunchKernelGGL(k_w_gdn_step, dim3(2 * QR_HVL, NS), dim3(512), 0, st, Ap, wm, il);
+            hipLaunchKernelGGL(k_w_gdn_quant, dim3(R), dim3(512), 0, st, Ap, ws, wm, il);
+            hipLaunchKernelGGL((k_w_gemv_2k<1>), dim3(120), dim3(512), 0, st, Ap, ws, (const char *) L.ssm_out.v, L.ssm_out.s, D, R);
+        } else {
+            constexpr int NQ_A = QR_HQL * 2 * HD;
+            hipLaunchKernelGGL((k_w_gemv_2k<2>), dim3(120), dim3(512), 0, st, Ap, ws, (const char *) L.wq.v, L.wq.s, NQ_A, R);
+            const int idx_rows = L.index.raw ? (k.sp ? (NIDX + 1) * IDXD : IDXD) : 0;
+            const int wkv_rows = 2 * HD + idx_rows;
+            if (k.sp) hipLaunchKernelGGL((k_w_wkv_idx<true>), dim3((wkv_rows + 3) / 4), dim3(256), 0, st, Ap, ws, wm, il, R);
+            else      hipLaunchKernelGGL((k_w_wkv_idx<false>), dim3((wkv_rows + 3) / 4), dim3(256), 0, st, Ap, ws, wm, il, R);
+            hipLaunchKernelGGL(k_w_qknorm_rope, dim3(R * (QR_HQL + 1)), dim3(512), 0, st, Ap, wm, il);
+            if (L.index.raw) {
+                hipLaunchKernelGGL(k_w_qsa_pool_query, dim3(R), dim3(512), 0, st, Ap, wm, il, 1);
+                if (k.sp) {
+                    hipLaunchKernelGGL(k_w_qsa_score, dim3(k.ncu, NS), dim3(QW_SROWS * 64), 0, st, Ap, wm, il);
+                    hipLaunchKernelGGL(k_w_qsa_select_compact, dim3(R), dim3(512), 0, st, Ap, wm, il);
+                }
+            }
+            const int ns = k.ncu < Q4_FL_NS ? k.ncu : Q4_FL_NS;   // a row's own (wm->nsr) may be fewer
+            hipLaunchKernelGGL(k_w_flash, dim3(ns, R), dim3(512), 0, st, Ap, wm, il, ns);
+            hipLaunchKernelGGL(k_w_flash_reduce, dim3(R * QR_HQL), dim3(256), 0, st, Ap, wm, il, ns);
+            hipLaunchKernelGGL((k_v8_quant_d<2, q4w_ws>), dim3(R), dim3(512), 0, st, Ap, ws, -1);
+            hipLaunchKernelGGL((k_w_gemv_2k<1>), dim3(120), dim3(512), 0, st, Ap, ws, (const char *) L.wo.v, L.wo.s, D, R);
+        }
+    } else {
+        q4w_moe<QW_G>(Ap, ws, il, R, st);
+    }
+    const int next_sub = sub_i + 1;
+    const float * next_nw = (next_sub == 2 * PLE_LAYER) ? nullptr
+                          : (next_sub == 2 * NL ? Ah.head_norm : Ah.L[next_sub >> 1].hc_norm[next_sub & 1]);
+    hipLaunchKernelGGL(k_w_exch_sum, dim3(R * HC), dim3(512), 0, st, Ap, ws, next_nw, sub_i, R);
+}
+
+// the whole round on one card (a graph capture's body)
+static inline void q4w_enqueue(const q4w_launch & k) {
+    for (int part = -1; part <= 2 * NL; ++part) q4w_enqueue_part(k, part);
 }

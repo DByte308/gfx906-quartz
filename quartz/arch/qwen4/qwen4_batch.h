@@ -278,7 +278,16 @@ void q4_ctx::decode_batch(qz_req * const * rs, int n) {
         }
         int best_toks[Q4_BMAX] = {};
         const auto pf0 = std::chrono::steady_clock::now();
-        engine.batch_step(S, slots, vtoks, poses, prev1, prev2, any_smp ? nullptr : best_toks);
+        // QZ_Q4_WIDE=k: rounds of k streams or more run as one wide round (qwen4_wide.h),
+        // each stream one row (bit-equal to the batch megakernel's rows)
+        static const int wide_min = qz_env_int("QZ_Q4_WIDE", 0);
+        if (wide_min > 0 && S >= wide_min && engine.Y[0].v8_ws && engine.Y[1].v8_ws) {
+            int nrow[Q4_BMAX], nrep[Q4_BMAX];
+            for (int j = 0; j < S; ++j) { nrow[j] = 1; nrep[j] = 0; }
+            engine.wide_round(S, slots, nrow, vtoks, poses, prev1, prev2, nrep, any_smp ? nullptr : best_toks);
+        } else {
+            engine.batch_step(S, slots, vtoks, poses, prev1, prev2, any_smp ? nullptr : best_toks);
+        }
         pf_step += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pf0).count();
         pf_n++;
         if (engine.use_mtp) {
@@ -1753,6 +1762,119 @@ void q4_ctx::mschk(int anchor, int pos) {
             for (void * x : extra[c]) QR_CHECK(hipFree(x));
         }
     }
+    // QZ_Q4_MSCHK=7: the wide round (E.wide_round) against the graph verifier, per stream.
+    // Streams are slots holding copies of the live sequence at the anchor (their tail pages
+    // private), each with its own rows; two rounds, the second at each stream's own accepted
+    // count (n_rep, rows replayed). Every row's final residual R and picked token must equal
+    // the graph verifier's T8 round on that stream's tokens (rows past the stream's are
+    // causal, so the first T match), and its second round at the same n_rep. Then the
+    // round's time per shape (the graph, median of 5).
+    if (mschk_mode == 7 && E.Y[0].v8_ws && E.Y[1].v8_ws && E.use_batch && pos + 24 < E.capacity && n > 64) {
+        const auto own_tail = [&](int j) {
+            for (int lp = pos >> 6; lp <= (pos + 23) >> 6 && lp < (int) bs[j].tab.size(); ++lp) {
+                const int p = bs[j].tab[lp];
+                const int q = seq.page_fresh();
+                if (q < 0) return false;
+                if (p >= 0) {
+                    for (int c = 0; c < QZ_NC; ++c) {
+                        E.on(c);
+                        for (const auto & bf : seq_bufs[c])
+                            QR_CHECK(hipMemcpy(bf.dev + (size_t) q * bf.slice, bf.dev + (size_t) p * bf.slice, bf.slice, hipMemcpyDeviceToDevice));
+                    }
+                    seq.page_drop(p);
+                }
+                bs[j].tab[lp] = q;
+                for (int c = 0; c < QZ_NC; ++c) E.Y[c].slot_ptab_h[j][lp] = q;
+            }
+            E.set_slot_table(j);
+            return true;
+        };
+        int r1[Q4_BMAX][Q4_TMAX], r2[Q4_BMAX][Q4_TMAX];
+        for (int sI = 0; sI < Q4_BMAX; ++sI)
+            for (int k = 0; k < Q4_TMAX; ++k) {
+                r1[sI][k] = k == 0 ? anchor : E.toks[n - 1 - k - 5 * sI];
+                r2[sI][k] = E.toks[n - 3 - k - 7 * sI];
+            }
+        struct wshape { const char * name; std::vector<int> T; };
+        const wshape shapes[8] = {
+            {"2x8", {8, 8}}, {"4x4", {4, 4, 4, 4}}, {"8x2", {2, 2, 2, 2, 2, 2, 2, 2}},
+            {"1+3+4+8", {1, 3, 4, 8}}, {"8x1", {1, 1, 1, 1, 1, 1, 1, 1}},
+            {"2x1", {1, 1}}, {"4x1", {1, 1, 1, 1}}, {"6x1", {1, 1, 1, 1, 1, 1}},
+        };
+        const int p1 = E.toks[n - 1], p2 = E.toks[n - 2];
+        std::string wl, wt;
+        int wbad = 0;
+        char b[96];
+        for (const wshape & sh : shapes) {
+            const int NS = (int) sh.T.size();
+            int slots[Q4_BMAX], nrow[Q4_BMAX], pos0[Q4_BMAX], pr1[Q4_BMAX], pr2[Q4_BMAX], nrep[Q4_BMAX], acc[Q4_BMAX];
+            int tk1[QW_G], tk2[QW_G], best[QW_G];
+            sig w1[QW_G], w2[QW_G];
+            int R = 0;
+            for (int j = 0; j < NS; ++j) {
+                slots[j] = j; nrow[j] = sh.T[j];
+                acc[j] = (3 * j + 1) % sh.T[j];
+                for (int t = 0; t < sh.T[j]; ++t) { tk1[R + t] = r1[j][t]; tk2[R + t] = r2[j][t]; }
+                R += sh.T[j];
+            }
+            restore();
+            bool ok = true;
+            for (int j = 0; j < NS && ok; ++j) { take_slot(j, pos); ok = own_tail(j); }
+            if (!ok) { for (int j = 0; j < NS; ++j) if (bs[j].on) clear_slot(j); wl += std::string(" ") + sh.name + ":nopages"; continue; }
+            // round 1
+            for (int j = 0; j < NS; ++j) { pos0[j] = pos; pr1[j] = p1; pr2[j] = p2; nrep[j] = 0; }
+            E.wide_round(NS, slots, nrow, tk1, pos0, pr1, pr2, nrep, best);
+            for (int r = 0; r < R; ++r) w1[r] = {rhash(E.Y[H].w_rows[r].R), 0.f, best[r], true};
+            // round 2: each stream at its accepted count
+            for (int j = 0; j < NS; ++j) {
+                pos0[j] = pos + acc[j] + 1; nrep[j] = acc[j];
+                pr1[j] = r1[j][acc[j]]; pr2[j] = acc[j] >= 1 ? r1[j][acc[j] - 1] : p1;
+            }
+            E.wide_round(NS, slots, nrow, tk2, pos0, pr1, pr2, nrep, best);
+            for (int r = 0; r < R; ++r) w2[r] = {rhash(E.Y[H].w_rows[r].R), 0.f, best[r], true};
+            // its time, the graph's (the rounds above captured it)
+            {
+                std::vector<double> v;
+                for (int rep = 0; rep < 5; ++rep) {
+                    const auto a0 = std::chrono::steady_clock::now();
+                    E.wide_round(NS, slots, nrow, tk2, pos0, pr1, pr2, nrep, best);
+                    v.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - a0).count());
+                }
+                std::sort(v.begin(), v.end());
+                snprintf(b, sizeof b, " %s(R%d) %.2f", sh.name, R, v[2]);
+                wt += b;
+            }
+            for (int j = 0; j < NS; ++j) clear_slot(j);
+            batch_resident = false;
+            E.batch_bound_S = 0;
+            // the references: the graph verifier, stream by stream
+            std::string r;
+            int rr = 0;
+            for (int j = 0; j < NS; ++j) {
+                restore();
+                int bb[Q4_TMAX] = {};
+                E.verify(8, r1[j], pos, 0, bb);
+                std::string e;
+                for (int t = 0; t < sh.T[j]; ++t) {
+                    const sig ref{rhash(E.Y[H].rows[t].R), 0.f, bb[t], true};
+                    if (ref.h != w1[rr + t].h || ref.tok != w1[rr + t].tok) e += "1." + std::to_string(t) + (ref.h != w1[rr + t].h ? "R" : "") + (ref.tok != w1[rr + t].tok ? "t" : "") + " ";
+                }
+                for (int t = 0; t <= acc[j]; ++t) E.toks.push_back(r1[j][t]);
+                E.verify(8, r2[j], pos + acc[j] + 1, acc[j], bb);
+                for (int t = 0; t <= acc[j]; ++t) E.toks.pop_back();
+                for (int t = 0; t < sh.T[j]; ++t) {
+                    const sig ref{rhash(E.Y[H].rows[t].R), 0.f, bb[t], true};
+                    if (ref.h != w2[rr + t].h || ref.tok != w2[rr + t].tok) e += "2." + std::to_string(t) + (ref.h != w2[rr + t].h ? "R" : "") + (ref.tok != w2[rr + t].tok ? "t" : "") + " ";
+                }
+                if (!e.empty()) { ++wbad; r += "s" + std::to_string(j) + "[" + e + "]"; }
+                rr += sh.T[j];
+            }
+            wl += std::string(" ") + sh.name + ":" + (r.empty() ? "=" : r);
+        }
+        qz_stamp(stderr);
+        fprintf(stderr, "q4 wide round #%d pos %d: %s%s | ms%s\n", req_id, pos, wbad ? "DIFF" : "ok", wl.c_str(), wt.c_str());
+    }
+
     restore();
     for (int c = 0; c < QZ_NC; ++c) {
         E.on(c);
