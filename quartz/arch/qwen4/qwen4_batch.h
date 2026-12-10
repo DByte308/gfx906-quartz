@@ -703,6 +703,56 @@ void q4_ctx::mschk(int anchor, int pos) {
             E.batch_bound_S = 0;
         }
     }
+    // QZ_Q4_MSCHK=5: the graph verifier's T8 round per step kind (card 0, run directly with
+    // events between the steps: QZ_NO_GRAPHS=1), the median of 5 rounds
+    if (mschk_mode == 5 && E.Y[0].v8_ws && E.Y[1].v8_ws && pos + 8 < E.capacity) {
+        static std::vector<hipEvent_t> ev;
+        static std::vector<int> kd;
+        static hipStream_t st0;
+        st0 = E.Y[0].v8_st;
+        q4_vg_mark = [](int k, hipStream_t st) {
+            if (st != st0) return;
+            hipEvent_t e;
+            (void) hipEventCreate(&e);
+            (void) hipEventRecord(e, st);
+            ev.push_back(e); kd.push_back(k);
+        };
+        constexpr int NK = 15;
+        const char * kn[NK] = {"mix", "gdn_qkvz", "gdn_step", "gdn_out", "attn_q", "attn_kv_idx", "attn_core",
+                               "attn_wo", "moe_router", "moe_topk", "moe_gu", "moe_down", "exch", "head", "ple"};
+        for (int TT : {4, 8}) {
+        std::vector<std::vector<double>> v(NK);
+        for (int rep = 0; rep < 6; ++rep) {
+            restore();
+            ev.clear(); kd.clear();
+            int best[Q4_TMAX];
+            E.verify(TT, vt, pos, 0, best);
+            for (int c = 0; c < QZ_NC; ++c) { E.on(c); QR_CHECK(hipDeviceSynchronize()); }
+            if (rep == 0) { for (hipEvent_t e : ev) (void) hipEventDestroy(e); continue; }
+            double t[NK] = {};
+            for (size_t i = 1; i < ev.size(); ++i) {
+                float ms = 0;
+                (void) hipEventElapsedTime(&ms, ev[i - 1], ev[i]);
+                if (kd[i] >= 0) t[kd[i]] += ms;
+            }
+            for (int k = 0; k < NK; ++k) v[k].push_back(t[k]);
+            for (hipEvent_t e : ev) (void) hipEventDestroy(e);
+        }
+        std::string pl;
+        char b[64];
+        double tot = 0;
+        for (int k = 0; k < NK; ++k) {
+            std::sort(v[k].begin(), v[k].end());
+            const double med = v[k].empty() ? 0 : v[k][v[k].size() / 2];
+            tot += med;
+            snprintf(b, sizeof b, " %s %.2f", kn[k], med);
+            pl += b;
+        }
+        qz_stamp(stderr);
+        fprintf(stderr, "q4 vgprof #%d pos %d T%d ms: total %.2f |%s\n", req_id, pos, TT, tot, pl.c_str());
+        }
+        q4_vg_mark = nullptr;
+    }
     // QZ_Q4_MSCHK=4: the wide verify's attention (qwen4_wide.h) against the graph verifier's.
     // A T8 round leaves the last attention layer's inputs in the row buffers; the wide
     // kernels rerun that layer's attention with the 8 rows as 1, 2 and 8 streams, each

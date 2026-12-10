@@ -2382,14 +2382,18 @@ struct q4p_engine : q4c_engine {
                 qr_card & K = C[c];
                 const qr_layer & l = K.ly[il];
                 mix(c, l.hc_norm[0], l.hc_di[0], l.hc_up[0], m, Mp, nullptr, pre_normed);
+                if (lc == 0) mark(5);   // mix
                 if (df_cache && tap >= 0 && df_rows > 0)
                     df_cache->capture(lc, tap, b.MIX + (size_t) df_skip * D, df_rows, b.st);
                 if (recr) {
                     gemm(c, b.P2K, l.qkvz, b.Y, P4_NQ, P4_NQ, m, Mp);
                     gemm(c, b.P2K, l.ba, b.BA, 2 * QR_HVL, 2 * QR_HVL, m, Mp);
+                    if (lc == 0) mark(6);   // gdn qkvz + ba
                     k4_gdn_conv_prep<<<m, 256, 0, b.st>>>(b.Y, K.gdn_hist[il], l.conv, b.BA, l.dt, l.a, hp.eps, b.CONV, b.QN, b.KN, b.BETA, b.DEC);
                     k4_gdn_commit<<<QR_CCHL / 256, 256, 0, b.st>>>(b.Y, K.gdn_hist[il], m);
+                    if (lc == 0) mark(7);   // gdn conv
                     k4_gdn_scan<<<QR_HVL * 16, 64, 0, b.st>>>(b.QN, b.KN, b.CONV, b.BETA, b.DEC, K.gdn_state[il], b.O, m);
+                    if (lc == 0) mark(8);   // gdn scan
                     k4_gdn_out<<<m * QR_HVL, SS, 0, b.st>>>(b.O, b.Y, l.ssm_norm, hp.eps, b.PA.q, b.PA.s, Mp);
                     gemm_part(c, b.PA, l.ssm_out, m, Mp);
                 } else {
@@ -2452,6 +2456,7 @@ struct q4p_engine : q4c_engine {
                 p4_card & b = P[c];
                 const qr_layer & l = C[c].ly[il];
                 mix(c, l.hc_norm[1], l.hc_di[1], l.hc_up[1], m, Mp, l.sgw, true);
+                if (lc == 0) mark(5);
                 const int np = m * NE_USED;
                 if (m <= 128)
                     k4_router_sm<<<dim3((m + 15) / 16, NE / 16), 64, 0, b.st>>>(b.MIX, l.router, b.RL, m);
@@ -2463,6 +2468,7 @@ struct q4p_engine : q4c_engine {
                 gemm_swi(c, b.P2K, l.gs, l.us, b.PS, m, Mp, b.aux);
                 gemm(c, b.PS, l.ds, b.YS, D, D, m, Mp, b.aux);
                 QR_CHECK(hipEventRecord(b.ev_sh1, b.aux));
+                if (lc == 0) mark(9);   // router
                 k4_topk<<<(m + 3) / 4, 256, 0, b.st>>>(b.RL, hp.expert_scale, b.IDS, b.WTS, m);
                 k4_sort<<<1, 256, 0, b.st>>>(b.IDS, np, b.START, b.PERM, b.INV2);
                 const int per = np / NE, bn = per < 12 ? 16 : per < 48 ? 32 : 64;
@@ -2470,9 +2476,13 @@ struct q4p_engine : q4c_engine {
                 else if (bn == 32) k4_tiles<32><<<1, 256, 0, b.st>>>(b.START, b.TM, b.NTL);
                 else k4_tiles<64><<<1, 256, 0, b.st>>>(b.START, b.TM, b.NTL);
                 p4_swo so; so.q = b.APQ.q; so.qs = b.APQ.s; so.np = np;
+                if (lc == 0) mark(10);   // topk sort tiles
                 moe<1, 1>(c, bn, np, l.ge, &l.ue, b.P2K, Mp, nullptr, P4_FL, so);
+                if (lc == 0) mark(11);   // experts gate up
                 moe<0, 0>(c, bn, np, l.de, nullptr, b.APQ, np, b.YD, D, p4_swo{});
+                if (lc == 0) mark(12);   // experts down
                 QR_CHECK(hipStreamWaitEvent(b.st, b.ev_sh1, 0));
+                if (lc == 0) mark(13);   // shared expert wait
                 k4_moe_reduce<<<m, 256, 0, b.st>>>(b.YD, b.INV2, b.WTS, b.YS, b.SG, b.PART[xb],
                                                    qz_link == QZ_LINK_P2P ? P[q4_peer(c)].PEER[xb] : nullptr);
             }
@@ -2490,13 +2500,14 @@ struct q4p_engine : q4c_engine {
         }
         if (pfprof && pev.size() > 1) {
             sync0();
-            double t[5] = {};
+            double t[16] = {};
             for (size_t i = 1; i < pev.size(); ++i) {
                 float ms = 0;
                 QR_CHECK(hipEventElapsedTime(&ms, pev[i - 1], pev[i]));
                 if (pkind[i] >= 0) t[pkind[i]] += ms;
             }
-            fprintf(stderr, "q4 pfprof m %d p0 %d: ple %.2f gdn %.2f attn %.2f exch %.2f moe %.2f ms\n", m, p0, t[0], t[1], t[2], t[3], t[4]);
+            fprintf(stderr, "q4 pfprof m %d p0 %d: ple %.2f gdn %.2f attn %.2f exch %.2f moe %.2f ms | mix %.2f gdn: proj %.2f conv %.2f scan %.2f | moe: router %.2f sort %.2f gu %.2f down %.2f shwait %.2f\n",
+                    m, p0, t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7], t[8], t[9], t[10], t[11], t[12], t[13]);
             for (hipEvent_t e : pev) (void) hipEventDestroy(e);
         }
     }

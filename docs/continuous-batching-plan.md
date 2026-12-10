@@ -313,6 +313,30 @@ as 1, 2 and 8 streams on separate page tables: every row's output bit-equal to t
 verifier's, at pos 276 (dense) and 4116 (indexed). 8 rows: 0.04 ms a layer at 276, 0.14-0.18
 at 4116 (the prefill path: ~3.5 ms a layer).
 
+Profiles for the rest of the round (2026-12-10). Prefill chunk at 4116, ms over the round
+(`QZ_Q4_PFPROF`): rows 8 / 64: hyper-connection mix 15.6 / 17.6, GDN projections 5.7 / 6.0,
+GDN output 2.9 / 3.2, router 3.3 / 3.8, MoE sort and tiles 1.9 / 2.1, experts gate+up
+7.2 / 15.8, down 2.8 / 6.1. The graph verifier, T4 / T8 at 4116 (`QZ_Q4_MSCHK=5` with
+`QZ_NO_GRAPHS=1`, run directly): total 13.5 / 17.8; mix 2.7 / 3.7, GDN qkvz 0.7 / 0.9, GDN
+step 1.2 / 1.7, GDN out 0.5 / 0.6, attention 1.8 / 2.2, router 0.9 / 1.4, top-k 0.6 / 0.6,
+experts gate+up 1.5 / 2.2, down 1.5 / 2.4, exchanges 1.1 / 1.3, head 0.4, PLE 0.4.
+
+So the wide verify is the graph verifier's kernels made multi-stream (as the attention),
+not the prefill's: at 8 rows the prefill GEMMs are 3-6x slower on every dense step, and its
+experts only reach their floor at 64 rows. The graph verifier's marginal row is ~1.07 ms:
+experts 0.39 (more rows touch more experts: weight reads, inherent), mix 0.24, GDN step
+0.125 (one stream's rows in sequence; separate streams run in parallel), router 0.11.
+Its kernels hold at most 8 rows (a wave per row, the expert dedup in one wave, 8 rows of
+activations in LDS); past 8 they need the dedup over up to 256 (row, expert) pairs and
+gate/up in row groups (32 rows of activations do not fit in LDS).
+
+Projection from those numbers (fixed ~7.7 ms + ~0.55 ms a row + experts by their union):
+16 rows ~24 ms, 32 rows ~38 ms (the 8-row batch round today: 19 ms). With DFlash2 (a
+stream's tokens a round guessed at 2.6 with 4 rows, 3.3 with 8) and a batched drafter
+(~3-4 ms): 8 streams x 4 rows ~495 t/s vs 420 plain (+18%); 8 x 2 ~500 (+19%); 4 x 4
+~385 vs 345 (+12%); 2 x 8 ~250 vs 242 (+3%). Inkling gains more from its wide verify
+because its 8-row kernel costs ~4 ms a row against Qwen4's ~2.4.
+
 ## Earlier phase notes (Qwen3.8 and Inkling, slice path)
 
 ### Qwen3.8 (now step C)

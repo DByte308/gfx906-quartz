@@ -1626,12 +1626,18 @@ __global__ void __launch_bounds__(VT * 64) k_v8_argmax(const q4c_args * Ap, cons
     }
 }
 
+// QZ_Q4_MSCHK=5's profile: called between the verifier's steps (kind) when set; never set
+// while a graph is captured
+inline void (*q4_vg_mark)(int kind, hipStream_t st) = nullptr;
+#define Q4VGM(k) do { if (q4_vg_mark) q4_vg_mark((k), st); } while (0)
+
 // Enqueue the entire 40-layer + lm_head T=VT (4 or 8) verifier onto stream `st` (capturable as a HIP graph).
 template <int VT, bool SPARSE>
 static inline void q4_vg_enqueue(const q4c_args & Ah, const q4c_args * verify_d, q4_v8_ws * ws_d,
                                  int * out_best_d, int ncu, hipStream_t st) {
     static_assert(VT == 4 || VT == 8, "q4_vg_enqueue supports VT=4 or VT=8");
     const int ns = ncu < Q4_FL_NS ? ncu : Q4_FL_NS;
+    Q4VGM(-1);
     hipLaunchKernelGGL(k_v8_embed, dim3(D / 256, VT), dim3(256), 0, st, verify_d, ws_d);
 
     for (int sub_i = 0; sub_i <= 2 * NL; ++sub_i) {
@@ -1649,6 +1655,7 @@ static inline void q4_vg_enqueue(const q4c_args & Ah, const q4c_args * verify_d,
             hipLaunchKernelGGL(k_v8_ple_gate, dim3(VT), dim3(512), 0, st, verify_d, ws_d);
             hipLaunchKernelGGL((k_v8_ple_conv<VT>), dim3(HCD / 256), dim3(256), 0, st, verify_d, ws_d);
         }
+        Q4VGM(14);   // embed, PLE
 
         const q4c_layer & L = Ah.L[is_head ? 0 : il];
         const float * nw = is_head ? Ah.head_norm : L.hc_norm[slot];
@@ -1664,25 +1671,31 @@ static inline void q4_vg_enqueue(const q4c_args & Ah, const q4c_args * verify_d,
         hipLaunchKernelGGL((k_v8_hc_up<VT>), dim3(D / 32), dim3(256), 0, st, verify_d, ws_d, nw,
                            (const char *) up.v, up.s, up.ldv, tap);
         if (is_head) break;
+        Q4VGM(0);   // mix
 
         if (slot == 0) {
             if (L.recr) {
                 constexpr int NQ = QR_CCHL + QR_HVL * SS;
                 hipLaunchKernelGGL((k_v8_gemv_2k<VT, 0>), dim3(120), dim3(512), 0, st, verify_d, ws_d,
                                    (const char *) L.qkvz.v, L.qkvz.s, NQ);
+                Q4VGM(1);
                 hipLaunchKernelGGL((k_v8_ba<VT>), dim3((2 * QR_HVL + 3) / 4), dim3(256), 0, st, verify_d, ws_d, il);
                 hipLaunchKernelGGL((k_v8_conv1d<VT>), dim3((QR_CCHL + 255) / 256), dim3(256), 0, st, verify_d, ws_d, il);
                 hipLaunchKernelGGL((k_v8_gdn_step<VT>), dim3(2 * QR_HVL), dim3(512), 0, st, verify_d, ws_d, il);
                 hipLaunchKernelGGL(k_v8_gdn_quant, dim3(VT), dim3(512), 0, st, verify_d, ws_d, il);
+                Q4VGM(2);
                 hipLaunchKernelGGL((k_v8_gemv_2k<VT, 1>), dim3(120), dim3(512), 0, st, verify_d, ws_d,
                                    (const char *) L.ssm_out.v, L.ssm_out.s, D);
+                Q4VGM(3);
             } else {
                 constexpr int NQ_A = QR_HQL * 2 * HD;
                 hipLaunchKernelGGL((k_v8_gemv_2k<VT, 2>), dim3(120), dim3(512), 0, st, verify_d, ws_d,
                                    (const char *) L.wq.v, L.wq.s, NQ_A);
+                Q4VGM(4);
                 const int idx_rows = L.index.raw ? (SPARSE ? (NIDX + 1) * IDXD : IDXD) : 0;
                 const int wkv_rows = 2 * HD + idx_rows;
                 hipLaunchKernelGGL((k_v8_wkv_idx<VT, SPARSE>), dim3((wkv_rows + 3) / 4), dim3(256), 0, st, verify_d, ws_d, il);
+                Q4VGM(5);
                 hipLaunchKernelGGL(k_v8_qknorm_rope, dim3(VT * (QR_HQL + 1)), dim3(512), 0, st, verify_d, ws_d, il);
                 if (L.index.raw) {
                     hipLaunchKernelGGL((k_v8_qsa_pool_query<SPARSE>), dim3(VT), dim3(512), 0, st, verify_d, ws_d, il);
@@ -1699,25 +1712,33 @@ static inline void q4_vg_enqueue(const q4c_args & Ah, const q4c_args * verify_d,
                     hipLaunchKernelGGL(k_v8_flash_dense, dim3(ns, VT / 4), dim3(512), 0, st, verify_d, ws_d, il, ns);
                 }
                 hipLaunchKernelGGL((k_v8_flash_reduce<VT, SPARSE>), dim3(VT * QR_HQL), dim3(256), 0, st, verify_d, ws_d, il, ns_sp);
+                Q4VGM(6);
                 hipLaunchKernelGGL((k_v8_quant_d<2>), dim3(VT), dim3(512), 0, st, verify_d, ws_d, -1);
                 hipLaunchKernelGGL((k_v8_gemv_2k<VT, 1>), dim3(120), dim3(512), 0, st, verify_d, ws_d,
                                    (const char *) L.wo.v, L.wo.s, D);
+                Q4VGM(7);
             }
         } else {
             constexpr int FSL = FFS / 2;
             hipLaunchKernelGGL((k_v8_moe_gsus_router<VT>), dim3(((FSL / 2) + NE + 1 + 3) / 4), dim3(256), 0, st, verify_d, ws_d, il);
+            Q4VGM(8);
             hipLaunchKernelGGL((k_v8_moe_topk_dedup<VT>), dim3(1), dim3(VT * 64), 0, st, verify_d, ws_d);
+            Q4VGM(9);
             hipLaunchKernelGGL((k_v8_moe_geue<VT>), dim3(120), dim3(512), 0, st, verify_d, ws_d, il);
+            Q4VGM(10);
             hipLaunchKernelGGL(k_v8_moe_quant, dim3(VT), dim3(512), 0, st, verify_d, ws_d);
             hipLaunchKernelGGL((k_v8_moe_down<VT>), dim3(128), dim3(256), 0, st, verify_d, ws_d, il);
+            Q4VGM(11);
         }
 
         const int next_sub = sub_i + 1;
         const float * next_nw = (next_sub == 2 * PLE_LAYER) ? nullptr
                               : (next_sub == 2 * NL ? Ah.head_norm : Ah.L[next_sub >> 1].hc_norm[next_sub & 1]);
         hipLaunchKernelGGL((k_v8_exch_sum<VT>), dim3(VT * HC), dim3(512), 0, st, verify_d, ws_d, next_nw, sub_i);
+        Q4VGM(12);
     }
 
     hipLaunchKernelGGL((k_v8_vocab<VT>), dim3(V8_VOCAB_BLOCKS), dim3(512), 0, st, verify_d, ws_d);
     hipLaunchKernelGGL((k_v8_argmax<VT>), dim3(1), dim3(VT * 64), 0, st, verify_d, ws_d, out_best_d);
+    Q4VGM(13);   // head
 }
