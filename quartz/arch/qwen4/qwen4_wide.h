@@ -1186,6 +1186,7 @@ struct q4w_launch {
     bool sp = false;       // any row past QSA_FIRST (the indexer's query projections)
     int ncu = 60;
     int * ob = nullptr;    // the picked tokens (write_best)
+    bool taps = false;     // the drafter's taps (Ap[0].df_taps, [R][5][D]) at its layers
     hipStream_t st = 0;
 };
 
@@ -1223,8 +1224,9 @@ static inline void q4w_enqueue_part(const q4w_launch & k, int part) {
         hipLaunchKernelGGL(k_v8_prequant, dim3(R), dim3(512), 0, st, Ap, nw);
     hipLaunchKernelGGL(k_w_hc_di, dim3(120), dim3(512), 0, st, Ap, (const char *) di.v, di.s, di.ldv, di.N, R);
     hipLaunchKernelGGL(k_w_quant_hcr, dim3(2), dim3(512), 0, st, Ap, ws, !is_head ? 1 : 0, R);
+    const int tap = (k.taps && !is_head && slot == 0) ? df_tap_index(il) : -1;
     hipLaunchKernelGGL(k_w_hc_up, dim3(2 * (D / 32)), dim3(256), 0, st, Ap, ws, nw,
-                       (const char *) up.v, up.s, up.ldv, -1, R);
+                       (const char *) up.v, up.s, up.ldv, tap, R);
     if (is_head) {
         hipLaunchKernelGGL(k_w_vocab, dim3(120), dim3(512), 0, st, Ap, ws, wm, R);
         hipLaunchKernelGGL(k_w_argmax, dim3(1), dim3(QW_G * 64), 0, st, Ap, ws, wm, k.ob, R, 60);

@@ -247,6 +247,7 @@ struct q4_bstream;
 struct q4_bslot {
     bool on = false;
     std::vector<int> tab;
+    int dfb = 0, dfe = 0;   // its drafter ring's rows (QZ_Q4_WIDE_DF)
 };
 
 class q4_ctx final : public qz_ctx {

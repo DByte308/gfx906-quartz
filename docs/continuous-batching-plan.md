@@ -548,6 +548,45 @@ Next, piece 5 (DFlash2 in batches): the drafter's context per slot (its taps: th
 `k_w_hc_up` takes a tap index, unused so far), one drafter pass for all streams, rows per
 stream by acceptance within 16, and the accept / rollback per stream (n_rep, pos).
 
+#### Piece 5a: DFlash2 drafts in wide rounds (2026-12-10)
+
+`QZ_Q4_WIDE_DF=1` (needs the drafter) runs every batch round wide, each greedy stream with
+its anchor and up to `16 / S` DFlash2 drafts (8 at most):
+- Each batch slot has its own drafter ring (`q4_df_cache::slot_k/slot_v`, 5.2 MB a card,
+  allocated on first use), copied from the live ring when the slot is taken. `q4_bslot`
+  keeps its rows (`dfb`, `dfe`).
+- The wide round writes the drafter taps (`q4w_launch::taps`, its own graph key bit) into
+  `w_taps`. After the round, `fill_streams` projects the accepted rows of every stream
+  into its slot's ring.
+- The drafter's graphs bake in the ring: `q4_df_fast::graph_of` keeps graphs per ring.
+- The accepted drafts replay in the stream's next round (`n_rep`). A stream that leaves
+  commits them first (`commit_slot`, the `q4_commit` kernel on the slot's state).
+- MSCHK 7 now also replays more rows than the next round has (odd streams: all 8 accepted,
+  then 1 row): bit-equal.
+- A stream drafts when its ring ends at its position with 16 rows behind it; otherwise
+  its row is plain. A sampled stream in the round makes it one row a stream.
+
+Gate (`q4_rules` with the drafter): the greedy streams equal the batch path without drafts.
+Both differ from the solo DFlash2 run at the same characters (the documented near tie).
+
+Speed (9 greedy streams on 8 slots, 80 tokens each):
+
+| | t/s | ms/rnd | in round | wide/batch step |
+|---|---|---|---|---|
+| batch megakernel (no drafts) | 305 | 24.6 | 18.1 | 17.9 |
+| wide + DFlash2 (8 x 2 rows, 0.71 accepted) | 275 | 43.2 | 31.1 | 22.5 |
+
+2 streams: 124 t/s (2.1 accepted of 7, 25 ms/rnd) against 131. The drafts are proposed
+one stream at a time, 1.4 ms each: 11 ms of an 8-stream round, as expected. The
+scheduler's per-round work outside the round grows to 12 ms (6.5 without drafts).
+
+Next (5b):
+- a batched proposal: one drafter pass over all the streams' 8-row blocks, each with
+  its own position and ring;
+- trim the per-round host work (the MTP history copies, which a drafting stream does not
+  need, and the syncs around the fill);
+- at 2 to 4 streams, more rows a stream (the 16-row cap).
+
 #### Later optimizations (parked 2026-12-10; after the wide round and DFlash2 work)
 
 Not on the critical path; each needs its own bit check and before/after timing.

@@ -15,6 +15,7 @@ struct q4_df_cache {
         unsigned char * codes = nullptr;
         __half * ring_k = nullptr, * ring_v = nullptr;
         double * freq = nullptr;
+        __half * slot_k[8] = {}, * slot_v[8] = {};   // the batch slots' rings (allocated on first use)
     } cards[2];
     float eps = 0;
 
@@ -33,6 +34,10 @@ struct q4_df_cache {
             }
             void * arrays[] = {b.taps, b.scales, b.enc, b.k, b.v, b.codes, b.ring_k, b.ring_v, b.freq};
             for (void * p : arrays) if (p) (void) qz_dfree(p);
+            for (int sl = 0; sl < 8; ++sl) {
+                if (b.slot_k[sl]) (void) qz_dfree(b.slot_k[sl]);
+                if (b.slot_v[sl]) (void) qz_dfree(b.slot_v[sl]);
+            }
         }
     }
 
@@ -111,48 +116,70 @@ struct q4_df_cache {
                                  D * sizeof(float), rows, hipMemcpyDeviceToDevice, stream));
     }
 
+    // rows 0 .. n - 1 of b.codes / b.scales through w into dst (n <= tile)
+    static void proj(card & b, const qz_dev_tensor & w, float * dst, int n, hipStream_t stream) {
+        const int out = w.ne1;
+        const int gx = (out + 3) / 4;
+        const char * wv = static_cast<const char *>(w.vals);
+        const __half * ws = static_cast<const __half *>(w.scal);
+        int r = 0;
+        if (n >= 8) {
+            const int n8 = n & ~7;
+            df_context_gemv_t<8><<<dim3(gx, n8 / 8), 256, 0, stream>>>(b.codes, b.scales, wv, ws, w.ne0, out, n8, dst);
+            r = n8;
+        }
+        const auto tail = [&](auto nt) {
+            constexpr int NT = decltype(nt)::value;
+            if (n - r >= NT) {
+                df_context_gemv_t<NT><<<dim3(gx, 1), 256, 0, stream>>>(b.codes + (size_t) r * w.ne0, b.scales + (size_t) r * (w.ne0 >> 5),
+                                                                      wv, ws, w.ne0, out, NT, dst + (size_t) r * out);
+                r += NT;
+            }
+        };
+        tail(std::integral_constant<int, 4>{});
+        tail(std::integral_constant<int, 2>{});
+        tail(std::integral_constant<int, 1>{});
+    }
+
+    // the batch slots' drafter context: slot sl's ring, a copy of the live one at its take
+    void slot_copy_live(int c, int sl, hipStream_t stream) {
+        auto & b = cards[c];
+        if (!b.slot_k[sl]) {
+            QR_CHECK(qz_dmalloc(&b.slot_k[sl], layers * plane * sizeof(__half), "dflash2 slot K/V"));
+            QR_CHECK(qz_dmalloc(&b.slot_v[sl], layers * plane * sizeof(__half), "dflash2 slot K/V"));
+        }
+        QR_CHECK(hipMemcpyAsync(b.slot_k[sl], b.ring_k, layers * plane * sizeof(__half), hipMemcpyDeviceToDevice, stream));
+        QR_CHECK(hipMemcpyAsync(b.slot_v[sl], b.ring_v, layers * plane * sizeof(__half), hipMemcpyDeviceToDevice, stream));
+    }
+
+    // a wide round's rows into the slots' rings: taps [R][input] (the round's rows), stream s's
+    // rows r0[s] .. r0[s] + nacc[s] - 1 at positions pos[s] .. into slot sl[s]'s ring
+    void fill_streams(int c, const float * taps, int R, int NS, const int * r0, const int * nacc,
+                      const int * pos, const int * sl, hipStream_t stream) {
+        auto & b = cards[c];
+        const int n = R;
+        df_context_quant<<<n * (input / 256), 256, 0, stream>>>(taps, b.codes, b.scales);
+        proj(b, *b.fc, b.enc, n, stream);
+        df_context_norm<<<n, 256, 0, stream>>>(b.enc, b.enc_norm, eps);
+        df_context_quant<<<n * (D / 256), 256, 0, stream>>>(b.enc, b.codes, b.scales);
+        for (int il = 0; il < layers; ++il) {
+            proj(b, *b.key[il], b.k, n, stream);
+            proj(b, *b.value[il], b.v, n, stream);
+            for (int s = 0; s < NS; ++s) {
+                if (nacc[s] <= 0 || !b.slot_k[sl[s]]) continue;
+                float * k = b.k + (size_t) r0[s] * head, * v = b.v + (size_t) r0[s] * head;
+                df_context_key<<<dim3(1, nacc[s]), 64, 0, stream>>>(k, b.key_norm[il], nullptr, b.freq, eps, 1, pos[s]);
+                df_kv_store<<<nacc[s], head, 0, stream>>>(k, v, b.slot_k[sl[s]] + il * plane, b.slot_v[sl[s]] + il * plane, pos[s]);
+            }
+        }
+        QR_CHECK(hipGetLastError());
+    }
+
     void fill(int c, int first_pos, int rows, hipStream_t stream) {
         auto & b = cards[c];
         for (int offset = 0; offset < rows; offset += tile) {
             const int n = std::min(tile, rows - offset);
-            auto project = [&](const qz_dev_tensor & w, float * dst) {
-                const int out = w.ne1;
-                const int gx = (out + 3) / 4;
-                const char * wv = static_cast<const char *>(w.vals);
-                const __half * ws = static_cast<const __half *>(w.scal);
-                int r = 0;
-                if (n >= 8) {
-                    const int n8 = n & ~7;
-                    df_context_gemv_t<8><<<dim3(gx, n8 / 8), 256, 0, stream>>>(
-                        b.codes, b.scales, wv, ws, w.ne0, out, n8, dst);
-                    r = n8;
-                }
-                const int rem = n - r;
-                if (rem > 0) {
-                    const unsigned char * rc = b.codes + (size_t)r * w.ne0;
-                    const float * rs = b.scales + (size_t)r * (w.ne0 >> 5);
-                    float * rd = dst + (size_t)r * out;
-                    if (rem >= 4) {
-                        df_context_gemv_t<4><<<dim3(gx, 1), 256, 0, stream>>>(rc, rs, wv, ws, w.ne0, out, 4, rd);
-                        r += 4;
-                    }
-                    const int rem2 = n - r;
-                    if (rem2 > 0) {
-                        const unsigned char * rc2 = b.codes + (size_t)r * w.ne0;
-                        const float * rs2 = b.scales + (size_t)r * (w.ne0 >> 5);
-                        float * rd2 = dst + (size_t)r * out;
-                        if (rem2 >= 2) {
-                            df_context_gemv_t<2><<<dim3(gx, 1), 256, 0, stream>>>(rc2, rs2, wv, ws, w.ne0, out, 2, rd2);
-                            r += 2;
-                        }
-                        if (r < n) {
-                            df_context_gemv_t<1><<<dim3(gx, 1), 256, 0, stream>>>(
-                                b.codes + (size_t)r * w.ne0, b.scales + (size_t)r * (w.ne0 >> 5),
-                                wv, ws, w.ne0, out, 1, dst + (size_t)r * out);
-                        }
-                    }
-                }
-            };
+            auto project = [&](const qz_dev_tensor & w, float * dst) { proj(b, w, dst, n, stream); };
             df_context_quant<<<n * (input / 256), 256, 0, stream>>>(b.taps + (size_t) offset * input, b.codes, b.scales);
             project(*b.fc, b.enc);
             df_context_norm<<<n, 256, 0, stream>>>(b.enc, b.enc_norm, eps);

@@ -46,6 +46,8 @@ struct q4c_card {
     q4w_ws * w_ws = nullptr;
     q4w_meta * w_meta_d = nullptr, * w_meta_h = nullptr;
     int * w_best_d = nullptr, * w_best_h = nullptr;
+    float * w_taps = nullptr;         // the round's drafter taps [QW_G][5][D]
+    q4c_args * w_commit_d = nullptr;  // a slot's args for q4_commit
     std::vector<std::pair<int, hipGraphExec_t>> w_graph;   // by shape key
 };
 
@@ -740,10 +742,36 @@ struct q4c_engine : qr_engine {
             Q.w_ws = alloc<q4w_ws>(1, true);
             Q.w_meta_d = alloc<q4w_meta>(1, true);
             Q.w_best_d = alloc<int>(QW_G, true);
+            Q.w_taps = alloc<float>((size_t) QW_G * 5 * D, false);
+            Q.w_commit_d = alloc<q4c_args>(1, false);
             QR_CHECK(hipHostMalloc(&Q.w_meta_h, sizeof(q4w_meta), hipHostMallocDefault));
             QR_CHECK(hipHostMalloc(&Q.w_best_h, QW_G * sizeof(int), hipHostMallocDefault));
         }
         wide_on = true;
+    }
+
+    // slot sl's rows pos0 - n_rep .. pos0 - 1, accepted in its last wide round and staged
+    // for that round's replay, into its state (as the next round's replay would)
+    void commit_slot(int sl, int pos0, int n_rep) {
+        if (n_rep <= 0 || !wide_on) return;
+        for (int c = 0; c < QZ_NC; ++c) {
+            on(c);
+            auto & Q = Y[c];
+            q4c_args a = Q.w_rows[0];
+            a.ptab = Q.slot_ptab_d[sl];
+            a.rope_shift = slot_rope_shift[sl];
+            a.rope3 = slot_rope3_n[sl] ? Q.slot_rope3[sl] : nullptr;
+            a.rope3_n = slot_rope3_n[sl];
+            bind_slot_recr(c, sl, a);
+            QR_CHECK(hipMemcpy(Q.w_commit_d, &a, sizeof(q4c_args), hipMemcpyHostToDevice));
+            hipLaunchKernelGGL((q4_commit), dim3(Q.ncu), dim3(CY_T), 0, 0, Q.w_commit_d, pos0, n_rep);
+            QR_CHECK(hipGetLastError());
+        }
+        for (int c = 0; c < QZ_NC; ++c) {
+            on(c);
+            QR_CHECK(hipDeviceSynchronize());
+            qz_xerr_check(c, Y[c].h.xerr, (long long) pos0);
+        }
     }
 
     // drop the wide round's bindings (a slot's table or image rope changed)
@@ -758,7 +786,7 @@ struct q4c_engine : qr_engine {
     // past nrow[s] - 1 are staged for the next round's replay. best_out: each row's argmax
     // (else each row's logits). R = sum nrow <= QW_G, every nrow[s] <= Q4_TMAX.
     void wide_round(int NS, const int * slots, const int * nrow, const int * toks, const int * pos0,
-                    const int * prev1, const int * prev2, const int * n_rep, int * best_out) {
+                    const int * prev1, const int * prev2, const int * n_rep, int * best_out, bool taps = false) {
         wide_init();
         q4w_meta & m = *Y[0].w_meta_h;
         m = q4w_meta{};
@@ -805,6 +833,7 @@ struct q4c_engine : qr_engine {
                 dst.rope3 = slot_rope3_n[sl] ? Q.slot_rope3[sl] : nullptr;
                 dst.rope3_n = slot_rope3_n[sl];
                 bind_slot_recr(c, sl, dst);
+                dst.df_taps = Q.w_taps;
                 Q.w_bound[r] = sl;
                 re = true;
             }
@@ -815,10 +844,10 @@ struct q4c_engine : qr_engine {
         const auto launch_of = [&](int c) {
             q4w_launch k;
             k.Ah = &Y[c].h; k.Ap = Y[c].w_args_d; k.ws = Y[c].w_ws; k.wm = Y[c].w_meta_d;
-            k.R = R; k.NS = NS; k.sp = sp_any; k.ncu = Y[c].ncu; k.ob = Y[c].w_best_d; k.st = Y[c].v8_st;
+            k.R = R; k.NS = NS; k.sp = sp_any; k.ncu = Y[c].ncu; k.ob = Y[c].w_best_d; k.st = Y[c].v8_st; k.taps = taps;
             return k;
         };
-        const int key = R | (NS << 8) | ((sp_any ? 1 : 0) << 16);
+        const int key = R | (NS << 8) | ((sp_any ? 1 : 0) << 16) | ((taps ? 1 : 0) << 17);
         bool use_gr = wide_graphs;
         hipGraphExec_t ge[QZ_NC] = {};
         for (int c = 0; c < QZ_NC && use_gr; ++c) {

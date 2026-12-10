@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <array>
+#include <deque>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -1518,6 +1519,18 @@ struct q4_df_fast {
         hipGraphExec_t graph[DFF_NSPL + 1] = {};
     } C[2];
 
+    // graphs of the other rings (the batch slots'): the ring is a captured argument
+    struct ring_graph { const void * ring; int nspl; hipGraphExec_t g[2]; };
+    std::deque<ring_graph> ring_graphs;   // stable addresses
+    const void * live_ring = nullptr;   // the ring C[c].graph[] were captured with
+    hipGraphExec_t * graph_of(int c, const void * ring, int nspl) {
+        if (!live_ring) live_ring = ring;
+        if (ring == live_ring) return &C[c].graph[nspl];
+        for (auto & e : ring_graphs) if (e.ring == ring && e.nspl == nspl) return &e.g[c];
+        ring_graphs.push_back({ring, nspl, {nullptr, nullptr}});
+        return &ring_graphs.back().g[c];
+    }
+
     float eps = 1e-6f;
     int mask = 248077;
     unsigned xtok = 0;
@@ -1532,6 +1545,7 @@ struct q4_df_fast {
             if (hipSetDevice(qz_dev_of(c)) != hipSuccess) continue;
             auto & b = C[c];
             for (auto & g : b.graph) if (g) (void)hipGraphExecDestroy(g);
+            for (auto & e : ring_graphs) if (e.g[c]) (void)hipGraphExecDestroy(e.g[c]);
             if (b.st) (void)hipStreamDestroy(b.st);
             if (b.meta_h) (void)hipHostFree(b.meta_h);
             if (b.out_ids_h) (void)hipHostFree(b.out_ids_h);
@@ -1896,13 +1910,14 @@ struct q4_df_fast {
         const unsigned tok = ++xtok;
 
         // Prepare both rank graphs before dispatching either card; fall back to direct on capture/instantiate failure.
-        if (use_graphs && (!C[0].graph[nspl] || !C[1].graph[nspl])) {
+        hipGraphExec_t * gp[2] = {graph_of(0, ring_k[0], nspl), graph_of(1, ring_k[0], nspl)};
+        if (use_graphs && (!*gp[0] || !*gp[1])) {
             bool cap_ok = true;
             for (int c = 0; c < 2 && cap_ok; ++c) {
-                if (C[c].graph[nspl]) continue;
+                if (*gp[c]) continue;
                 hipError_t err = hipSetDevice(qz_dev_of(c));
                 if (err == hipSuccess)
-                    err = qz_graph_capture(C[c].st, hipStreamCaptureModeThreadLocal, C[c].graph[nspl], [&] {
+                    err = qz_graph_capture(C[c].st, hipStreamCaptureModeThreadLocal, *gp[c], [&] {
                         return enqueue_card(c, nspl, emb_v[c], emb_s[c], out_v[c], out_s[c],
                                             inv_freq[c], ring_k[c], ring_v[c]);
                     });
@@ -1914,10 +1929,10 @@ struct q4_df_fast {
             }
             if (!cap_ok) {
                 for (int c = 0; c < 2; ++c) {
-                    if (C[c].graph[nspl]) {
+                    if (*gp[c]) {
                         (void)hipSetDevice(qz_dev_of(c));
-                        (void)hipGraphExecDestroy(C[c].graph[nspl]);
-                        C[c].graph[nspl] = nullptr;
+                        (void)hipGraphExecDestroy(*gp[c]);
+                        *gp[c] = nullptr;
                     }
                 }
                 use_graphs = false;
@@ -1950,8 +1965,8 @@ struct q4_df_fast {
                 hipError_t err = hipSetDevice(qz_dev_of(c));
                 auto & b = C[c];
                 if (err == hipSuccess) {
-                    if (use_graphs && b.graph[nspl]) {
-                        err = hipGraphLaunch(b.graph[nspl], b.st);
+                    if (use_graphs && *gp[c]) {
+                        err = hipGraphLaunch(*gp[c], b.st);
                     } else {
                         err = enqueue_card(c, nspl, emb_v[c], emb_s[c], out_v[c], out_s[c],
                                            inv_freq[c], ring_k[c], ring_v[c]);
