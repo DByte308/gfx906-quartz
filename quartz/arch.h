@@ -65,6 +65,7 @@ struct qz_ctx {
         sched.batchable_ctx = [this](const qz_req & r) { return batchable(r); };
         sched.decode_batch_ctx = [this](qz_req * const * rs, int n) { decode_batch(rs, n); };
         sched.joins_ctx = [this] { return batch_joins(); };
+        sched.steps_ctx = [this] { return batch_steps(); };
     }
     virtual ~qz_ctx() { sched.stop(); }   // backstop: qz_destroy stops and joins first
     virtual void info(qz_model_info * out) const = 0;
@@ -94,6 +95,10 @@ struct qz_ctx {
     // whether decode_batch takes joiners: a queued batchable request enters between rounds
     // into a free slot (its prefill runs in its enter, after begin() already ran)
     virtual bool batch_joins() const { return false; }
+    // whether a batch runs as a step loop: no quantum ends it (a queued request joins
+    // between rounds, or waits for a slot), and exclusive work runs between its rounds
+    // instead of ending it. Needs batch_joins.
+    virtual bool batch_steps() const { return false; }
     virtual int    vision_attach(const char *) { return -1; }
     virtual int    image_add(const void *, size_t, int *, int *) { return -1; }
     virtual double image_last_ms() const { return 0.0; }

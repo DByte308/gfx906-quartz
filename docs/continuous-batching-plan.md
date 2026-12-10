@@ -29,7 +29,7 @@ sharing beyond the slot count).
 
 ## Phases
 
-Qwen4 first, then Qwen3.8, then Inkling. Each phase ends with a short GPU gate (one server
+Qwen4 first, then Qwen3.8, then Inkling. Phases 3 and 4 are merged (below). Each phase ends with a short GPU gate (one server
 start, 1-2 min).
 
 ### Phase 1 - Qwen4: interleaved prefill
@@ -89,23 +89,31 @@ Left for phase 3: the batch's MTP catch-up (`flush_slot_mtp`, the prefill's `mtp
 ropes an image stream's MTP keys without its shift, which only lowers its draft
 acceptance once it is back to solo decode.
 
-### Phase 3 - Qwen4: solo <-> batch without parking
+### Phase 3+4 - Qwen4: the step loop (merged)
 
-The last stream standing moves slot -> live on the cards and continues on the solo fast
-path; a solo stream moves live -> slot (its pending MTP round committed) when a second one
-arrives. No host park/resume on transitions. Then DFlash2: batching allowed with a
-drafter; S = 1 uses DFlash2/switch, and a stream back to solo rebuilds its drafter context.
+Phase 3 alone (solo <-> batch without parking, on the slice path) would build glue through
+`generate()`, the store and the slice resume that phases 4 and 7 delete, for 50-80 ms per
+transition (a leave ~28 ms, an enter ~18 ms; the pages stay in VRAM, the recurrent blob
+goes through the host). The slices cost more: every 2 s a batch leaves and re-enters all
+its streams (~75 ms, ~4%). So the two are one phase, built in pieces on the batch driver:
 
-Gate: transitions in both directions bit-exact (greedy), no park in the log.
+1. A batch is the loop: no quantum ends it (a queued batchable request joins between
+   rounds or waits for a slot; only a request that cannot join ends it on the quantum),
+   and exclusive work (an image encode) runs between its rounds. The arch opts in
+   (`batch_steps`, core/sched.h `run_fns`).
+2. The last stream: slot -> live in VRAM, it continues on the solo fast path (MTP,
+   DFlash2, switch) - the batch decodes 1 token per stream per round, no drafts, so a lone
+   stream must go back to solo for its speed.
+3. A solo stream: live -> slot in VRAM when a second request arrives (its yield takes no
+   park), so the two decode together at once.
+4. DFlash2: batching allowed with the drafter (`max_batch()` is 1 with `fast_draft`
+   today); a stream back to solo rebuilds its drafter context.
 
-### Phase 4 - core: the step loop
+Gate per piece: one short run, greedy exact against solo refs on the same server.
 
-`core/sched.h` + `core/batch.h` become the step loop above, for an arch that opts in
-(Qwen4). Admission by slots and pages, per-slot abort, exclusive work between steps. The
-slice path stays for Qwen3.8 and Inkling until they move.
-
-Gate: batch_exact (greedy), sampled seeded repeat, abort during prefill and decode, 9
-requests on 8 slots.
+Status (2026-12-10): piece 1 done. Two 300-token streams and an image request arriving at
+1 s: one batch for the whole 2.6 s (past the 2 s quantum), the encode between rounds,
+the streams' largest gap 0.09 s, all equal their solo runs.
 
 ### Phase 5 - Qwen3.8 onto the loop
 

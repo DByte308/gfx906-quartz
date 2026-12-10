@@ -229,6 +229,7 @@ void qz_batch_run(qz_ctx * c, qz_req * const * rs, int n, std::vector<S> & B, co
             else if (yl || !ops.room(*b)) { b->end = true; b->stop = 5; }
         }
         drop_ended();
+        if (c->batch_steps()) c->sched.run_fns();   // an image encode between rounds
         if (!ab && !(rounds > 0 && c->yield_flag.load() != 0)) join();
         if (L.size() < 2) break;
         const auto r0 = clk::now();
