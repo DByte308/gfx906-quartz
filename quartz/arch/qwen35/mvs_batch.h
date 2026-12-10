@@ -380,6 +380,60 @@ static void qz_mvb_setup(q35_ctx * c, CTX * mvc, CARD * kc, mvb_stream * const *
     }
 }
 
+// A lone stream's round runs the 2-stream verify with a ghost in slot 1 (free during the
+// ticks of a joiner's prefill: a joiner takes its slot after it): the stream's own GDN
+// state, replay ring (set 3, which no stream uses) and page table, copied fresh, except the
+// pages the round writes: private copies (pg, dropped after the round), since a row's
+// arithmetic depends on its slot and the ghost's K/V must not land on the stream's rows.
+// Its outputs are dropped and it drafts nothing.
+static void qz_mvb_ghost(q35_ctx * c, const mvb_stream & b, mvb_stream & g, std::vector<int> & pg) {
+    qz_engine & e = c->eng;
+    q35_ctx::mvs_slot & m = c->mvs[b.slot];
+    q35_ctx::mvs_slot & h = c->mvs[1];
+    const size_t dn = qz_dn_bytes(e), cs = qz_cs_bytes(e);
+    const size_t rb = 2 * (size_t) mv8::mvs_geo::RING_PAR * 4;
+    qz_mvb_rings(c, 3);
+    for (int i = 0; i < QZ_NC; i++) {
+        CHECK(hipSetDevice(qz_dev_of(i)));
+        if (!h.dn[i]) {
+            CHECK(qz_dmalloc((void **) &h.dn[i], dn));
+            CHECK(qz_dmalloc((void **) &h.cs[i], cs));
+            CHECK(qz_dmalloc((void **) &h.ptab_d[i], (size_t) QZ_PTAB_MAX * 4));
+        }
+        CHECK(hipMemcpy(h.dn[i], m.dn[i], dn, hipMemcpyDeviceToDevice));
+        CHECK(hipMemcpy(h.cs[i], m.cs[i], cs, hipMemcpyDeviceToDevice));
+        CHECK(hipMemcpy(h.ptab_d[i], m.ptab_d[i], (size_t) QZ_PTAB_MAX * 4, hipMemcpyDeviceToDevice));
+        for (size_t il = 0; il < g_mvb_ring[3][i].size(); il++)
+            if (g_mvb_ring[3][i][il])
+                CHECK(hipMemcpy(g_mvb_ring[3][i][il], g_mvb_ring[b.set][i][il], rb, hipMemcpyDeviceToDevice));
+    }
+    qz_seq_store & ss = c->seq;
+    const int trash = e.C[0].pool_pages - 1;
+    for (int lp = b.pos >> 6; lp <= (b.pos + 3) >> 6 && lp < QZ_PTAB_MAX; lp++) {
+        const int ph = lp < (int) m.tab.size() ? m.tab[lp] : -1;
+        const int q = ph >= 0 ? ss.page_fresh() : -1;
+        if (q >= 0) {
+            for (int i = 0; i < QZ_NC; i++) {
+                CHECK(hipSetDevice(qz_dev_of(i)));
+                ss.h.page_dup(i, ph, q, e.C[i].st);
+            }
+            e.sync2();
+            pg.push_back(q);
+        }
+        const int ent = (q >= 0 ? q : trash) * QZ_KV_SUB;   // no page left: the trash page (the ghost's rows drop)
+        for (int i = 0; i < QZ_NC; i++) {
+            CHECK(hipSetDevice(qz_dev_of(i)));
+            CHECK(hipMemcpy(h.ptab_d[i] + lp, &ent, 4, hipMemcpyHostToDevice));
+        }
+    }
+    CHECK(hipSetDevice(qz_dev_of(0)));
+    h.sh = m.sh;
+    g.slot = 1; g.set = 3;
+    g.anchor = b.anchor; g.pos = b.pos; g.nrep = b.nrep;
+    for (int t = 0; t < 3; t++) g.dr[t] = b.dr[t];
+    g.smp = false;
+}
+
 // the slot's pages for rows through `upto` (what ensure does for the live table): a fresh
 // pool page per unmapped logical page, one reference, the slot's host and device tables.
 static bool qz_mvb_grow(q35_ctx * c, int s, int upto) {
@@ -587,10 +641,18 @@ void q35_ctx::decode_batch(qz_req * const * rs, int n) {
         CHECK(hipSetDevice(qz_dev_of(0)));
     };
     ops.room = [&](mvb_stream & b) { return b.pos + 4 <= lim && qz_mvb_grow(c, b.slot, b.pos + 3); };
-    ops.min_round = 2;   // the verify takes 2 or 3 streams (8 or 12 rows)
+    // the verify takes 2 or 3 streams (8 or 12 rows); a lone stream (during a joiner's
+    // prefill) runs with a ghost (qz_mvb_ghost)
+    static const bool ghost_on = qz_env_int("QZ_Q35_GHOST", 1) != 0;
+    ops.min_round = ghost_on ? 1 : 2;
     ops.leave = [&](mvb_stream & b) { (void) qz_mvb_leave(c, b); };
     ops.swap = [&](int a, int b) { std::swap(c->mvs[a], c->mvs[b]); };
-    ops.round = [&](std::vector<mvb_stream *> & L) {
+    ops.round = [&](std::vector<mvb_stream *> & L0) {
+        const int SR = (int) L0.size();   // the streams; S: the verify's, a ghost with a lone one
+        std::vector<mvb_stream *> L = L0;
+        mvb_stream ghost;
+        std::vector<int> gpg;   // the ghost's private pages
+        if (SR == 1) { qz_mvb_ghost(c, *L0[0], ghost, gpg); L.push_back(&ghost); }
         const int S = (int) L.size();
         int anc[4] = {}, pos[4] = {}, nrep[4] = {};
         for (int j = 0; j < S; j++) { anc[j] = L[j]->anchor; pos[j] = L[j]->pos; nrep[j] = L[j]->nrep; }
@@ -615,13 +677,13 @@ void q35_ctx::decode_batch(qz_req * const * rs, int n) {
         // sampled streams: their rows' top-K, the host's accept in place of the verify's
         // greedy one (ctl / ot as mvs_verify writes them)
         bool any_smp = false;
-        for (int j = 0; j < S; j++) any_smp |= L[j]->smp;
+        for (int j = 0; j < SR; j++) any_smp |= L[j]->smp;
         if (any_smp) {
             std::vector<float2> htk[QZ_NC];
             float * yh[QZ_NC];
             for (int i = 0; i < QZ_NC; i++) yh[i] = S == 2 ? c->ds.mv[i].Ah.y_head : c->ds.mw[i].Ah.y_head;
             qz_mvb_topk(c, yh, S, htk);
-            for (int j = 0; j < S; j++) {
+            for (int j = 0; j < SR; j++) {
                 if (!L[j]->smp) continue;
                 const int na = qz_mvb_accept(*L[j], htk, j, toks + 4 * j, ot + 4 * j);
                 ctl[4 * j] = na;
@@ -629,8 +691,15 @@ void q35_ctx::decode_batch(qz_req * const * rs, int n) {
                 ctl[4 * j + 2] = pos[j] + na;
             }
         }
+        if (SR == 1 && !L[0]->smp && (ctl[4] != ctl[0] || memcmp(ot + 4, ot, (size_t) ctl[0] * 4) != 0)) {
+            static int warned = 0;   // the ghost is the stream: its rows must be the stream's
+            if (warned++ < 3) {
+                qz_stamp(stderr);
+                fprintf(stderr, "qz_sched: qwen35 ghost round differs from its stream (accepted %d vs %d; slot arithmetic)\n", ctl[4], ctl[0]);
+            }
+        }
         int gidx[MVS_MAX] = {}, ng = 0;
-        for (int j = 0; j < S; j++) {
+        for (int j = 0; j < SR; j++) {
             mvb_stream & b = *L[j];
             const int na = ctl[4 * j];
             if (na < 1 || na > 4 || ctl[4 * j + 2] != pos[j] + na) {   // the round state cannot be trusted
@@ -673,7 +742,11 @@ void q35_ctx::decode_batch(qz_req * const * rs, int n) {
             qz_mvb_mtp(c, hn, j, pos[j], anc[j], ot + 4 * j, ctl[4 * j]);
             ng = 0;
         }
-        qz_mvb_mtp_end(c, L.data(), S, gidx, ng);
+        qz_mvb_mtp_end(c, L.data(), SR, gidx, ng);
+        if (!gpg.empty()) {
+            e.sync2();
+            for (int q : gpg) c->seq.page_drop(q);
+        }
         CHECK(hipSetDevice(qz_dev_of(0)));
         par ^= 1;
     };

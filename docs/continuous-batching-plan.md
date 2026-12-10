@@ -200,9 +200,15 @@ Status (2026-12-10): done.
   all-solo run at a near tie (solo DSpine's wide rounds vs the batch's MTP, as Qwen4 with
   its drafter). Z beside a decode abort and a joiner abort mid-prefill equals its solo run.
   An image request arriving during a 2-stream batch: encoded between rounds, joins, answers.
-- Open: a long joiner arriving while one stream decodes alone stalls it for the whole
-  prefill (the verify needs 2+ streams, so no rounds run during the enter). Before, the
-  quantum alternated them.
+- Fixed: a long joiner arriving while one stream decodes alone stalled it for the whole
+  prefill (the verify takes 2+ streams). A lone stream's round now runs the 2-stream verify
+  with a ghost (`qz_mvb_ghost`): slot 1, a fresh copy of the stream's GDN state, replay ring
+  (set 3) and page table, with private copies of the pages the round writes (a row's
+  arithmetic depends on its slot: on shared pages the ghost's K/V raced the stream's reads).
+  Its outputs drop. `QZ_Q35_GHOST=0` turns it off. Gate (`q35_lone.py`): a 10k joiner
+  beside a lone stream, 12 rounds during the 15 s prefill, no ghost mismatch.
+  Qwen3.8's prefill runs ~700 t/s, so a 1024-row piece is a ~1.3 s gap between the lone
+  stream's rounds; `QZ_Q35_PF_SUB=256` makes it 0.44 s at +30% prefill time.
 
 ### D - Inkling onto the loop (was phase 6)
 

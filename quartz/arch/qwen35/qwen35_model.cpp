@@ -682,7 +682,7 @@ static int qz_run(q35_ctx * c, const std::vector<int32_t> & p, int max_new, cons
         c->eng.sync2();
     };
     int first_row = -1;    // the first chunk's start: the rows the caches put back
-    // entering a running batch: while 2+ streams decode, a chunk runs in pieces of
+    // entering a running batch: while a stream decodes (a lone one with a ghost), a chunk runs in pieces of
     // QZ_Q35_PF_SUB rows (a multiple of 64) with one batch round before each; the core's
     // chunk ends (its snapshots) do not move. A round binds the streams' page tables,
     // ctl and MTP state on the engine and decodes at rope shift 0 plus each stream's own:
