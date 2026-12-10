@@ -212,6 +212,20 @@ Status (2026-12-10): done.
 
 ### D - Inkling onto the loop (was phase 6)
 
+### D status (2026-12-10): done
+
+- `batch_steps`: no quantum ends an Inkling batch; an image encode runs between its rounds.
+- A joiner's own abort reaches its prefill (`enter_aborted`, between its pieces too).
+- The last stream keeps its slot and its continuation adopts it (`hooks::adopt`): the
+  slot's pages become the live table, its conv history and SWA window (rows f - 1023 ..
+  f - 1) are copied to the live ones and marked, then the last-row step rebuilds the
+  drafter's g as on any resume. Any other run parks it first. Inkling's round takes any
+  stream count, so a lone stream decodes during a joiner's prefill without a ghost.
+- Gate (`ink_steps.py` = `q35_steps.py` on `scripts/inkling-server.sh`, `QZ_INK_WMAX=8`, one
+  start): A 300 + B 100: A continues alone from its slot, both equal their solo runs; Z
+  beside a decode abort and a joiner abort mid-prefill equals its solo run; an image request
+  arriving during a 2-stream batch is encoded between rounds and joins.
+
 ### E - remove the slice machinery (was phase 7)
 
 ## Performance track: drafts in Qwen4 batches

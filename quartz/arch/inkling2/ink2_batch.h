@@ -83,8 +83,66 @@ void ink2_ctx::clear_slot(int sl) {
     m.on = false;
 }
 
+// slot sl's sequence into the store: its pages, its conv history and SWA window at f
+bool ink2_ctx::park_slot(int sl, int f, const std::vector<int32_t> & prompt, const std::string & owner, int id,
+                         const std::vector<int32_t> & gen, int stop, int32_t stop_id, bool can,
+                         const std::vector<uint64_t> * keys) {
+    return qz_seq_park(seq, swap_hk, prompt, owner, id, gen, stop, stop_id, can, bs[sl].tab, [&](int i, void * dst) {
+        ICHECK(hipSetDevice(qz_dev_of(i)));
+        ICHECK(hipMemcpyAsync(dst, E.hist_of(i, sl), hist_bytes(), hipMemcpyDeviceToHost, E.C[i].st));
+        win_copy(i, f, (char *) dst + hist_bytes(), qz_seq_store::D2H, E.C[i].st, sl);
+        ICHECK(hipStreamSynchronize(E.C[i].st));
+    }, keys);
+}
+
+// the hand-off parked after all, as the stream's leave would have
+void ink2_ctx::park_hand() {
+    if (!hand.on) return;
+    hand.on = false;
+    sync2();
+    const bool saved = park_slot(hand.sl, hand.f, hand.prompt, hand.owner, hand.req, hand.gen, 5, 0, true, &hand.pkeys);
+    ICHECK(hipSetDevice(qz_dev_of(0)));
+    if (qz_batch_log()) {
+        qz_stamp(stderr);
+        fprintf(stderr, "qz_sched: inkling hand-off of id %d parked%s\n", hand.req, saved ? "" : " - FAILED, its resume recomputes");
+    }
+    clear_slot(hand.sl);
+}
+
+// the continuation of the batch's last stream (pcache hooks::adopt): the slot becomes the
+// live state - its pages the live table, its conv history and SWA window (rows f - 1023 ..
+// f - 1) copied on the cards - as the park and a restore at f would have left it
+bool ink2_ctx::adopt_hand(const std::vector<uint64_t> & k, int P) {
+    if (!hand.on || hand.f != P - 1 || hand.keys != k) return false;
+    hand.on = false;
+    const int sl = hand.sl, f = hand.f;
+    sync2();
+    bslot & m = bs[sl];
+    seq.release_live(0);
+    for (size_t lp = 0; lp < m.tab.size() && lp < seq.tab.size(); lp++)
+        if (m.tab[lp] >= 0) { seq.tab[lp] = m.tab[lp]; m.tab[lp] = -1; }   // its references move
+    seq.dirty = true;
+    seq.commit();
+    for (int c = 0; c < QZ_NC; c++) {
+        ICHECK(hipSetDevice(qz_dev_of(c)));
+        ICHECK(hipMemcpyAsync(E.C[c].hist, E.hist_of(c, sl), hist_bytes(), hipMemcpyDeviceToDevice, E.C[c].st));
+        E.ring_copy(c, sl, f - (WIN - 1), f, nullptr, 0, E.C[c].st, 0);
+    }
+    sync2();
+    ICHECK(hipSetDevice(qz_dev_of(0)));
+    ring_mark(f - WIN + 1, f - 1);
+    clear_slot(sl);   // no references left in it
+    seq.live_rows = f;
+    if (qz_batch_log()) {
+        qz_stamp(stderr);
+        fprintf(stderr, "qz_sched: inkling id %d continues alone from its batch slot at %d (no park)\n", hand.req, f);
+    }
+    return true;
+}
+
 void ink2_ctx::decode_batch(qz_req * const * rs, int n) {
     ink2_ctx * c = this;
+    park_hand();   // its slot may be taken below
     qz_batch_ops<ink_bstream> ops;
     const size_t rb = (size_t) QZ_TOPK_NB * QZ_TOPK;
     ops.enter = [&](ink_bstream & b, int j) {
@@ -327,14 +385,24 @@ void ink2_ctx::decode_batch(qz_req * const * rs, int n) {
             // the claim row f: the row of the last key's token (the stop id's, else the last
             // emitted one's); the slot's rows through f - 1 are committed
             const int f = r.n_prompt + (int) b.gen.size() + (b.stop == 1 ? 1 : 0) - 1;
-            const bool saved = qz_seq_park(seq, swap_hk, r.prompt, r.owner, r.id, b.gen, b.stop, b.stop_id,
-                                           f == b.pos && (f >> 6) < INK_PTAB_MAX, bs[s].tab,
-                                           [&](int i, void * dst) {
-                ICHECK(hipSetDevice(qz_dev_of(i)));
-                ICHECK(hipMemcpyAsync(dst, E.hist_of(i, s), hist_bytes(), hipMemcpyDeviceToHost, E.C[i].st));
-                win_copy(i, f, (char *) dst + hist_bytes(), qz_seq_store::D2H, E.C[i].st, s);
-                ICHECK(hipStreamSynchronize(E.C[i].st));
-            }, &b.keys);
+            const bool can = f == b.pos && (f >> 6) < INK_PTAB_MAX;
+            if (b.hand && b.stop == 5 && can && (int) b.keys.size() == r.n_prompt) {
+                // the last stream decodes on alone: the slot stays as it is, its
+                // continuation adopts it (nothing to the host)
+                park_hand();
+                hand.on = true;
+                hand.req = r.id;
+                hand.sl = s;
+                hand.f = f;
+                hand.keys = b.keys;
+                for (int32_t g : b.gen) hand.keys.push_back((uint64_t) (uint32_t) g);
+                hand.prompt = r.prompt;
+                hand.gen = b.gen;
+                hand.pkeys = b.keys;
+                hand.owner = r.owner;
+                return;
+            }
+            const bool saved = park_slot(s, f, r.prompt, r.owner, r.id, b.gen, b.stop, b.stop_id, can, &b.keys);
             if (!saved) {
                 qz_stamp(stderr);
                 fprintf(stderr, "qz_sched: batch id %d not parked (claim %d, pos %d): its resume recomputes\n", r.id, f, b.pos);

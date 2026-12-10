@@ -220,6 +220,23 @@ struct ink2_ctx : qz_ctx {
     bslot bs[INK_SLOTS + 1];          // 1 .. E.nslot; 0 is the live sequence's
     int ms_cap = -1;                  // >= 0: generate stops after the prefill and takes into batch slot ms_cap
     std::vector<uint64_t> cap_keys;   // that enter's prompt row keys (an image row: its content hash), for the park
+    // the batch's last stream kept its slot to decode on alone (ink2_batch.h): its
+    // continuation's prefill adopts the slot as the live state (pcache hooks::adopt); any
+    // other run first parks it as the stream's leave would have
+    struct ink_hand {
+        bool on = false;
+        int req = 0, sl = -1, f = 0;          // its request, slot, claim row
+        std::vector<uint64_t> keys;           // the continuation's row keys 0 .. f
+        std::vector<int32_t> prompt, gen;     // for the park
+        std::vector<uint64_t> pkeys;
+        std::string owner;
+    } hand;
+    bool park_slot(int sl, int f, const std::vector<int32_t> & prompt, const std::string & owner, int id,
+                   const std::vector<int32_t> & gen, int stop, int32_t stop_id, bool can,
+                   const std::vector<uint64_t> * keys);
+    void park_hand();
+    bool adopt_hand(const std::vector<uint64_t> & k, int P);
+    bool enter_aborted() const { return enter_abort && enter_abort->load(); }   // a batch joiner's own abort
     // the verify runs a chain group of CG blocks per row, so a card with fewer than VR * CG
     // blocks (a virtual card: 30) caps the rows of a round, solo or batched
     int rows_cap() const {
@@ -237,6 +254,7 @@ struct ink2_ctx : qz_ctx {
         return r.greedy || qz_sampling_from_c(&r.smp, m);
     }
     bool batch_joins() const override { return true; }   // an enter between rounds (its prefill included)
+    bool batch_steps() const override { return true; }   // a step loop: no quantum ends the batch
     void decode_batch(qz_req * const * rs, int n) override;   // ink2_batch.h
     void take_slot(int sl, const int32_t * prompt, int P);
     bool grow_slot(int sl, int upto);
@@ -439,7 +457,7 @@ struct ink2_ctx : qz_ctx {
         wnd.init(n_prompt, max_new, VR, E.ctx);
         bool mapped = false;
         h.chunk = [&](int a, int b, int mid) {
-            if (yfl && yfl->load()) return -1;
+            if ((yfl && yfl->load()) || enter_aborted()) return -1;
             if (!wnd.map(seq, mapped, a)) return -1;
             if (!step_last && b == n_prompt - 1 && n_prompt - a <= PF_M) {
                 ring_mark(a, n_prompt - 1);
@@ -469,6 +487,7 @@ struct ink2_ctx : qz_ctx {
                 int y = ticking ? std::min(b, x + sub) : b;
                 if (mid > 0 && y == a + mid) y = std::min(b, y + 64);   // the snapshot row inside a piece
                 const int m = mid > 0 && a + mid > x && a + mid < y ? a + mid - x : -1;   // the staged snapshot's piece
+                if (enter_aborted()) return -1;   // a joiner's own abort, between its pieces
                 if (!EPF.prefill(prompt, x, y, false, m)) return -1;
                 x = y;
                 if (ticking && x < b) ticking = tick();
@@ -477,8 +496,9 @@ struct ink2_ctx : qz_ctx {
         };
         h.sync = [&] { sync2(); };
         h.valid = [&](int s) { return ring_valid(s); };
-        h.aborted = [&] { return abort_flag.load() || (yfl && yfl->load()); };   // 0b: an abort or a yield keeps the cache
+        h.aborted = [&] { return abort_flag.load() || enter_aborted() || (yfl && yfl->load()); };   // 0b: an abort or a yield keeps the cache
         std::vector<uint64_t> keys(prompt, prompt + n_prompt);
+        h.adopt = [&] { return hand.on && adopt_hand(keys, n_prompt); };
         std::vector<int> irow;
         if (n_images || std::find(prompt, prompt + n_prompt, IMG_PAD) != prompt + n_prompt) {
             if (!image_rows(prompt, n_prompt, images, n_images, irow, keys)) { st.stop = -1; return fin(-1); }
@@ -489,11 +509,12 @@ struct ink2_ctx : qz_ctx {
         // the resident sequence into the store before its rows are overwritten, then the
         // resets, the request's owner tag and the deepest stored history back if it
         // beats the resident snapshots
+        if (hand.on && (hand.req != req_id || ms_cap >= 0 || hand.f != n_prompt - 1 || hand.keys != keys)) park_hand();
         qz_seq_begin(seq, pc, swap_hk, res, keys, req_id);
         qz_seq_enter(seq, pc, swap_hk, keys, n_prompt, owner_req);
         const int start = pc.prefill(prompt, n_prompt, keys, END_MESSAGE, PF_M, tail, h);
         if (start < 0) {   // an abort or a yield is not a failure: the cache kept what was written
-            st.stop = abort_flag ? 2 : yfl && yfl->load() ? 5 : -1;
+            st.stop = abort_flag || enter_aborted() ? 2 : yfl && yfl->load() ? 5 : -1;
             res.yielded = st.stop == 5;
             return fin(st.stop == 2 || st.stop == 5 ? 0 : -1);
         }
