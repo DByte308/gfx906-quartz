@@ -931,6 +931,10 @@ struct q4c_engine : qr_engine {
         bool rebind = (S != batch_bound_S);
         for (int t = 0; !rebind && t < S; ++t)
             if (slots[t] != batch_bound_slots[t]) rebind = true;
+        // with the drafter and the wide round's buffers: the rows' drafter taps into w_taps
+        // ([row][5][D], as the wide round writes them), for the slots' drafter rings
+        for (int c = 0; c < QZ_NC && !rebind; ++c)
+            if (Y[c].h.df_taps && Y[c].w_taps && Y[c].batch_rows[0].df_taps != Y[c].w_taps) rebind = true;
         if (rebind) {
             batch_bound_S = S;
             for (int t = 0; t < S; ++t) batch_bound_slots[t] = slots[t];
@@ -951,6 +955,7 @@ struct q4c_engine : qr_engine {
                     dst.rope_shift = slot_rope_shift[sl];   // not the live request's (set_mm)
                     dst.rope3 = slot_rope3_n[sl] ? Q.slot_rope3[sl] : nullptr;
                     dst.rope3_n = slot_rope3_n[sl];
+                    if (Q.h.df_taps && Q.w_taps) dst.df_taps = Q.w_taps;
                     for (int il = 0; il < NL; ++il) {
                         if (!dst.L[il].recr || !q4_owns_layer(c, il)) continue;
                         dst.L[il].gdn_hist = Q.slot_recr[sl] + (K.gdn_hist[il] - K.recurrent);

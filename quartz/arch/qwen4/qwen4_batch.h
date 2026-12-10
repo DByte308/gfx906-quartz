@@ -259,12 +259,14 @@ void q4_ctx::decode_batch(qz_req * const * rs, int n) {
     // Each stream keeps its fixed slot b.set for the whole slice; only its active row index moves.
     ops.swap = [](int, int) {};
 
-    // QZ_Q4_WIDE_DF: the streams draft with DFlash2 (each its slot's drafter ring) and every
-    // round runs wide, a stream's rows its anchor and drafts (16 rows over the streams)
-    static const bool wide_df = qz_env_on("QZ_Q4_WIDE_DF");
+    // QZ_Q4_WIDE_DF (on; 0 turns it off): greedy streams draft with DFlash2 (each its slot's
+    // drafter ring, one drafter pass for all) and a round with drafts runs wide (16 rows over
+    // the streams, shared by acceptance); a round without runs the batch megakernel, whose
+    // taps fill the rings too
+    static const bool wide_df = qz_env_int("QZ_Q4_WIDE_DF", 1) != 0;
     const bool df_batch = wide_df && engine.df_cache && fast_draft && engine.Y[0].v8_ws && engine.Y[1].v8_ws;
     double df_prop_ms = 0, df_fill_ms = 0;
-    long df_props = 0, df_acc = 0, df_calls = 0, df_chk = 0, df_bad = 0;
+    long df_props = 0, df_acc = 0, df_calls = 0, df_chk = 0, df_bad = 0, wide_rounds = 0;
     double df_ms_n[Q4_BMAX + 1] = {};
     int df_cnt_n[Q4_BMAX + 1] = {};
 
@@ -400,11 +402,20 @@ void q4_ctx::decode_batch(qz_req * const * rs, int n) {
         // QZ_Q4_WIDE=k: rounds of k streams or more run as one wide round (qwen4_wide.h),
         // each stream one row (bit-equal to the batch megakernel's rows)
         static const int wide_min = qz_env_int("QZ_Q4_WIDE", 0);
-        if (df_batch || (wide_min > 0 && S >= wide_min && engine.Y[0].v8_ws && engine.Y[1].v8_ws)) {
+        // with drafts the round runs wide when a stream drafts, else the batch megakernel (its
+        // taps fill the rings too); a stream's rows staged for replay commit first
+        if (df_batch) engine.wide_init();   // its taps buffer (w_taps) for the megakernel rounds too
+        bool any_draft = false;
+        for (int j = 0; j < S; ++j) any_draft |= nrow[j] >= 2;
+        const bool wide = df_batch ? any_draft : (wide_min > 0 && S >= wide_min && engine.Y[0].v8_ws && engine.Y[1].v8_ws);
+        if (wide) {
             engine.wide_round(S, slots, nrow, vtoks, poses, prev1, prev2, nrep, any_smp ? nullptr : best_toks, df_batch);
         } else {
+            for (int j = 0; j < S; ++j)
+                if (L[j]->pend > 0) { engine.commit_slot(slots[j], L[j]->pos, L[j]->pend); L[j]->pend = 0; }
             engine.batch_step(S, slots, vtoks, poses, prev1, prev2, any_smp ? nullptr : best_toks);
         }
+        wide_rounds += wide;
         pf_step += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pf0).count();
         pf_n++;
         // each stream's accepted drafts: its rows' picks against its drafts
@@ -478,7 +489,7 @@ void q4_ctx::decode_batch(qz_req * const * rs, int n) {
             else { b.prev2 = vtoks[r0[j] + m - 1]; b.prev1 = vtoks[r0[j] + m]; }
             b.anchor = picks[r0[j] + m];
             b.pos += m + 1;
-            b.pend = (df_batch || (wide_min > 0 && S >= wide_min)) ? m : 0;
+            b.pend = wide ? m : 0;
             b.rounds++;
             b.rows += m + 1;
         }
@@ -536,6 +547,8 @@ void q4_ctx::decode_batch(qz_req * const * rs, int n) {
             snprintf(d, sizeof d, ", drafts %ld in %ld passes (%.2f ms a pass, %.2f accepted), %.2f fill/rnd%s",
                      df_props, df_calls, df_prop_ms / std::max(1L, df_calls), (double) df_acc / df_props, pf_n ? df_fill_ms / pf_n : 0.0,
                      df_chk ? (df_bad ? ", BATCHED PROPOSALS DIFFER" : ", batched proposals = solo") : "");
+            o += d;
+            snprintf(d, sizeof d, ", %ld of %d rounds wide", wide_rounds, pf_n);
             o += d;
             o += " | pass ms by streams:";
             for (int n = 1; n <= Q4_BMAX; ++n)

@@ -619,9 +619,6 @@ Where the rest is (next):
   dot order, so the same values), then a per-chunk top-32. About 2 ms of an 8-stream
   round.
 - the drafter layers' GEMVs, the same way (2.7 ms at 8 streams, direct).
-- a stream that runs a megakernel round falls behind in its drafter ring and stops
-  drafting, so `QZ_Q4_WIDE_DF` runs every round wide. Mixing the two needs the ring
-  filled from the megakernel's rows (it has no taps).
 
 #### Piece 5c: rows by acceptance (2026-12-10)
 
@@ -678,6 +675,35 @@ For the ISA round: the drafter's vocab head and layer GEMVs at 2+ streams. Amort
 reductions and LDS reads across streams (for example, each lane accumulating several
 streams before one reduction), and make the chunk top-32 prune the way the fused kernel
 does. The check is `QZ_DF_BCHK=1` (equal proposals).
+
+#### Piece 5e: wide and megakernel rounds mixed; on by default (2026-12-10)
+
+- A round with a drafting stream runs wide; any other round runs the batch megakernel.
+  That includes rounds with a sampled stream, where every stream gets one row.
+- The megakernel writes the rows' drafter taps into `w_taps` (row 0's args, `df_taps`),
+  in the wide round's layout. After either kind of round, the accepted rows fill the
+  slots' rings, so a stream keeps drafting after megakernel rounds.
+- A stream with replay rows staged by a wide round commits them (`commit_slot`) before a
+  megakernel round.
+- `QZ_Q4_WIDE_DF` is on by default with the drafter (0 turns it off). Without the drafter
+  nothing changes.
+
+Checks:
+- MSCHK 7 and 1: `ok`.
+- MTP gate (no drafter): PASS.
+- Drafter gate (`QZ_DF_BCHK=1`): equal proposals, and the same near-tie differences from
+  solo as the batch without drafts.
+- The scheduler log line counts the wide rounds (e.g. 50 of 58).
+- Sampled 3-stream batches run on the megakernel again: 232-239 t/s on the batch's own
+  rate, against ~195 when every round was wide.
+
+Steady state (`q4_dfbench`, defaults against `QZ_Q4_WIDE_DF=0`):
+
+| streams | off | on |
+|---|---|---|
+| 2 | 234 t/s | 251 (+7%) |
+| 4 | 306 | 331 (+8%) |
+| 8 | 361 | 411 (+14%) |
 
 #### Later optimizations (parked 2026-12-10; after the wide round and DFlash2 work)
 

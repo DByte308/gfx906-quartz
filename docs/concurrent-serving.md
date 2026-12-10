@@ -204,7 +204,8 @@ moves between solo and the batch depends on when the others arrive.
 
 On Qwen4 a batched greedy stream gives exactly its solo MTP tokens at every batch size,
 with greedy or sampled streams beside it. With the DFlash2 drafter, solo decode also runs
-wider verify rounds, which can take the other token at a near tie. A sampled stream draws one token per round from its
+wider verify rounds, which can take the other token at a near tie. Batched greedy streams draft
+with DFlash2 too (wide rounds, `QZ_Q4_WIDE_DF`), with the same near ties. A sampled stream draws one token per round from its
 row's logits with its own sampler and seed, so a seeded request repeats, but its tokens
 differ from a solo run, where MTP accepts drafts by speculative sampling. The distribution
 is the same.
