@@ -455,7 +455,7 @@ public:
         for (int lc = 0; lc < 2; ++lc) {
             const int c = Q4_HEAD0 + lc;
             engine.on(c);
-            topk[lc] = engine.alloc<float2>((size_t) Q4_TMAX * QZ_TOPK_NB * QZ_TOPK, false);
+            topk[lc] = engine.alloc<float2>((size_t) std::max(Q4_TMAX, QW_G) * QZ_TOPK_NB * QZ_TOPK, false);   // a wide round's rows
         }
         return true;
     }
@@ -2166,6 +2166,33 @@ private:
             const int c = Q4_HEAD0 + lc;
             engine.on(c);
             QR_CHECK(hipStreamSynchronize(engine.P[c].st));
+        }
+    }
+
+    // a wide round's candidates: k samplers, sampler i its rows r0[i] .. r0[i] + n[i] - 1 (as
+    // its rows 0 .. n[i] - 1, as read_topk_rows gives them)
+    void read_topk_wide(int k, qz_sampler * const * sp, const int * r0, const int * n) {
+        for (int lc = 0; lc < 2; ++lc) {
+            const int c = Q4_HEAD0 + lc;
+            engine.on(c);
+            for (int i = 0; i < k; ++i)
+                for (int t = 0; t < n[i]; ++t) {
+                    const int r = r0[i] + t;
+                    qz_topk_rows<<<QZ_TOPK_NB, 256, 0, engine.P[c].st>>>(
+                            engine.Y[c].w_rows[r].logits, engine.nvl, lc * engine.nvl,
+                            topk[lc] + (size_t) r * QZ_TOPK_NB * QZ_TOPK);
+                    QR_CHECK(hipGetLastError());
+                }
+            for (int i = 0; i < k; ++i) {
+                auto & candidates = sp[i]->tk[lc];
+                candidates.resize((size_t) n[i] * QZ_TOPK_NB * QZ_TOPK);
+                QR_CHECK(hipMemcpyAsync(candidates.data(), topk[lc] + (size_t) r0[i] * QZ_TOPK_NB * QZ_TOPK,
+                                        candidates.size() * sizeof(float2), hipMemcpyDeviceToHost, engine.P[c].st));
+            }
+        }
+        for (int lc = 0; lc < 2; ++lc) {
+            engine.on(Q4_HEAD0 + lc);
+            QR_CHECK(hipStreamSynchronize(engine.P[Q4_HEAD0 + lc].st));
         }
     }
 

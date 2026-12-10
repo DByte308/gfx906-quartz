@@ -2100,6 +2100,7 @@ struct q4_df_fast {
         const __half ** bat_ring_h = nullptr;   // [NSB][2]
         const __half ** bat_ring_d = nullptr;
         int * bat_ids_h = nullptr;
+        df_draft_dist * bat_dist_h = nullptr;   // card 0: each stream's draft distribution
         hipGraphExec_t bat_graph[DFF_NSB + 1] = {};
         std::vector<void *> bat_dev, bat_x;
     } C[2];
@@ -2137,6 +2138,7 @@ struct q4_df_fast {
             if (b.bat_meta_h) (void)hipHostFree(b.bat_meta_h);
             if (b.bat_ring_h) (void)hipHostFree(b.bat_ring_h);
             if (b.bat_ids_h) (void)hipHostFree(b.bat_ids_h);
+            if (b.bat_dist_h) (void)hipHostFree(b.bat_dist_h);
             if (b.st) (void)hipStreamDestroy(b.st);
             if (b.meta_h) (void)hipHostFree(b.meta_h);
             if (b.out_ids_h) (void)hipHostFree(b.out_ids_h);
@@ -2606,6 +2608,8 @@ struct q4_df_fast {
             if (c == 0) {
                 if (hipHostMalloc(&b.bat_ids_h, N * DFF_P * sizeof(int), hipHostMallocPortable | hipHostMallocMapped) != hipSuccess) return false;
                 if (hipHostGetDevicePointer(reinterpret_cast<void **>(&B.out_ids_d), b.bat_ids_h, 0) != hipSuccess) return false;
+                if (hipHostMalloc(&b.bat_dist_h, N * sizeof(df_draft_dist), hipHostMallocPortable | hipHostMallocMapped) != hipSuccess) return false;
+                if (hipHostGetDevicePointer(reinterpret_cast<void **>(&B.out_dist_d), b.bat_dist_h, 0) != hipSuccess) return false;
             }
             if (hipDeviceSynchronize() != hipSuccess) return false;
             b.bat_on = true;
@@ -2613,14 +2617,17 @@ struct q4_df_fast {
         return true;
     }
 
-    // NS greedy streams' proposals in one pass (each its anchor, position and drafter ring:
-    // rk[z][card], rv[z][card]); out[z] as propose_checked gives it, bit for bit
+    // NS streams' proposals in one pass (each its anchor, position and drafter ring:
+    // rk[z][card], rv[z][card]); out[z] as propose_checked gives it, bit for bit. smp[z]
+    // (optional, null for a greedy stream): that stream's sampling chain, and dist[z] its
+    // draft distribution (as propose_checked's out_dist)
     bool propose_streams(int NS, const int * anchor, const int * abs_pos,
                          const char * const emb_v[2], const __half * const emb_s[2],
                          const char * const out_v[2], const __half * const out_s[2],
                          const double * const inv_freq[2],
                          const __half * const (*rk)[2], const __half * const (*rv)[2],
-                         std::array<int, DFF_P> * out) {
+                         std::array<int, DFF_P> * out,
+                         const df_samp_cfg * const * smp = nullptr, df_draft_dist * dist = nullptr) {
         if (NS < 1 || NS > DFF_NSB || !bat_init()) return false;
         const unsigned tok = ++xtok;
         for (int c = 0; c < 2; ++c) {
@@ -2635,6 +2642,7 @@ struct q4_df_fast {
                 m.anchor = anchor[z]; m.abs_pos = abs_pos[z]; m.lo = lo; m.n_scan = n_scan;
                 m.nspl = nspl; m.cks = ((total + nspl - 1) / nspl + DFF_ATILE - 1) & ~(DFF_ATILE - 1);
                 m.tok = tok;
+                if (smp && smp[z]) { m.sampled = 1; m.smp = *smp[z]; }
                 b.bat_meta_h[z] = m;
                 b.bat_ring_h[2 * z] = rk[z][c];
                 b.bat_ring_h[2 * z + 1] = rv[z][c];
@@ -2699,6 +2707,8 @@ struct q4_df_fast {
         }
         for (int z = 0; z < NS; ++z)
             for (int i = 0; i < DFF_P; ++i) out[z][i] = C[0].bat_ids_h[z * DFF_P + i];
+        if (dist)
+            for (int z = 0; z < NS; ++z) dist[z] = C[0].bat_dist_h[z];
         return true;
     }
 

@@ -18,7 +18,8 @@ struct q4w_meta {
     int n_rep[QW_MAX] = {};      // accepted replay count per stream (0..Q4_TMAX-1)
     int tok[QW_MAX] = {};        // input token per row
     q4c_rows rows[QW_MAX] = {};  // PLE n-gram table rows per row
-    int write_best = 0;          // 1 = argmax exchange, 0 = write full logits
+    int write_best = 0;          // 1 = argmax exchange (the picks to out_best)
+    int write_logits = 0;        // 1 = every row's full logits (a sampled stream's rows)
     int nsr[QW_MAX] = {};        // the row's flash splits (0: the launch's ns); its stream's
                                  // in the graph verifier: Q4_FL_NS, or fewer once indexed
 };
@@ -1071,7 +1072,7 @@ __global__ void __launch_bounds__(1024, 1) k_w_vocab(const q4c_args * Ap, q4w_ws
     __shared__ int   s_bi[QW_G][16];          //  1,024 B (total 38,912 B -> 1 block/CU = 16 waves/CU)
     const int tid = threadIdx.x, wave = tid >> 6, lane = tid & 63;
     const int nvl = Ap[0].nvl;
-    const bool write_logits = !wm->write_best;
+    const bool write_logits = wm->write_logits != 0;
 
     const uint4 * av4 = reinterpret_cast<const uint4 *>(ws->aq);
     for (int i = tid; i < nr * (D / 16); i += 1024) {

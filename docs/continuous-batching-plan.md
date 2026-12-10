@@ -874,6 +874,50 @@ for about 4.4 ms of the direct eight-stream pass.
   disassembler and demangler were normalized, and each named entry point
   had an instruction body in both dumps.
 
+#### Piece 7: sampled streams draft in batches (2026-12-10)
+
+A pi coding bench (8 agents at once, temperature 1) ran every batched round as the plain
+megakernel: only greedy streams drafted in batches. Now a sampled stream drafts too
+(`QZ_Q4_WIDE_DFS`, on):
+
+- **Proposals:** `propose_streams` takes each stream's sampling chain (`df_samp_cfg`, its
+  uniforms drawn from the stream's RNG, as solo) and returns each stream's draft
+  distribution (`df_draft_dist`, a mapped host buffer on card 0). With `QZ_DF_BCHK=1` the
+  batched proposals and distributions equal the solo ones.
+- **Verify:** the wide round writes every row's logits (`q4w_meta::write_logits`) and
+  still exchanges every row's argmax for the greedy streams beside it.
+- **Acceptance:** each sampled stream's rows' top-k candidates (`read_topk_wide`) and
+  speculative sampling against its draft distribution (`qz_spec_row`), as the solo DFlash2
+  path does; all drafts accepted: a token sampled from the next row.
+- **Rows:** as for greedy streams (by acceptance). A round with a sampled stream drafts
+  only when a time model (megakernel round of S streams, wide round of R rows, drafter
+  pass of n streams, each scaled by this batch's measured rounds within 0.7x..1.5x) gives
+  more tokens a ms (`QZ_Q4_DF_COST`). A first model that also trimmed rows and learned each
+  round kind's overhead locked onto plain rounds after slow rounds (MTP flushes) and lost
+  greedy throughput (8 streams 388 t/s against 403); greedy rounds now keep the earlier
+  allocation.
+
+Checks: a temperature-1 request with `min_p=1` (one-hot) equals its greedy run except
+where two greedy runs of the same batch differ too (the known schedule near ties:
+B-trees at char 399, lithium batteries at char 384). Outputs read coherently. The drafter
+gate shows only the known near ties (`Z beside aborts`, `Z beside an image arrival`;
+greedy rounds run the same code). No faults.
+
+Steady state (256 tokens, best of two, `QZ_Q4_WIDE_DFS=0 QZ_Q4_DF_COST=0` as off):
+
+| Streams | Temp 1 off (t/s) | Temp 1 on (t/s) | Greedy off (t/s) | Greedy on (t/s) |
+|---:|---:|---:|---:|---:|
+| 2 | 218 | 219 | 265 | 269 |
+| 4 | 282 | 286 | 353 | 348 |
+| 8 | 325 | 369 | 403 | 436 |
+
+At 8 sampled streams a round takes ~31 ms for ~1.7 tokens a stream (plain: ~21 ms for
+one): the wide step ~21 ms, the drafter pass ~4.4 ms, the sampled rows' candidates and
+host sampling ~3-4 ms, the ring fill ~0.6 ms. Below 8 streams the wide round's base cost
+(~12 ms at any row count) is about what the extra accepted drafts save. Left: the
+candidates' read (one top-k launch per row and card, then a host sync), and a cheaper wide
+round for a few rows.
+
 #### Later optimizations (parked 2026-12-10; after the wide round and DFlash2 work)
 
 Not on the critical path; each needs its own bit check and before/after timing.

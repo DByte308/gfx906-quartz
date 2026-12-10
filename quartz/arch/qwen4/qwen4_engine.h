@@ -784,9 +784,11 @@ struct q4c_engine : qr_engine {
     // and drafts: toks[sb[s] ..], positions pos0[s] ..), prev1 / prev2 the two tokens before
     // its anchor, n_rep[s] its rows accepted in its previous round (replayed first). Rows
     // past nrow[s] - 1 are staged for the next round's replay. best_out: each row's argmax
-    // (else each row's logits). R = sum nrow <= QW_G, every nrow[s] <= Q4_TMAX.
+    // (else each row's logits); logits: each row's logits as well. R = sum nrow <= QW_G,
+    // every nrow[s] <= Q4_TMAX.
     void wide_round(int NS, const int * slots, const int * nrow, const int * toks, const int * pos0,
-                    const int * prev1, const int * prev2, const int * n_rep, int * best_out, bool taps = false) {
+                    const int * prev1, const int * prev2, const int * n_rep, int * best_out, bool taps = false,
+                    bool logits = false) {
         static const bool wprof = qz_env_on("QZ_Q4_WPROF");
         static double wp_ms[4] = {};
         static int wp_n = 0, wp_cap = 0, wp_re = 0;
@@ -823,6 +825,7 @@ struct q4c_engine : qr_engine {
         m.sb[NS] = R;
         m.R = R;
         m.write_best = best_out ? 1 : 0;
+        m.write_logits = !best_out || logits;
         for (int c = 0; c < QZ_NC; ++c) {
             on(c);
             auto & Q = Y[c];

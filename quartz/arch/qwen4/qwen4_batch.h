@@ -259,7 +259,7 @@ void q4_ctx::decode_batch(qz_req * const * rs, int n) {
     // Each stream keeps its fixed slot b.set for the whole slice; only its active row index moves.
     ops.swap = [](int, int) {};
 
-    // QZ_Q4_WIDE_DF (on; 0 turns it off): greedy streams draft with DFlash2 (each its slot's
+    // QZ_Q4_WIDE_DF (on; 0 turns it off): batch streams draft with DFlash2 (each its slot's
     // drafter ring, one drafter pass for all) and a round with drafts runs wide (16 rows over
     // the streams, shared by acceptance); a round without runs the batch megakernel, whose
     // taps fill the rings too
@@ -269,8 +269,20 @@ void q4_ctx::decode_batch(qz_req * const * rs, int n) {
     long df_props = 0, df_acc = 0, df_calls = 0, df_chk = 0, df_bad = 0, wide_rounds = 0;
     double df_ms_n[Q4_BMAX + 1] = {};
     int df_cnt_n[Q4_BMAX + 1] = {};
+    // a round with a sampled stream drafts when the time model gives more tokens a ms that
+    // way: a batch megakernel round of S streams, a wide round of R rows and a drafter pass
+    // of n streams (ms, measured on gfx906 at short context; each scaled by what this
+    // batch's rounds of that kind take, within 0.7x .. 1.5x), and the rest of each kind of
+    // round (the picks: each sampled row's candidates and the host's sampling)
+    double k_mega = 1, k_wide = 1, k_pass = 1;
+    const auto t_mega = [](int S) { return 5.3 + 1.7 * S + 0.3 * S; };
+    const auto t_wide = [](int R, int S) { return 12.3 + 0.45 * R + 0.6 + 0.15 * R + 0.1 * S; };
+    const auto t_pass = [](int n) { return 1.2 + 0.42 * n; };
+    long cost_mega = 0;
 
     ops.round = [&](std::vector<q4_bstream *> & L) {
+        const auto rt0 = std::chrono::steady_clock::now();
+        double pass_ms = 0;
         const int S = (int) L.size();
         int slots[Q4_BMAX], vtoks[QW_G], poses[Q4_BMAX], prev1[Q4_BMAX], prev2[Q4_BMAX];
         int nrow[Q4_BMAX], nrep[Q4_BMAX], r0[Q4_BMAX];
@@ -290,13 +302,15 @@ void q4_ctx::decode_batch(qz_req * const * rs, int n) {
         // whose next draft is likeliest accepted (its rate to the power of the draft's
         // index), while that is QZ_Q4_DF_MIN (0.3) or more
         static const float df_min = getenv("QZ_Q4_DF_MIN") ? (float) atof(getenv("QZ_Q4_DF_MIN")) : 0.3f;
-        const int tmax = df_batch && !any_smp ? Q4_TMAX : 1;
+        // a sampled stream drafts too (QZ_Q4_WIDE_DFS=0: not), its drafts accepted by rejection
+        // sampling against its rows' logits, as the solo DFlash2 path accepts them
+        static const bool df_smp = qz_env_int("QZ_Q4_WIDE_DFS", 1) != 0;
         int cap[Q4_BMAX];
         float rate[Q4_BMAX], gain[Q4_BMAX];
         for (int j = 0; j < S; ++j) {
             q4_bstream & b = *L[j];
             nrow[j] = 1;
-            int T = tmax;
+            int T = df_batch && (!b.smp || df_smp) ? Q4_TMAX : 1;
             if (T >= 2) {
                 const int rem = b.r->max_new - (int) b.gen.size();
                 T = std::min({T, rem, engine.capacity - 1 - b.pos});
@@ -318,6 +332,25 @@ void q4_ctx::decode_batch(qz_req * const * rs, int n) {
             nrow[bj]++;
             gain[bj] *= rate[bj];
         }
+        // with a sampled stream (its drafts accepted less often): the drafts only when the
+        // time model gives more tokens a ms with them (QZ_Q4_DF_COST=0: always)
+        static const bool df_cost = qz_env_int("QZ_Q4_DF_COST", 1) != 0;
+        if (df_cost && any_smp) {
+            int Rw = 0, nd = 0;
+            double e = 0;
+            for (int j = 0; j < S; ++j) {
+                Rw += nrow[j];
+                if (nrow[j] < 2) { e += 1; continue; }
+                ++nd;
+                double g = 1;
+                for (int k = 1; k < nrow[j]; ++k) { g *= rate[j]; e += g; }
+                e += 1;
+            }
+            if (nd && e / (k_wide * t_wide(Rw, S) + k_pass * t_pass(nd)) <= S / (k_mega * t_mega(S))) {
+                for (int j = 0; j < S; ++j) nrow[j] = 1;
+                cost_mega++;
+            }
+        }
         int R = 0;
         for (int j = 0; j < S; ++j) {
             q4_bstream & b = *L[j];
@@ -327,13 +360,38 @@ void q4_ctx::decode_batch(qz_req * const * rs, int n) {
             R += nrow[j];
         }
         // the drafting streams' proposals, one batched drafter pass (QZ_DF_BCHK=1: each also
-        // solo, compared)
+        // solo, compared). A sampled stream's draws its uniforms from its RNG, as solo
+        df_draft_dist dists[Q4_BMAX];
+        int zof[Q4_BMAX];
         {
             int nd = 0, dz[Q4_BMAX], anc[Q4_BMAX], dpos[Q4_BMAX];
             const __half * rk[Q4_BMAX][2], * rv[Q4_BMAX][2];
+            df_samp_cfg scfg[Q4_BMAX];
+            const df_samp_cfg * sc[Q4_BMAX];
+            bool any_sc = false;
             for (int j = 0; j < S; ++j) {
+                zof[j] = -1;
                 if (nrow[j] < 2) continue;
-                const q4_bstream & b = *L[j];
+                q4_bstream & b = *L[j];
+                zof[j] = nd;
+                sc[nd] = nullptr;
+                if (b.smp) {
+                    df_samp_cfg & f = scfg[nd];
+                    f = df_samp_cfg{};
+                    f.temp = b.ms.temp;
+                    f.top_p = b.ms.top_p;
+                    f.min_p = b.ms.min_p;
+                    f.top_k = b.ms.top_k;
+                    f.min_keep = b.ms.min_keep;
+                    f.n_order = b.ms.n_order;
+                    for (int oi = 0; oi < b.ms.n_order; ++oi) f.order[oi] = b.ms.order[oi];
+                    std::uniform_real_distribution<float> uf(0.0f, 1.0f);
+                    for (int r = 0; r < DFF_P; ++r) f.u[r] = uf(b.sp.rng);
+                    f.q_temp_scale = 1.0f;
+                    f.q_unfiltered = 0;
+                    sc[nd] = &f;
+                    any_sc = true;
+                }
                 dz[nd] = j; anc[nd] = b.anchor; dpos[nd] = b.pos;
                 for (int c = 0; c < 2; ++c) {
                     rk[nd][c] = engine.df_cache->cards[c].slot_k[b.set];
@@ -352,24 +410,36 @@ void q4_ctx::decode_batch(qz_req * const * rs, int n) {
                 static const bool solo_props = qz_env_on("QZ_DF_SOLO");
                 if (solo_props) {
                     for (int z = 0; z < nd; ++z)
-                        if (!fast_draft->propose_checked(anc[z], dpos[z], emb_v, emb_s, out_v, out_s, inv_freq, rk[z], rv[z], drafts[z], nullptr, nullptr))
+                        if (!fast_draft->propose_checked(anc[z], dpos[z], emb_v, emb_s, out_v, out_s, inv_freq, rk[z], rv[z], drafts[z], sc[z], &dists[z]))
                             throw qr_error{};
-                } else if (!fast_draft->propose_streams(nd, anc, dpos, emb_v, emb_s, out_v, out_s, inv_freq, rk, rv, drafts)) {
+                } else if (!fast_draft->propose_streams(nd, anc, dpos, emb_v, emb_s, out_v, out_s, inv_freq, rk, rv, drafts,
+                                                        any_sc ? sc : nullptr, dists)) {
                     throw qr_error{};
                 }
                 const double pms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - p0).count();
+                pass_ms = pms;
                 df_prop_ms += pms;
-                if (df_cnt_n[nd]++ > 0) df_ms_n[nd] += pms;   // the first: its graph's capture
+                if (df_cnt_n[nd]++ > 0) {   // the first: its graph's capture
+                    df_ms_n[nd] += pms;
+                    k_pass = std::clamp(0.9 * k_pass + 0.1 * pms / t_pass(nd), 0.7, 1.5);
+                }
                 df_props += nd;
                 df_calls++;
                 static const bool bchk = qz_env_on("QZ_DF_BCHK");
                 if (bchk && !solo_props) {
                     for (int z = 0; z < nd; ++z) {
                         std::array<int, DFF_P> ref{};
-                        if (!fast_draft->propose_checked(anc[z], dpos[z], emb_v, emb_s, out_v, out_s, inv_freq, rk[z], rv[z], ref, nullptr, nullptr))
+                        df_draft_dist rd{};
+                        if (!fast_draft->propose_checked(anc[z], dpos[z], emb_v, emb_s, out_v, out_s, inv_freq, rk[z], rv[z], ref, sc[z], &rd))
                             throw qr_error{};
                         df_chk++;
-                        if (ref != drafts[z]) {
+                        bool same = ref == drafts[z];
+                        if (sc[z])   // a sampled proposal: its draft distribution too
+                            for (int r = 0; r < DFF_P && same; ++r)
+                                same = rd.n[r] == dists[z].n[r] && rd.picked_q[r] == dists[z].picked_q[r] &&
+                                       !memcmp(rd.ids + r * DFF_TOP, dists[z].ids + r * DFF_TOP, rd.n[r] * sizeof(int)) &&
+                                       !memcmp(rd.q + r * DFF_TOP, dists[z].q + r * DFF_TOP, rd.n[r] * sizeof(float));
+                        if (!same) {
                             df_bad++;
                             fprintf(stderr, "qwen4 dflash2 batched: stream %d/%d pos %d differs from its solo proposal\n", z, nd, dpos[z]);
                         }
@@ -409,24 +479,67 @@ void q4_ctx::decode_batch(qz_req * const * rs, int n) {
         for (int j = 0; j < S; ++j) any_draft |= nrow[j] >= 2;
         const bool wide = df_batch ? any_draft : (wide_min > 0 && S >= wide_min && engine.Y[0].v8_ws && engine.Y[1].v8_ws);
         if (wide) {
-            engine.wide_round(S, slots, nrow, vtoks, poses, prev1, prev2, nrep, any_smp ? nullptr : best_toks, df_batch);
+            engine.wide_round(S, slots, nrow, vtoks, poses, prev1, prev2, nrep, best_toks, df_batch, any_smp);
         } else {
             for (int j = 0; j < S; ++j)
                 if (L[j]->pend > 0) { engine.commit_slot(slots[j], L[j]->pos, L[j]->pend); L[j]->pend = 0; }
             engine.batch_step(S, slots, vtoks, poses, prev1, prev2, any_smp ? nullptr : best_toks);
         }
         wide_rounds += wide;
-        pf_step += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pf0).count();
+        const double step_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pf0).count();
+        pf_step += step_ms;
         pf_n++;
         // each stream's accepted drafts: its rows' picks against its drafts
         int acc[Q4_BMAX] = {}, picks[QW_G] = {};
-        if (any_smp) {
+        if (any_smp && !wide) {   // the batch megakernel: one row a stream
             for (int j = 0; j < S; ++j)
                 picks[r0[j]] = L[j]->smp ? sample(L[j]->sp, j) : engine.best_token(j);
         } else {
+            if (any_smp) {   // the sampled streams' rows' candidates
+                int k = 0, sr0[Q4_BMAX], sn[Q4_BMAX];
+                qz_sampler * ss[Q4_BMAX];
+                for (int j = 0; j < S; ++j)
+                    if (L[j]->smp) { ss[k] = &L[j]->sp; sr0[k] = r0[j]; sn[k] = nrow[j]; ++k; }
+                read_topk_wide(k, ss, sr0, sn);
+            }
             for (int j = 0; j < S; ++j) {
                 int m = 0;
-                while (m < nrow[j] - 1 && best_toks[r0[j] + m] == vtoks[r0[j] + 1 + m]) ++m;
+                if (L[j]->smp) {   // rejection sampling against the drafter's distribution (as solo)
+                    qz_sampler & sp = L[j]->sp;
+                    const int n_draft = nrow[j] - 1;
+                    int target = 0;
+                    std::uniform_real_distribution<double> uniform(0.0, 1.0);
+                    std::vector<float> p;
+                    int ids[QZ_TOPK];
+                    double qv[QZ_TOPK];
+                    const df_draft_dist * dist = n_draft > 0 ? &dists[zof[j]] : nullptr;
+                    for (int r = 0; r < n_draft; ++r) {
+                        const int np = sp.row_chain(r, p);
+                        if (np == 1) p.assign(1, 1.0f);
+                        const int nq = dist->n[r];
+                        const int * qids = dist->ids + r * DFF_TOP;
+                        const float * qprobs = dist->q + r * DFF_TOP;
+                        auto q_of = [&](int tok) -> double {
+                            for (int i = 0; i < nq; ++i)
+                                if (qids[i] == tok) return (double) qprobs[i];
+                            return 0.0;
+                        };
+                        for (int i = 0; i < np; ++i) {
+                            ids[i] = sp.cand[i].second;
+                            qv[i] = q_of(ids[i]);
+                        }
+                        const int d = vtoks[r0[j] + 1 + r];
+                        const double u = uniform(sp.rng);
+                        const double u2 = uniform(sp.rng);
+                        const qz_spec_out out = qz_spec_row(ids, p.data(), np, d, q_of(d), qv, u, u2);
+                        if (!out.accepted) { target = out.id; break; }
+                        ++m;
+                    }
+                    if (m == n_draft) target = sp.sample_row(n_draft);
+                    best_toks[r0[j] + m] = target;   // the pick after its accepted drafts
+                } else {
+                    while (m < nrow[j] - 1 && best_toks[r0[j] + m] == vtoks[r0[j] + 1 + m]) ++m;
+                }
                 acc[j] = m;
                 if (nrow[j] >= 2) {   // drafts tried: up to the first rejected
                     L[j]->dacc_s = 0.9f * L[j]->dacc_s + (float) m;
@@ -493,6 +606,12 @@ void q4_ctx::decode_batch(qz_req * const * rs, int n) {
             b.rounds++;
             b.rows += m + 1;
         }
+        if (df_batch) {   // the time model's scale, from this round
+            const double all = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - rt0).count() - pass_ms;
+            double & k = wide ? k_wide : k_mega;
+            const double r = std::min(2.0, all / (wide ? t_wide(R, S) : t_mega(S)));   // a slow round (a flush) counts 2x at most
+            k = std::clamp(0.9 * k + 0.1 * r, 0.7, 1.5);
+        }
     };
 
     ops.leave = [&](q4_bstream & b) {
@@ -548,7 +667,8 @@ void q4_ctx::decode_batch(qz_req * const * rs, int n) {
                      df_props, df_calls, df_prop_ms / std::max(1L, df_calls), (double) df_acc / df_props, pf_n ? df_fill_ms / pf_n : 0.0,
                      df_chk ? (df_bad ? ", BATCHED PROPOSALS DIFFER" : ", batched proposals = solo") : "");
             o += d;
-            snprintf(d, sizeof d, ", %ld of %d rounds wide", wide_rounds, pf_n);
+            snprintf(d, sizeof d, ", %ld of %d rounds wide (%ld plain by the time model: x%.2f wide, x%.2f plain, x%.2f pass)",
+                     wide_rounds, pf_n, cost_mega, k_wide, k_mega, k_pass);
             o += d;
             o += " | pass ms by streams:";
             for (int n = 1; n <= Q4_BMAX; ++n)
