@@ -150,6 +150,7 @@ void ink2_ctx::decode_batch(qz_req * const * rs, int n) {
         ms_cap = b.set;
         qz_stats st = {};
         const int rc = qz_batch_generate(c, r, st);
+        b.n_cached = st.n_cached;
         ms_cap = -1;
         (void) j;
         if (rc || !bs[b.set + 1].on) {   // a prefill abort / yield / failure: its result as a solo slice's

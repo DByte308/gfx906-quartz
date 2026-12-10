@@ -613,6 +613,7 @@ void q35_ctx::decode_batch(qz_req * const * rs, int n) {
         mvs_cap = j;
         qz_stats st = {};
         const int rc = qz_batch_generate(c, r, st);
+        b.n_cached = st.n_cached;
         mvs_cap = -1;
         if (rc || !c->mvs[j].on) {   // a prefill abort / yield / failure: its result as a solo slice's
             b.stop = st.stop; r.st = st; r.rc = rc;

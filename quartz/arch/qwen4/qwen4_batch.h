@@ -216,6 +216,7 @@ void q4_ctx::decode_batch(qz_req * const * rs, int n) {
         batch_cap = b.set;
         qz_stats st = {};
         const int rc = qz_batch_generate(c, r, st);
+        b.n_cached = st.n_cached;
         batch_cap = -1;
         if (rc || !bs[b.set].on) {
             b.stop = st.stop;
@@ -583,6 +584,18 @@ void q4_ctx::decode_batch(qz_req * const * rs, int n) {
             }
             if (any_smp) pick_host_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - h0).count();
         }
+        // each stream's tokens out now: one that ends (a stop id, max_new, its callback) keeps
+        // only its rows through its last key's token (the stop id's, else the last emitted),
+        // as its park's claim row needs (b.pos), so its accepted count stops there too
+        for (int j = 0; j < S; ++j) {
+            q4_bstream & b = *L[j];
+            const size_t g0 = b.gen.size();
+            qz_bemit(b, &picks[r0[j]], acc[j] + 1);
+            if (b.end) {
+                const int e = (int) (b.gen.size() - g0) + (b.stop == 1 ? 1 : 0);
+                acc[j] = std::max(0, std::min(acc[j], e - 1));
+            }
+        }
         if (engine.use_mtp) {   // the accepted drafts' hidden pairs, then the last row's
             for (int j = 0; j < S; ++j) {
                 q4_bstream & b = *L[j];
@@ -626,7 +639,6 @@ void q4_ctx::decode_batch(qz_req * const * rs, int n) {
         for (int j = 0; j < S; ++j) {
             q4_bstream & b = *L[j];
             const int m = acc[j];
-            qz_bemit(b, &picks[r0[j]], m + 1);
             const int a = b.anchor;
             b.tpos = b.pos;
             b.tn = m + 1;

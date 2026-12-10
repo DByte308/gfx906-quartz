@@ -42,6 +42,8 @@ struct qz_bstream {
     int32_t stop_id = 0;              // the stop id that ended it (stop 1)
     std::vector<int32_t> gen;         // emitted in this batch
     int rounds = 0, rows = 0;         // rounds run, rows accepted
+    int n_cached = 0;                 // its prompt rows the store gave (the arch's enter sets it)
+    double enter_ms = -1;             // its enter (prefill, with the rounds run inside it)
 };
 
 // a round's accepted tokens v[0 .. na) of stream b, as qz_engine::emit_tokens emits
@@ -112,7 +114,8 @@ void qz_batch_run(qz_ctx * c, qz_req * const * rs, int n, std::vector<S> & B, co
     auto fill = [&](S & b) {
         qz_req & r = *b.r;
         qz_stats & o = r.st;
-        o.prefill_ms = ms(t0, t1) / n;
+        o.prefill_ms = b.enter_ms >= 0 ? b.enter_ms : ms(t0, t1) / n;
+        o.n_cached = b.n_cached;
         o.decode_ms = ms(t1, clk::now()) - lv_ms;
         o.n_prompt = r.n_prompt;
         o.n_gen = (int) b.gen.size();
@@ -150,7 +153,9 @@ void qz_batch_run(qz_ctx * c, qz_req * const * rs, int n, std::vector<S> & B, co
     auto enter = [&](S & b, int j) {
         c->batch_tick = tick;
         c->enter_abort = &b.r->abort;
+        const auto e0 = clk::now();
         const bool ok = ops.enter(b, j);
+        b.enter_ms = ms(e0, clk::now());
         c->enter_abort = nullptr;
         c->batch_tick = nullptr;
         return ok;

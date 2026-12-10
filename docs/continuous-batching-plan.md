@@ -934,6 +934,30 @@ that row's argmax (no row mixed up).
 
 At 8 sampled streams a round now takes ~27.5 ms (wide step ~21 ms, drafter pass ~4.4 ms).
 
+#### Agent serving fixes from the pi bench (2026-12-10)
+
+A second pi bench (8 agents, temperature 1) reported 48 of 60 requests with 0 cached
+rows, though each agent's turn extends its previous prompt and reply exactly:
+
+- **Stats (core, all archs):** a batch stream's stats never carried the store's cached
+  rows (`n_cached` was 0) and gave every stream the batch's mean enter time as its
+  prefill. `qz_bstream` now carries `n_cached` (the arch's enter sets it) and its own
+  enter time.
+- **Parks (qwen4):** a stream whose stop id came before the end of its accepted drafts
+  moved its position past the stop id's row, so its park was refused (`not parked
+  (claim f, pos f + 1)`) and its next turn restored only the shared system-prompt
+  snapshot (819 rows). Since drafting in batches, most agent turns ended this way. The
+  round now emits first and keeps only the rows through the last key's token (as
+  Inkling's round does), so the accepted count, the MTP history, the drafter ring and
+  the replay stop there.
+
+Pi bench after both: 0 refused parks (15 before), 92% of prompt tokens cached (28%),
+batch decode at 8 streams ~525 t/s (360 in the first bench, before batched sampled
+drafting), all 8 programs' tests pass. A conversation's second turn restored from such a
+park gives coherent answers. Against a server without the store (`QZ_KV_STORE=0`, the
+first turn recomputed in prefill) 4 of 6 differ by a word: the first turn's rows come
+from batch decode there, not prefill.
+
 #### Later optimizations (parked 2026-12-10; after the wide round and DFlash2 work)
 
 Not on the critical path; each needs its own bit check and before/after timing.
