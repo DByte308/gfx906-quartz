@@ -2115,7 +2115,7 @@ struct q4p_engine : q4c_engine {
                 qsa_mask_rows<<<sparse_rows, QSA_PF_THREADS, 0, s>>>(layer.pooled, iq, b.index_keep, first_sparse, stride, ptab);
             } else {
                 const int tiles = (complete + QSA_SCORE_TILE - 1) / QSA_SCORE_TILE;
-                qsa_score_gemm<<<dim3(tiles, (sparse_rows + QSG_ROWS * QSG_WAVES - 1) / (QSG_ROWS * QSG_WAVES)), 256, 0, s>>>(
+                qsa_score_gemm<<<dim3((sparse_rows + QSG_ROWS * QSG_WAVES - 1) / (QSG_ROWS * QSG_WAVES), tiles), QSG_WAVES * 64, 0, s>>>(
                     layer.pooled, iq, b.index_scores, first_sparse, stride, sparse_rows, ptab);
                 if (p0 >= 8192) {
                     qsa_select_gather_rows<<<sparse_rows, 512, 0, s>>>(b.index_scores, b.glist, first_sparse, stride);
