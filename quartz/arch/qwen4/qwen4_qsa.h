@@ -577,15 +577,15 @@ __device__ __forceinline__ void qsa_compact(const uint8_t * keep, int complete, 
 // terms in qr_wsum's order (xor 32 down to 1), each term is fma(q_lo, k_lo, k_hi * q_hi) as
 // qsa_scores compiles, and heads add in order from 0: the scores are bit-identical.
 // One query row per wave keeps two waves resident per SIMD on gfx906.
-constexpr int QSG_ROWS = 1, QSG_WAVES = 4, QSG_SUB = 64, QSG_PAD = 24;
-__global__ void __launch_bounds__(256) qsa_score_gemm(const __half * __restrict__ pooled, const float * __restrict__ q,
+constexpr int QSG_ROWS = 1, QSG_WAVES = 8, QSG_SUB = 64, QSG_PAD = 24;
+__global__ void __launch_bounds__(512, 1) qsa_score_gemm(const __half * __restrict__ pooled, const float * __restrict__ q,
                                                       float * __restrict__ scores, int first_pos, int stride, int nrows,
                                                       const int * __restrict__ ptab = nullptr) {
     __shared__ __attribute__((aligned(16))) __half ks[QSG_SUB][8][QSG_PAD];   // [pool][c][lo m 0..7 | hi m 0..7]
     const int t = threadIdx.x, w = t >> 6, lane = t & 63, c = lane & 7, slot = lane >> 3;
-    const int rb = blockIdx.y * QSG_ROWS * QSG_WAVES, row0 = rb + w * QSG_ROWS;
+    const int rb = blockIdx.x * QSG_ROWS * QSG_WAVES, row0 = rb + w * QSG_ROWS;
     const int last_row = min(rb + QSG_ROWS * QSG_WAVES, nrows) - 1;
-    const int first = blockIdx.x * QSA_SCORE_TILE;
+    const int first = blockIdx.y * QSA_SCORE_TILE;
     const int end = min(first + QSA_SCORE_TILE, (first_pos + last_row + 1) / CRATIO);
     if (first >= end) return;
     float qlo[QSG_ROWS][NIDX][8], qhi[QSG_ROWS][NIDX][8];
@@ -604,18 +604,24 @@ __global__ void __launch_bounds__(256) qsa_score_gemm(const __half * __restrict_
                 qhi[r][h][m] = ok ? qr[h * IDXD + 64 + c + 8 * m] : 0.f;
             }
     }
+    const int pl0 = t >> 4, pl1 = pl0 + 32;
+    const int e0 = (t & 15) * 8, mm = (e0 & 63) >> 3, off = e0 >= 64 ? 8 : 0;
+    auto prefetch = [&](int base, uint4 & v0, uint4 & v1) {
+        const int pp0 = base + pl0, pp1 = base + pl1;
+        v0 = pp0 < end ? *(const uint4 *) (pooled + (size_t) q4_phys_pool(ptab, pp0) * IDXD + e0) : make_uint4(0, 0, 0, 0);
+        v1 = pp1 < end ? *(const uint4 *) (pooled + (size_t) q4_phys_pool(ptab, pp1) * IDXD + e0) : make_uint4(0, 0, 0, 0);
+    };
+    uint4 pv0, pv1;
+    prefetch(first, pv0, pv1);
     for (int base = first; base < end; base += QSG_SUB) {
-        __syncthreads();
-        for (int i = t; i < QSG_SUB * (IDXD / 8); i += 256) {
-            const int pl = i / (IDXD / 8), e0 = (i % (IDXD / 8)) * 8, pp = base + pl;
-            uint4 v = make_uint4(0, 0, 0, 0);
-            if (pp < end) v = *(const uint4 *) (pooled + (size_t) q4_phys_pool(ptab, pp) * IDXD + e0);
-            const __half * hv = (const __half *) &v;
-            const int m = (e0 & 63) >> 3, off = e0 >= 64 ? 8 : 0;
-            #pragma unroll
-            for (int cc = 0; cc < 8; ++cc) ks[pl][cc][off + m] = hv[cc];
+        const __half * hv0 = (const __half *) &pv0, * hv1 = (const __half *) &pv1;
+        #pragma unroll
+        for (int cc = 0; cc < 8; ++cc) {
+            ks[pl0][cc][off + mm] = hv0[cc];
+            ks[pl1][cc][off + mm] = hv1[cc];
         }
         __syncthreads();
+        if (base + QSG_SUB < end) prefetch(base + QSG_SUB, pv0, pv1);
         const int nsub = min(QSG_SUB, end - base);
         for (int pl = slot; pl < nsub; pl += 8) {
             const uint4 a = *(const uint4 *) &ks[pl][c][0], b = *(const uint4 *) &ks[pl][c][8];
@@ -643,6 +649,7 @@ __global__ void __launch_bounds__(256) qsa_score_gemm(const __half * __restrict_
                 if (c == 0 && pp < rend[r]) scores[(size_t) (row0 + r) * stride + pp] = sum;
             }
         }
+        if (base + QSG_SUB < end) __syncthreads();
     }
 }
 
