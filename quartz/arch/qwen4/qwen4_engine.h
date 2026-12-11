@@ -525,8 +525,7 @@ struct q4c_engine : qr_engine {
         }
         const bool sp = sparse_attention && (pos + T - 1) >= QSA_FIRST;
         static const bool no_graphs = qz_env_on("QZ_NO_GRAPHS");
-        static const bool v4_use_mega = qz_env_on("QZ_QWEN4_V4_MEGA");
-        if (Q4_PP == 1 && (T == V8_T || (T == 4 && !v4_use_mega)) && Y[0].v8_ws && Y[1].v8_ws) {
+        if (Q4_PP == 1 && (T == V8_T || T == 4) && Y[0].v8_ws && Y[1].v8_ws) {
             const int gi = (T == 4 ? 2 : 0) + (sp ? 1 : 0);
             q4_v8_meta meta{};
             meta.pos0 = pos;

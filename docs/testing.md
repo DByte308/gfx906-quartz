@@ -51,9 +51,7 @@ Qwen4 greedy output is bit-identical with MTP 2 (the default), MTP 3 and
 `QZ_QWEN4_MTP=0`, with the DFlash2 drafter, and solo against any batch (8 streams,
 twice). Seeded sampled output is too (`QZ_Q4_KEYED`, on): solo, in a batch, after a
 yield and on a retry. Run them and compare them with each other as well as across builds. `QZ_Q4_FAST=1` is the exception: it
-can differ at near-ties. Most of its long-context switches are bit-identical
-and can be A/B'd the same way: `QZ_QWEN4_TILESKIP=0`, `QZ_QWEN4_SCOREGEMM=0`
-(and `QZ_QWEN4_SCORECHK=1`, which counts the indexer scores that differ). The
+can differ at near-ties. The
 decode gather (`QZ_QWEN4_GATHER`) is not: past position 2,051 it can take the
 other token at a near tie, so check a change there by recall on a long prompt
 (a fact placed early in 30-70K tokens of text) rather than token for token.

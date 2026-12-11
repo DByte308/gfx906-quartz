@@ -396,14 +396,10 @@ bool qz_load_weights(const char * path, const qz_gguf & g, const std::vector<qz_
     // before device and host buffers are freed by the rollback guard.
     std::future<void> host_worker;
     if (!host_jobs.empty()) {
-        if (qz_env_on("QZ_SERIAL_HOST_ALLOC")) {
+        try {
+            host_worker = std::async(std::launch::async, pin_host);
+        } catch (const std::system_error &) {
             pin_host();
-        } else {
-            try {
-                host_worker = std::async(std::launch::async, pin_host);
-            } catch (const std::system_error &) {
-                pin_host();
-            }
         }
     }
 

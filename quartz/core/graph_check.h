@@ -18,9 +18,6 @@
 //              (kernels/xchg.h); accepted is reported either way
 //   peer copy  a cross-device hipMemcpyPeerAsync captures as a copy node (p2p)
 //
-// QZ_GRAPH_BENCH=1 also times a draft-shaped 134-kernel chain, direct launches against a
-// replayed graph, so the payoff is measured on this host rather than assumed.
-//
 // Returns 0 when capture, replay, update and h2d all hold (the load-bearing four; the
 // rest only shape the design), 1 otherwise. Prints one summary line per device.
 #pragma once
@@ -413,38 +410,6 @@ ev_end:
             fprintf(stderr, "quartz: graph check HIP %d: cannot create the cross-stream check's streams\n", dev);
             (void) hipGetLastError();
         }
-    }
-
-    if (qz_env_on("QZ_GRAPH_BENCH")) {   // the payoff, on a draft-shaped chain
-        const int R = 50;
-        std::vector<double> en_d, e2_d, e2_g;
-        for (int r = 0; r < R; r++) {    // direct: enqueue wall time, then end to end
-            const auto t0 = std::chrono::steady_clock::now();
-            for (int i = 0; i < steps; i++)
-                hipLaunchKernelGGL(qz_gc_step, dim3(8), dim3(256), 0, st, b3, qz_gc_seed(i), n);
-            const auto t1 = std::chrono::steady_clock::now();
-            if (qz_link_wait(st, "quartz: graph check", "the bench chain", "the device is stuck", tmo)) { hung = true; goto out; }
-            const auto t2 = std::chrono::steady_clock::now();
-            en_d.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
-            e2_d.push_back(std::chrono::duration<double, std::micro>(t2 - t0).count());
-        }
-        std::vector<double> en_g;
-        for (int r = 0; r < R; r++) {    // graph: one launch instead of 134
-            const auto t0 = std::chrono::steady_clock::now();
-            if (hipGraphLaunch(e1, st) != hipSuccess) { fail("bench graph launch", hipGetLastError()); goto out; }
-            const auto t1 = std::chrono::steady_clock::now();
-            if (qz_link_wait(st, "quartz: graph check", "the bench chain", "the device is stuck", tmo)) { hung = true; goto out; }
-            const auto t2 = std::chrono::steady_clock::now();
-            en_g.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
-            e2_g.push_back(std::chrono::duration<double, std::micro>(t2 - t0).count());
-        }
-        auto med = [](std::vector<double> v) {
-            std::sort(v.begin(), v.end());
-            return v[v.size() / 2];
-        };
-        fprintf(stderr, "quartz: graph bench HIP %d: %d tiny kernels: direct enqueue %.1f us (%.2f us/launch), end to end %.1f us; "
-                        "graph launch %.1f us, end to end %.1f us (%.2fx the chain)\n",
-                dev, steps, med(en_d), med(en_d) / steps, med(e2_d), med(en_g), med(e2_g), med(e2_g) > 0 ? med(e2_d) / med(e2_g) : 0.0);
     }
 
 out:

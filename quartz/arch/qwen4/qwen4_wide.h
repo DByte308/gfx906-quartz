@@ -229,14 +229,14 @@ static inline void q4w_attn(const q4c_args * Ap, const q4w_meta * wm, const q4w_
 }
 
 // ---- MoE (the graph verifier's kernels at up to QW_G rows a launch) ----
-constexpr int QW_G = 24;   // the most rows a wide round holds (17 .. 24: three groups of 8)
+constexpr int QW_G = 16;   // the most rows a wide round holds (two groups of 8)
 using q4w_ws = q4_vws<QW_G>;
 
 // the MoE of layer il for rows 0 .. nr - 1 (nr <= VT): each row's mixed (the router and the
 // shared expert's gate) and ws->aq / as (its quantized mixed) in, its part out. A row's
 // sums are the graph verifier's for that row, whatever the others in the launch.
 // mark(k): an optional hook between the kernels (k = 0..4: router, top-k, gate/up, quant, down)
-// VT: the rows the kernels hold (8, 16 or 24), at most the workspace's
+// VT: the rows the kernels hold (8 or 16), at most the workspace's
 template <int VT, class WS = q4_vws<VT>>
 static inline void q4w_moe(const q4c_args * Ap, WS * ws, int il, int nr, hipStream_t st,
                            const std::function<void(int)> & mark = nullptr) {
@@ -478,183 +478,6 @@ __global__ void __launch_bounds__(512, 2) k_w_hc_di(const q4c_args * Ap, const c
             for (int wv = 0; wv < CY_W; wv++) s += s_red5[i][t][wv];
             li_out[r] = s;
         }
-    }
-}
-
-// Wide quant_hcr: grid 2, block 512 (2 CUs in parallel, 8 waves/block = exact same latency as 8-row!)
-__global__ void __launch_bounds__(512) k_w_quant_hcr(const q4c_args * Ap, q4w_ws * ws, int has_inj, int nr) {
-    const int tid = threadIdx.x, t = blockIdx.x * 8 + (tid >> 6), lane = tid & 63;
-    if (t >= nr) return;
-    const float4 li4 = ((const float4 *) Ap[t].li)[lane];
-    const float x0 = qr_silu(li4.x * (1.f / HC)), x1 = qr_silu(li4.y * (1.f / HC));
-    const float x2 = qr_silu(li4.z * (1.f / HC)), x3 = qr_silu(li4.w * (1.f / HC));
-    float am = fmaxf(fmaxf(fabsf(x0), fabsf(x1)), fmaxf(fabsf(x2), fabsf(x3)));
-    am = fmaxf(am, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(am), 0xB1, 0xF, 0xF, true)));
-    am = fmaxf(am, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(am), 0x4E, 0xF, 0xF, true)));
-    am = fmaxf(am, __shfl_xor(am, 4, 8));
-    const float d = am / 127.f;
-    const float id = am > 0.f ? 127.f / am : 0.f;
-    ((unsigned int *) (ws->hcr_aq + t * HCR))[lane] = ((unsigned int) qz_q8_code(x0, id) & 0xffu)
-                                                    | (((unsigned int) qz_q8_code(x1, id) & 0xffu) << 8)
-                                                    | (((unsigned int) qz_q8_code(x2, id) & 0xffu) << 16)
-                                                    | (((unsigned int) qz_q8_code(x3, id) & 0xffu) << 24);
-    if ((lane & 7) == 0) ws->hcr_as[t * (HCR / 32) + (lane >> 3)] = qz_q8_scale(d);
-    if (has_inj && lane < HC) Ap[t].inj[lane] = Ap[t].li[HCR + lane] * (1.f / HC);
-}
-
-// Wide hc_up: dim3(2 * (D/32)) x 256 threads (128 blocks, interleaved halves sharing L.hc_up in L2).
-// Matches k_v8_hc_up<8> 2-c-at-a-time ILP, 3.5 KB LDS, 0 spills, s_R[8] cached in LDS, fused quant_d<0> + df_taps.
-template <int NG = 2>
-__global__ void __launch_bounds__(256) k_w_hc_up(const q4c_args * Ap, q4w_ws * ws,
-                                                  const float * nw, const char * uv_base,
-                                                  const __half * us_base, int64_t uldv, int tap, int nr) {
-    constexpr int H = 8;
-    const int half = blockIdx.x % NG;   // its group of 8 rows (adjacent blocks: the same weights)
-    const int bx = blockIdx.x / NG;
-    const int t0 = half * H;
-    if (t0 >= nr) return;
-    const int nrem = (nr - t0) < H ? (nr - t0) : H;
-
-    __shared__ int8_t s_aq[H * HCR];
-    __shared__ float s_as[H * (HCR / 32)];
-    __shared__ float s_inv[H][HC];
-    __shared__ float s_mix[H][32];
-    __shared__ const float * s_R[H];
-    const int tid = threadIdx.x, wave = tid >> 6, lane = tid & 63;
-    for (int i = tid; i < (nrem * HCR) / 4; i += 256)
-        ((unsigned int *) s_aq)[i] = ((const unsigned int *) (ws->hcr_aq + t0 * HCR))[i];
-    if (tid < nrem * (HCR / 32)) s_as[tid] = ws->hcr_as[t0 * (HCR / 32) + tid];
-    if (tid < nrem * HC) s_inv[tid / HC][tid % HC] = Ap[t0 + tid / HC].inv[tid % HC];
-    if (tid < H) s_R[tid] = Ap[(tid < nrem) ? (t0 + tid) : 0].R;
-    __syncthreads();
-
-    const int sub = lane >> 3, li = lane & 7, k32 = li >> 1;
-    const int d0 = (bx * 4 + wave) * 8;
-    const int d = d0 + sub;
-    const int64_t db = (int64_t) __builtin_amdgcn_readfirstlane((unsigned int) d0);
-    const unsigned int voff = (unsigned int) (sub * (int) uldv + li * 16);
-    const unsigned int soff = (unsigned int) ((sub * 8 + k32) * 2);
-    const unsigned int vlim = (unsigned int) (8 * uldv);
-
-    float acc_m[H];
-    #pragma unroll
-    for (int t = 0; t < H; ++t) acc_m[t] = 0.f;
-    #pragma unroll
-    for (int c0 = 0; c0 < HC; c0 += 2) {
-        const int64_t p0 = (int64_t) c0 * D + db, p1 = (int64_t) (c0 + 1) * D + db;
-        const __amdgpu_buffer_rsrc_t rv0 = __builtin_amdgcn_make_buffer_rsrc((void *) (uv_base + p0 * uldv), (short) 0, vlim, 0x00027000);
-        const __amdgpu_buffer_rsrc_t rs0 = __builtin_amdgcn_make_buffer_rsrc((void *) (us_base + p0 * 8), (short) 0, 128, 0x00027000);
-        const __amdgpu_buffer_rsrc_t rv1 = __builtin_amdgcn_make_buffer_rsrc((void *) (uv_base + p1 * uldv), (short) 0, vlim, 0x00027000);
-        const __amdgpu_buffer_rsrc_t rs1 = __builtin_amdgcn_make_buffer_rsrc((void *) (us_base + p1 * 8), (short) 0, 128, 0x00027000);
-        qz_v4u w0a = __builtin_bit_cast(qz_v4u, __builtin_amdgcn_raw_buffer_load_b128(rv0, voff, 0, 1));
-        const qz_v4u w0b = __builtin_bit_cast(qz_v4u, __builtin_amdgcn_raw_buffer_load_b128(rv0, voff + 128u, 0, 1));
-        const unsigned short sh0a = __builtin_amdgcn_raw_buffer_load_b16(rs0, soff, 0, 0);
-        const unsigned short sh0b = __builtin_amdgcn_raw_buffer_load_b16(rs0, soff + 8u, 0, 0);
-        const qz_v4u w1a = __builtin_bit_cast(qz_v4u, __builtin_amdgcn_raw_buffer_load_b128(rv1, voff, 0, 1));
-        const qz_v4u w1b = __builtin_bit_cast(qz_v4u, __builtin_amdgcn_raw_buffer_load_b128(rv1, voff + 128u, 0, 1));
-        const unsigned short sh1a = __builtin_amdgcn_raw_buffer_load_b16(rs1, soff, 0, 0);
-        const unsigned short sh1b = __builtin_amdgcn_raw_buffer_load_b16(rs1, soff + 8u, 0, 0);
-        asm volatile ("" : "+v"(w0a.x) : "v"(w1b.w), "v"(sh1b));
-        const float sw0a = __half2float(__ushort_as_half(sh0a));
-        const float sw0b = __half2float(__ushort_as_half(sh0b));
-        const float sw1a = __half2float(__ushort_as_half(sh1a));
-        const float sw1b = __half2float(__ushort_as_half(sh1b));
-        const bool odd = (li & 1) != 0;
-        float g0[H / 2], g1[H / 2];
-        #pragma unroll
-        for (int p = 0; p < H / 2; ++p) {
-            const int te = 2 * p, to = 2 * p + 1;
-            const uint4 a0e = *(const uint4 *) (s_aq + te * HCR + li * 16);
-            const uint4 a1e = *(const uint4 *) (s_aq + te * HCR + 128 + li * 16);
-            int dt0ae = 0, dt0be = 0, dt1ae = 0, dt1be = 0;
-            DOT4(dt0ae, w0a.x, a0e.x); DOT4(dt0ae, w0a.y, a0e.y); DOT4(dt0ae, w0a.z, a0e.z); DOT4(dt0ae, w0a.w, a0e.w);
-            DOT4(dt0be, w0b.x, a1e.x); DOT4(dt0be, w0b.y, a1e.y); DOT4(dt0be, w0b.z, a1e.z); DOT4(dt0be, w0b.w, a1e.w);
-            DOT4(dt1ae, w1a.x, a0e.x); DOT4(dt1ae, w1a.y, a0e.y); DOT4(dt1ae, w1a.z, a0e.z); DOT4(dt1ae, w1a.w, a0e.w);
-            DOT4(dt1be, w1b.x, a1e.x); DOT4(dt1be, w1b.y, a1e.y); DOT4(dt1be, w1b.z, a1e.z); DOT4(dt1be, w1b.w, a1e.w);
-            const uint4 a0o = *(const uint4 *) (s_aq + to * HCR + li * 16);
-            const uint4 a1o = *(const uint4 *) (s_aq + to * HCR + 128 + li * 16);
-            int dt0ao = 0, dt0bo = 0, dt1ao = 0, dt1bo = 0;
-            DOT4(dt0ao, w0a.x, a0o.x); DOT4(dt0ao, w0a.y, a0o.y); DOT4(dt0ao, w0a.z, a0o.z); DOT4(dt0ao, w0a.w, a0o.w);
-            DOT4(dt0bo, w0b.x, a1o.x); DOT4(dt0bo, w0b.y, a1o.y); DOT4(dt0bo, w0b.z, a1o.z); DOT4(dt0bo, w0b.w, a1o.w);
-            DOT4(dt1ao, w1a.x, a0o.x); DOT4(dt1ao, w1a.y, a0o.y); DOT4(dt1ao, w1a.z, a0o.z); DOT4(dt1ao, w1a.w, a0o.w);
-            DOT4(dt1bo, w1b.x, a1o.x); DOT4(dt1bo, w1b.y, a1o.y); DOT4(dt1bo, w1b.z, a1o.z); DOT4(dt1bo, w1b.w, a1o.w);
-            dt0ae += __builtin_amdgcn_update_dpp(0, dt0ae, 0xB1, 0xF, 0xF, true);
-            dt0be += __builtin_amdgcn_update_dpp(0, dt0be, 0xB1, 0xF, 0xF, true);
-            dt1ae += __builtin_amdgcn_update_dpp(0, dt1ae, 0xB1, 0xF, 0xF, true);
-            dt1be += __builtin_amdgcn_update_dpp(0, dt1be, 0xB1, 0xF, 0xF, true);
-            dt0ao += __builtin_amdgcn_update_dpp(0, dt0ao, 0xB1, 0xF, 0xF, true);
-            dt0bo += __builtin_amdgcn_update_dpp(0, dt0bo, 0xB1, 0xF, 0xF, true);
-            dt1ao += __builtin_amdgcn_update_dpp(0, dt1ao, 0xB1, 0xF, 0xF, true);
-            dt1bo += __builtin_amdgcn_update_dpp(0, dt1bo, 0xB1, 0xF, 0xF, true);
-            const int dt0a = odd ? dt0ao : dt0ae;
-            const int dt0b = odd ? dt0bo : dt0be;
-            const int dt1a = odd ? dt1ao : dt1ae;
-            const int dt1b = odd ? dt1bo : dt1be;
-            const int tp = 2 * p + (li & 1);
-            const float sa0 = s_as[tp * (HCR / 32) + k32];
-            const float sa1 = s_as[tp * (HCR / 32) + 4 + k32];
-            g0[p] = (float) dt0a * sw0a * sa0 + (float) dt0b * sw0b * sa1;
-            g1[p] = (float) dt1a * sw1a * sa0 + (float) dt1b * sw1b * sa1;
-            g0[p] += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(g0[p]), 0x4E, 0xF, 0xF, true));
-            g1[p] += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(g1[p]), 0x4E, 0xF, 0xF, true));
-        }
-        float s0_e[H / 2], s0_o[H / 2], s1_e[H / 2], s1_o[H / 2];
-        #pragma unroll
-        for (int p = 0; p < H / 2; ++p) {
-            const float v0 = g0[p] + __shfl_xor(g0[p], 4, 8);
-            const float v1 = g1[p] + __shfl_xor(g1[p], 4, 8);
-            s0_e[p] = v0;
-            s0_o[p] = qz_dpp<0xB1>(v0);
-            s1_e[p] = v1;
-            s1_o[p] = qz_dpp<0xB1>(v1);
-        }
-        if (li == 0 && d < D) {
-            const int64_t pc0 = (int64_t) c0 * D + d, pc1 = (int64_t) (c0 + 1) * D + d;
-            const float nw0 = nw[pc0], nw1 = nw[pc1];
-            float r0[H], r1[H];
-            #pragma unroll
-            for (int t = 0; t < H; ++t) {
-                const float * Rt = s_R[t];
-                r0[t] = Rt[pc0];
-                r1[t] = Rt[pc1];
-            }
-            #pragma unroll
-            for (int p = 0; p < H / 2; ++p) {
-                const int te = 2 * p, to = 2 * p + 1;
-                acc_m[te] += (r0[te] * s_inv[te][c0] * nw0) * qr_sigm(s0_e[p]);
-                acc_m[te] += (r1[te] * s_inv[te][c0 + 1] * nw1) * qr_sigm(s1_e[p]);
-                acc_m[to] += (r0[to] * s_inv[to][c0] * nw0) * qr_sigm(s0_o[p]);
-                acc_m[to] += (r1[to] * s_inv[to][c0 + 1] * nw1) * qr_sigm(s1_o[p]);
-            }
-        }
-    }
-    if (li == 0 && d < D) {
-        const int local_d = wave * 8 + sub;
-        #pragma unroll
-        for (int t = 0; t < H; ++t) {
-            if (t >= nrem) break;
-            const float mv = acc_m[t] * (1.f / HC);
-            Ap[t0 + t].mixed[d] = mv;
-            if (tap >= 0 && Ap[0].df_taps)
-                Ap[0].df_taps[((size_t) (t0 + t) * 5 + tap) * D + d] = mv;
-            s_mix[t][local_d] = mv;
-        }
-    }
-    __syncthreads();
-    if (tid < nrem * 32) {
-        const int t = tid >> 5;
-        const int j = tid & 31;
-        const float x = s_mix[t][j];
-        float am = fabsf(x);
-        am = fmaxf(am, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(am), 0xB1, 0xF, 0xF, true)));
-        am = fmaxf(am, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(am), 0x4E, 0xF, 0xF, true)));
-        am = fmaxf(am, __shfl_xor(am, 4, 32));
-        am = fmaxf(am, __shfl_xor(am, 8, 32));
-        am = fmaxf(am, __shfl_xor(am, 16, 32));
-        const float sc = am / 127.f;
-        const float id = am > 0.f ? 127.f / am : 0.f;
-        ws->aq[(t0 + t) * D + bx * 32 + j] = (int8_t) qz_q8_code(x, id);
-        if (j == 0) ws->as[(t0 + t) * (D / 32) + bx] = qz_q8_scale(sc);
     }
 }
 
@@ -1466,13 +1289,10 @@ struct q4w_launch {
     hipStream_t st = 0;
 };
 
-// the kernels over row groups of 8 at the round's group count: 2 (up to 16 rows, the
-// kernels as tuned) or 3 (17 .. 24 rows)
-static inline int q4w_ng(int R) { return R > 16 ? 3 : 2; }
+// the kernels run over two row groups of 8 (up to 16 rows)
 template <int K>
 static inline void q4w_gemv(int R, hipStream_t st, const q4c_args * Ap, const q4w_ws * ws, const char * v, const __half * sc, int n) {
-    if (q4w_ng(R) == 3) hipLaunchKernelGGL((k_w_gemv_2k<K, 3>), dim3(180), dim3(512), 0, st, Ap, ws, v, sc, n, R);
-    else                hipLaunchKernelGGL((k_w_gemv_2k<K, 2>), dim3(120), dim3(512), 0, st, Ap, ws, v, sc, n, R);
+    hipLaunchKernelGGL((k_w_gemv_2k<K, 2>), dim3(120), dim3(512), 0, st, Ap, ws, v, sc, n, R);
 }
 
 static inline void q4w_enqueue_part(const q4w_launch & k, int part) {
@@ -1505,23 +1325,14 @@ static inline void q4w_enqueue_part(const q4w_launch & k, int part) {
     const bool pre_q = sub_i > 0 && sub_i != 2 * PLE_LAYER;
     if (!pre_q)
         hipLaunchKernelGGL(k_v8_prequant, dim3(R), dim3(512), 0, st, Ap, nw);
-    const int NG = q4w_ng(R);
     if (di.N > 60 * QW_DI_R) { fprintf(stderr, "q4 wide: hc_di N %d > %d\n", (int) di.N, 60 * QW_DI_R); abort(); }
-    if (NG == 3) hipLaunchKernelGGL((k_w_hc_di<3>), dim3(180), dim3(512), 0, st, Ap, (const char *) di.v, di.s, di.ldv, di.N, R);
-    else         hipLaunchKernelGGL((k_w_hc_di<2>), dim3(120), dim3(512), 0, st, Ap, (const char *) di.v, di.s, di.ldv, di.N, R);
+    hipLaunchKernelGGL((k_w_hc_di<2>), dim3(120), dim3(512), 0, st, Ap, (const char *) di.v, di.s, di.ldv, di.N, R);
     const int tap = (k.taps && !is_head && slot == 0) ? df_tap_index(il) : -1;
-    static const int wupq = qz_env_int("QZ_WUPQ", 1);
-    if (NG == 2 && wupq) {   // quant_hcr + hc_up in one launch (the graph verifier's, 16 rows)
-        hipLaunchKernelGGL((k_v8_hc_upq<16, q4w_ws>), dim3(D / 64), dim3(1024), 0, st, Ap, ws, !is_head ? 1 : 0, nw,
-                           (const char *) up.v, up.s, up.ldv, tap, R);
-    } else {
-        hipLaunchKernelGGL(k_w_quant_hcr, dim3(NG), dim3(512), 0, st, Ap, ws, !is_head ? 1 : 0, R);
-        if (NG == 3) hipLaunchKernelGGL((k_w_hc_up<3>), dim3(3 * (D / 32)), dim3(256), 0, st, Ap, ws, nw, (const char *) up.v, up.s, up.ldv, tap, R);
-        else         hipLaunchKernelGGL((k_w_hc_up<2>), dim3(2 * (D / 32)), dim3(256), 0, st, Ap, ws, nw, (const char *) up.v, up.s, up.ldv, tap, R);
-    }
+    // quant_hcr + hc_up in one launch (the graph verifier's, 16 rows)
+    hipLaunchKernelGGL((k_v8_hc_upq<16, q4w_ws>), dim3(D / 64), dim3(1024), 0, st, Ap, ws, !is_head ? 1 : 0, nw,
+                       (const char *) up.v, up.s, up.ldv, tap, R);
     if (is_head) {
         hipLaunchKernelGGL(k_w_vocab, dim3(60), dim3(1024), 0, st, Ap, ws, wm, R, 0);
-        if (R > 16) hipLaunchKernelGGL(k_w_vocab, dim3(60), dim3(1024), 0, st, Ap, ws, wm, R, 16);
         hipLaunchKernelGGL(k_w_argmax, dim3(1), dim3(1024), 0, st, Ap, ws, wm, k.ob, R, 60);
         return;
     }
@@ -1529,8 +1340,7 @@ static inline void q4w_enqueue_part(const q4w_launch & k, int part) {
         if (L.recr) {
             constexpr int NQ = QR_CCHL + QR_HVL * SS;
             q4w_gemv<0>(R, st, Ap, ws, (const char *) L.qkvz.v, L.qkvz.s, NQ);
-            if (NG == 3) hipLaunchKernelGGL((k_w_ba<3>), dim3(3 * ((2 * QR_HVL + 3) / 4)), dim3(256), 0, st, Ap, ws, il, R);
-            else         hipLaunchKernelGGL((k_w_ba<2>), dim3(2 * ((2 * QR_HVL + 3) / 4)), dim3(256), 0, st, Ap, ws, il, R);
+            hipLaunchKernelGGL((k_w_ba<2>), dim3(2 * ((2 * QR_HVL + 3) / 4)), dim3(256), 0, st, Ap, ws, il, R);
             hipLaunchKernelGGL(k_w_conv1d, dim3((QR_CCHL + 255) / 256, NS), dim3(256), 0, st, Ap, wm, il);
             hipLaunchKernelGGL(k_w_gdn_step, dim3(2 * QR_HVL, NS), dim3(512), 0, st, Ap, wm, il);
             hipLaunchKernelGGL(k_w_gdn_quant, dim3(R), dim3(512), 0, st, Ap, ws, wm, il);
@@ -1541,13 +1351,8 @@ static inline void q4w_enqueue_part(const q4w_launch & k, int part) {
             const int idx_rows = L.index.raw ? (k.sp ? (NIDX + 1) * IDXD : IDXD) : 0;
             const int wkv_rows = 2 * HD + idx_rows;
             const dim3 gk((wkv_rows + 7) / 8);
-            if (R > 16) {
-                if (k.sp) hipLaunchKernelGGL((k_w_wkv_idx<true, 24>), gk, dim3(512), 0, st, Ap, ws, wm, il, R);
-                else      hipLaunchKernelGGL((k_w_wkv_idx<false, 24>), gk, dim3(512), 0, st, Ap, ws, wm, il, R);
-            } else {
-                if (k.sp) hipLaunchKernelGGL((k_w_wkv_idx<true>), gk, dim3(512), 0, st, Ap, ws, wm, il, R);
-                else      hipLaunchKernelGGL((k_w_wkv_idx<false>), gk, dim3(512), 0, st, Ap, ws, wm, il, R);
-            }
+            if (k.sp) hipLaunchKernelGGL((k_w_wkv_idx<true>), gk, dim3(512), 0, st, Ap, ws, wm, il, R);
+            else      hipLaunchKernelGGL((k_w_wkv_idx<false>), gk, dim3(512), 0, st, Ap, ws, wm, il, R);
             hipLaunchKernelGGL(k_w_qknorm_rope, dim3(R * (QR_HQL + 1)), dim3(512), 0, st, Ap, wm, il);
             if (L.index.raw) {
                 hipLaunchKernelGGL(k_w_qsa_pool_query, dim3(R), dim3(512), 0, st, Ap, wm, il, 1);
@@ -1562,8 +1367,6 @@ static inline void q4w_enqueue_part(const q4w_launch & k, int part) {
             hipLaunchKernelGGL((k_v8_quant_d<2, q4w_ws>), dim3(R), dim3(512), 0, st, Ap, ws, -1);
             q4w_gemv<1>(R, st, Ap, ws, (const char *) L.wo.v, L.wo.s, D);
         }
-    } else if (R > 16) {
-        q4w_moe<24>(Ap, ws, il, R, st);
     } else {
         q4w_moe<16>(Ap, ws, il, R, st);
     }

@@ -170,7 +170,7 @@ against `qwen4_hparams.h` and prints what the file carries when they differ.
   Prefill scores 8 rows per block (`qsa_score_gemm`), and its attention
   (`p4_flash2`) skips 16-key tiles that no row of a 64-row query tile can see.
   Decode compacts the kept pools into a position list and attends over that
-  list only. Both prefill switches are bit-identical to the dense paths; the
+  list only. The prefill tile skip is bit-identical to scanning every tile; the
   decode gather is not, and can pick the other token at a near tie
   ([configuration](configuration.md)).
 - **Prefill** runs in chunks of up to 4096 rows, one operation at a time over

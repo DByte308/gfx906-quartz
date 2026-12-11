@@ -1894,8 +1894,7 @@ struct p4_card {
     hipStream_t st = nullptr, aux = nullptr;
     hipEvent_t evx[2] = {}, ev_sh0 = nullptr, ev_sh1 = nullptr;
     rocblas_handle index_blas = nullptr;
-    float * index_raw = nullptr, * index_q = nullptr, * index_scores = nullptr, * index_chk = nullptr;
-    unsigned int * index_bad = nullptr;   // QZ_QWEN4_SCORECHK
+    float * index_raw = nullptr, * index_q = nullptr, * index_scores = nullptr;
     uint8_t * index_keep = nullptr;
     int * tile_list = nullptr, * tile_count = nullptr, * glist = nullptr;   // p4_tile_list / p4_flash_gather output
     float * R, * INV, * LI, * INJ, * GATE, * MIX, * SG;
@@ -2059,10 +2058,6 @@ struct q4p_engine : q4c_engine {
                 b.glist = alloc<int>((size_t) M * (QSA_KEEP + 1), false);
                 if (capacity / CRATIO > QSA_KEEP)
                     b.index_scores = alloc<float>((size_t) M * (capacity / CRATIO), false);
-                if (capacity / CRATIO > QSA_KEEP && qz_env_on("QZ_QWEN4_SCORECHK")) {
-                    b.index_chk = alloc<float>((size_t) M * (capacity / CRATIO), false);
-                    b.index_bad = alloc<unsigned int>(1, false);
-                }
                 index_blas_check(rocblas_create_handle(&b.index_blas));
                 index_blas_check(rocblas_set_stream(b.index_blas, b.st));
             }
@@ -2120,21 +2115,8 @@ struct q4p_engine : q4c_engine {
                 qsa_mask_rows<<<sparse_rows, QSA_PF_THREADS, 0, s>>>(layer.pooled, iq, b.index_keep, first_sparse, stride, ptab);
             } else {
                 const int tiles = (complete + QSA_SCORE_TILE - 1) / QSA_SCORE_TILE;
-                static const bool score_gemm = qz_env_int("QZ_QWEN4_SCOREGEMM", 1) != 0;
-                if (score_gemm)
-                    qsa_score_gemm<<<dim3(tiles, (sparse_rows + QSG_ROWS * QSG_WAVES - 1) / (QSG_ROWS * QSG_WAVES)), 256, 0, s>>>(
-                        layer.pooled, iq, b.index_scores, first_sparse, stride, sparse_rows, ptab);
-                else
-                    qsa_score_tiles<<<dim3(tiles, sparse_rows), QSA_PF_THREADS, 0, s>>>(layer.pooled, iq, b.index_scores, first_sparse, stride, ptab);
-                if (b.index_chk) {
-                    qsa_score_tiles<<<dim3(tiles, sparse_rows), QSA_PF_THREADS, 0, s>>>(layer.pooled, iq, b.index_chk, first_sparse, stride, ptab);
-                    (void) hipMemsetAsync(b.index_bad, 0, sizeof(unsigned int), s);
-                    qsa_score_cmp<<<sparse_rows, 256, 0, s>>>(b.index_scores, b.index_chk, first_sparse, stride, b.index_bad);
-                    unsigned int bad = 0;
-                    (void) hipMemcpyAsync(&bad, b.index_bad, sizeof bad, hipMemcpyDeviceToHost, s);
-                    (void) hipStreamSynchronize(s);
-                    fprintf(stderr, "qwen4 scorechk: p0 %d rows %d pools %d: %u scores differ\n", p0, sparse_rows, complete, bad);
-                }
+                qsa_score_gemm<<<dim3(tiles, (sparse_rows + QSG_ROWS * QSG_WAVES - 1) / (QSG_ROWS * QSG_WAVES)), 256, 0, s>>>(
+                    layer.pooled, iq, b.index_scores, first_sparse, stride, sparse_rows, ptab);
                 qsa_mask_large<<<sparse_rows, QSA_PF_THREADS, 0, s>>>(b.index_scores, b.index_keep, first_sparse, stride);
             }
         }
@@ -2382,8 +2364,7 @@ struct q4p_engine : q4c_engine {
                     k4_attn_prep<><<<m * (QR_HQL + 1), HD, 0, b.st>>>(b.QG, b.KR, b.VR, l.qn, l.kn, b.Q16, K.kc[il], K.vc[il], p0, hp.rope_base, hp.eps, mm ? mm->rope3[lc] : nullptr, K.ptab_d);
                     if (sparse_attention) QR_CHECK(hipStreamWaitEvent(b.st, b.ev_sh1, 0));
                     const bool masked = sparse_attention && p0 + m > first_sparse;
-                    static const bool tile_skip = qz_env_int("QZ_QWEN4_TILESKIP", 1) != 0;
-                    const bool skip = masked && tile_skip;
+                    const bool skip = masked;   // skip the 16-key tiles no row of a query tile sees
                     if (masked && p0 >= 8192) {
                         const int sparse_rows = p0 + m - first_sparse;
                         k4_qsa_compact_rows<<<sparse_rows, 256, 0, b.st>>>(

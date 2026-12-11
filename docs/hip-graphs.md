@@ -39,10 +39,6 @@ it verifies:
 - **cross-stream**: a producer and a consumer on two captured streams of
   one device, one event each way, on throwaway streams (see below).
 
-`QZ_GRAPH_BENCH=1` additionally times a draft-shaped chain of 134 tiny
-kernels, direct launches against a replayed graph ([configuration]
-(configuration.md#server)).
-
 ## Trial 1: capture, replay, update, h2d — all hold
 
 On both gfx906 devices the load-bearing four pass:
@@ -120,8 +116,8 @@ a graph is instantiated against one device's context.
 
 ## Trial 5: the payoff, measured
 
-`QZ_GRAPH_BENCH=1`, a chain of 134 dependent tiny kernels (the size of one
-card's draft chain), 50 repetitions, medians:
+A chain of 134 dependent tiny kernels (the size of one
+card's draft chain; the timing mode is since removed), 50 repetitions, medians:
 
 | | direct launches | graph replay |
 |:---|:---|:---|

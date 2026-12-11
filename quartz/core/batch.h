@@ -252,7 +252,7 @@ void qz_batch_run(qz_ctx * c, qz_req * const * rs, int n, std::vector<S> & B, co
         rounds++;
     }
     // the last stream (or none) continues solo, from its slot (hand)
-    for (S * b : L) { b->end = true; b->stop = 5; b->hand = L.size() == 1 && !aborted() && qz_env_int("QZ_BATCH_HAND", 1) != 0; }
+    for (S * b : L) { b->end = true; b->stop = 5; b->hand = L.size() == 1 && !aborted(); }
     drop_ended();
     ops.restore();
     const auto t2 = clk::now();

@@ -44,7 +44,7 @@ A batch runs as a step loop: no clock ends it. Between rounds it takes
 queued batchable requests while it has free slots, and runs queued exclusive work (an image
 encode) without ending. When one stream is left, it **continues alone from its batch slot**:
 the slot's pages and state become the live sequence on the cards, with no trip through host
-memory (`qz_pcache::hooks::adopt`; `QZ_BATCH_HAND=0` parks it instead). If another request
+memory (`qz_pcache::hooks::adopt`). If another request
 needs the engine first, the slot is parked as any leaving stream's.
 
 ## Sequence store
@@ -206,7 +206,7 @@ is loaded. The round takes any stream count, one included.
    round** (`qwen4_wide.h`, a HIP graph per shape) of up to 16 rows: every stream's anchor,
    a first draft to each drafting stream, then the rest draft by draft to the stream whose
    next draft is likeliest accepted (`QZ_Q4_DF_MIN`). A round with a sampled stream drafts
-   only when a time model gives more tokens per ms (`QZ_Q4_DF_COST`). A stream whose
+   only when a time model gives more tokens per ms. A stream whose
    drafter context is short (a fresh joiner) takes one row until it fills.
    - **Accept.** A draft is kept when it equals its row's pick, greedy or keyed sampled
      (see [Output](#output)).

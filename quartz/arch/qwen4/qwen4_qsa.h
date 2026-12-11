@@ -570,17 +570,7 @@ __device__ __forceinline__ void qsa_compact(const uint8_t * keep, int complete, 
     qsa_compact_n<THREADS, 1>(keeps, complete, list);
 }
 
-__global__ void qsa_score_tiles(const __half * pooled, const float * q, float * scores,
-                                int first_pos, int stride, const int * ptab = nullptr) {
-    const int row = blockIdx.y;
-    const int first = blockIdx.x * QSA_SCORE_TILE;
-    const int end = min(first + QSA_SCORE_TILE, (first_pos + row + 1) / CRATIO);
-    if (first >= end) return;
-    qsa_scores(pooled, q + (size_t) row * NIDX * IDXD, scores + (size_t) row * stride,
-               end, first + (threadIdx.x >> 6), QSA_PF_THREADS / 64, ptab);
-}
-
-// The prefill scores for a tile of rows at once. qsa_score_tiles spends one wave-wide sum per
+// The prefill scores for a tile of rows at once. A per-row scorer spends one wave-wide sum per
 // (row, pool, head); here each 8-lane group owns one pool at a time and lane c keeps the rows'
 // query channels c + 8 m and 64 + c + 8 m in registers. The in-lane tree
 // ((m0+m4)+(m2+m6))+((m1+m5)+(m3+m7)) followed by xor 4 / 2 / 1 exchanges adds the 64 per-lane
@@ -654,15 +644,6 @@ __global__ void __launch_bounds__(256) qsa_score_gemm(const __half * __restrict_
             }
         }
     }
-}
-
-// QZ_QWEN4_SCORECHK: count the scores that differ bitwise between two runs.
-__global__ void qsa_score_cmp(const float * a, const float * b, int first_pos, int stride, unsigned int * bad) {
-    const int row = blockIdx.x, complete = (first_pos + row + 1) / CRATIO;
-    unsigned int n = 0;
-    for (int p = threadIdx.x; p < complete; p += blockDim.x)
-        n += __float_as_uint(a[(size_t) row * stride + p]) != __float_as_uint(b[(size_t) row * stride + p]);
-    if (n) atomicAdd(bad, n);
 }
 
 __global__ void qsa_mask_large(const float * scores, uint8_t * keep, int first_pos, int stride) {
