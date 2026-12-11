@@ -927,9 +927,9 @@ __global__ void __launch_bounds__(512, 1) p4_flash2(
     auto kcol = [](int row, int col) { return col ^ ((row / KL) * 8); };
     __shared__ __attribute__((aligned(16))) p4_h2 Pt[KT / 2][QB + 4];
     __shared__ __attribute__((aligned(16))) float cr[QB], ls[QB];
-    const int h = blockIdx.y, t = threadIdx.x, lane = t & 63;
+    const int h = blockIdx.x, t = threadIdx.x, lane = t & 63;
     const int w = __builtin_amdgcn_readfirstlane(t >> 6);
-    const int m0 = (gridDim.x - 1 - blockIdx.x) * QB;
+    const int m0 = (gridDim.y - 1 - blockIdx.y) * QB;
     const int kmax = p0 + min(m0 + QB - 1, n - 1);
     const int qg_i = lane / KG, kg = lane % KG;
     p4_h2 qv[QL][DW / 2];
@@ -952,17 +952,18 @@ __global__ void __launch_bounds__(512, 1) p4_flash2(
     uint4 nk[LPT];
     uint2 ve = make_uint2(0, 0), vo = make_uint2(0, 0);
     auto load = [&](int kt) {
+        const int pb = q4_phys_row(ptab, kt);
         #pragma unroll
         for (int u = 0; u < LPT; u++) {
-            const int idx = t + u * NT, kp = kt + (idx >> 5), lc = (idx & 31) * 8;
+            const int idx = t + u * NT, lk = idx >> 5, lc = (idx & 31) * 8;
             nk[u] = make_uint4(0, 0, 0, 0);
-            if (kp <= kmax) nk[u] = *(const uint4 *) (kv_k + (size_t) q4_phys_row(ptab, kp) * HD + lc);
+            if (kt + lk <= kmax) nk[u] = *(const uint4 *) (kv_k + (size_t) (pb + lk) * HD + lc);
         }
         {
             const int ke = kt + 2 * w, dd = lane * 4;
             ve = vo = make_uint2(0, 0);
-            if (ke <= kmax)     ve = *(const uint2 *) (kv_v + (size_t) q4_phys_row(ptab, ke) * HD + dd);
-            if (ke + 1 <= kmax) vo = *(const uint2 *) (kv_v + (size_t) q4_phys_row(ptab, ke + 1) * HD + dd);
+            if (ke <= kmax)     ve = *(const uint2 *) (kv_v + (size_t) (pb + 2 * w) * HD + dd);
+            if (ke + 1 <= kmax) vo = *(const uint2 *) (kv_v + (size_t) (pb + 2 * w + 1) * HD + dd);
         }
     };
     auto storeK = [&]() {
@@ -974,9 +975,9 @@ __global__ void __launch_bounds__(512, 1) p4_flash2(
     };
     const int * tl = tiles ? tiles + (size_t) (m0 / QB) * tstride : nullptr;
     const int ntl = tl ? tcount[m0 / QB] : kmax / KT + 1;
-    load(tl ? tl[0] * KT : 0);
+    if (ntl > 0) load(tl ? __builtin_amdgcn_readfirstlane(tl[0]) * KT : 0);
     for (int i = 0; i < ntl; i++) {
-        const int kt = tl ? tl[i] * KT : i * KT;
+        const int kt = tl ? __builtin_amdgcn_readfirstlane(tl[i]) * KT : i * KT;
         p4_lds_barrier();
         {
             auto lo = [](uint32_t a, uint32_t b) { return __builtin_amdgcn_perm(b, a, 0x05040100u); };
@@ -986,7 +987,7 @@ __global__ void __launch_bounds__(512, 1) p4_flash2(
         }
         storeK();
         p4_lds_barrier();
-        if (i + 1 < ntl) load(tl ? tl[i + 1] * KT : kt + KT);
+        if (i + 1 < ntl) load(tl ? __builtin_amdgcn_readfirstlane(tl[i + 1]) * KT : kt + KT);
         {
             float s[QL][KL];
             #pragma unroll
@@ -2381,7 +2382,7 @@ struct q4p_engine : q4c_engine {
                         if (skip)
                             p4_tile_list<<<(m + P4_QB - 1) / P4_QB, 256, 0, b.st>>>(
                                 b.index_keep, p0, m, first_sparse, capacity / CRATIO, b.tile_list, b.tile_count, capacity / P4_KT + 1);
-                        p4_flash2<<<dim3((m + 63) / 64, QR_HQL), 512, 0, b.st>>>(
+                        p4_flash2<<<dim3(QR_HQL, (m + 63) / 64), 512, 0, b.st>>>(
                             b.Q16, K.kc[il], K.vc[il], b.QG, p0, m, b.AO,
                             masked ? b.index_keep : nullptr, first_sparse, capacity / CRATIO,
                             skip ? b.tile_list : nullptr, b.tile_count, capacity / P4_KT + 1, K.ptab_d);
