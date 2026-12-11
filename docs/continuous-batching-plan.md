@@ -1087,6 +1087,63 @@ Not done:
   causes (flat loads in flight, loop preheaders).
 - **Next step for down:** the same pair-list kernel for the wide round's two halves.
 
+#### Piece 9b: the 8-row mix (2026-12-11)
+
+The GatedResidual mix of the graph verifier (81 sublayers x `prequant` + `hc_di` +
+`quant_hcr` + `hc_up`) cost ~2.7 ms of a T8 round, measured in-graph by launching each kernel
+twice: `hc_di` 0.91, `quant_hcr` 0.26, `hc_up` 1.50 ms. Its weights are 2.1 MB a sublayer, so
+at the HBM ceiling the whole mix would take ~0.45 ms. Every kernel was latency-bound, not
+bandwidth-bound: `hc_up` took ~18 us a call to read 2 MB.
+
+Two changes, both bit-identical:
+- **`k_v8_hc_di`:** 60 blocks (one a CU); a block loads all its rows (at most `HD_R = 5`,
+  N = 260) at once and reduces them under one barrier, instead of one row and one barrier at a
+  time over 120 blocks. Same per-row sums. A host check aborts if a matrix has N > 300.
+- **`k_v8_hc_upq`** replaces `quant_hcr` + `hc_up` in the graph verifier (the wide checks keep
+  the two as their reference). It runs as 32 blocks x 1024 threads, 64 dims (two Q8 groups) a
+  block:
+  1. Every weight, scale, R and norm load is issued first; waves 0 .. VT-1 then quantize one
+     row's `li` each (the `quant_hcr` sums) into LDS.
+  2. One barrier, then 16 waves do the dots: wave w takes 8 dims x 2 of the 4 streams. The
+     lane^4 partner sum is a DPP `row_ror:12` instead of `ds_bpermute` (lane 0 of each 8-lane
+     group gets lane 4's value, the same sum). Gate inputs go to LDS.
+  3. A second barrier, then wave t finishes row t dense, a dim a lane: the sigmoid, `R * inv
+     * norm` (`R` and norm loaded at the start, `inv` by scalar loads), the sum in stream order,
+     `mixed`, the taps and the Q8 quant in-wave.
+
+| ms (MSCHK 2, graph) | T4 pos 276 | T4 pos 4116 | T8 pos 276 | T8 pos 4116 |
+|---|---|---|---|---|
+| after piece 9 | 9.43 | 10.22 | 12.79 | 13.76 |
+| `hc_di` only | 9.45 | 10.23 | 12.66 | 13.69 |
+| + `hc_upq` | 8.80 | 9.54 | 11.60 | 12.56 |
+
+The mix kernels now cost ~0.92 (`hc_di`) + ~0.97 (`hc_upq`) ms of a T8 round.
+- **Checks:** MSCHK 2 (twice; T8 11.61 / 12.60 ms at pos 276 / 4116), 4, 6 and 7 all `ok`;
+  greedy solo and batch outputs identical to the base build, DFlash2 only and with the switch.
+- **End to end:** solo DFlash2 (`QZ_QWEN4_SWITCH=0`, 256 tokens) 216.0 -> 227.0 t/s; with the
+  switch 210.9 -> 216.0 t/s.
+
+What was slow, in order found (each in the ISA):
+- **The second block tail.** At 154 VGPRs (VT = 8, all four streams a wave) only one 4-wave
+  block fit a CU; the 64-block grid put a second block on 4 CUs, after the first. VT = 4 at
+  106 VGPRs fit two, so only T8 slowed down.
+- **The per-wave quant.** Every wave re-quantizing all rows' `li` (32 SiLUs a lane with
+  precise divides) is serial VALU on a one-wave-a-SIMD kernel.
+- **A vector global load per (row, stream).** `Ap[t].inv[c]` with `c` from the wave index (a
+  VGPR to the compiler) compiled to a global load with `vmcnt(0)` per use: 16 memory round
+  trips a call. Staged in LDS (or scalar-indexed), no wait in the loop.
+- **Sparse sigmoids.** The sigmoid and the terms ran per (row, stream) in every wave with 1 of
+  8 lanes useful. Moving them after the barrier, a dim a lane, took `hc_upq` from ~1.6 to
+  ~0.97 ms.
+- **A race (found by the check):** per-half LDS staging indexed by the half's local stream
+  `j` instead of `c = 2 * ch + j`.
+
+Dead ends:
+- `hc_di` with 120 blocks x 3 rows: slower (T8 +0.3 ms);
+- `hc_di` with two 8-wave halves on alternate rows (1024 threads): 11 spills at VT = 8, T8
+  +0.75 ms; VT = 4 unchanged;
+- one 256-thread `hc_upq` block per Q8 group (64 blocks): the tail and VALU above.
+
 #### Later optimizations (parked 2026-12-10; after the wide round and DFlash2 work)
 
 Not on the critical path; each needs its own bit check and before/after timing.
