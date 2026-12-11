@@ -116,6 +116,8 @@ The forward pass quartz implements is in [docs/inkling2.md](docs/inkling2.md).
 
 <img src="docs/images/bench/qwen4-35b-a3b-switch.png" alt="Qwen4-35B-A3B Q8_0 on 2x MI50: 128K Pi session comparing MTP, DFlash2, and dynamic Switch" width="880">
 
+<img src="docs/images/bench/qwen4-35b-a3b-batch.png" alt="Qwen4-35B-A3B Q8_0 on 2x MI50: a batch run with up to 8 concurrent streams, prompt processing, solo decode per stream, batched decode in total, and the stream count over time" width="880">
+
 Measured on two MI50s with P2P:
 
 | | Short context | 36K | 71K |
