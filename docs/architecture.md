@@ -192,16 +192,23 @@ against `qwen4_hparams.h` and prints what the file carries when they differ.
   the anchor and the draft as two rows through the trunk. A rejected draft costs
   no rollback copy: the GDN state of the accepted rows is replayed lazily at the
   start of the next round. Greedy keeps the draft only when it equals the
-  row's pick. Under a sampler the draft is sampled and accepted with probability
-  `min(1, p / q)`. `QZ_QWEN4_MTP=3` drafts two tokens and verifies three rows.
+  row's pick. Under a sampler the draft is the MTP head's keyed pick and is kept when it
+  equals the row's keyed pick (below). `QZ_QWEN4_MTP=3` drafts two tokens and verifies three rows.
 - **Prompt lookup** (`QZ_QWEN4_PL`, on). Before a round, the last few tokens are
   matched against the earlier context (prompt and output); a match proposes its
   continuation as up to 7 drafts, verified as one wider round (4 or 8 rows)
   instead of the MTP round. A round after a wide one runs the head's own pick at
   T=2, since the MTP head's state then trails. It runs in MTP-only decode and in
   the switch's MTP stretches. Greedy keeps drafts while they equal the row's
-  pick; a sampler treats each lookup draft as a point mass (kept with p(d),
-  otherwise drawn from p without d), so the output distribution is unchanged.
+  pick, sampled or not (keyed sampling), so the output distribution is unchanged.
+- **Keyed sampling** (`QZ_Q4_KEYED`, on). The token at index i is the Gumbel-max
+  pick over the sampler chain's candidates, with noise hashed from (seed, i,
+  token): a draw from the chain's distribution that depends only on the seed and
+  the position. MTP, prompt-lookup and DFlash2 drafts are picked with the same
+  noise and kept when they equal the row's pick, so a seeded request gives the
+  same tokens solo, in a batch, with any drafts and after a stop for a joiner
+  (the scheduler keeps a keyed arch's seed, `keyed_sampling()`). `0` brings back
+  the RNG sampler and speculative sampling (`min(1, p / q)`).
 - **Verify rows equal the decode step bit for bit**, so greedy output is the
   same with plain decoding, MTP 2 and MTP 3. The arch compiles without FP
   contraction (`qwen4_prelude.h`), because the compiler fused different mul+add

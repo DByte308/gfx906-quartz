@@ -60,7 +60,8 @@ What a sequence carries differs per model:
 
 | | On pages (VRAM, refcounted) | Blob (host) |
 |---|---|---|
-| Qwen | full-attention K/V | the DeltaNet and conv states |
+| Qwen3.8 | full-attention K/V | the DeltaNet and conv states |
+| Qwen4 | full-attention K/V and the QSA indexer keys | the GDN and conv states, the PLE history, the MTP rows |
 | Inkling | the 8 full-attention slots' K/V and the DSpark drafter's context K/V (22 buffers per page) | the conv history, and the SWA window: the 40 SWA slots' last 1023 rows |
 
 - **Keys.** An entry is keyed by its whole token history, so a later turn of the same
@@ -109,7 +110,7 @@ pools read), and every row of the batched verify ropes at its own request's shif
 stream emits with the solo rules (`max_tokens`, stop ids, a refused callback). The arch
 supplies the round and the moves into and out of its batch slots.
 
-### Qwen
+### Qwen3.8
 
 `arch/qwen35/mvs_batch.h`. 2-3 requests batch when:
 
@@ -188,9 +189,36 @@ P2P or host memory. The round takes any stream count, one included.
    parked as it is: the slot's conv history and SWA window become the entry's blob, and
    its page references move into the entry.
 
+### Qwen4
+
+`arch/qwen4/qwen4_batch.h`. Up to 8 requests batch when the page pool is on and each
+request is greedy or uses a supported sampler chain, and has no images unless the projector
+is loaded. The round takes any stream count, one included.
+
+1. **Enter.** The request restores its sequence (or prefills it, a joiner in pieces between
+   the batch's rounds) through its second-last prompt row, then moves into a batch slot:
+   its GDN and conv state, PLE history and MTP rows are copied into the slot's own, and its
+   page table takes a reference on the live table's pages.
+2. **Rounds.** Without the DFlash2 drafter every stream verifies one row a round, all of
+   them in one pass over the weights (the batch megakernel, `q4_verify<S>`).
+   With the drafter (`QZ_Q4_WIDE_DF`) each stream drafts from its slot's own drafter
+   context, all streams in one drafter pass, and a round with drafts runs as one **wide
+   round** (`qwen4_wide.h`, a HIP graph per shape) of up to 16 rows: every stream's anchor,
+   a first draft to each drafting stream, then the rest draft by draft to the stream whose
+   next draft is likeliest accepted (`QZ_Q4_DF_MIN`). A round with a sampled stream drafts
+   only when a time model gives more tokens per ms (`QZ_Q4_DF_COST`). A stream whose
+   drafter context is short (a fresh joiner) takes one row until it fills.
+   - **Accept.** A draft is kept when it equals its row's pick, greedy or keyed sampled
+     (see [Output](#output)).
+   - **Growth.** A stream's pages grow from the pool as it advances.
+3. **Leave.** The stream's pending MTP rows are filled in one batched pass, then it is
+   parked: its pages move into the store entry, its recurrent state into the entry's blob.
+   The last stream continues alone from its slot; it decodes on MTP until its drafter
+   context holds `QZ_Q4SW_MIN_CTX` rows, then returns to DFlash2.
+
 ### Output
 
-Each row of the multi-stream verify does the same arithmetic, in the same order, as the
+On Qwen3.8 each row of the multi-stream verify does the same arithmetic, in the same order, as the
 solo DSpine verify. A batched greedy stream gives exactly its solo DSpine tokens, whatever
 the batch size or its slot. Every row's top logit is bit-equal to the solo run's.
 
@@ -243,6 +271,11 @@ Qwen, measured on two MI50s, Qwen3.8-27B Q8_0, at about 17-20k context:
 | S=2 | 45.5 | 3.2 | 130-160 t/s |
 | S=3 | 58 | 3.3 | 165-171 t/s |
 
+Qwen4-35B-A3B Q8_0 with the DFlash2 drafter, greedy, short prompts, 256 tokens per stream
+(`q4_dfbench`): 2 streams 300 t/s, 4 streams 378, 8 streams 478 in total. A 16-row wide
+round takes 17.2 ms at position 276, 18.6 ms at 4116. Without the drafter (one row a stream): 1 / 4 / 6 / 8
+streams about 200 / 322 / 348 / 376 t/s.
+
 Inkling-2-Mini Q8_0 with DSpark, long answers (1400 tokens), total tokens per second, with
 the default wide rounds and with 8-row rounds (`QZ_INK_WMAX=8`):
 
@@ -269,8 +302,9 @@ hand-off and finished request ([configuration](configuration.md#log)).
   requests wait: there is no time sharing beyond the slot count.
 - A request that stops for a joiner right after a drafter switch may not leave a snapshot
   at its last position, so its resume recomputes a few hundred rows.
-- A sampled request with a seed repeats when it runs the same way, but its draws depend on
-  where it moved between solo (speculative sampling) and a batch (one draw a round).
-- Qwen's verify gives each stream 4 rows. A stream in a long run of accepted drafts would go
+- On Qwen3.8 and Inkling a sampled request with a seed repeats when it runs the same way,
+  but its draws depend on where it moved between solo and a batch and on its drafts. On
+  Qwen4 it repeats anywhere (keyed sampling).
+- Qwen3.8's verify gives each stream 4 rows. A stream in a long run of accepted drafts would go
   faster alone on DSpine.
 - Inkling's sampled streams draft one at a time.

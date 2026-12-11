@@ -101,7 +101,7 @@ The forward pass quartz implements is in [docs/inkling2.md](docs/inkling2.md).
 
 | Feature | Details |
 |:---|:---|
-| **Speculative decode** | **MTP** is on by default (`QZ_QWEN4_MTP=0` turns it off): the model's own MTP block drafts one token per round and verifies it with the anchor in one 2-row pass. With a **DFlash2** `--drafter`, decode runs up to 8-row verify rounds (`QZ_QWEN4_DFLASH2_T`) with the width picked per round from the drafter's confidence, and dynamically switches between MTP and DFlash2 on MTP saturation and measured wall-time throughput (`QZ_QWEN4_SWITCH=0` or `QZ_NO_SWITCH=1` keeps DFlash2 for the whole answer). **Prompt lookup** (`QZ_QWEN4_PL`) drafts up to 7 tokens copied from earlier context when the output repeats it (code edits, quoting). All modes keep greedy output bit-identical to plain decoding and preserve the sampler's distribution |
+| **Speculative decode** | **MTP** is on by default (`QZ_QWEN4_MTP=0` turns it off): the model's own MTP block drafts one token per round and verifies it with the anchor in one 2-row pass. With a **DFlash2** `--drafter`, decode runs up to 8-row verify rounds (`QZ_QWEN4_DFLASH2_T`) with the width picked per round from the drafter's confidence, and dynamically switches between MTP and DFlash2 on MTP saturation and measured wall-time throughput (`QZ_QWEN4_SWITCH=0` or `QZ_NO_SWITCH=1` keeps DFlash2 for the whole answer). **Prompt lookup** (`QZ_QWEN4_PL`) drafts up to 7 tokens copied from earlier context when the output repeats it (code edits, quoting). All modes keep greedy output bit-identical to plain decoding and preserve the sampler's distribution. Sampling is keyed by position (`QZ_Q4_KEYED`): a seeded request gives the same tokens whatever drafts it got |
 | **Sparse attention** | Past the first 2,051 positions the model's indexer keeps the best 2,048 keys for each query (QSA). Prefill skips the key tiles no query sees, and decode reads only the kept positions |
 | **Engram table** | The 21.8 GB n-gram embedding table stays in pinned host RAM; each token reads its 16 rows from there |
 | **Persistent decode** | One kernel per card runs the whole model for each token, or each MTP round |
@@ -110,7 +110,7 @@ The forward pass quartz implements is in [docs/inkling2.md](docs/inkling2.md).
 | **Context** | Default 262,144 tokens (engine supports up to 1M as VRAM allows) |
 | **Images** | With `--mmproj`: the qwen3vl_merger encoder, images in chat as on Qwen3.8 (8..4096 tokens each) |
 | **Four cards** | Experimental (`make tp4`): two TP2 pairs in a pipeline, plain or MTP only; not yet validated on four physical GPUs |
-| **Concurrent serving** | With or without the DFlash2 drafter: a sequence store and continuous batching of up to 8 requests, greedy or sampled, with or without images (one row each; greedy is bit-identical to solo); a new request joins a running batch between rounds. 1 / 4 / 6 / 8 streams: about 200 / 322 / 348 / 376 tok/s in total ([concurrent serving](docs/concurrent-serving.md)) |
+| **Concurrent serving** | A sequence store and continuous batching of up to 8 requests, greedy or sampled, with or without images; a new request joins a running batch between rounds. With the DFlash2 drafter each stream drafts, in rounds of up to 16 rows shared by acceptance; without it each stream gets one row a round. Every stream gives exactly its solo tokens, greedy and seeded sampled. 2 / 4 / 8 streams with the drafter: about 300 / 378 / 478 tok/s in total ([concurrent serving](docs/concurrent-serving.md)) |
 
 <img src="docs/images/bench/qwen4-35b-a3b.jpg" alt="Qwen4-35B-A3B Q8_0 on 2x MI50: session prompt processing, token generation, and context up to 264K tokens" width="880">
 
@@ -129,19 +129,18 @@ Speculative and batched decoding on the three models:
 | | Qwen3.8 | Inkling | Qwen4 |
 |:---|:---|:---|:---|
 | Streams per batch | 2-3 | up to 8 | up to 8 |
-| Rows per stream | 4 (the anchor and 3 drafts) | 1-8, set by each stream's acceptance | 1 (the anchor, no drafts) |
-| Rows per round | 8-12 | up to 8 exact, up to 48 in the wide verify | up to 8 |
-| Drafter in the batch | MTP (DSpine drafts only for a request decoding alone) | DSpark, each stream with its own context | none |
-| Batched drafting | one kernel for the greedy streams | one DSpark pass for all streams | - |
-| Accept | greedy on the GPU, sampled on the host (p / q) | greedy and sampled, the solo rules per stream | greedy on the GPU; sampled on the host, each stream with its own sampler and seed |
+| Rows per stream | 4 (the anchor and 3 drafts) | 1-8, set by each stream's acceptance | 1-8, set by each stream's acceptance (1 without the drafter) |
+| Rows per round | 8-12 | up to 8 exact, up to 48 in the wide verify | up to 16 with drafts, else one per stream |
+| Drafter in the batch | MTP (DSpine drafts only for a request decoding alone) | DSpark, each stream with its own context | DFlash2, each stream with its own context (none without `--drafter`) |
+| Batched drafting | one kernel for the greedy streams | one DSpark pass for all streams | one DFlash2 pass for all streams |
+| Accept | greedy on the GPU, sampled on the host (p / q) | greedy and sampled, the solo rules per stream | a draft is kept when it equals its row's pick (greedy, or keyed sampled with the stream's own chain and seed) |
 | Sampled requests batch | yes | yes | yes |
-| Spare rows go to drafts | no (fixed width) | yes, the row budget split by expected tokens per round | no |
+| Spare rows go to drafts | no (fixed width) | yes, the row budget split by expected tokens per round | yes, to the likeliest drafts first |
 | New request joins a running batch | no (a solo slice first) | no | yes, between rounds |
-| Batched greedy equals solo | yes (the DSpine path) | yes in rounds of up to 8 rows | yes, every batch size |
+| Batched output equals solo | greedy: yes (the DSpine path) | greedy: yes in rounds of up to 8 rows | greedy and seeded sampled: yes, every batch size |
 
-A batched Qwen4 stream gets one token per round, where a request alone gets about 1.8
-with MTP. MTP drafts in the batch, with the spare rows going to drafts as on Inkling, are
-the next step.
+Without the drafter a batched Qwen4 stream gets one token per round (MTP does not draft
+in a batch), where a request alone gets about 1.8 with MTP.
 
 The forward pass is described in [docs/architecture.md](docs/architecture.md#qwen4-35b-a3b).
 

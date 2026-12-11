@@ -3,7 +3,7 @@
 Goal: (1) no time slices: no quantum, no yield, no requeue; (2) continuous batching for
 every request on every model; (3) image requests in batches.
 
-**Status (2026-12-11): done on all three models; Qwen4's performance track through piece 8.**
+**Status (2026-12-11): done on all three models; Qwen4's performance track through piece 11.**
 - Steps A-E: no time slices; every model runs the step loop (Qwen4, Qwen3.8, Inkling),
   with interleaved prefill and images in Qwen4 batches.
 - Qwen4 performance track: up to 8 streams; wide rounds of up to 16 rows (24 built, off:
@@ -140,8 +140,8 @@ path's tokens; with the drafter, solo also runs wider rounds (DFlash2, prompt lo
 rows differ in the last bits, so a batched stream can differ from its solo run at a near
 tie, as on Qwen3.8.
 
-Batching is on by default since `bf09d9a` (`QZ_QWEN4_YIELD=0` turns slicing and batching
-off). A batch stream decodes 1 token a round (no drafts), so per-stream speed in a batch is
+Batching is on by default since `bf09d9a` (`QZ_QWEN4_YIELD=0`, since removed with the
+slices, turned slicing and batching off). A batch stream decodes 1 token a round (no drafts), so per-stream speed in a batch is
 well below solo DFlash2: that is the performance track below, not this plan's goals.
 
 ## Remaining, in order (realigned 2026-12-10)

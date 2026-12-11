@@ -307,8 +307,8 @@ void q4_ctx::decode_batch(qz_req * const * rs, int n) {
         // whose next draft is likeliest accepted (its rate to the power of the draft's
         // index), while that is QZ_Q4_DF_MIN (0.3) or more
         static const float df_min = getenv("QZ_Q4_DF_MIN") ? (float) atof(getenv("QZ_Q4_DF_MIN")) : 0.3f;
-        // a sampled stream drafts too (QZ_Q4_WIDE_DFS=0: not), its drafts accepted by rejection
-        // sampling against its rows' logits, as the solo DFlash2 path accepts them
+        // a sampled stream drafts too (QZ_Q4_WIDE_DFS=0: not), its drafts picked with its keyed
+        // noise and kept when they equal its rows' picks, as the solo DFlash2 path keeps them
         static const bool df_smp = qz_env_int("QZ_Q4_WIDE_DFS", 1) != 0;
         int cap[Q4_BMAX];
         float rate[Q4_BMAX], gain[Q4_BMAX];
