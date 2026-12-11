@@ -1214,6 +1214,39 @@ Checks:
 - **Gates:** `q4_gate_mtp` PASS and `q4_gate_df` (`QZ_DF_BCHK=1`) PASS with the knob on.
 - **Knob off:** the code path is the old one (`chunk_verify_on` is false).
 
+
+#### Piece 11: wide leftovers (2026-12-11)
+
+Method: each kernel launched twice in the round (an env bit per kernel, local only); the
+round's growth is its in-graph cost. MSCHK 7 `2x8(R16)`, ms at pos 276 / 4116:
+
+| kernel | cost |
+|---|---|
+| `k_v8_moe_geue_wide` (gate/up) | 3.71 / 3.82 |
+| `k_v8_moe_down_wide` | 2.58 / 2.60 |
+| `k_w_hc_up` (before) | 1.83 / 1.76 |
+| `k_w_hc_di` | 1.50 / 1.41 |
+| `k_w_gemv_2k<0>` (GDN QKVZ) | 1.05 / 1.08 |
+| `k_v8_moe_gsus_router_wide` | 0.84 / 0.88 |
+| `k_w_gdn_step` | 0.81 / 0.71 |
+| `k_w_quant_hcr` (before) | 0.25 / 0.27 |
+
+Kept (54be64a): the 16-row mix through `k_v8_hc_upq<16, q4w_ws>` (quant_hcr + hc_up in
+one launch, 49 VGPRs, no spills; `QZ_WUPQ=0` the old pair, also used by 24-row rounds),
+and `k_w_hc_di` under one barrier per block with the activations through scalar buffer
+loads. `2x8(R16)` 17.93 / 19.40 -> 17.21 / 18.60 ms, every row bit-exact (MSCHK 7) and
+the 8-row path unchanged (MSCHK 2).
+
+Tried, reverted (R16 ms at pos 276 / 4116, base 17.21 / 18.60):
+- `k_v8_moe_down_pairs` for the halves: 17.42 / 18.94 (a weight tile read per pair).
+- down's row groups adjacent in the grid (L2 sharing): 17.13 / 18.67 (noise).
+- `k_w_hc_di` two rows a step: 74 VGPRs, 17.30 / 19.74.
+- `k_v8_hc_di<8>` per row group (60 x 2): 79 VGPRs, 17.49 / 18.94.
+- QKVZ pipelined with dword scales and global stores: 81 VGPRs, 17.37 / 18.90.
+
+Goal: R16 at pos 4116 <= 18 ms not met (18.60; the must, <= 20, met). The 8-stream bench
+was not re-run.
+
 #### Later optimizations (parked 2026-12-10; after the wide round and DFlash2 work)
 
 Not on the critical path; each needs its own bit check and before/after timing.
@@ -1252,17 +1285,19 @@ New uses of the wide round:
   most 16 tokens (a follow-up turn or a tool result on a long conversation) through it,
   every row committed (n_rep = all rows). Needs piece 4's round.
 
-Left over in the wide kernels:
-- **MoE down:** each 576-thread block has eight or nine output tiles. The remaining
-  cost includes ~1.71 GB of unique weights and activation staging for both row halves.
-- **GDN QKVZ** (`k_w_gemv_2k`): the lane-paired `120 x 512` launch still issues LDS
-  loads and dot products per output pair.
-- **Indexer projection in `k_w_wkv_idx`:** the LDS path improves sparse projections.
-  The short-context key-only projection uses fewer CUs and still pays for tile barriers.
-- **Mix:** 243 launches a round. Fewer, fused kernels, once the round is a HIP graph.
-- **Exchange:** 80 TP2 exchanges at 2x the payload (1.6 ms).
-- **GDN at 8x2:** 64 blocks on 60 CUs; uneven stream shapes (1+3+4+8) 10% slower than
-  even ones.
+Left over in the wide kernels (after piece 11, which measured each one; see there):
+- **MoE gate/up and down:** in-graph ~3.8 and ~2.6 ms a round for ~3.37 and ~1.71 GB:
+  at the bandwidth ceiling. Only fewer bytes would help; the two row halves share few
+  experts (an L2-sharing grid order gave nothing).
+- **GDN QKVZ** (`k_w_gemv_2k<0>`): ~1.08 ms, ~350 GB/s. A pipelined loop needs ~80 VGPRs
+  (one block a CU) and was slower; a 16-row variant would need 32 KB LDS a block.
+- **hc_di:** ~1.4 ms for ~2.1 MB a launch (latency-bound, 81 launches). Batching the
+  barriers was neutral; the 8-row layout (all rows' weights first) needs 79 VGPRs and
+  was slower at 16 rows.
+- **Exchange:** 80 TP2 exchanges, ~1.6 ms; the fp32 payload is fixed by bit-exactness
+  (the graph verifier's sums), so only overlap with the producing kernel remains, a
+  cross-card protocol change.
+- **Indexer projection** (`k_w_wkv_idx`) and **GDN at 8x2**: not measured further.
 
 ## Earlier phase notes (Qwen3.8 and Inkling, slice path)
 
