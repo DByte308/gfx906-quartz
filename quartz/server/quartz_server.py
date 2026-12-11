@@ -119,6 +119,37 @@ def web_file(url_path):
     return found if os.path.isfile(found) else None
 
 
+def image_kind(b):
+    """A short name for an image's format, from its first bytes (for errors)."""
+    for magic, name in ((b"\x89PNG", "png"), (b"\xff\xd8", "jpeg"), (b"GIF8", "gif"),
+                        (b"BM", "bmp"), (b"II*\x00", "tiff"), (b"MM\x00*", "tiff")):
+        if b[:len(magic)] == magic:
+            return name
+    if b[:4] == b"RIFF" and b[8:12] == b"WEBP":
+        return "webp"
+    if b[4:12] in (b"ftypavif", b"ftypheic", b"ftypmif1"):
+        return "avif/heic"
+    return "unknown format, %d bytes" % len(b)
+
+
+def reencode_png(b):
+    """Decode an image the engine cannot read (WebP, ...) with Pillow, as PNG bytes;
+    None without Pillow or if Pillow cannot read it either."""
+    try:
+        import io
+        from PIL import Image
+        with Image.open(io.BytesIO(b)) as im:
+            im.seek(0)                      # first frame of an animation
+            if im.mode not in ("RGB", "RGBA", "L"):
+                im = im.convert("RGBA" if "A" in im.getbands() else "RGB")
+            buf = io.BytesIO()
+            im.save(buf, format="PNG")
+        log("image: %s re-encoded as PNG" % image_kind(b))
+        return buf.getvalue()
+    except Exception:
+        return None
+
+
 class QzStats(ctypes.Structure):
     _fields_ = [("prefill_ms", ctypes.c_double), ("decode_ms", ctypes.c_double),
                 ("n_prompt", ctypes.c_int), ("n_gen", ctypes.c_int),
@@ -324,7 +355,13 @@ class Engine:
                 t0 = time.time()
                 i = self.L.qz_image_add(self.ctx, b, len(b), ctypes.byref(nx), ctypes.byref(ny))
                 if i < 0:
-                    raise ValueError("image %d could not be decoded or encoded" % len(out))
+                    # stb_image reads JPEG/PNG/BMP/GIF/TGA but not WebP etc.: retry as PNG
+                    png = reencode_png(b)
+                    if png is not None:
+                        i = self.L.qz_image_add(self.ctx, png, len(png), ctypes.byref(nx), ctypes.byref(ny))
+                if i < 0:
+                    raise ValueError("image %d (%s) could not be decoded or encoded"
+                                     % (len(out), image_kind(b)))
                 log("image %d: %dx%d = %d tok, %.0f ms"
                     % (len(out), nx.value, ny.value, nx.value * ny.value, 1000 * (time.time() - t0)))
                 out.append((i, nx.value, ny.value))
