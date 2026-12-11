@@ -47,8 +47,9 @@ two tokens have almost the same score. A difference that starts at such a
 token is not a bug.
 
 Qwen4 greedy output is bit-identical with MTP 2 (the default), MTP 3 and
-`QZ_QWEN4_MTP=0`, and when a second request makes it stop and batch (without the
-DFlash2 drafter): run them and compare them with each other as well as across builds. `QZ_Q4_FAST=1` is the exception: it
+`QZ_QWEN4_MTP=0`, with the DFlash2 drafter, and solo against any batch (8 streams,
+twice). Seeded sampled output is too (`QZ_Q4_KEYED`, on): solo, in a batch, after a
+yield and on a retry. Run them and compare them with each other as well as across builds. `QZ_Q4_FAST=1` is the exception: it
 can differ at near-ties. Most of its long-context switches are bit-identical
 and can be A/B'd the same way: `QZ_QWEN4_TILESKIP=0`, `QZ_QWEN4_SCOREGEMM=0`
 (and `QZ_QWEN4_SCORECHK=1`, which counts the indexer scores that differ). The

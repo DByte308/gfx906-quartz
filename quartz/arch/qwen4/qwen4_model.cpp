@@ -32,6 +32,18 @@ namespace q40 {
 #include "qwen4_engine.h"
 #include "qwen4_prefill.h"
 
+// Keyed sampling (core/sampler.h), on by default (QZ_Q4_KEYED=0: the RNG sampler and
+// speculative sampling): a sampled stream's token at index i depends only on its seed,
+// i and the row's logits, so it is the same solo, in a batch, with any drafts and on a
+// retry. Drafts are picked with the same noise and accepted when equal to the pick.
+static inline bool q4_keyed() { static const bool on = qz_env_int("QZ_Q4_KEYED", 1) != 0; return on; }
+// the drafter's drafts re-picked from its q with the target's noise: draft k is the
+// token at index idx0 + k (rows the drafter gave no candidates keep their draft)
+static inline void q4_keyed_drafts(uint32_t seed, int64_t idx0, const df_draft_dist & d, int * draft, int n) {
+    for (int k = 0; k < n && k < DFF_P; ++k)
+        if (d.n[k] > 0) draft[k] = qz_keyed_pick(seed, idx0 + k, d.ids + k * DFF_TOP, d.q + k * DFF_TOP, d.n[k]);
+}
+
 // The tensor families of the qwen4exp GGUF, as pinned by llama.cpp's MODEL_TENSORS
 // (merged #33626, gguf-py constants.py). Matched loosely over layer-name suffixes so a
 // first file can be told at a glance: the Qwen4 additions first, then the qwen35
@@ -299,6 +311,7 @@ public:
     // a stop for a joiner: the decode loops and the batched prefill's chunk boundaries
     // end the generate with stop 5, a decode-end snapshot taken
     bool supports_yield() const override { return true; }
+    bool keyed_sampling() const override { return q4_keyed(); }
     int max_batch() const override {
         return (engine.use_batch && seq.npg > 0 && !prefix.slots.empty()) ? Q4_BMAX : 1;
     }
@@ -607,6 +620,7 @@ public:
             }
             qz_sampler sampler;
             sampler.set(smp ? &sampling : nullptr);
+            sampler.keyed = q4_keyed();
             const auto start = clock::now();
             // a fresh request has no slice snapshot to supersede; the keys are the tokens,
             // or for an image row the image's content hash mixed with the row (the image
@@ -762,8 +776,17 @@ public:
             // Speculative sampling over a lookup round's drafts: each draft is a point-mass
             // proposal, so row r keeps it with probability p(d) and otherwise draws from p
             // without d. Returns the accepted count; *target is the round's next token.
-            const auto pl_accept_sampled = [&](int T_run, const int * vtoks, int * target) -> int {
+            const auto pl_accept_sampled = [&](int T_run, const int * vtoks, int pos, int * target) -> int {
                 read_topk_rows(sampler, T_run);
+                if (sampler.keyed) {   // each row's keyed pick against its draft
+                    sampler.key0 = pos + 1;
+                    for (int r = 0; r < T_run - 1; ++r) {
+                        const int t = sampler.sample_row(r);
+                        if (t != vtoks[r + 1]) { *target = t; return r; }
+                    }
+                    *target = sampler.sample_row(T_run - 1);
+                    return T_run - 1;
+                }
                 std::uniform_real_distribution<double> uniform(0.0, 1.0);
                 std::vector<float> p;
                 int ids[QZ_TOPK];
@@ -828,8 +851,9 @@ public:
                 qz_sampler draft_sampler;
                 draft_sampler.set(smp ? &sampling : nullptr);
                 draft_sampler.rng.seed(sampling.seed ^ 0x5bd1e995u);
+                draft_sampler.keyed = sampler.keyed;   // the same noise (the seed's) as the target
 
-                if (smp) next = sample(sampler);
+                if (smp) next = sample(sampler, (int64_t) engine.toks.size());
                 for (int c = 0; c < 2; ++c) draft_hid[c] = engine.C[c].mtp_hidden;
 
                 bool in_df = false;
@@ -901,14 +925,14 @@ public:
                             if (!win.grow(seq, pos, T_mtp - 1)) { why = -1; break; }
                             if (smp) {
                                 engine.launch_mtp(prev_n_acc, prev_cu, anchor, pos, draft_hid, 1, nullptr);
-                                vtoks[1] = sample(draft_sampler);
+                                vtoks[1] = sample(draft_sampler, pos + 1);
                                 engine.verify(T_mtp, vtoks, pos, prev_n_acc, nullptr);
                             } else {
                                 engine.mtp_and_verify(T_mtp, prev_n_acc, prev_cu, anchor, pos, draft_hid, vtoks + 1, vbest);
                             }
                         } else {
                             if (!win.grow(seq, pos, T_run - 1)) { why = -1; break; }
-                            if (smp && !pl_round) vtoks[1] = sample(draft_sampler);   // the head's logits
+                            if (smp && !pl_round) vtoks[1] = sample(draft_sampler, pos + 1);   // the head's logits
                             round_draft = T_run - 1;
                             engine.verify(T_run, vtoks, pos, prev_n_acc, smp ? nullptr : vbest);
                         }
@@ -919,12 +943,12 @@ public:
                         int m = 0;
                         int target = 0;
                         if (smp && pl_round) {
-                            m = pl_accept_sampled(T_run, vtoks, &target);
+                            m = pl_accept_sampled(T_run, vtoks, pos, &target);
                         } else if (smp) {
-                            const qz_spec_out result = accept(sampler, draft_sampler, vtoks[1]);
+                            const qz_spec_out result = accept(sampler, draft_sampler, vtoks[1], pos + 1);
                             if (result.accepted) {
                                 m = 1;
-                                target = sample(sampler, 1);
+                                target = sample(sampler, pos + 2, 1);
                             } else {
                                 target = result.id;
                             }
@@ -1050,6 +1074,7 @@ public:
                                 throw qr_error{};
                         }
                         if (aborted) { why = 2; break; }
+                        if (smp && sampler.keyed) q4_keyed_drafts(sampling.seed, pos + 1, dist, draft.data(), DFF_P);
                         const int T = dyn_t ? df_pick_T(dist, max_fit_T) : max_fit_T;
                         const int n_draft = T - 1;
                         int vtoks[Q4_TMAX] = {};
@@ -1064,33 +1089,41 @@ public:
                         int target = 0;
                         if (smp) {
                             read_topk_rows(sampler, T);
-                            std::uniform_real_distribution<double> uniform(0.0, 1.0);
-                            std::vector<float> p;
-                            int ids[QZ_TOPK];
-                            double qv[QZ_TOPK];
-                            for (int r = 0; r < n_draft; ++r) {
-                                const int np = sampler.row_chain(r, p);
-                                if (np == 1) p.assign(1, 1.0f);
-                                const int nq = dist.n[r];
-                                const int * qids = dist.ids + r * DFF_TOP;
-                                const float * qprobs = dist.q + r * DFF_TOP;
-                                auto q_of = [&](int tok) -> double {
-                                    for (int j = 0; j < nq; ++j)
-                                        if (qids[j] == tok) return (double) qprobs[j];
-                                    return 0.0;
-                                };
-                                for (int i = 0; i < np; ++i) {
-                                    ids[i] = sampler.cand[i].second;
-                                    qv[i] = q_of(ids[i]);
+                            if (sampler.keyed) {   // each row's keyed pick against its draft
+                                sampler.key0 = pos + 1;
+                                for (; m < n_draft; ++m) {
+                                    const int t = sampler.sample_row(m);
+                                    if (t != draft[m]) { target = t; break; }
                                 }
-                                const double u = uniform(sampler.rng);
-                                const double u2 = uniform(sampler.rng);
-                                const qz_spec_out out = qz_spec_row(ids, p.data(), np, draft[r], q_of(draft[r]), qv, u, u2);
-                                if (out.accepted) {
-                                    ++m;
-                                } else {
-                                    target = out.id;
-                                    break;
+                            } else {
+                                std::uniform_real_distribution<double> uniform(0.0, 1.0);
+                                std::vector<float> p;
+                                int ids[QZ_TOPK];
+                                double qv[QZ_TOPK];
+                                for (int r = 0; r < n_draft; ++r) {
+                                    const int np = sampler.row_chain(r, p);
+                                    if (np == 1) p.assign(1, 1.0f);
+                                    const int nq = dist.n[r];
+                                    const int * qids = dist.ids + r * DFF_TOP;
+                                    const float * qprobs = dist.q + r * DFF_TOP;
+                                    auto q_of = [&](int tok) -> double {
+                                        for (int j = 0; j < nq; ++j)
+                                            if (qids[j] == tok) return (double) qprobs[j];
+                                        return 0.0;
+                                    };
+                                    for (int i = 0; i < np; ++i) {
+                                        ids[i] = sampler.cand[i].second;
+                                        qv[i] = q_of(ids[i]);
+                                    }
+                                    const double u = uniform(sampler.rng);
+                                    const double u2 = uniform(sampler.rng);
+                                    const qz_spec_out out = qz_spec_row(ids, p.data(), np, draft[r], q_of(draft[r]), qv, u, u2);
+                                    if (out.accepted) {
+                                        ++m;
+                                    } else {
+                                        target = out.id;
+                                        break;
+                                    }
                                 }
                             }
                             if (m == n_draft) target = sampler.sample_row(n_draft);
@@ -1229,7 +1262,7 @@ public:
                 const double * inv_freq[2] = {engine.df_cache->cards[0].freq, engine.df_cache->cards[1].freq};
                 const __half * ring_k[2] = {engine.df_cache->cards[0].ring_k, engine.df_cache->cards[1].ring_k};
                 const __half * ring_v[2] = {engine.df_cache->cards[0].ring_v, engine.df_cache->cards[1].ring_v};
-                if (smp) next = sample(sampler);
+                if (smp) next = sample(sampler, (int64_t) engine.toks.size());
                 int pending_rows = 0;
                 while (st.n_gen < max_new && !(why = emit(next)) && st.n_gen < max_new) {
                     if ((why = flush())) break;
@@ -1266,6 +1299,7 @@ public:
                             throw qr_error{};
                     }
                     if (aborted) { why = 2; break; }
+                    if (smp && sampler.keyed) q4_keyed_drafts(sampling.seed, pos + 1, dist, draft.data(), DFF_P);
                     const int T = dyn_t ? df_pick_T(dist, max_fit_T) : max_fit_T;
                     if (T == 2) ++n_t2;
                     else if (T == 3) ++n_t3;
@@ -1284,33 +1318,41 @@ public:
                     int target = 0;
                     if (smp) {
                         read_topk_rows(sampler, T);
-                        std::uniform_real_distribution<double> uniform(0.0, 1.0);
-                        std::vector<float> p;
-                        int ids[QZ_TOPK];
-                        double qv[QZ_TOPK];
-                        for (int r = 0; r < n_draft; ++r) {
-                            const int np = sampler.row_chain(r, p);
-                            if (np == 1) p.assign(1, 1.0f);
-                            const int nq = dist.n[r];
-                            const int * qids = dist.ids + r * DFF_TOP;
-                            const float * qprobs = dist.q + r * DFF_TOP;
-                            auto q_of = [&](int tok) -> double {
-                                for (int j = 0; j < nq; ++j)
-                                    if (qids[j] == tok) return (double) qprobs[j];
-                                return 0.0;
-                            };
-                            for (int i = 0; i < np; ++i) {
-                                ids[i] = sampler.cand[i].second;
-                                qv[i] = q_of(ids[i]);
+                        if (sampler.keyed) {   // each row's keyed pick against its draft
+                            sampler.key0 = pos + 1;
+                            for (; m < n_draft; ++m) {
+                                const int t = sampler.sample_row(m);
+                                if (t != draft[m]) { target = t; break; }
                             }
-                            const double u = uniform(sampler.rng);
-                            const double u2 = uniform(sampler.rng);
-                            const qz_spec_out out = qz_spec_row(ids, p.data(), np, draft[r], q_of(draft[r]), qv, u, u2);
-                            if (out.accepted) {
-                                ++m;
-                            } else {
-                                target = out.id;
-                                break;
+                        } else {
+                            std::uniform_real_distribution<double> uniform(0.0, 1.0);
+                            std::vector<float> p;
+                            int ids[QZ_TOPK];
+                            double qv[QZ_TOPK];
+                            for (int r = 0; r < n_draft; ++r) {
+                                const int np = sampler.row_chain(r, p);
+                                if (np == 1) p.assign(1, 1.0f);
+                                const int nq = dist.n[r];
+                                const int * qids = dist.ids + r * DFF_TOP;
+                                const float * qprobs = dist.q + r * DFF_TOP;
+                                auto q_of = [&](int tok) -> double {
+                                    for (int j = 0; j < nq; ++j)
+                                        if (qids[j] == tok) return (double) qprobs[j];
+                                    return 0.0;
+                                };
+                                for (int i = 0; i < np; ++i) {
+                                    ids[i] = sampler.cand[i].second;
+                                    qv[i] = q_of(ids[i]);
+                                }
+                                const double u = uniform(sampler.rng);
+                                const double u2 = uniform(sampler.rng);
+                                const qz_spec_out out = qz_spec_row(ids, p.data(), np, draft[r], q_of(draft[r]), qv, u, u2);
+                                if (out.accepted) {
+                                    ++m;
+                                } else {
+                                    target = out.id;
+                                    break;
+                                }
                             }
                         }
                         if (m == n_draft) target = sampler.sample_row(n_draft);
@@ -1359,6 +1401,7 @@ public:
                 qz_sampler draft_sampler;
                 draft_sampler.set(smp ? &sampling : nullptr);
                 draft_sampler.rng.seed(sampling.seed ^ 0x5bd1e995u);
+                draft_sampler.keyed = sampler.keyed;   // the same noise (the seed's) as the target
                 if (rr_live) {
                     // the carried round's scalars: the loop re-enters at the round the
                     // yield stopped before, its anchor the prompt's last token
@@ -1376,7 +1419,7 @@ public:
                         }
                     }
                     for (int c = 0; c < 2; ++c) draft_hid[c] = engine.Y[Q4_HEAD0 + c].rows[prev_n_acc].R;
-                } else next = smp ? sample(sampler) : next;
+                } else next = smp ? sample(sampler, (int64_t) engine.toks.size()) : next;
                 ++st.decode_cycles;
                 int T = 2;
                 if (const char * ev = getenv("QZ_QWEN4_MTP")) {
@@ -1411,7 +1454,7 @@ public:
                         if (!win.grow(seq, pos, T - 1)) { why = -1; break; }
                         if (smp) {
                             engine.launch_mtp(prev_n_acc, prev_cu, anchor, pos, draft_hid, 1, nullptr);
-                            vtoks[1] = sample(draft_sampler);
+                            vtoks[1] = sample(draft_sampler, pos + 1);
                             engine.verify(T, vtoks, pos, prev_n_acc, nullptr);
                         } else {
                             engine.mtp_and_verify(T, prev_n_acc, prev_cu, anchor, pos, draft_hid, vtoks + 1, vbest);
@@ -1419,7 +1462,7 @@ public:
                     } else {
                         // the lookup round, or the head's T=2 round after a wide one (the head ran)
                         if (!win.grow(seq, pos, T_run - 1)) { why = -1; break; }
-                        if (smp && !pl_round) vtoks[1] = sample(draft_sampler);   // the head's logits
+                        if (smp && !pl_round) vtoks[1] = sample(draft_sampler, pos + 1);   // the head's logits
                         round_draft = T_run - 1;
                         if (pl_round) ++pl_hits;
                         engine.verify(T_run, vtoks, pos, prev_n_acc, smp ? nullptr : vbest);
@@ -1429,7 +1472,7 @@ public:
                     engine.toks.push_back(anchor);
                     if (smp && pl_round) {
                         int target = 0;
-                        const int m = pl_accept_sampled(T_run, vtoks, &target);
+                        const int m = pl_accept_sampled(T_run, vtoks, pos, &target);
                         prev_n_acc = m;
                         accepted += m;
                         pl_acc += m;
@@ -1443,7 +1486,7 @@ public:
                         for (int c = 0; c < 2; ++c) draft_hid[c] = engine.Y[Q4_HEAD0 + c].rows[m].R;
                         next = target;
                     } else if (smp) {
-                        const qz_spec_out result = accept(sampler, draft_sampler, vtoks[1]);
+                        const qz_spec_out result = accept(sampler, draft_sampler, vtoks[1], pos + 1);
                         prev_n_acc = result.accepted ? 1 : 0;
                         if (result.accepted) {
                             engine.toks.push_back(vtoks[1]);
@@ -1452,7 +1495,7 @@ public:
                             ++accepted;
                             why = emit(vtoks[1]);
                             if (why || st.n_gen == max_new) break;
-                            next = sample(sampler, 1);
+                            next = sample(sampler, pos + 2, 1);
                         } else {
                             for (int lc = 0; lc < 2; ++lc) draft_hid[lc] = engine.Y[Q4_HEAD0 + lc].rows[0].R;
                             next = result.id;
@@ -1492,7 +1535,7 @@ public:
                         if (!win.grow(seq, n_prompt + i - 1, 1)) { why = -1; break; }   // this step's row
                         next = engine.step(next, n_prompt + i - 1);
                     }
-                    if (smp) next = sample(sampler);
+                    if (smp) next = sample(sampler, (int64_t) engine.toks.size());
                     ++st.decode_cycles;
                     why = emit(next);
                     if (why) break;
@@ -1522,7 +1565,7 @@ public:
                     // the carried snapshots resident so far are superseded by this one:
                     // their state is mid-replay, nothing else may restore them
                     carried_slot(nullptr);
-                    if (mtp_ran && why == 5 && !smp && last_pos >= 0) {
+                    if (mtp_ran && why == 5 && (!smp || sampler.keyed) && last_pos >= 0) {   // keyed sampling holds no RNG state
                         // the round rides along as it is: the replay stays staged and
                         // the MTP catch-up stays with the round (its own launch_mtp), so
                         // the resume re-enters the loop at the round instead of recomputing
@@ -2120,8 +2163,14 @@ private:
         return TS[best];
     }
 
-    qz_spec_out accept(qz_sampler & sampler, qz_sampler & proposal, int draft) {
+    // idx: the draft's sequence index (row 0's token)
+    qz_spec_out accept(qz_sampler & sampler, qz_sampler & proposal, int draft, int64_t idx) {
         read_topk(sampler, 0);
+        if (sampler.keyed) {
+            sampler.key0 = idx;
+            const int t = sampler.sample_row(0);
+            return { t, t == draft };
+        }
         std::vector<float> p, q;
         const int np = sampler.row_chain(0, p);
         const int nq = proposal.row_chain(0, q);
@@ -2221,8 +2270,10 @@ private:
         }
     }
 
-    int sample(qz_sampler & sampler, int row = 0) {
+    // idx: the sequence index of the sampled token (the keyed sampler's key)
+    int sample(qz_sampler & sampler, int64_t idx, int row = 0) {
         read_topk(sampler, row);
+        sampler.key0 = idx;
         return sampler.sample_row(0);
     }
 };

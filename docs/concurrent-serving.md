@@ -202,15 +202,15 @@ path decoded that token. A batched stream matches the DSpine path.
 To compare batched with solo, start the server with `QZ_NO_SWITCH=1`. Where a request
 moves between solo and the batch depends on when the others arrive.
 
-On Qwen4 a batched greedy stream gives exactly its solo MTP tokens at every batch size,
-with greedy or sampled streams beside it. With the DFlash2 drafter, solo decode also runs
-wider verify rounds, which can take the other token at a near tie. Batched greedy streams draft
-with DFlash2 too (wide rounds, `QZ_Q4_WIDE_DF`), with the same near ties. A batched sampled
-stream drafts with DFlash2 as well, in rounds where the drafts pay for the wide round (else
-one token per round from its row's logits), and accepts its drafts by speculative sampling,
-as a solo run does, with its own sampler and seed. Its tokens differ from a solo run's (the
-rows it gets depend on the other streams), and a seeded request repeats only when the
-batch runs the same rounds. The distribution is the same.
+On Qwen4 a batched stream gives exactly its solo tokens at every batch size, greedy or
+sampled, with the DFlash2 drafter or MTP, and whatever the other streams are. Every row's
+logits are bit-equal to the solo row's, and sampling is keyed (`QZ_Q4_KEYED`, on): the
+token at index i is the Gumbel-max pick over the sampler chain's candidates with noise
+hashed from (seed, i, token), a draw from the same distribution as the plain sampler's.
+Drafts (MTP's, DFlash2's) are picked with the same noise and accepted when they equal the
+pick, so they change only the speed. A seeded request repeats on a retry and across
+yields (the scheduler keeps its seed for a keyed arch). With `QZ_Q4_KEYED=0` sampled
+streams use speculative sampling, whose tokens depend on the rows a stream gets.
 
 On Inkling, in rounds of up to 8 rows, a row's arithmetic depends neither on the round's
 row count nor on the other streams, and the decode step is bit-identical to a verify row.

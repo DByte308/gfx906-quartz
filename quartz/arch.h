@@ -63,6 +63,7 @@ struct qz_ctx {
         sched.yield_ctx = [this] { yield_flag = 1; };
         sched.clear_yield_ctx = [this] { yield_flag = 0; };
         sched.can_yield_ctx = [this] { return supports_yield(); };
+        sched.keyed_ctx = [this] { return keyed_sampling(); };
         // the arch's batched decode behind the scheduler
         sched.max_batch_ctx = [this] { return max_batch(); };
         sched.batchable_ctx = [this](const qz_req & r) { return batchable(r); };
@@ -82,6 +83,9 @@ struct qz_ctx {
     // stops for a joiner or an encode. False: every request runs to completion, and a
     // batch forms only from queued requests.
     virtual bool supports_yield() const { return false; }
+    // whether a sampled token depends only on the seed and its position (core/sampler.h's
+    // keyed sampling): a resumed request then keeps its seed (else each slice gets a new one)
+    virtual bool keyed_sampling() const { return false; }
     // batched decode: how many requests decode together, and which requests may be in a
     // batch. max_batch() > 1 is what enables batching at all; batchable() is the whole
     // rule. decode_batch runs one batch (core/batch.h, a step loop) of n in

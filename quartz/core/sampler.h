@@ -29,9 +29,41 @@ struct qz_sampling {
     int order[8] = {};
 };
 
+// Keyed sampling (an arch opts in: keyed = true). The token at sequence index i is
+// the Gumbel-max pick over the chain's candidates: argmax (log w + G(seed, i, id)),
+// G from a hash of the three, no RNG state. It is a draw from the same distribution as
+// sample_row's, and depends only on the seed, the index and the row's logits: a stream
+// gives the same tokens however its rows are batched or drafted, and on a retry. A
+// drafter that picks its drafts with the same noise (qz_keyed_pick over its q) proposes
+// the target's token often; a draft is accepted only when it equals the pick.
+inline double qz_keyed_gumbel(uint32_t seed, int64_t idx, int id) {
+    auto mix = [](uint64_t x) {
+        x += 0x9E3779B97F4A7C15ull;
+        x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
+        x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
+        return x ^ (x >> 31);
+    };
+    const uint64_t h = mix(mix(mix((uint64_t) seed) ^ (uint64_t) idx) ^ (uint64_t) (uint32_t) id);
+    const double u = ((double) (h >> 11) + 0.5) * (1.0 / 9007199254740992.0);   // (0, 1)
+    return -log(-log(u));
+}
+// argmax over ids[0 .. n-1] with weights w (> 0; any scale) of log w + G(seed, idx, id)
+inline int qz_keyed_pick(uint32_t seed, int64_t idx, const int * ids, const float * w, int n) {
+    int best = ids[0];
+    double bv = -INFINITY;
+    for (int i = 0; i < n; i++) {
+        if (!(w[i] > 0.0f)) continue;
+        const double v = log((double) w[i]) + qz_keyed_gumbel(seed, idx, ids[i]);
+        if (v > bv) { bv = v; best = ids[i]; }
+    }
+    return best;
+}
+
 struct qz_sampler {
     const qz_sampling * smp = nullptr;   // null: greedy
     std::mt19937 rng;
+    bool keyed = false;                  // sample_row(t): the keyed pick at index key0 + t
+    int64_t key0 = 0;                    // the sequence index of row 0's token
     int ncard = 2;                       // cards whose candidates tk[c] holds
     std::vector<float2> tk[QZ_NC_MAX];           // per card [rows][QZ_TOPK_NB][QZ_TOPK] (logit, id bits)
     std::vector<std::pair<float, int>> cand;
@@ -124,6 +156,16 @@ inline int qz_sampler::sample_row(int t) {
     // Softmax in float with a double sum, one uniform draw, then a cumulative pick.
     std::vector<float> p;
     const size_t n = (size_t) row_chain(t, p);
+    if (keyed) {   // the chain's weights (exp(l - max) after temperature): log w = l - max
+        const int64_t idx = key0 + t;
+        int best = cand[0].second;
+        double bv = -INFINITY;
+        for (size_t i = 0; n > 1 && i < n; i++) {   // n == 1: the one candidate
+            const double v = (double) (cand[i].first - cand[0].first) + qz_keyed_gumbel(smp->seed, idx, cand[i].second);
+            if (v > bv) { bv = v; best = cand[i].second; }
+        }
+        return best;
+    }
     std::uniform_real_distribution<double> u01(0.0f, 1.0f);
     if (n <= 1) { (void) u01(rng); return cand[0].second; }
     double sum = 0.0;

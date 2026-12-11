@@ -239,6 +239,7 @@ void q4_ctx::decode_batch(qz_req * const * rs, int n) {
             b.sp.smp = &b.ms;
             b.sp.ncard = 2;
             b.sp.rng.seed(b.ms.seed);
+            b.sp.keyed = q4_keyed();
         }
         return true;
     };
@@ -450,6 +451,8 @@ void q4_ctx::decode_batch(qz_req * const * rs, int n) {
                 }
                 for (int z = 0; z < nd; ++z) {
                     const int j = dz[z];
+                    if (L[j]->smp && L[j]->sp.keyed)   // the drafts with the stream's noise (as solo)
+                        q4_keyed_drafts(L[j]->ms.seed, L[j]->pos + 1, dists[z], drafts[z].data(), DFF_P);
                     for (int k = 1; k < nrow[j]; ++k) vtoks[r0[j] + k] = drafts[z][k - 1];
                 }
             }
@@ -500,8 +503,10 @@ void q4_ctx::decode_batch(qz_req * const * rs, int n) {
             for (int j = 0; j < S; ++j)
                 if (L[j]->smp) { ss[k] = &L[j]->sp; sr0[k] = j; sn[k] = 1; ++k; }
             read_topk_wide(k, ss, sr0, sn);
-            for (int j = 0; j < S; ++j)
+            for (int j = 0; j < S; ++j) {
+                if (L[j]->smp) L[j]->sp.key0 = L[j]->pos + 1;
                 picks[r0[j]] = L[j]->smp ? L[j]->sp.sample_row(0) : engine.best_token(j);
+            }
         } else {
             if (any_smp) {   // the sampled streams' rows' candidates
                 int k = 0, sr0[Q4_BMAX], sn[Q4_BMAX];
@@ -546,7 +551,15 @@ void q4_ctx::decode_batch(qz_req * const * rs, int n) {
                     int ids[QZ_TOPK];
                     double qv[QZ_TOPK];
                     const df_draft_dist * dist = n_draft > 0 ? &dists[zof[j]] : nullptr;
-                    for (int r = 0; r < n_draft; ++r) {
+                    sp.key0 = L[j]->pos + 1;
+                    if (sp.keyed)   // each row's keyed pick against its draft
+                        for (; m < n_draft; ++m) {
+                            const int t = sp.sample_row(m);
+                            smp_try[std::min(m, 7)]++;
+                            if (t != vtoks[r0[j] + 1 + m]) { target = t; break; }
+                            smp_acc[std::min(m, 7)]++;
+                        }
+                    for (int r = 0; r < n_draft && !sp.keyed; ++r) {
                         const int np = sp.row_chain(r, p);
                         if (np == 1) p.assign(1, 1.0f);
                         const int nq = dist->n[r];

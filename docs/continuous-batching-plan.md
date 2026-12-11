@@ -9,8 +9,10 @@ every request on every model; (3) image requests in batches.
 - Qwen4 performance track: up to 8 streams; wide rounds of up to 16 rows (24 built, off:
   piece 8); DFlash2 drafts for greedy and sampled streams in one drafter pass; the
   sequence store keeps parked streams' rows for the next turn.
-- Known differences, all near-ties, not bugs: greedy repeats where two candidates tie
-  (batch vs solo), and the store's second turn against a recomputed prefill (a word).
+- Qwen4 output is the same solo and in any batch, greedy and seeded sampled (keyed
+  sampling, 2026-12-11). Known differences, near-ties, not bugs: the store's second turn
+  against a recomputed prefill (a word), and prompt chunks through the verify rounds
+  (`QZ_Q4_PF_WIDE`) against the prefill kernels.
 
 ## Target design: the step loop
 

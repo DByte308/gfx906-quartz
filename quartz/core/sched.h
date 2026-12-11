@@ -88,6 +88,7 @@ struct qz_sched {
     // when the arch cannot yield).
     std::function<void()> yield_ctx, clear_yield_ctx;
     std::function<bool()> can_yield_ctx;
+    std::function<bool()> keyed_ctx;   // the arch samples keyed: a slice keeps the seed
     // the arch's batched decode. max_batch() > 1 enables batching; batchable()
     // is the arch's say per request; decode_batch runs one batch of 2..max_batch()
     // requests together and fills each one's st / rc.
@@ -337,7 +338,9 @@ private:
                 r->n_prompt = (int) r->prompt.size();
                 r->max_new = r->max_new0 - (int) r->emitted.size();
                 r->slice++;
-                if (!r->greedy)   // a fresh random stream: the sampler must not replay its draws
+                // a fresh random stream: the sampler must not replay its draws (a keyed
+                // sampler has no draws: its tokens are the seed's at their positions)
+                if (!r->greedy && !(keyed_ctx && keyed_ctx()))
                     r->smp.seed = r->seed0 + 0x9E3779B9u * (uint32_t) r->slice;
                 r->state = qz_req::QUEUED;
                 r->t_yield = std::chrono::steady_clock::now();
