@@ -1244,8 +1244,8 @@ Tried, reverted (R16 ms at pos 276 / 4116, base 17.21 / 18.60):
 - `k_v8_hc_di<8>` per row group (60 x 2): 79 VGPRs, 17.49 / 18.94.
 - QKVZ pipelined with dword scales and global stores: 81 VGPRs, 17.37 / 18.90.
 
-Goal: R16 at pos 4116 <= 18 ms not met (18.60; the must, <= 20, met). The 8-stream bench
-was not re-run.
+Goal: R16 at pos 4116 <= 18 ms not met (18.60; the must, <= 20, met). `q4_dfbench` after
+54be64a, S = 2/4/8: 300/378/478 t/s (the 8-stream goal, >= 460, met).
 
 #### Later optimizations (parked 2026-12-10; after the wide round and DFlash2 work)
 
