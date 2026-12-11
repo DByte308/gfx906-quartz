@@ -511,23 +511,24 @@ __device__ __forceinline__ void qsa_select_fast12(const float * scores, uint8_t 
         __syncthreads();
     }
 
-    // Bitonic sort 512 kept pool indices in LDS -> strictly ascending order.
-    for (int k = 2; k <= 512; k <<= 1) {
-        for (int j = k >> 1; j > 0; j >>= 1) {
-            const int ixj = tid ^ j;
-            if (ixj > tid) {
-                const int a = sm.above_p[tid];
-                const int b = sm.above_p[ixj];
-                const bool asc = (tid & k) == 0;
-                if ((asc && a > b) || (!asc && a < b)) {
-                    sm.above_p[tid] = b;
-                    sm.above_p[ixj] = a;
-                }
-            }
-            __syncthreads();
-        }
+    // Both sm.above_p[0..above-1] and sm.above_p[above..511] are strictly ascending
+    // with distinct pool indices. Merge via parallel binary search (1 barrier vs 45).
+    const int val = sm.above_p[tid];
+    int lo, hi, base_idx;
+    if (tid < above) {
+        lo = above; hi = QSA_KEEP; base_idx = tid;
+    } else {
+        lo = 0; hi = above; base_idx = tid - above;
     }
-    list[1 + tid] = sm.above_p[tid];
+    while (lo < hi) {
+        const int mid = (lo + hi) >> 1;
+        if (sm.above_p[mid] < val) lo = mid + 1;
+        else hi = mid;
+    }
+    const int dst = base_idx + (tid < above ? (lo - above) : lo);
+    sm.u.c.cand_p[dst] = val;
+    __syncthreads();
+    list[1 + tid] = sm.u.c.cand_p[tid];
     if (tid == 0) list[0] = QSA_KEEP;
 }
 
