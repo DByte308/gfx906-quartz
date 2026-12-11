@@ -36,11 +36,31 @@ struct q4c_layer {
     qw wq, wk, wv, wo;
     const float * qn, * kn;
     __half * kc, * vc;
+    int8_t * kc_q, * vc_q;
+    __half * kc_s, * vc_s;
     qsa_layer index;
     const float * router, * sgw;
     qw ge, ue, de, gs, us, ds;
     int recr;
 };
+
+// The attention cache arguments and the row store, f16 (as before) or, built with make kvq8,
+// Q8_0 block-32: the int8 planes and their f16 scales beside kc and vc (a block per 32 lanes).
+#ifdef QZ_QWEN4_KV_Q8
+#define CY_KV(L) (L).kc, (L).vc, (L).kc_q, (L).kc_s, (L).vc_q, (L).vc_s
+#define CY_KV_PARAMS const __half * __restrict__ kv_k, const __half * __restrict__ kv_v, \
+        const int8_t * __restrict__ kv_kq, const __half * __restrict__ kv_ks, \
+        const int8_t * __restrict__ kv_vq, const __half * __restrict__ kv_vs
+#define CY_KV_STORE(L, pr, k, v) do { \
+        q4_kv_store_q8(k, (L).kc_q, (L).kc_s, (size_t) (pr), tid); \
+        q4_kv_store_q8(v, (L).vc_q, (L).vc_s, (size_t) (pr), tid); } while (0)
+#else
+#define CY_KV(L) (L).kc, (L).vc
+#define CY_KV_PARAMS const __half * __restrict__ kv_k, const __half * __restrict__ kv_v
+#define CY_KV_STORE(L, pr, k, v) do { \
+        (L).kc[(size_t) (pr) * HD + tid] = __float2half(k); \
+        (L).vc[(size_t) (pr) * HD + tid] = __float2half(v); } while (0)
+#endif
 
 // per-token debug copies, the tensors M2a dumps (check.py cmp)
 struct q4c_dbg {
@@ -869,8 +889,17 @@ __device__ __forceinline__ void cy_fl_pair(cy_v4 a, cy_v4 b, __half * dst) {
     *(cy_v4 *) dst = lo;
     *(cy_v4 *) (dst + 8) = hi;
 }
+// Q8_0 cache fragment in a cy_v4: 8 int8 values (x, y) and their block's f16 scale bits (z)
+__device__ __forceinline__ cy_v4 cy_kv_ld8(const int8_t * q, const __half * sc) {
+    const uint2 v = *(const uint2 *) q;
+    return cy_v4{ v.x, v.y, (unsigned int) __half_as_ushort(*sc), 0u };
+}
+__device__ __forceinline__ cy_v4 cy_kv_dq8(cy_v4 r) {
+    const uint4 h = q4_kv_dequant8(make_uint2(r.x, r.y), __ushort_as_half((unsigned short) r.z));
+    return cy_v4{ h.x, h.y, h.z, h.w };
+}
 __device__ __forceinline__ void cy_fl_flash(
-        const __half * __restrict__ kv_k, const __half * __restrict__ kv_v, const __half * __restrict__ q16,
+        CY_KV_PARAMS, const __half * __restrict__ q16,
         float * __restrict__ pm, float * __restrict__ pl, float * __restrict__ pacc,
         int pos, __half * buf, __half * pw, int tid, int ns, const uint8_t * keep, const int * glist = nullptr,
         const int * ptab = nullptr, int split = -1) {
@@ -896,6 +925,37 @@ __device__ __forceinline__ void cy_fl_flash(
         const int kp = tid >> 3, kc = tid & 7;
         const int vk = tid >> 4, vc = tid & 15;
         cy_v4 rk0, rk1, rk2, rk3, rv0, rv1, rv2, rv3;
+        // A Q8_0 cache (make kvq8) loads 8 int8 values and their block's scale into the registers
+        // an f16 load fills (cy_kv_ld8) and widens them to f16 at the LDS store (cy_kv_dq8).
+#ifdef QZ_QWEN4_KV_Q8
+#define CY_LOAD_K(tl_) do { \
+            const int r_ = q4_phys_row(ptab, CY_GPOS(min((tl_) * Q4_FL_TP + kp, npv - 1))); \
+            const int8_t * src_ = kv_kq + (size_t) r_ * HD + kc * 8; \
+            const __half * sc_ = kv_ks + (size_t) r_ * (HD / 32) + (kc >> 2); \
+            rk0 = cy_kv_ld8(src_, sc_); rk1 = cy_kv_ld8(src_ + 64, sc_ + 2); \
+            rk2 = cy_kv_ld8(src_ + 128, sc_ + 4); rk3 = cy_kv_ld8(src_ + 192, sc_ + 6); } while (0)
+#define CY_STORE_K() do { \
+            __half * dst_ = buf + kp * HD; const int x_ = kp & 7; \
+            rk0 = cy_kv_dq8(rk0); rk1 = cy_kv_dq8(rk1); rk2 = cy_kv_dq8(rk2); rk3 = cy_kv_dq8(rk3); \
+            *(cy_v4 *) (dst_ + (((kc +  0) ^ x_) * 8)) = rk0; *(cy_v4 *) (dst_ + (((kc +  8) ^ x_) * 8)) = rk1; \
+            *(cy_v4 *) (dst_ + (((kc + 16) ^ x_) * 8)) = rk2; *(cy_v4 *) (dst_ + (((kc + 24) ^ x_) * 8)) = rk3; } while (0)
+#define CY_LOAD_V(tl_) do { \
+            const int p_ = (tl_) * Q4_FL_TP + 2 * vk; \
+            const int r0_ = q4_phys_row(ptab, CY_GPOS(min(p_, npv - 1))); \
+            const int r1_ = q4_phys_row(ptab, CY_GPOS(min(p_ + 1, npv - 1))); \
+            const int8_t * s0_ = kv_vq + (size_t) r0_ * HD + vc * 8; \
+            const int8_t * s1_ = kv_vq + (size_t) r1_ * HD + vc * 8; \
+            const __half * c0_ = kv_vs + (size_t) r0_ * (HD / 32) + (vc >> 2); \
+            const __half * c1_ = kv_vs + (size_t) r1_ * (HD / 32) + (vc >> 2); \
+            rv0 = cy_kv_ld8(s0_, c0_); rv1 = cy_kv_ld8(s1_, c1_); \
+            rv2 = cy_kv_ld8(s0_ + 128, c0_ + 4); rv3 = cy_kv_ld8(s1_ + 128, c1_ + 4); } while (0)
+#define CY_STORE_V(tl_) do { \
+            const int p_ = (tl_) * Q4_FL_TP + 2 * vk; \
+            const unsigned int m0_ = p_ < npv ? ~0u : 0u, m1_ = p_ + 1 < npv ? ~0u : 0u; \
+            __half * dst_ = buf + ((size_t) vk * HD + vc * 8) * 2; \
+            rv0 = cy_kv_dq8(rv0); rv1 = cy_kv_dq8(rv1); rv2 = cy_kv_dq8(rv2); rv3 = cy_kv_dq8(rv3); \
+            cy_fl_pair(rv0 & m0_, rv1 & m1_, dst_); cy_fl_pair(rv2 & m0_, rv3 & m1_, dst_ + 16 * 8 * 2); } while (0)
+#else
 #define CY_LOAD_K(tl_) do { \
             const __half * src_ = kv_k + (size_t) q4_phys_row(ptab, CY_GPOS(min((tl_) * Q4_FL_TP + kp, npv - 1))) * HD + kc * 8; \
             rk0 = *(const cy_v4 *) (src_); rk1 = *(const cy_v4 *) (src_ + 64); \
@@ -915,6 +975,7 @@ __device__ __forceinline__ void cy_fl_flash(
             const unsigned int m0_ = p_ < npv ? ~0u : 0u, m1_ = p_ + 1 < npv ? ~0u : 0u; \
             __half * dst_ = buf + ((size_t) vk * HD + vc * 8) * 2; \
             cy_fl_pair(rv0 & m0_, rv1 & m1_, dst_); cy_fl_pair(rv2 & m0_, rv3 & m1_, dst_ + 16 * 8 * 2); } while (0)
+#endif
         CY_LOAD_K(tl0);
         CY_LOAD_V(tl0);
         for (int tl = tl0; tl < tl1; tl++) {
@@ -1163,7 +1224,7 @@ __device__ __forceinline__ void cy_gdn_step_batch(
 // Multi-row split-K flash-decoding (T >= 2): loads each 64-pos K and V tile ONCE for all T rows.
 template <int T>
 __device__ __forceinline__ void cy_fl_flash_t(
-        const __half * __restrict__ kv_k, const __half * __restrict__ kv_v,
+        CY_KV_PARAMS,
         const q4c_args * Ap, int pos0, __half * buf, __half * pw, int tid, int ns,
         const uint8_t * const (&keep)[T], const int * glist = nullptr) {
     const int sp = blockIdx.x;
@@ -1197,6 +1258,37 @@ __device__ __forceinline__ void cy_fl_flash_t(
         const int kp = tid >> 3, kc = tid & 7;
         const int vk = tid >> 4, vc = tid & 15;
         cy_v4 rk0, rk1, rk2, rk3, rv0, rv1, rv2, rv3;
+        // A Q8_0 cache (make kvq8) loads 8 int8 values and their block's scale into the registers
+        // an f16 load fills (cy_kv_ld8) and widens them to f16 at the LDS store (cy_kv_dq8).
+#ifdef QZ_QWEN4_KV_Q8
+#define CY_LOAD_K(tl_) do { \
+            const int r_ = q4_phys_row(ptab, CY_GPOS(min((tl_) * Q4_FL_TP + kp, npv - 1))); \
+            const int8_t * src_ = kv_kq + (size_t) r_ * HD + kc * 8; \
+            const __half * sc_ = kv_ks + (size_t) r_ * (HD / 32) + (kc >> 2); \
+            rk0 = cy_kv_ld8(src_, sc_); rk1 = cy_kv_ld8(src_ + 64, sc_ + 2); \
+            rk2 = cy_kv_ld8(src_ + 128, sc_ + 4); rk3 = cy_kv_ld8(src_ + 192, sc_ + 6); } while (0)
+#define CY_STORE_K() do { \
+            __half * dst_ = buf + kp * HD; const int x_ = kp & 7; \
+            rk0 = cy_kv_dq8(rk0); rk1 = cy_kv_dq8(rk1); rk2 = cy_kv_dq8(rk2); rk3 = cy_kv_dq8(rk3); \
+            *(cy_v4 *) (dst_ + (((kc +  0) ^ x_) * 8)) = rk0; *(cy_v4 *) (dst_ + (((kc +  8) ^ x_) * 8)) = rk1; \
+            *(cy_v4 *) (dst_ + (((kc + 16) ^ x_) * 8)) = rk2; *(cy_v4 *) (dst_ + (((kc + 24) ^ x_) * 8)) = rk3; } while (0)
+#define CY_LOAD_V(tl_) do { \
+            const int p_ = (tl_) * Q4_FL_TP + 2 * vk; \
+            const int r0_ = q4_phys_row(ptab, CY_GPOS(min(p_, npv - 1))); \
+            const int r1_ = q4_phys_row(ptab, CY_GPOS(min(p_ + 1, npv - 1))); \
+            const int8_t * s0_ = kv_vq + (size_t) r0_ * HD + vc * 8; \
+            const int8_t * s1_ = kv_vq + (size_t) r1_ * HD + vc * 8; \
+            const __half * c0_ = kv_vs + (size_t) r0_ * (HD / 32) + (vc >> 2); \
+            const __half * c1_ = kv_vs + (size_t) r1_ * (HD / 32) + (vc >> 2); \
+            rv0 = cy_kv_ld8(s0_, c0_); rv1 = cy_kv_ld8(s1_, c1_); \
+            rv2 = cy_kv_ld8(s0_ + 128, c0_ + 4); rv3 = cy_kv_ld8(s1_ + 128, c1_ + 4); } while (0)
+#define CY_STORE_V(tl_) do { \
+            const int p_ = (tl_) * Q4_FL_TP + 2 * vk; \
+            const unsigned int m0_ = p_ < npv ? ~0u : 0u, m1_ = p_ + 1 < npv ? ~0u : 0u; \
+            __half * dst_ = buf + ((size_t) vk * HD + vc * 8) * 2; \
+            rv0 = cy_kv_dq8(rv0); rv1 = cy_kv_dq8(rv1); rv2 = cy_kv_dq8(rv2); rv3 = cy_kv_dq8(rv3); \
+            cy_fl_pair(rv0 & m0_, rv1 & m1_, dst_); cy_fl_pair(rv2 & m0_, rv3 & m1_, dst_ + 16 * 8 * 2); } while (0)
+#else
 #define CY_LOAD_K(tl_) do { \
             const __half * src_ = kv_k + (size_t) q4_phys_row(ptab, CY_GPOS(min((tl_) * Q4_FL_TP + kp, npv - 1))) * HD + kc * 8; \
             rk0 = *(const cy_v4 *) (src_); rk1 = *(const cy_v4 *) (src_ + 64); \
@@ -1216,6 +1308,7 @@ __device__ __forceinline__ void cy_fl_flash_t(
             const unsigned int m0_ = p_ < npv ? ~0u : 0u, m1_ = p_ + 1 < npv ? ~0u : 0u; \
             __half * dst_ = buf + ((size_t) vk * HD + vc * 8) * 2; \
             cy_fl_pair(rv0 & m0_, rv1 & m1_, dst_); cy_fl_pair(rv2 & m0_, rv3 & m1_, dst_ + 16 * 8 * 2); } while (0)
+#endif
         CY_LOAD_K(tl0);
         CY_LOAD_V(tl0);
         for (int tl = tl0; tl < tl1; tl++) {
@@ -2150,7 +2243,7 @@ __global__ void __launch_bounds__(CY_T) q4_cycle(qz_barrier_state * bst, const q
                         o = tid < ROPE / 2 ? sm.w.x[i] * c - sm.w.x[i + ROPE / 2] * sn : sm.w.x[i] * sn + sm.w.x[i + ROPE / 2] * c;
                     }
                     if (h < QR_HQL) A.q16[h * HD + tid] = __float2half(o);
-                    else { const int pr = q4_phys_row(A.ptab, pos); L.kc[(size_t) pr * HD + tid] = __float2half(o); L.vc[(size_t) pr * HD + tid] = __float2half(A.vr[tid]); }
+                    else { const int pr = q4_phys_row(A.ptab, pos); CY_KV_STORE(L, pr, o, A.vr[tid]); }
                 }
                 __syncthreads();
             }
@@ -2181,7 +2274,7 @@ __global__ void __launch_bounds__(CY_T) q4_cycle(qz_barrier_state * bst, const q
             // Split-K flash-decoding across all 60 blocks (1 KV head x 60 splits, 1 Q head/wave)
             const int ns = nb < Q4_FL_NS ? nb : Q4_FL_NS;
             const bool gather = sparse && A.index_gather;
-            cy_fl_flash(L.kc, L.vc, A.q16, A.fl_pm, A.fl_pl, A.fl_pacc, pos, sm.fl.buf, sm.fl.pw, tid, ns,
+            cy_fl_flash(CY_KV(L), A.q16, A.fl_pm, A.fl_pl, A.fl_pacc, pos, sm.fl.buf, sm.fl.pw, tid, ns,
                         sparse ? A.index_keep : nullptr, gather ? A.index_list : nullptr, A.ptab);
             bar();
             // Reduce splits for each of the 8 Q heads (8 blocks, 256 threads)
@@ -3465,7 +3558,7 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
                             o = tid < ROPE / 2 ? sm.w.x[i] * c - sm.w.x[i + ROPE / 2] * sn : sm.w.x[i] * sn + sm.w.x[i + ROPE / 2] * c;
                         }
                         if (h < QR_HQL) s_rp[t].q16[h * HD + tid] = __float2half(o);
-                        else { const int pr = q4_phys_row(pt_t, pos); L.kc[(size_t) pr * HD + tid] = __float2half(o); L.vc[(size_t) pr * HD + tid] = __float2half(s_rp[t].vr[tid]); }
+                        else { const int pr = q4_phys_row(pt_t, pos); CY_KV_STORE(L, pr, o, s_rp[t].vr[tid]); }
                     }
                     __syncthreads();
                 }
@@ -3587,13 +3680,13 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
                             const int * pt_t = BATCH ? s_rp[t].ptab : s_rp[0].ptab;
                             const bool g = SPARSE && sparse_any && Ap[0].index_gather && pos >= QSA_FIRST;
                             if (t) __syncthreads();   // the block's LDS tile buffers, reused
-                            cy_fl_flash(L.kc, L.vc, s_rp[t].q16, s_rp[t].fl_pm, s_rp[t].fl_pl, s_rp[t].fl_pacc, pos,
+                            cy_fl_flash(CY_KV(L), s_rp[t].q16, s_rp[t].fl_pm, s_rp[t].fl_pl, s_rp[t].fl_pacc, pos,
                                         sm.fl.buf, sm.fl.pw, tid, ns, keep[t],
                                         g ? s_rp[t].index_list : nullptr, pt_t);
                         }
                         bar();
                     } else {
-                        cy_fl_flash_t<T>(L.kc, L.vc, Ap, pos0, sm.fl.buf, sm.fl.pw, tid, ns, keep, nullptr);
+                        cy_fl_flash_t<T>(CY_KV(L), Ap, pos0, sm.fl.buf, sm.fl.pw, tid, ns, keep, nullptr);
                         bar();
                     }
                 }
@@ -4627,7 +4720,7 @@ __global__ void __launch_bounds__(CY_T) q4_mtp_cycle(
                     o = tid < ROPE / 2 ? sm.w.x[i] * c - sm.w.x[i + ROPE / 2] * sn : sm.w.x[i] * sn + sm.w.x[i + ROPE / 2] * c;
                 }
                 if (is_q) A.q16[u * HD + tid] = __float2half(o);
-                else { const int pr = q4_phys_row(A.ptab, pos); L.kc[(size_t) pr * HD + tid] = __float2half(o); L.vc[(size_t) pr * HD + tid] = __float2half(Mp[k_row].vr[tid]); }
+                else { const int pr = q4_phys_row(A.ptab, pos); CY_KV_STORE(L, pr, o, Mp[k_row].vr[tid]); }
             }
             __syncthreads();
         }
@@ -4671,7 +4764,7 @@ __global__ void __launch_bounds__(CY_T) q4_mtp_cycle(
     const int ns_act = ntile < ns ? ntile : ns;
     // Keep the solo split boundaries and reduction order even with fewer blocks.
     for (int sp = blockIdx.x; sp < ns_act; sp += nb) {
-        cy_fl_flash(L.kc, L.vc, A.q16, A.fl_pm, A.fl_pl, A.fl_pacc, cur_pos, sm.fl.buf, sm.fl.pw, tid, ns,
+        cy_fl_flash(CY_KV(L), A.q16, A.fl_pm, A.fl_pl, A.fl_pacc, cur_pos, sm.fl.buf, sm.fl.pw, tid, ns,
                     sparse ? A.index_keep : nullptr, gather ? A.index_list : nullptr, A.ptab, sp);
         if constexpr (Batch) __syncthreads();
     }

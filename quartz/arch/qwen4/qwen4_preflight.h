@@ -32,7 +32,9 @@ inline bool q40_mtp_enabled() {
 // indexer weights, and the query, score and keep buffers for prefill and decode.
 inline double q40_ctx_bytes(int ctx) {
     const int layers = q4_stage_attn(Q4_PP - 1) + (q40_mtp_enabled() ? 1 : 0);
-    const double kv = (double) layers * (HKV / 2) * HD * 2 * sizeof(__half) * ctx;
+    const double row_bytes = Q4_KV_Q8 ? (double) (HD * sizeof(int8_t) + (HD / 32) * sizeof(__half))
+                                      : (double) (HD * sizeof(__half));
+    const double kv = (double) layers * (HKV / 2) * 2 * row_bytes * ctx;
     if (ctx <= QSA_FIRST) return kv;
     const int pools = ctx / CRATIO;
     const double keys = (double) layers * (ctx + pools) * IDXD * sizeof(__half);

@@ -14,7 +14,7 @@ OBJECTS := $(addprefix $(BIN)/obj/,$(SOURCES:.cpp=.o))
 DEPS    := $(OBJECTS:.o=.d)
 CONFIG  := $(BIN)/obj/build-config
 
-.PHONY: all lib tp4 clean FORCE
+.PHONY: all lib tp4 kvq8 tp4-kvq8 clean FORCE
 .DELETE_ON_ERROR:
 all: lib
 lib: $(BIN)/libquartz.so
@@ -28,6 +28,13 @@ else
 tp4:
 	$(MAKE) BIN=build/tp4 CXXFLAGS="$(CXXFLAGS) -DQZ_NC=4" lib
 endif
+
+# Qwen4 with a Q8_0 attention KV cache (half the KV memory), into build/kvq8 (two cards) and
+# build/tp4-kvq8 (four)
+kvq8:
+	$(MAKE) BIN=build/kvq8 CXXFLAGS="$(CXXFLAGS) -DQZ_QWEN4_KV_Q8" lib
+tp4-kvq8:
+	$(MAKE) BIN=build/tp4-kvq8 CXXFLAGS="$(CXXFLAGS) -DQZ_NC=4 -DQZ_QWEN4_KV_Q8" lib
 
 # Rebuild cached objects if the compiler or flags change in this output directory.
 quote = '$(subst ','"'"',$(1))'

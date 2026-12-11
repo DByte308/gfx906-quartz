@@ -12,6 +12,12 @@ Every flag and environment variable, with its default.
 
 `make tp4` builds the 4-card library into `build/tp4` (the arch code with `-DQZ_NC=4`).
 `make tp4 XCHECK=1` builds the 4-card fan-out check into `build/tp4chk` ([testing](testing.md#four-cards-on-two-gpus)).
+`make kvq8` (and `make tp4-kvq8`) builds Qwen4 with a Q8_0 attention KV cache into `build/kvq8`
+(`build/tp4-kvq8`), started with `--lib build/kvq8/libquartz.so`: each K and V row as 256 int8
+values with a f16 scale per 32 (272 bytes against 512 in f16), so about 47% less KV memory on
+the cards and in the host prefix store, and a longer context in the same VRAM. Prefill attention
+also rounds Q to int8 for `v_dot4`. Greedy output differs from the f16 build; the decode paths
+stay bit-equal to each other. A build rather than a switch so the f16 build's kernels carry no Q8 code.
 
 ## Server
 

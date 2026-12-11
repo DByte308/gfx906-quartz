@@ -78,6 +78,14 @@ static inline bool q40_tp_spec(const char * name, int card, int nc, int64_t ne1,
 // and layers [20,40) + MTP + LM head on cards 2,3). When QZ_NC == 2 (Q4_PP == 1), all
 // stage helpers constant-fold away with zero overhead on the TP2 build.
 constexpr int Q4_PP    = QZ_NC / 2;
+// The attention KV cache as Q8_0 (make kvq8 / tp4-kvq8: -DQZ_QWEN4_KV_Q8): 256 int8 and 8 f16
+// scales a row (272 B) in two planes per K and V, against 512 B of f16. A build choice, so
+// the f16 build's kernels carry no Q8 code.
+#ifdef QZ_QWEN4_KV_Q8
+constexpr bool Q4_KV_Q8 = true;
+#else
+constexpr bool Q4_KV_Q8 = false;
+#endif
 constexpr int Q4_SPLIT = 20;
 constexpr int Q4_HEAD0 = QZ_NC - 2;   // first card of the head-owning TP2 pair (0 for TP2, 2 for 2x2)
 
