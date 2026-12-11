@@ -1029,6 +1029,64 @@ only break even, so `QZ_Q4_WIDE_R` defaults to 16. Worth another look with a bet
 drafter, a down kernel without the block tail, and dense kernels that reuse weights
 across all 24 rows in registers.
 
+#### Piece 9: 8-row back-ports (2026-12-11)
+
+The 8-row graph verifier (`q4_vg_enqueue`, every solo DFlash2 T8 round) now runs the MoE
+router and down through faster kernels; T4 and smaller rounds keep theirs (the new ones
+were no faster at 4 rows). Every output is bit-identical to before.
+
+- **Router:** `k_v8_moe_gsus_router_wide<8>` (the wide round's, one row group) in place of
+  `k_v8_moe_gsus_router<8>`: ~0.3 ms a T8 round.
+- **Down:** `k_v8_moe_down_pairs<8, .., 4>`. The block lists its 64 (expert, row, slot)
+  pairs sorted by expert; each wave runs them in groups of 4, the next group's weights in
+  flight, with each group's LDS reads, dots, swizzles and writes issued together. The dots
+  go to LDS and the end sums `wts * dot` over the slots in order, then the shared expert,
+  as `k_v8_moe_down`.
+
+The parked note's model (down bandwidth-bound at 337 GB/s, ~1.5 ms to gain) was wrong.
+The measurements that settled it, in-graph (`QZ_Q4_MSCHK=2`):
+- down launched twice per layer: +1.47 ms a T8 round; an empty kernel node: +0.07 ms;
+- every expert read pointed at expert 0 (all L2 hits): only 0.3 ms less;
+- prefetch 3, 4 or 6 experts deep, or the experts split over 2 or 4 waves: all slower.
+
+So the down kernel was latency-bound, not bandwidth-bound. In the ISA:
+- every loop wait was `s_waitcnt vmcnt(0)`. A FLAT load in flight through the loop stops
+  the waitcnt pass from counting (the old kernel hoists `Ap[t].sg[0]`, a pointer chase,
+  before its loop). A loop that reads a register with a load in flight gets `vmcnt(0)` in
+  its preheader. A 16-bit scale load is packed into a register with `v_perm`, which waits
+  on it at once;
+- each (row, slot) pair is a serial chain of LDS round trips (activation read, swizzle,
+  store), one pair after the other; `v8_dot256_16lane`'s volatile asm keeps the compiler
+  from interleaving them.
+
+The fixes, in order: the gates staged in LDS in the prologue, each weight group passed
+through an empty asm before use, the scales loaded as aligned dwords, the pair list, and
+the staged groups. `vmcnt(8..14)` in the loop after.
+
+The wide mix kernels (`k_w_hc_di<1>`, `k_w_quant_hcr`, `k_w_hc_up<1>`) at 8 rows: no
+faster (+0.05 ms), not kept.
+
+| ms (MSCHK 2, graph) | T2 | T3 | T4 | T8 pos 276 | T8 pos 4116 |
+|---|---|---|---|---|---|
+| before (two runs) | 6.63 / 6.65 | 8.31 / 8.31 | 9.42 / 9.43 | 13.20 / 13.20 | 14.14 / 14.17 |
+| after (two runs) | 6.67 / 6.68 | 8.33 / 8.34 | 9.43 / 9.42 | 12.79 / 12.82 | 13.76 / 13.76 |
+
+T8: -0.40 ms (-3%). Down alone ~1.4 -> ~1.1 ms a round.
+- **End to end:** solo DFlash2 (`QZ_QWEN4_SWITCH=0`, 256 tokens) 216.0 -> 217.1 t/s;
+  `q4_dfbench` S = 2/4/8 285/374/467 (base) vs 276/386/465 t/s, within noise (batch rounds
+  are wide or megakernel rounds).
+- **Checks:** MSCHK 1/2/4/6/7 all `ok`; greedy solo and batch outputs identical to the
+  base build (DFlash2 only, and with the switch); `q4_gate_mtp` PASS; `q4_gate_df` with
+  `QZ_DF_BCHK=1`: the same near ties as the base build (`greedy 0` at char 399,
+  `Z beside an image arrival` at char 690, `Z beside aborts` some runs), proposals equal.
+- **Other kernels:** unchanged; only PC-relative constant offsets differ.
+
+Not done:
+- the dense 8-row kernels: the wide ones gain from pairing 16 rows, which 8 rows lack;
+- the megakernel / cycle `cy_*` MoE audit. Its MoE code may have the same `vmcnt(0)`
+  causes (flat loads in flight, loop preheaders).
+- **Next step for down:** the same pair-list kernel for the wide round's two halves.
+
 #### Later optimizations (parked 2026-12-10; after the wide round and DFlash2 work)
 
 Not on the critical path; each needs its own bit check and before/after timing.
@@ -1036,7 +1094,7 @@ Not on the critical path; each needs its own bit check and before/after timing.
 Back-ports from the wide kernels to the non-wide paths. Start these only once the wide
 pieces stop using the `VT = 8` kernels as their reference, since the wide checks compare
 against those kernels' compiled code.
-- **Experts down at 8 rows** (`k_v8_moe_down<8>`, the solo graph verifier, so solo DFlash2
+- (Done for T8 in piece 9, with a smaller gain than estimated here.) **Experts down at 8 rows** (`k_v8_moe_down<8>`, the solo graph verifier, so solo DFlash2
   too). Round 2 found in the shared design:
   - a register copy in the prefetch (`w1 = w2`) that forces `s_waitcnt vmcnt(0)` on every
     weight load;
