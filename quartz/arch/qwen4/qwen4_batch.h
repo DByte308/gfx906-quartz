@@ -955,7 +955,7 @@ void q4_ctx::mschk(int anchor, int pos) {
             std::vector<int32_t> ct(64);
             for (int k = 0; k < 64; ++k) ct[k] = E.toks[std::max(0, n - 64 + k)];
             const int db = engine.df_begin, de = engine.df_end;
-            for (int m : {8, 16, 32, 48, 64}) {
+            for (int m : {2, 4, 8, 16, 32, 48, 64}) {
                 snprintf(b, sizeof b, " P%d %.2f", m, timed([&] {
                     engine.chunk(ct.data(), pos, m);
                     E.toks.resize(n);
@@ -963,6 +963,16 @@ void q4_ctx::mschk(int anchor, int pos) {
                 }));
                 tline += b;
             }
+            // the same rows through the verify rounds (QZ_Q4_PF_WIDE's path)
+            if (E.use_verify && E.Y[0].v8_ws && E.Y[1].v8_ws)
+                for (int m : {2, 4, 8, 16, 32, 48, 64}) {
+                    snprintf(b, sizeof b, " V%d %.2f", m, timed([&] {
+                        engine.chunk_verify(ct.data(), pos, m);
+                        E.toks.resize(n);
+                        engine.df_begin = db; engine.df_end = de;
+                    }));
+                    tline += b;
+                }
         }
         if (E.use_batch) {
             const int p1 = E.toks[n - 1], p2 = E.toks[n - 2];

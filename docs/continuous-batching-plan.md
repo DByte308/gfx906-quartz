@@ -1144,6 +1144,76 @@ Dead ends:
   +0.75 ms; VT = 4 unchanged;
 - one 256-thread `hc_upq` block per Q8 group (64 blocks): the tail and VALU above.
 
+#### Piece 10: short prefill through the verify rounds (2026-12-11)
+
+A prompt chunk of 2 to 32 text rows (`QZ_Q4_PF_WIDE`, default 32, 0 = off) runs as
+verify rounds of the 8-row graph verifier on the live state instead of the prefill
+kernels: rounds of 8, then 4 / 3 / 2 rows (an exact split, no padded rows, no 1-row
+round), every row accepted. Each round's row 0 commits in the round, the next round
+replays the others (`n_rep`), and `commit_pending` the last round's. Code:
+`q4p_engine::chunk_verify_on` / `chunk_verify` in `qwen4_prefill.h`.
+
+Design decisions (the brief's points):
+1. **Rows per stream:** the 8-row graph verifier (`verify`), not the wide round. A solo
+   chunk is one stream, so the wide round's per-stream cap (`Q4_TMAX = 8`) would split it
+   anyway, and the graph verifier is the cheaper 8-row round (piece 9).
+2. **Commit all rows:** the DFlash2 round's mechanism, unchanged: `n_rep` replay between
+   rounds, `commit_pending` at the end of the chunk. Rounds mix T = 8 and smaller (as the
+   adaptive DFlash2 width does).
+3. **The live state:** every Qwen4 prefill runs on the live state. Solo requests do, and so
+   does a batch joiner (`take_slot` copies the live state into its slot after the prefill)
+   and a resume (the store restores into the live state, then the chunks). So one path covers all
+   three, with no slot view or copy. A joiner's chunk of 32 rows or fewer is one piece
+   (`QZ_Q4_PF_SUB` >= 64), so no batch round runs between its verify rounds.
+4. **What prefill also writes:**
+   - the drafter's ring: each round's taps (`fill_df` / `commit_df`, as the DFlash2 round),
+     also for rows below the request's drafter floor (the prefill kernels skip them only
+     to save work);
+   - the MTP entries: the rows' hidden (`rows[r].R`) is copied to the prefill buffer, and one
+     `mtp_fill` runs over the chunk after its last round, which also sets `mtp_hidden` for
+     `prefill_tail`;
+   - the PLE n-gram rows and the history: `toks` per round, the verifier's own PLE rows;
+   - the prefix cache's take points: unchanged (chunk boundaries do not move);
+   - images: a request with images keeps the prefill kernels for all of its chunks.
+5. **Where it pays:** the timing grid below. The routed path wins up to 32 rows at every
+   position, and loses from 48 rows at short positions. The rule reads only the chunk's
+   length.
+
+Timing grid, MSCHK 2 (`P`: `engine.chunk` with the prefill kernels, `V`: `chunk_verify`;
+no drafter, 2x MI50, ms):
+
+| rows | P / V pos 276 | P / V pos 4116 | P / V pos 16916 |
+|---|---|---|---|
+| 2 | 49.5 / 8.9 | 74.9 / 9.9 | 64.4 / 10.6 |
+| 4 | 51.3 / 11.2 | 78.2 / 11.9 | 67.6 / 12.2 |
+| 8 | 53.2 / 14.6 | 81.3 / 15.9 | 70.1 / 16.0 |
+| 16 | 59.0 / 29.5 | 84.9 / 31.8 | 74.3 / 31.6 |
+| 32 | 62.7 / 60.1 | 90.0 / 64.7 | 78.7 / 64.5 |
+| 48 | 66.5 / 90.0 | 94.4 / 96.5 | 82.7 / 96.7 |
+| 64 | 70.2 / 119.5 | 97.8 / 127.6 | 88.9 / 127.8 |
+
+V above is with one MTP fill per round. With one per chunk (kept), pos 4116: V16 29.9,
+V32 58.9, V48 87.2, V64 114.2 ms.
+
+Follow-up turn, time to first token (a ~4k / ~16k-token conversation, the follow-up's
+assistant message and user turn as separate chunks):
+
+| context | off | on |
+|---|---|---|
+| ~4k | 0.281 s | 0.083 s (3.4x) |
+| ~16k | 0.260 s | 0.103 s (2.5x) |
+
+Checks:
+- **Shape checks:** MSCHK 2 `ok` at pos 276, 4116 and 16916 (`MSCHK_NS="20 300 1200"` in
+  `docs/tasks/scripts/mschk.py`).
+- **Same output solo, repeated and in a batch:** with the knob on, the same follow-up gives
+  the same greedy output solo, again through the prefix cache, and as a joiner while another
+  request decodes, at 4k and 16k.
+- **Output vs the prefill kernels:** the answers differ in wording past the first sentence.
+  Coherence probe: a question on a note's day and building is answered correctly either way.
+- **Gates:** `q4_gate_mtp` PASS and `q4_gate_df` (`QZ_DF_BCHK=1`) PASS with the knob on.
+- **Knob off:** the code path is the old one (`chunk_verify_on` is false).
+
 #### Later optimizations (parked 2026-12-10; after the wide round and DFlash2 work)
 
 Not on the critical path; each needs its own bit check and before/after timing.
@@ -1176,7 +1246,7 @@ against those kernels' compiled code.
   `k_v8_gemv_2k`, `k_v8_hc_di / hc_up`, `k_v8_vocab` at 8 rows.
 
 New uses of the wide round:
-- **Short prefill chunks.** A stream's rows in the wide round are consecutive positions,
+- (Done in piece 10, through the 8-row verifier rounds.) **Short prefill chunks.** A stream's rows in the wide round are consecutive positions,
   i.e. a prefill chunk. Prefill at small M costs 84 ms for 8 tokens at pos 4116 (half of
   it attention scanning the context); a 16-row wide round is ~25 ms. Route chunks of at
   most 16 tokens (a follow-up turn or a tool result on a long conversation) through it,

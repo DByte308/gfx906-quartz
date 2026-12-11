@@ -17,7 +17,8 @@
 // Included inside namespace q40 after qwen4_cycle.h.
 #pragma once
 
-constexpr int P4_NP = P4_M * NE_USED;         // (row, expert) pairs per chunk
+constexpr int P4_NP = P4_M * NE_USED;
+constexpr int QZ_PF_VMAX_ROUNDS = 64;   // chunk_verify's rounds (512 rows at most)         // (row, expert) pairs per chunk
 constexpr int P4_FL = FFE / 2, P4_FSL = FFS / 2;
 constexpr int P4_NQ = QR_CCHL + QR_HVL * SS;  // the GDN qkvz rows per card
 
@@ -2478,6 +2479,65 @@ struct q4p_engine : q4c_engine {
         }
     }
 
+    // A short chunk through the verify rounds (QZ_Q4_PF_WIDE rows at most, default 32,
+    // 0 = off). The rule reads only the chunk's length (and the request's images), so a
+    // request is computed the same way solo, as a batch joiner and on a resume: all of them
+    // prefill on the live state. 2x MI50, ms (prefill kernels / verify rounds):
+    // 8 rows 81 / 16, 16 rows 85 / 30, 32 rows 90 / 59, 48 rows 94 / 87 at pos 4116;
+    // 48 rows 67 / 90 at pos 276.
+    bool chunk_verify_on(int m) const {
+        static const int max_rows = qz_env_int("QZ_Q4_PF_WIDE", 32);
+        if (QZ_NC != 2 || Q4_PP != 1 || max_rows <= 0 || m < 2 || m > std::min(max_rows, 8 * QZ_PF_VMAX_ROUNDS))
+            return false;
+        return use_verify && Y[0].v8_ws && Y[1].v8_ws;
+    }
+
+    // rows p0 .. p0 + m - 1 in rounds of T in {8, 4, 3, 2} (exact: no padded rows), every row
+    // accepted: each round's row 0 commits in the round, its others are replayed by the next
+    // round (n_rep) and the last round's by commit_pending. Per round, as the DFlash2 round:
+    // the drafter's taps (fill_df; every row, also below the request's drafter floor, which
+    // only saves the prefill kernels work), and the rows' hidden for the chunk's MTP entries.
+    void chunk_verify(const int32_t * tok, int p0, int m) {
+        int Ts[QZ_PF_VMAX_ROUNDS], nr = 0;
+        for (int left = m; left > 0;) {
+            int T = left >= 8 ? 8 : left;
+            if (T == 5 || T == 6 || T == 7) T = 4;   // 5 = 3 + 2, 6 = 4 + 2, 7 = 4 + 3
+            if (left == 9) T = 4;                    // 9 = 4 + 3 + 2 (no 1-row round)
+            if (left - T == 1) T = (T == 8 ? 4 : T - 1);
+            Ts[nr++] = T;
+            left -= T;
+        }
+        int q = p0, n_rep = 0;
+        int vbest[Q4_TMAX];
+        for (int i = 0; i < nr; ++i) {
+            const int T = Ts[i];
+            const int32_t * vt = tok + (q - p0);
+            verify(T, vt, q, n_rep, vbest);
+            for (int r = 0; r < T; ++r) toks.push_back(vt[r]);
+            if (df_cache) fill_df(q, T);
+            if (use_mtp)   // the rows' hidden, for the chunk's MTP entries after the last round
+                for (int c = 0; c < 2; ++c) {
+                    on(c);
+                    for (int r = 0; r < T; ++r)
+                        QR_CHECK(hipMemcpyAsync(P[c].R + (size_t) (q - p0 + r) * HCD, Y[c].rows[r].R, HCD * sizeof(float),
+                                                hipMemcpyDeviceToDevice, P[c].st));
+                }
+            for (int c = 0; c < 2; ++c) { on(c); QR_CHECK(hipStreamSynchronize(P[c].st)); }
+            if (df_cache) commit_df(q + T, q);
+            n_rep = T - 1;
+            q += T;
+        }
+        commit_pending(p0 + m, n_rep);
+        if (use_mtp) {
+            for (int c = 0; c < 2; ++c) {
+                on(c);
+                QR_CHECK(hipMemcpyAsync(P[c].TOK, tok, (size_t) m * sizeof(int32_t), hipMemcpyHostToDevice, P[c].st));
+            }
+            mtp_fill(tok, p0, m);
+            for (int c = 0; c < 2; ++c) { on(c); QR_CHECK(hipStreamSynchronize(P[c].st)); }
+        }
+    }
+
     // rows p0 .. p0 + m - 1 of the prompt; mm carries the request's images (two cards only)
     void chunk(const int32_t * tok, int p0, int m, int df_floor = 0, const q4_mm_view * mm = nullptr) {
         const int Mp = (m + PF_MT - 1) / PF_MT * PF_MT;
@@ -2520,6 +2580,7 @@ struct q4p_engine : q4c_engine {
         pp_free_rec[slot] = true;
         pp_slot ^= 1;
 #else
+        if (!mm && chunk_verify_on(m)) { chunk_verify(tok, p0, m); return; }
         const int df_start = std::max(p0, std::max(df_floor, p0 + m - DF_KV_WINDOW));
         const int df_skip = df_start - p0;
         const int df_rows = std::max(0, m - df_skip);
