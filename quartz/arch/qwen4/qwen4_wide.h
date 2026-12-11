@@ -382,6 +382,7 @@ __global__ void __launch_bounds__(256) k_w_ple_conv(const q4c_args * Ap, const q
 // Same-CU paired 8-row halves (half = blockIdx.x & 1, blk = blockIdx.x >> 1) share L.hc_di in L1/L2.
 // Even/odd lane pairing packs rows (2p, 2p+1) into (even, odd) lanes, halving cy_wsum_even32_batch
 // and scale/cvt math; 1-ahead weight prefetch overlaps HBM loads with reduction + __syncthreads().
+constexpr int QW_DI_R = 5;   // k_w_hc_di's rows a block pair, N <= 60 * 5
 template <int NG = 2>
 __global__ void __launch_bounds__(512, 2) k_w_hc_di(const q4c_args * Ap, const char * dv_base,
                                                      const __half * ds_base, int64_t ldv, int N, int nr) {
@@ -393,28 +394,35 @@ __global__ void __launch_bounds__(512, 2) k_w_hc_di(const q4c_args * Ap, const c
     if (t0 >= nr) return;
     const int nrem = (nr - t0) < H ? (nr - t0) : H;
 
-    __shared__ float s_red[2][H][CY_W];
-    __shared__ float * s_li[H];
     const int tid = threadIdx.x, wave = tid >> 6, lane = tid & 63;
-    if (tid < nrem) s_li[tid] = Ap[t0 + tid].li;
+    // the output pointer of this thread's (row, sum) at the end, loaded now, used last
+    float * li_out = (tid < QW_DI_R * H) ? Ap[t0 + ((tid % H) < nrem ? (tid % H) : 0)].li : nullptr;
     const int base = wave * 1024 + lane * 16;
     const int k32 = lane >> 1;
     const int zi = lane & 1;
     const bool odd = zi != 0;
     const unsigned int voff = (unsigned int) base;
     const unsigned int soff = (unsigned int) ((wave * 32 + k32) * 2);
+    // the rows' activations through scalar row pointers (buffer loads: no FLAT load in
+    // flight, no vector pointer chase before the weights)
     uint4 qat[H];
     float sat_p[H / 2];
     #pragma unroll
     for (int t = 0; t < H; ++t) {
-        const int idx = (t < nrem) ? (t0 + t) : 0;
-        qat[t] = *(const uint4 *) (Ap[idx].aq8k + base);
+        const int idx = __builtin_amdgcn_readfirstlane((t < nrem) ? (t0 + t) : 0);
+        const __amdgpu_buffer_rsrc_t ra = __builtin_amdgcn_make_buffer_rsrc((void *) Ap[idx].aq8k, (short) 0, HCD, 0x00027000);
+        qat[t] = __builtin_bit_cast(uint4, __builtin_amdgcn_raw_buffer_load_b128(ra, (unsigned int) base, 0, 0));
     }
     #pragma unroll
     for (int p = 0; p < H / 2; ++p) {
-        const int t = 2 * p + zi;
-        const int idx = (t < nrem) ? (t0 + t) : 0;
-        sat_p[p] = Ap[idx].as8k[wave * 32 + k32];
+        const int ie = __builtin_amdgcn_readfirstlane((2 * p < nrem) ? (t0 + 2 * p) : 0);
+        const int io = __builtin_amdgcn_readfirstlane((2 * p + 1 < nrem) ? (t0 + 2 * p + 1) : 0);
+        const __amdgpu_buffer_rsrc_t re = __builtin_amdgcn_make_buffer_rsrc((void *) Ap[ie].as8k, (short) 0, HCD / 8, 0x00027000);
+        const __amdgpu_buffer_rsrc_t ro = __builtin_amdgcn_make_buffer_rsrc((void *) Ap[io].as8k, (short) 0, HCD / 8, 0x00027000);
+        const unsigned int so = (unsigned int) ((wave * 32 + k32) * 4);
+        const float se = __builtin_bit_cast(float, __builtin_amdgcn_raw_buffer_load_b32(re, so, 0, 0));
+        const float sv = __builtin_bit_cast(float, __builtin_amdgcn_raw_buffer_load_b32(ro, so, 0, 0));
+        sat_p[p] = odd ? sv : se;
     }
 
     auto ld_row = [&](int r, qz_v4u & w, unsigned short & sh) {
@@ -426,16 +434,21 @@ __global__ void __launch_bounds__(512, 2) k_w_hc_di(const q4c_args * Ap, const c
     };
 
     if (blk >= N) return;
-    qz_v4u w_cur, w_nxt;
-    unsigned short sh_cur, sh_nxt;
-    ld_row(blk, w_cur, sh_cur);
-    int iter = 0;
-    #pragma unroll 1
-    for (int r = blk; r < N; r += nblk, ++iter) {
-        const int buf = iter & 1;
+    // the block's rows blk + i * nblk (at most QW_DI_R: N <= 300 at 60 pairs), each with its
+    // own LDS sums, one barrier after all of them: the 1-ahead prefetch flows across rows
+    // (a barrier waits on every load in flight). Unrolled, two buffers, no register copies.
+    __shared__ float s_red5[QW_DI_R][H][CY_W];
+    qz_v4u wbuf[2];
+    unsigned short shbuf[2];
+    ld_row(blk, wbuf[0], shbuf[0]);
+    #pragma unroll
+    for (int i = 0; i < QW_DI_R; ++i) {
+        const int r = blk + i * nblk;
+        if (r >= N) break;
         const int r_nxt = r + nblk;
-        if (r_nxt < N) ld_row(r_nxt, w_nxt, sh_nxt);
-        const float sw = __half2float(__ushort_as_half(sh_cur));
+        if (i + 1 < QW_DI_R && r_nxt < N) ld_row(r_nxt, wbuf[(i + 1) & 1], shbuf[(i + 1) & 1]);
+        const qz_v4u w_cur = wbuf[i & 1];
+        const float sw = __half2float(__ushort_as_half(shbuf[i & 1]));
         float acc[H / 2];
         #pragma unroll
         for (int p = 0; p < H / 2; ++p) {
@@ -452,16 +465,19 @@ __global__ void __launch_bounds__(512, 2) k_w_hc_di(const q4c_args * Ap, const c
         cy_wsum_even32_batch<H / 2>(acc);
         if (lane < 2) {
             #pragma unroll
-            for (int p = 0; p < H / 2; ++p) s_red[buf][2 * p + lane][wave] = acc[p];
+            for (int p = 0; p < H / 2; ++p) s_red5[i][2 * p + lane][wave] = acc[p];
         }
-        __syncthreads();
-        if (tid < nrem) {
+    }
+    __syncthreads();
+    if (tid < QW_DI_R * H) {
+        const int i = tid / H, t = tid % H;
+        const int r = blk + i * nblk;
+        if (r < N && t < nrem) {
             float s = 0.f;
             #pragma unroll
-            for (int wv = 0; wv < CY_W; wv++) s += s_red[buf][tid][wv];
-            s_li[tid][r] = s;
+            for (int wv = 0; wv < CY_W; wv++) s += s_red5[i][t][wv];
+            li_out[r] = s;
         }
-        if (r_nxt < N) { w_cur = w_nxt; sh_cur = sh_nxt; }
     }
 }
 
@@ -1490,12 +1506,19 @@ static inline void q4w_enqueue_part(const q4w_launch & k, int part) {
     if (!pre_q)
         hipLaunchKernelGGL(k_v8_prequant, dim3(R), dim3(512), 0, st, Ap, nw);
     const int NG = q4w_ng(R);
+    if (di.N > 60 * QW_DI_R) { fprintf(stderr, "q4 wide: hc_di N %d > %d\n", (int) di.N, 60 * QW_DI_R); abort(); }
     if (NG == 3) hipLaunchKernelGGL((k_w_hc_di<3>), dim3(180), dim3(512), 0, st, Ap, (const char *) di.v, di.s, di.ldv, di.N, R);
     else         hipLaunchKernelGGL((k_w_hc_di<2>), dim3(120), dim3(512), 0, st, Ap, (const char *) di.v, di.s, di.ldv, di.N, R);
-    hipLaunchKernelGGL(k_w_quant_hcr, dim3(NG), dim3(512), 0, st, Ap, ws, !is_head ? 1 : 0, R);
     const int tap = (k.taps && !is_head && slot == 0) ? df_tap_index(il) : -1;
-    if (NG == 3) hipLaunchKernelGGL((k_w_hc_up<3>), dim3(3 * (D / 32)), dim3(256), 0, st, Ap, ws, nw, (const char *) up.v, up.s, up.ldv, tap, R);
-    else         hipLaunchKernelGGL((k_w_hc_up<2>), dim3(2 * (D / 32)), dim3(256), 0, st, Ap, ws, nw, (const char *) up.v, up.s, up.ldv, tap, R);
+    static const int wupq = qz_env_int("QZ_WUPQ", 1);
+    if (NG == 2 && wupq) {   // quant_hcr + hc_up in one launch (the graph verifier's, 16 rows)
+        hipLaunchKernelGGL((k_v8_hc_upq<16, q4w_ws>), dim3(D / 64), dim3(1024), 0, st, Ap, ws, !is_head ? 1 : 0, nw,
+                           (const char *) up.v, up.s, up.ldv, tap, R);
+    } else {
+        hipLaunchKernelGGL(k_w_quant_hcr, dim3(NG), dim3(512), 0, st, Ap, ws, !is_head ? 1 : 0, R);
+        if (NG == 3) hipLaunchKernelGGL((k_w_hc_up<3>), dim3(3 * (D / 32)), dim3(256), 0, st, Ap, ws, nw, (const char *) up.v, up.s, up.ldv, tap, R);
+        else         hipLaunchKernelGGL((k_w_hc_up<2>), dim3(2 * (D / 32)), dim3(256), 0, st, Ap, ws, nw, (const char *) up.v, up.s, up.ldv, tap, R);
+    }
     if (is_head) {
         hipLaunchKernelGGL(k_w_vocab, dim3(60), dim3(1024), 0, st, Ap, ws, wm, R, 0);
         if (R > 16) hipLaunchKernelGGL(k_w_vocab, dim3(60), dim3(1024), 0, st, Ap, ws, wm, R, 16);

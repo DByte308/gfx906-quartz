@@ -557,10 +557,12 @@ __global__ void __launch_bounds__(256) k_v8_hc_up(const q4c_args * Ap, q4_v8_ws 
 // Then wave t < VT finishes row t's 64 dims a lane each (gates, R * inv * norm terms summed in
 // stream order as k_v8_hc_up, its Q8 quant in-wave). Waves 0 .. VT-1 also quantize row t's li
 // first, after every load is issued.
-template <int VT>
-__global__ void __launch_bounds__(1024) k_v8_hc_upq(const q4c_args * Ap, q4_v8_ws * ws, int has_inj,
+// VT: the rows it holds (8 here, 16 in the wide round), nr <= VT of them live.
+template <int VT, class WS = q4_v8_ws>
+__global__ void __launch_bounds__(1024) k_v8_hc_upq(const q4c_args * Ap, WS * ws, int has_inj,
                                                     const float * nw, const char * uv_base,
-                                                    const __half * us_base, int64_t uldv, int tap) {
+                                                    const __half * us_base, int64_t uldv, int tap, int nr) {
+    static_assert(VT <= 16, "a row a wave of the 16");
     __shared__ int8_t s_aq[VT * HCR];
     __shared__ float s_as[VT * (HCR / 32)];
     __shared__ float s_g[HC][VT][64];
@@ -573,11 +575,11 @@ __global__ void __launch_bounds__(1024) k_v8_hc_upq(const q4c_args * Ap, q4_v8_w
     const unsigned int voff = (unsigned int) (sub * (int) uldv + li * 16);
     const unsigned int sa = (unsigned int) ((sub * 8 + k32) * 2), sb = sa + 8u;
     const unsigned int vlim = (unsigned int) (8 * uldv);
-    const int tw = __builtin_amdgcn_readfirstlane(wave < VT ? wave : 0);   // the row this wave finishes
+    const int tw = __builtin_amdgcn_readfirstlane(wave < nr ? wave : 0);   // the row this wave finishes
     const int dl = blockIdx.x * 64 + lane;                                // its lane's dim
     float4 l4 = make_float4(0.f, 0.f, 0.f, 0.f);
     float rr[HC], nn[HC];
-    if (wave < VT) {
+    if (wave < nr) {
         const __amdgpu_buffer_rsrc_t rl = __builtin_amdgcn_make_buffer_rsrc((void *) Ap[tw].li, (short) 0, HCR * 4, 0x00027000);
         l4 = __builtin_bit_cast(float4, __builtin_amdgcn_raw_buffer_load_b128(rl, (unsigned int) lane * 16u, 0, 0));
     }
@@ -594,7 +596,7 @@ __global__ void __launch_bounds__(1024) k_v8_hc_upq(const q4c_args * Ap, q4_v8_w
         sha[j] = __builtin_amdgcn_raw_buffer_load_b32(rs, sa & ~3u, 0, 3);
         shb[j] = __builtin_amdgcn_raw_buffer_load_b32(rs, sb & ~3u, 0, 3);
     }
-    if (wave < VT) {
+    if (wave < nr) {
         const __amdgpu_buffer_rsrc_t rn = __builtin_amdgcn_make_buffer_rsrc((void *) nw, (short) 0, HCD * 4, 0x00027000);
         const __amdgpu_buffer_rsrc_t rR = __builtin_amdgcn_make_buffer_rsrc((void *) Ap[tw].R, (short) 0, HCD * 4, 0x00027000);
         #pragma unroll
@@ -622,6 +624,7 @@ __global__ void __launch_bounds__(1024) k_v8_hc_upq(const q4c_args * Ap, q4_v8_w
 
     #pragma unroll
     for (int t = 0; t < VT; ++t) {
+        if (t >= nr) break;
         const uint4 a0 = *(const uint4 *) (s_aq + t * HCR + li * 16);
         const uint4 a1 = *(const uint4 *) (s_aq + t * HCR + 128 + li * 16);
         const float sa0 = s_as[t * (HCR / 32) + k32];
@@ -643,7 +646,7 @@ __global__ void __launch_bounds__(1024) k_v8_hc_upq(const q4c_args * Ap, q4_v8_w
         }
     }
     __syncthreads();
-    if (wave < VT) {
+    if (wave < nr) {
         float acc = 0.f;
         #pragma unroll
         for (int c = 0; c < HC; ++c)
@@ -2433,7 +2436,7 @@ static inline void q4_vg_enqueue(const q4c_args & Ah, const q4c_args * verify_d,
                            (const char *) di.v, di.s, di.ldv, di.N);
         const int tap = (!is_head && slot == 0) ? df_tap_index(il) : -1;
         hipLaunchKernelGGL((k_v8_hc_upq<VT>), dim3(D / 64), dim3(1024), 0, st, verify_d, ws_d, !is_head ? 1 : 0, nw,
-                           (const char *) up.v, up.s, up.ldv, tap);
+                           (const char *) up.v, up.s, up.ldv, tap, VT);
         if (is_head) break;
         Q4VGM(0);   // mix
 
