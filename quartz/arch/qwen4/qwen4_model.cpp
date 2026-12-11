@@ -1749,8 +1749,15 @@ private:
             };
             for (int il = 0; il < (engine.use_mtp ? NLA : NL); ++il)
                 if (is_attn(il) && q4_owns_layer(c, il)) {
-                    add(engine.C[c].kc[il], (size_t) 64 * HD * sizeof(__half));
-                    add(engine.C[c].vc[il], (size_t) 64 * HD * sizeof(__half));
+                    if (engine.kv_q8) {
+                        add(engine.C[c].kc_q[il], (size_t) 64 * HD * sizeof(int8_t));
+                        add(engine.C[c].kc_s[il], (size_t) 64 * (HD / 32) * sizeof(__half));
+                        add(engine.C[c].vc_q[il], (size_t) 64 * HD * sizeof(int8_t));
+                        add(engine.C[c].vc_s[il], (size_t) 64 * (HD / 32) * sizeof(__half));
+                    } else {
+                        add(engine.C[c].kc[il], (size_t) 64 * HD * sizeof(__half));
+                        add(engine.C[c].vc[il], (size_t) 64 * HD * sizeof(__half));
+                    }
                     if (engine.sparse_attention) {
                         add(engine.C[c].ly[il].index.raw, (size_t) 64 * IDXD * sizeof(__half));
                         // a pool row holds CRATIO rows; a page holds 64 / CRATIO whole groups,

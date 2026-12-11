@@ -52,7 +52,11 @@ __global__ void __launch_bounds__(512) k_w_qknorm_rope(const q4c_args * Ap, cons
             o = tid < ROPE / 2 ? s_x[i] * c - s_x[i + ROPE / 2] * sn : s_x[i] * sn + s_x[i + ROPE / 2] * c;
         }
         if (h < QR_HQL) A.q16[h * HD + tid] = __float2half(o);
-        else { const int pr = q4_phys_row(A.ptab, pos); L.kc[(size_t) pr * HD + tid] = __float2half(o); L.vc[(size_t) pr * HD + tid] = __float2half(A.vr[tid]); }
+        else {
+            const int pr = q4_phys_row(A.ptab, pos);
+            if (L.kc_q) { q4_kv_store_q8(o, L.kc_q, L.kc_s, (size_t) pr, tid); q4_kv_store_q8(A.vr[tid], L.vc_q, L.vc_s, (size_t) pr, tid); }
+            else { L.kc[(size_t) pr * HD + tid] = __float2half(o); L.vc[(size_t) pr * HD + tid] = __float2half(A.vr[tid]); }
+        }
     }
 }
 
@@ -176,7 +180,8 @@ __global__ void __launch_bounds__(512) k_w_flash(const q4c_args * Ap, const q4w_
     const uint8_t * keep_t = use_sp ? A.index_keep : nullptr;
     const int * list_t = (use_sp && A.index_gather) ? A.index_list : nullptr;
     cy_fl_flash(L.kc, L.vc, A.q16, A.fl_pm, A.fl_pl, A.fl_pacc, pos,
-                s_buf, s_pw, threadIdx.x, ns, keep_t, list_t, A.ptab);
+                s_buf, s_pw, threadIdx.x, ns, keep_t, list_t, A.ptab,
+                L.kc_q, L.kc_s, L.vc_q, L.vc_s);
 }
 
 // the splits' merge and the output gate per (row, head)

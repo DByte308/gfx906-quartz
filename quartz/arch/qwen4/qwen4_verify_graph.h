@@ -943,7 +943,11 @@ __global__ void __launch_bounds__(512) k_v8_qknorm_rope(const q4c_args * Ap, con
             o = tid < ROPE / 2 ? s_x[i] * c - s_x[i + ROPE / 2] * sn : s_x[i] * sn + s_x[i + ROPE / 2] * c;
         }
         if (h < QR_HQL) Ap[t].q16[h * HD + tid] = __float2half(o);
-        else { const int pr = q4_phys_row(Ap[0].ptab, pos); L.kc[(size_t) pr * HD + tid] = __float2half(o); L.vc[(size_t) pr * HD + tid] = __float2half(Ap[t].vr[tid]); }
+        else {
+            const int pr = q4_phys_row(Ap[0].ptab, pos);
+            if (L.kc_q) { q4_kv_store_q8(o, L.kc_q, L.kc_s, (size_t) pr, tid); q4_kv_store_q8(Ap[t].vr[tid], L.vc_q, L.vc_s, (size_t) pr, tid); }
+            else { L.kc[(size_t) pr * HD + tid] = __float2half(o); L.vc[(size_t) pr * HD + tid] = __float2half(Ap[t].vr[tid]); }
+        }
     }
 }
 
@@ -1060,7 +1064,8 @@ __global__ void __launch_bounds__(512) k_v8_flash_dense(const q4c_args * Ap, con
     const int half = blockIdx.y;
     const uint8_t * keep[4] = {nullptr, nullptr, nullptr, nullptr};
     cy_fl_flash_t<4>(L.kc, L.vc, Ap + half * 4, ws->meta.pos0 + half * 4,
-                     s_buf, s_pw, threadIdx.x, ns, keep, nullptr);
+                     s_buf, s_pw, threadIdx.x, ns, keep, nullptr,
+                     L.kc_q, L.kc_s, L.vc_q, L.vc_s);
 }
 
 // Per-row parallel split-K flash-decoding for sparse rounds (all 8 rows x ns splits in one launch, bit-exact!)
@@ -1074,7 +1079,8 @@ __global__ void __launch_bounds__(512) k_v8_flash_sparse(const q4c_args * Ap, co
     const uint8_t * keep_t = use_sp ? Ap[t].index_keep : nullptr;
     const int * list_t = (use_sp && Ap[0].index_gather) ? Ap[t].index_list : nullptr;
     cy_fl_flash(L.kc, L.vc, Ap[t].q16, Ap[t].fl_pm, Ap[t].fl_pl, Ap[t].fl_pacc, pos,
-                s_buf, s_pw, threadIdx.x, ns, keep_t, list_t, Ap[0].ptab);
+                s_buf, s_pw, threadIdx.x, ns, keep_t, list_t, Ap[0].ptab,
+                L.kc_q, L.kc_s, L.vc_q, L.vc_s);
 }
 
 // All VT*QR_HQL (t, h) blocks in parallel -> ZERO tail!

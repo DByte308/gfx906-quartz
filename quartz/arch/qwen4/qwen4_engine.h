@@ -151,7 +151,9 @@ struct q4c_engine : qr_engine {
         y.conv = l.conv; y.dt = l.dt; y.a = l.a; y.ssm_norm = l.ssm_norm;
         if (l.recr) { y.gdn_hist = K.gdn_hist[il]; y.gdn_state = K.gdn_state[il]; }
         y.wq = l.wq; y.wk = l.wk; y.wv = l.wv; y.wo = l.wo; y.qn = l.qn; y.kn = l.kn;
-        y.kc = K.kc[il]; y.vc = K.vc[il]; y.index = l.index;
+        y.kc = K.kc[il]; y.vc = K.vc[il];
+        y.kc_q = K.kc_q[il]; y.vc_q = K.vc_q[il]; y.kc_s = K.kc_s[il]; y.vc_s = K.vc_s[il];
+        y.index = l.index;
         y.router = l.router; y.sgw = l.sgw;
         y.ge = l.ge; y.ue = l.ue; y.de = l.de; y.gs = l.gs; y.us = l.us; y.ds = l.ds;
         y.recr = l.recr;

@@ -232,6 +232,31 @@ __global__ void qr_gdn_step(const float * conv, const float * z, const float * b
 // ---- attention (one card: HQ / 2 q heads, one kv head)
 constexpr int QR_HQL = HQ / 2;
 
+// Split-plane Q8_0 block-32 KV cache helpers (256 int8 values + 8 fp16 scales = 272 B/row).
+__device__ __forceinline__ void q4_kv_store_q8(float v, int8_t * __restrict__ q, __half * __restrict__ s, size_t pr, int t) {
+    float ax = fabsf(v);
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) ax = fmaxf(ax, __shfl_xor(ax, off, 32));
+    const float d = ax / 127.f;
+    const float id = qz_q8_inv(d);
+    q[pr * HD + t] = (int8_t) qz_q8_code(v, id);
+    if ((t & 31) == 0) s[pr * (HD / 32) + (t >> 5)] = __float2half(d);
+}
+__device__ __forceinline__ uint2 q4_kv_dequant4(unsigned q4, __half sc) {
+    const float d = __half2float(sc);
+    const float f0 = (float) (int8_t) (q4 & 0xffu) * d;
+    const float f1 = (float) (int8_t) ((q4 >> 8) & 0xffu) * d;
+    const float f2 = (float) (int8_t) ((q4 >> 16) & 0xffu) * d;
+    const float f3 = (float) (int8_t) ((q4 >> 24) & 0xffu) * d;
+    return make_uint2(__builtin_bit_cast(unsigned, __floats2half2_rn(f0, f1)),
+                      __builtin_bit_cast(unsigned, __floats2half2_rn(f2, f3)));
+}
+__device__ __forceinline__ uint4 q4_kv_dequant8(uint2 q8, __half sc) {
+    const uint2 lo = q4_kv_dequant4(q8.x, sc);
+    const uint2 hi = q4_kv_dequant4(q8.y, sc);
+    return make_uint4(lo.x, lo.y, hi.x, hi.y);
+}
+
 // q rows [QR_HQL][q HD | gate HD], k / v [HD]: rms norm of q heads and k, rope (neox pairs
 // (i, i + ROPE / 2) over the first ROPE dims), k and v into the cache at pos.
 // Blocks 0 .. QR_HQL - 1 the q heads, block QR_HQL the k head. HD threads.
@@ -253,6 +278,28 @@ __global__ void qr_attn_prep(float * qg, const float * kr, const float * vr, con
     }
     if (h < QR_HQL) src[t] = o;
     else { kc[(size_t) pos * HD + t] = __float2half(o); vc[(size_t) pos * HD + t] = __float2half(vr[t]); }
+}
+__global__ void qr_attn_prep_q8(float * qg, const float * kr, const float * vr, const float * qnw, const float * knw,
+                                int8_t * kc_q, __half * kc_s, int8_t * vc_q, __half * vc_s, int pos, float base, float eps) {
+    const int h = blockIdx.x, t = threadIdx.x;
+    __shared__ float x[HD];
+    float * src = h < QR_HQL ? qg + (size_t) h * 2 * HD : nullptr;
+    const float xv = h < QR_HQL ? src[t] : kr[t];
+    const float ms = qr_bsum(xv * xv) / HD;
+    x[t] = xv / sqrtf(ms + eps) * (h < QR_HQL ? qnw[t] : knw[t]);
+    __syncthreads();
+    float o = x[t];
+    if (t < ROPE) {
+        const int i = t % (ROPE / 2);
+        const float th = (float) pos * powf(base, -2.f * i / ROPE);
+        const float c = cosf(th), s = sinf(th);
+        o = t < ROPE / 2 ? x[i] * c - x[i + ROPE / 2] * s : x[i] * s + x[i + ROPE / 2] * c;
+    }
+    if (h < QR_HQL) src[t] = o;
+    else {
+        q4_kv_store_q8(o, kc_q, kc_s, (size_t) pos, t);
+        q4_kv_store_q8(vr[t], vc_q, vc_s, (size_t) pos, t);
+    }
 }
 // a block per local q head, HD threads: softmax(q . k / sqrt(HD)) over 0 .. pos, times v,
 // times sigmoid(gate). out [QR_HQL][HD]
@@ -277,6 +324,33 @@ __global__ void qr_attn(const float * qg, const __half * kc, const __half * vc, 
     sum = qr_bsum(sum);
     float o = 0.f;
     for (int p = 0; p <= pos; p++) o += sc[p] * __half2float(vc[(size_t) p * HD + t]);
+    out[h * HD + t] = o / sum * qr_sigm(q[HD + t]);
+}
+__global__ void qr_attn_q8(const float * qg, const int8_t * kc_q, const __half * kc_s,
+                           const int8_t * vc_q, const __half * vc_s, int pos, float * out) {
+    extern __shared__ float sc[];   // [pos + 1]
+    const int h = blockIdx.x, t = threadIdx.x;
+    const float * q = qg + (size_t) h * 2 * HD;
+    const float scale = 1.f / sqrtf((float) HD);
+    const int w = t >> 6, lane = t & 63, nw = blockDim.x >> 6;
+    for (int p = w; p <= pos; p += nw) {
+        float s = 0.f;
+        for (int i = lane; i < HD; i += 64)
+            s += q[i] * ((float) kc_q[(size_t) p * HD + i] * __half2float(kc_s[(size_t) p * (HD / 32) + (i >> 5)]));
+        s = qr_wsum(s);
+        if (lane == 0) sc[p] = s * scale;
+    }
+    __syncthreads();
+    float m = -INFINITY;
+    for (int p = t; p <= pos; p += blockDim.x) m = fmaxf(m, sc[p]);
+    m = qr_bmax(m);
+    float sum = 0.f;
+    for (int p = t; p <= pos; p += blockDim.x) { const float e = expf(sc[p] - m); sc[p] = e; sum += e; }
+    sum = qr_bsum(sum);
+    float o = 0.f;
+    const int vb = t >> 5;
+    for (int p = 0; p <= pos; p++)
+        o += sc[p] * ((float) vc_q[(size_t) p * HD + t] * __half2float(vc_s[(size_t) p * (HD / 32) + vb]));
     out[h * HD + t] = o / sum * qr_sigm(q[HD + t]);
 }
 
