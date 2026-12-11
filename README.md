@@ -19,10 +19,9 @@
 <a href="https://discord.gg/sKjBBtNmJ"><img src="https://img.shields.io/badge/discord-gfx906%20server-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="gfx906"></a>
 </p>
 
-quartz is a small inference engine for **two-cards** gfx906 (MI50/MI60 32 GB) systems.<br>
+quartz is a small inference engine for gfx906 (MI50/MI60 32 GB) systems.<br>
 It runs a short list of models as **Q8_0** GGUF files only (other quantisations are not supported).<br>
-It needs **two cards** (a 4-card mode, `make tp4` and `--tp 4`, is experimental). PCIe peer access (P2P)
-between them is recommended; without it they exchange through host memory and it is slower.
+It needs **two cards** (a 4-card mode, `make tp4` and `--tp 4`, is experimental).
 
 </div>
 
