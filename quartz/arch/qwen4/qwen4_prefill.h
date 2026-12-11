@@ -2117,7 +2117,11 @@ struct q4p_engine : q4c_engine {
                 const int tiles = (complete + QSA_SCORE_TILE - 1) / QSA_SCORE_TILE;
                 qsa_score_gemm<<<dim3(tiles, (sparse_rows + QSG_ROWS * QSG_WAVES - 1) / (QSG_ROWS * QSG_WAVES)), 256, 0, s>>>(
                     layer.pooled, iq, b.index_scores, first_sparse, stride, sparse_rows, ptab);
-                qsa_mask_large<<<sparse_rows, QSA_PF_THREADS, 0, s>>>(b.index_scores, b.index_keep, first_sparse, stride);
+                if (p0 >= 8192) {
+                    qsa_select_gather_rows<<<sparse_rows, 512, 0, s>>>(b.index_scores, b.glist, first_sparse, stride);
+                } else {
+                    qsa_mask_large<<<sparse_rows, QSA_PF_THREADS, 0, s>>>(b.index_scores, b.index_keep, first_sparse, stride);
+                }
             }
         }
     }
@@ -2367,8 +2371,10 @@ struct q4p_engine : q4c_engine {
                     const bool skip = masked;   // skip the 16-key tiles no row of a query tile sees
                     if (masked && p0 >= 8192) {
                         const int sparse_rows = p0 + m - first_sparse;
-                        k4_qsa_compact_rows<<<sparse_rows, 256, 0, b.st>>>(
-                            b.index_keep, first_sparse, capacity / CRATIO, b.glist);
+                        if (!b.index_scores) {
+                            k4_qsa_compact_rows<<<sparse_rows, 256, 0, b.st>>>(
+                                b.index_keep, first_sparse, capacity / CRATIO, b.glist);
+                        }
                         p4_flash_gather<<<sparse_rows, 512, 0, b.st>>>(
                             b.Q16, K.kc[il], K.vc[il], b.QG, p0, first_sparse, b.glist, b.AO, K.ptab_d);
                     } else {
