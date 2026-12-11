@@ -195,7 +195,7 @@ __device__ __forceinline__ void qsa_keep_score_ties(const float * scores, uint8_
             const unsigned int score = __float_as_uint(scores[p]);
             k = all_ties ? (score >= cutoff)
                          : (score > cutoff || (score == cutoff && (t_idx < tie_tile || (t_idx == tie_tile && tie_rank <= rank))));
-            keep[p] = k;
+            if (keep) keep[p] = k;
         }
         if (list) {
             const unsigned long long kmask = __ballot(k);
@@ -652,6 +652,22 @@ __global__ void qsa_mask_large(const float * scores, uint8_t * keep, int first_p
     const size_t offset = (size_t) row * stride;
     qsa_select_large<QSA_PF_THREADS>(scores + offset, keep + offset,
                                       (first_pos + row + 1) / CRATIO, work);
+}
+
+// Fast 2-pass 12-bit radix select emitting sorted glist directly for p4_flash_gather
+// (replaces 8-pass qsa_mask_large + uncoalesced k4_qsa_compact_rows; bit-exact).
+__global__ void __launch_bounds__(512) qsa_select_gather_rows(
+        const float * scores, int * glist, int first_pos, int stride) {
+    __shared__ qsa_fast12_storage work;
+    const int row = blockIdx.x;
+    const int complete = (first_pos + row + 1) / CRATIO;
+    int * out = glist + (size_t) row * (QSA_KEEP + 1);
+    if (complete <= QSA_KEEP) {
+        if (threadIdx.x == 0) out[0] = complete;
+        if (threadIdx.x < complete) out[1 + threadIdx.x] = threadIdx.x;
+        return;
+    }
+    qsa_select_fast12(scores + (size_t) row * stride, nullptr, complete, work, out);
 }
 
 __global__ void qsa_store_raw(const float * from, __half * raw, int count,
