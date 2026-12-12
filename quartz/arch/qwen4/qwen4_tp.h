@@ -74,12 +74,13 @@ static inline bool q40_tp_spec(const char * name, int card, int nc, int64_t ne1,
     return true;
 }
 
-// Pipeline-parallel pairs (2x2 when QZ_NC == 4: two TP2 pairs, layers [0,20) on cards 0,1
-// and layers [20,40) + MTP + LM head on cards 2,3). When QZ_NC == 2 (Q4_PP == 1), all
+// Pipeline-parallel pairs (2x2 when QZ_NC == 4: two TP2 pairs, layers [0,21) on cards 0,1
+// and layers [21,40) + MTP + LM head on cards 2,3). When QZ_NC == 2 (Q4_PP == 1), all
 // stage helpers constant-fold away with zero overhead on the TP2 build.
-constexpr int Q4_PP    = QZ_NC / 2;
-constexpr int Q4_SPLIT = 20;
-constexpr int Q4_HEAD0 = QZ_NC - 2;   // first card of the head-owning TP2 pair (0 for TP2, 2 for 2x2)
+constexpr int Q4_PP     = QZ_NC / 2;
+constexpr int Q4_SPLIT  = 21;
+constexpr int Q4_HEAD0  = QZ_NC - 2;   // first card of the head-owning TP2 pair (0 for TP2, 2 for 2x2)
+constexpr int Q4_PP_ROW = HCD + D;     // PP2 mailbox stride per row: R[HCD] + optional DFlash2 tap-0[D]
 
 static inline constexpr int  q4_stage(int c) { return Q4_PP == 1 ? 0 : (c >> 1); }
 static inline constexpr int  q4_local(int c) { return c & 1; }

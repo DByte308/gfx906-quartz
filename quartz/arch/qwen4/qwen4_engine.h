@@ -48,6 +48,9 @@ struct q4c_card {
     q4w_meta * w_meta_d = nullptr, * w_meta_h = nullptr;
     int * w_best_d = nullptr, * w_best_h = nullptr;
     float * w_taps = nullptr;         // the round's drafter taps [QW_G][5][D]
+#if QZ_NC == 4
+    float * pp_tap0 = nullptr;        // stage-0 scratch for DFlash2 tap-0 forwarding [max(verify_rows,QW_G)][5][D]
+#endif
     q4c_args * w_commit_d = nullptr;  // a slot's args for q4_commit
     std::vector<std::pair<int, hipGraphExec_t>> w_graph;   // by shape key
 };
@@ -265,7 +268,9 @@ struct q4c_engine : qr_engine {
             A.out_w = K.out_w; A.head_down = K.head_down; A.head_up = K.head_up; A.head_norm = K.head_norm;
             A.nvl = nvl;
             A.R = K.R; A.inv = alloc<float>(HC); A.li = K.li; A.inj = K.inj; A.gate = K.gate; A.mixed = K.mixed;
-            A.y = alloc<float>((size_t) K.ly[q4_layer_begin(c)].qkvz.N + 2 * QR_HVL);
+            int lr0 = q4_layer_begin(c);
+            while (lr0 < q4_layer_end(c) && !K.ly[lr0].recr) ++lr0;
+            A.y = alloc<float>((size_t) K.ly[lr0].qkvz.N + 2 * QR_HVL);
             A.conv = K.conv; A.fo = K.fo; A.qg = K.qg; A.kr = K.kr; A.vr = K.vr; A.ao = K.ao; A.part = K.part;
             A.aq8k = alloc<int8_t>(HCD, false);
             A.as8k = alloc<float>(HCD / 32);
@@ -294,12 +299,14 @@ struct q4c_engine : qr_engine {
             QR_CHECK(hipHostGetDevicePointer((void **) &A.xerr, Q.xerr_h, 0));
             A.card = q4_local(c); A.eps = hp.eps; A.rope_base = hp.rope_base; A.escale = hp.expert_scale;
 #if QZ_NC == 4
-            // the stage handoff: stage 0 pushes its rows' R into stage 1's mailbox (2 slots)
+            // the stage handoff: stage 0 pushes its rows' R (+ optional tap-0) into stage 1's mailbox (2 slots)
             A.stage = q4_stage(c);
             A.pp_seq = alloc<unsigned int>(1);
             if (A.stage == 1) {
-                A.pp_in_mine = mailbox<float>((size_t) 2 * (need_v ? verify_rows : 1) * HCD * sizeof(float), c, "qwen4 pp_in");
+                A.pp_in_mine = mailbox<float>((size_t) 2 * (need_v ? verify_rows : 1) * Q4_PP_ROW * sizeof(float), c, "qwen4 pp_in");
                 A.pp_flag_mine = mailbox<unsigned int>(64, c, "qwen4 pp_flag");
+            } else if (need_v && Q4_SPLIT > DF_TAP_LAYERS[0]) {
+                Q.pp_tap0 = alloc<float>((size_t) std::max(verify_rows, QW_G) * 5 * D, false);
             }
 #endif
             A.dbg.blk = alloc<float>((size_t) NL * 2 * D); A.dbg.comb = alloc<float>((size_t) NL * 2 * HCD);
@@ -319,7 +326,7 @@ struct q4c_engine : qr_engine {
                     S.li = alloc<float>(HCR + HC, false);
                     S.inj = alloc<float>(HC, false);
                     S.mixed = alloc<float>(D, false);
-                    S.y = alloc<float>((size_t) K.ly[q4_layer_begin(c)].qkvz.N + 2 * QR_HVL, false);
+                    S.y = alloc<float>((size_t) K.ly[lr0].qkvz.N + 2 * QR_HVL, false);
                     S.conv = alloc<float>(QR_CCHL, false);
                     S.fo = alloc<float>(QR_HVL * SS, false);
                     S.qg = alloc<float>((size_t) QR_HQL * 2 * HD, false);
@@ -565,6 +572,18 @@ struct q4c_engine : qr_engine {
             if (Y[c].verify)
                 QR_CHECK(hipMemcpy(Y[c].verify, Y[c].rows, sizeof(q4c_args), hipMemcpyHostToDevice));
         }
+#if QZ_NC == 4
+        if constexpr (Q4_SPLIT > DF_TAP_LAYERS[0]) {
+            for (int lc = 0; lc < 2; ++lc) {
+                on(lc);
+                float * p = pt[lc] ? Y[lc].pp_tap0 : nullptr;
+                Y[lc].h.df_taps = p;
+                Y[lc].rows[0].df_taps = p;
+                if (Y[lc].verify)
+                    QR_CHECK(hipMemcpy(Y[lc].verify, Y[lc].rows, sizeof(q4c_args), hipMemcpyHostToDevice));
+            }
+        }
+#endif
     }
 
     // 4-card (Q4_PP == 2) overlap: launch Stage 0's lazy GDN+PLE commit on cards 0,1 on v8_st
@@ -790,7 +809,9 @@ struct q4c_engine : qr_engine {
                 S.li = alloc<float>(HCR + HC, false);
                 S.inj = alloc<float>(HC, false);
                 S.mixed = alloc<float>(D, false);
-                S.y = alloc<float>((size_t) K.ly[q4_layer_begin(c)].qkvz.N + 2 * QR_HVL, false);
+                int lr_w = q4_layer_begin(c);
+                while (lr_w < q4_layer_end(c) && !K.ly[lr_w].recr) ++lr_w;
+                S.y = alloc<float>((size_t) K.ly[lr_w].qkvz.N + 2 * QR_HVL, false);
                 S.conv = alloc<float>(QR_CCHL, false);
                 S.fo = alloc<float>(QR_HVL * SS, false);
                 S.qg = alloc<float>((size_t) QR_HQL * 2 * HD, false);
@@ -1274,10 +1295,11 @@ struct q4c_engine : qr_engine {
         launch<1>(batch, pos, dump.on || capture_mix ? 1 : 0);
         const int best = best_token();
         if (dump.dflash2_taps && dump.on) {
-            on(Q4_HEAD0);
-            const float * mixed = Y[Q4_HEAD0].h.dbg.mix;
-            for (int il : DF_TAP_LAYERS)
-                dump.addf(nm("dflash2_tap", il), 0, mixed + (size_t) il * 2 * D, {D});
+            for (int il : DF_TAP_LAYERS) {
+                const int sc = q4_owns_layer(Q4_HEAD0, il) ? Q4_HEAD0 : 0;
+                on(sc);
+                dump.addf(nm("dflash2_tap", il), 0, Y[sc].h.dbg.mix + (size_t) il * 2 * D, {D});
+            }
         }
         if (dump.full()) {
             on(0);

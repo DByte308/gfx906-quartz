@@ -2186,6 +2186,7 @@ struct p4_card {
 #if QZ_NC == 4
     hipEvent_t ev_pp_ready[2] = {}, ev_pp_free[2] = {};
     float * R_pp[2] = {};
+    float * T0_pp[2] = {};
     int * RW_H[2] = {};
 #endif
 };
@@ -2279,10 +2280,19 @@ struct q4p_engine : q4c_engine {
         if (!df_cache) return next;
         for (int lc = 0; lc < 2; ++lc) {
             const int c = Q4_HEAD0 + lc;
-            on(c);
             for (int tap = 0; tap < (int) std::size(DF_TAP_LAYERS); ++tap) {
                 const int il = DF_TAP_LAYERS[tap];
-                df_cache->capture(lc, tap, Y[c].h.dbg.mix + (size_t) il * 2 * D, 1, P[c].st);
+                const int src_c = q4_owns_layer(c, il) ? c : lc;
+                const float * ptr = Y[src_c].h.dbg.mix + (size_t) il * 2 * D;
+                if (src_c != c) {
+                    on(src_c);
+                    float * dst_p = Y[c].h.dbg.mix + (size_t) il * 2 * D;
+                    QR_CHECK(qz_xcopy(dst_p, c, qz_xdst(P[c].st), ptr, src_c, P[src_c].st, (size_t) D * sizeof(float)));
+                    QR_CHECK(hipStreamSynchronize(P[src_c].st));
+                    ptr = dst_p;
+                }
+                on(c);
+                df_cache->capture(lc, tap, ptr, 1, P[c].st);
             }
         }
         fill_df(pos, 1);
@@ -2310,8 +2320,15 @@ struct q4p_engine : q4c_engine {
             for (int j = 0; j < 2; ++j) {
                 QR_CHECK(hipEventCreateWithFlags(&b.ev_pp_ready[j], hipEventDisableTiming));
                 QR_CHECK(hipEventCreateWithFlags(&b.ev_pp_free[j], hipEventDisableTiming));
-                if (q4_stage(c) == 1) b.R_pp[j] = alloc<float>(M * HCD, false);
-                else QR_CHECK(hipHostMalloc(&b.RW_H[j], (size_t) P4_M * PLE_HEADS * sizeof(int), hipHostMallocDefault));
+                if (q4_stage(c) == 1) {
+                    b.R_pp[j] = alloc<float>(M * HCD, false);
+                    if (Q4_SPLIT > DF_TAP_LAYERS[0] && q40_dflash2_enabled())
+                        b.T0_pp[j] = alloc<float>((size_t) q4_df_cache::tap_rows * D, false);
+                } else {
+                    QR_CHECK(hipHostMalloc(&b.RW_H[j], (size_t) P4_M * PLE_HEADS * sizeof(int), hipHostMallocDefault));
+                    if (j == 0 && Q4_SPLIT > DF_TAP_LAYERS[0] && q40_dflash2_enabled())
+                        b.T0_pp[0] = alloc<float>((size_t) q4_df_cache::tap_rows * D, false);
+                }
             }
 #endif
             if (use_mtp && q4_owns_head(c)) b.mtp_R = alloc<float>(M * HCD, false); b.INV = alloc<float>(M * HC); b.LI = alloc<float>(M * (HCR + HC)); b.INJ = alloc<float>(M * HC); b.GATE = alloc<float>(M * HCD);
@@ -2623,8 +2640,15 @@ struct q4p_engine : q4c_engine {
                 const qr_layer & l = K.ly[il];
                 mix(c, l.hc_norm[0], l.hc_di[0], l.hc_up[0], m, Mp, nullptr, pre_normed);
                 if (lc == 0) mark(5);   // mix
-                if (df_cache && tap >= 0 && df_rows > 0)
-                    df_cache->capture(lc, tap, b.MIX + (size_t) df_skip * D, df_rows, b.st);
+                if (df_cache && tap >= 0 && df_rows > 0) {
+#if QZ_NC == 4
+                    if (stage == 0) {
+                        QR_CHECK(hipMemcpyAsync(b.T0_pp[0], b.MIX + (size_t) df_skip * D,
+                                                (size_t) df_rows * D * sizeof(float), hipMemcpyDeviceToDevice, b.st));
+                    } else
+#endif
+                        df_cache->capture(lc, tap, b.MIX + (size_t) df_skip * D, df_rows, b.st);
+                }
                 if (recr) {
                     gemm(c, b.P2K, l.qkvz, b.Y, P4_NQ, P4_NQ, m, Mp);
                     gemm(c, b.P2K, l.ba, b.BA, 2 * QR_HVL, 2 * QR_HVL, m, Mp);
@@ -2852,10 +2876,14 @@ struct q4p_engine : q4c_engine {
             QR_CHECK(hipMemcpyAsync(b.RW, b.RW_H[slot], (size_t) m * PLE_HEADS * 4, hipMemcpyHostToDevice, b.st));
             k4_embed<<<m, 256, 0, b.st>>>(b.TOK, C[c].emb_v, C[c].emb_s, C[c].emb_ld, b.R, p0, nullptr, nullptr);
         }
-        chunk_stage(0, p0, m, Mp);
+        chunk_stage(0, p0, m, Mp, df_skip, df_rows);
         for (int c = 0; c < 2; c++) {   // stage 0 -> stage 1, card c -> card c + 2
             on(c);
             QR_CHECK(qz_xcopy(P[c + 2].R_pp[slot], c + 2, qz_xdst(P[c + 2].st), P[c].R, c, P[c].st, (size_t) m * HCD * 4));
+            if constexpr (Q4_SPLIT > DF_TAP_LAYERS[0]) {
+                if (df_cache && df_rows > 0)
+                    QR_CHECK(qz_xcopy(P[c + 2].T0_pp[slot], c + 2, qz_xdst(P[c + 2].st), P[c].T0_pp[0], c, P[c].st, (size_t) df_rows * D * 4));
+            }
             QR_CHECK(hipEventRecord(P[c].ev_pp_ready[slot], P[c].st));
         }
         for (int lc = 0; lc < 2; lc++) {
@@ -2863,6 +2891,10 @@ struct q4p_engine : q4c_engine {
             on(c);
             QR_CHECK(hipStreamWaitEvent(P[c].st, P[lc].ev_pp_ready[slot], 0));
             QR_CHECK(hipMemcpyAsync(P[c].R, P[c].R_pp[slot], (size_t) m * HCD * 4, hipMemcpyDeviceToDevice, P[c].st));
+            if constexpr (Q4_SPLIT > DF_TAP_LAYERS[0]) {
+                if (df_cache && df_rows > 0)
+                    df_cache->capture(lc, 0, P[c].T0_pp[slot], df_rows, P[c].st);
+            }
             QR_CHECK(hipEventRecord(P[c].ev_pp_free[slot], P[c].st));
         }
         chunk_stage(1, p0, m, Mp, df_skip, df_rows);

@@ -1681,30 +1681,43 @@ __device__ __forceinline__ void cy_pp_wait_flag(const q4c_args & A, unsigned int
     }
 }
 
-template <int T>
+template <int T, bool WITH_TAP0 = false>
 __device__ __forceinline__ void cy_pp_push_R(const q4c_args * Ap, unsigned int pps, int nb) {
-    float4 * dst = (float4 *) (Ap[0].pp_in_dst + (size_t) (pps & 1) * T * HCD);
+    float4 * dst = (float4 *) (Ap[0].pp_in_dst + (size_t) (pps & 1) * T * Q4_PP_ROW);
     const int gt = blockIdx.x * CY_T + threadIdx.x;
     const int stride = nb * CY_T;
+    const bool push_t0 = WITH_TAP0 && (Ap[0].df_taps != nullptr);
     #pragma unroll
     for (int row = 0; row < T; ++row) {
         const float4 * src = (const float4 *) Ap[row].R;
-        float4 * drow = dst + (size_t) row * (HCD / 4);
+        float4 * drow = dst + (size_t) row * (Q4_PP_ROW / 4);
         for (int i = gt; i < HCD / 4; i += stride) drow[i] = src[i];
+        if (push_t0) {
+            const float4 * tsrc = (const float4 *) (Ap[0].df_taps + (size_t) (row * 5) * D);
+            float4 * tdrow = drow + HCD / 4;
+            for (int i = gt; i < D / 4; i += stride) tdrow[i] = tsrc[i];
+        }
     }
 }
 
-template <int T>
+template <int T, bool WITH_TAP0 = false>
 __device__ __forceinline__ void cy_pp_pull_R(const q4c_args * Ap, unsigned int pps, int nb) {
-    const qz_v4u * src = (const qz_v4u *) (Ap[0].pp_in_mine + (size_t) (pps & 1) * T * HCD);
+    const qz_v4u * src = (const qz_v4u *) (Ap[0].pp_in_mine + (size_t) (pps & 1) * T * Q4_PP_ROW);
     const int gt = blockIdx.x * CY_T + threadIdx.x;
     const int stride = nb * CY_T;
+    const bool pull_t0 = WITH_TAP0 && (Ap[0].df_taps != nullptr);
     #pragma unroll
     for (int row = 0; row < T; ++row) {
         float4 * drow = (float4 *) Ap[row].R;
-        const qz_v4u * srow = src + (size_t) row * (HCD / 4);
+        const qz_v4u * srow = src + (size_t) row * (Q4_PP_ROW / 4);
         for (int i = gt; i < HCD / 4; i += stride)
             drow[i] = __builtin_bit_cast(float4, __builtin_nontemporal_load(srow + i));
+        if (pull_t0) {
+            float4 * tdrow = (float4 *) (Ap[0].df_taps + (size_t) (row * 5) * D);
+            const qz_v4u * tsrow = srow + HCD / 4;
+            for (int i = gt; i < D / 4; i += stride)
+                tdrow[i] = __builtin_bit_cast(float4, __builtin_nontemporal_load(tsrow + i));
+        }
     }
 }
 #endif
@@ -2783,7 +2796,7 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
         if (blockIdx.x == 0 && tid == 0) cy_pp_wait_flag(Ap[0], pps);
         bar();
         __builtin_amdgcn_buffer_wbinvl1();
-        cy_pp_pull_R<T>(Ap, pps, nb);
+        cy_pp_pull_R<T, (Q4_SPLIT > DF_TAP_LAYERS[0])>(Ap, pps, nb);
     } else
 #else
     constexpr int sub_begin = 0;
@@ -4102,7 +4115,7 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
     }
 #if QZ_NC == 4
     if (stage == 0) {
-        cy_pp_push_R<T>(Ap, pps, nb);
+        cy_pp_push_R<T, (Q4_SPLIT > DF_TAP_LAYERS[0])>(Ap, pps, nb);
         bar();
         if (blockIdx.x == 0 && tid == 0) {
             __threadfence_system();

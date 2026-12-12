@@ -104,7 +104,9 @@ struct qr_layer {
 constexpr size_t QR_GDN_HIST = (NCONV - 1) * QR_CCHL;
 constexpr size_t QR_GDN_STATE = (size_t) QR_HVL * SS * SS;
 constexpr size_t QR_PLE_HIST = (NCONV - 1) * NGRAM * HCD;
-constexpr size_t QR_RECURRENT = (NRECR / Q4_PP) * (QR_GDN_HIST + QR_GDN_STATE) + QR_PLE_HIST;
+constexpr size_t QR_STAGE_RECR_MAX = (q4_stage_recr(0) > q4_stage_recr(Q4_PP - 1))
+                                   ? (size_t) q4_stage_recr(0) : (size_t) q4_stage_recr(Q4_PP - 1);
+constexpr size_t QR_RECURRENT = QR_STAGE_RECR_MAX * (QR_GDN_HIST + QR_GDN_STATE) + QR_PLE_HIST;
 
 struct qr_card {
     int c = 0, dev = -1;
@@ -340,12 +342,15 @@ struct qr_engine {
             const qw p = qr_q8(L, "per_layer_token_embd.weight");
             K.ple_v = p.v; K.ple_s = p.s; K.ple_ld = p.ldv;
             // shapes the kernels assume
-            const int lb = q4_layer_begin(c);
-            const qr_layer & l0 = K.ly[lb];
+            const int lb = q4_layer_begin(c), le = q4_layer_end(c);
+            int lr = lb, la = lb;
+            while (lr < le && !K.ly[lr].recr) ++lr;
+            while (la < le &&  K.ly[la].recr) ++la;
+            const qr_layer & l0 = K.ly[lr];
             if (l0.qkvz.N != QR_CCHL + QR_HVL * SS || l0.ge.N != NE * FFE / 2 || l0.de.K != FFE / 2 || l0.de.N != NE * D || l0.ssm_out.K != QR_HVL * SS
-                || K.ly[lb + 3].wq.N != QR_HQL * 2 * HD || K.ly[lb + 3].wo.K != QR_HQL * HD) {
+                || K.ly[la].wq.N != QR_HQL * 2 * HD || K.ly[la].wo.K != QR_HQL * HD) {
                 fprintf(stderr, "qwen4 m2: card %d slice shapes: qkvz %d ge %d de %dx%d ssm_out K %d wq %d wo K %d\n", c,
-                        l0.qkvz.N, l0.ge.N, l0.de.K, l0.de.N, l0.ssm_out.K, K.ly[lb + 3].wq.N, K.ly[lb + 3].wo.K);
+                        l0.qkvz.N, l0.ge.N, l0.de.K, l0.de.N, l0.ssm_out.K, K.ly[la].wq.N, K.ly[la].wo.K);
                 return false;
             }
             // activations

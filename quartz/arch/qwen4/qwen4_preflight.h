@@ -35,7 +35,9 @@ inline bool q40_kv_q8_enabled() {
 // Trunk KV, and for sparse attention the replicated raw and pooled keys, converted
 // indexer weights, and the query, score and keep buffers for prefill and decode.
 inline double q40_ctx_bytes(int ctx) {
-    const int layers = q4_stage_attn(Q4_PP - 1) + (q40_mtp_enabled() ? 1 : 0);
+    const int s0_attn = q4_stage_attn(0);
+    const int s1_attn = q4_stage_attn(Q4_PP - 1) + (q40_mtp_enabled() ? 1 : 0);
+    const int layers = s0_attn > s1_attn ? s0_attn : s1_attn;
     const double row_bytes = q40_kv_q8_enabled()
         ? (double) (HD * sizeof(int8_t) + (HD / 32) * sizeof(__half))
         : (double) (HD * sizeof(__half));
@@ -55,7 +57,8 @@ inline double q40_ctx_bytes(int ctx) {
 // estimates until the engine exists (M2/M3 measure them, as qwen35 and inkling2 did).
 constexpr double Q40_PF_FIXED = 1.5e9, Q40_PF_HEADROOM = 0.25e9;
 inline double q40_state_bytes() {
-    const int nrecr = q4_stage_recr(0);
+    const int r0 = q4_stage_recr(0), r1 = q4_stage_recr(Q4_PP - 1);
+    const int nrecr = r0 > r1 ? r0 : r1;
     const double s = (double) nrecr * (HV / 2) * SS * SS * 4;
     const double conv = (double) nrecr * (NCONV - 1) * (CCH / 2) * 4;
     const double ple = (double) (NCONV - 1) * NGRAM * HCD * 4;   // the dilated conv history
@@ -67,7 +70,8 @@ constexpr int Q40_PREFIX_SLOTS = 6;
 // replay rows (Q4_TMAX = 3 verify rows, 2 staged per GDN layer), the round's hiddens
 inline double q40_round_bytes() {
     constexpr int Q40_ROUND_ROWS = 2;   // Q4_TMAX - 1, qwen4_cycle.h
-    const int nrecr = q4_stage_recr(0);
+    const int r0 = q4_stage_recr(0), r1 = q4_stage_recr(Q4_PP - 1);
+    const int nrecr = r0 > r1 ? r0 : r1;
     const double gdn = (double) nrecr * Q40_ROUND_ROWS * (2 * (CCH / 2) + 2 * (HV / 2)) * 4;
     return gdn + (double) (Q40_ROUND_ROWS + 3) * HCD * 4 + 64;
 }
