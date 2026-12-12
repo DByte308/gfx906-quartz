@@ -585,19 +585,19 @@ __global__ void __launch_bounds__(256, 2) p4_gemm(
                 ax = fmaxf(ax, fmaxf(fmaxf(fabsf(b.x), fabsf(b.y)), fmaxf(fabsf(b.z), fabsf(b.w))));
                 ax = fmaxf(ax, __shfl_xor(ax, 1, 4));
                 ax = fmaxf(ax, __shfl_xor(ax, 2, 4));
-                const float d = ax / 127.f, id = qz_q8_inv(d);
-                auto pk4 = [&](float x0, float x1, float x2, float x3) -> unsigned {
-                    return ((unsigned) qz_q8_code(x0, id) & 0xffu) |
-                           (((unsigned) qz_q8_code(x1, id) & 0xffu) << 8) |
-                           (((unsigned) qz_q8_code(x2, id) & 0xffu) << 16) |
-                           (((unsigned) qz_q8_code(x3, id) & 0xffu) << 24);
+                const float d = ax / 7.f, id = (ax > 0.f) ? (7.f / ax) : 0.f;
+                auto q4 = [&](float x) -> unsigned {
+                    int v = __float2int_rn(x * id);
+                    v = v < -7 ? -7 : (v > 7 ? 7 : v);
+                    return (unsigned) (v + 8);
                 };
-                const uint2 qv = make_uint2(pk4(a.x, a.y, a.z, a.w), pk4(b.x, b.y, b.z, b.w));
+                const unsigned packed = q4(a.x) | (q4(a.y) << 4) | (q4(a.z) << 8) | (q4(a.w) << 12) |
+                                        (q4(b.x) << 16) | (q4(b.y) << 20) | (q4(b.z) << 24) | (q4(b.w) << 28);
                 if (row0 + c8 < N) {
                     const int row = tok0 + 64 * n + tk;
-                    unsigned char * dst = (unsigned char *) C + (size_t) row * (D + (D / 32) * sizeof(__half));
-                    *(uint2 *) (dst + row0 + c8) = qv;
-                    if ((t & 3) == 0) ((__half *) (dst + D))[(row0 + c8) >> 5] = __float2half(d);
+                    unsigned char * dst = (unsigned char *) C + (size_t) row * (D / 2 + (D / 32) * sizeof(__half));
+                    *(unsigned *) (dst + ((row0 + c8) >> 1)) = packed;
+                    if ((t & 3) == 0) ((__half *) (dst + D / 2))[(row0 + c8) >> 5] = __float2half(d);
                 }
             }
         } else if (obf16 == 2) {
@@ -942,8 +942,9 @@ __global__ void __launch_bounds__(256) k4_p2k_unpack(
     }
 }
 constexpr size_t P4_Q8_ROW_BYTES = D + (D / 32) * sizeof(__half);        // 2176 B (128B aligned)
+constexpr size_t P4_Q4_ROW_BYTES = D / 2 + (D / 32) * sizeof(__half);    // 1152 B (128B aligned, 47% smaller RS!)
 constexpr size_t P4_AG_MOE_ROW_BYTES = P4_Q8_ROW_BYTES + 80;              // 2256 B (+ IDS 32 + WTS 32 + SG 4 + 12 pad)
-// Pure-local flat Q8_0 pair sum for micro-batch SDMA overlap (zero PCIe BAR writes!).
+// Pure-local flat Q4_0 pair sum for micro-batch SDMA overlap (47% less RS1/RS2 SDMA traffic!).
 __global__ void __launch_bounds__(256) k4_pair_sum_rs_q8_flat(
         const unsigned char * __restrict__ own_flat, const unsigned char * __restrict__ peer_flat,
         int card_bit0, int half_r0, int my_r0, int my_r1, int peer2_r0,
@@ -951,33 +952,35 @@ __global__ void __launch_bounds__(256) k4_pair_sum_rs_q8_flat(
     const int r = half_r0 + blockIdx.x, t = threadIdx.x, l8 = t & 7;
     const bool mine = (r >= my_r0 && r < my_r1);
     const int dr = mine ? (r - my_r0) : (r - peer2_r0);
-    const unsigned char * so_row = own_flat  + (size_t) r * P4_Q8_ROW_BYTES;
-    const unsigned char * sp_row = peer_flat + (size_t) r * P4_Q8_ROW_BYTES;
-    unsigned char * d_row = (mine ? dst_local : dst_send) + (size_t) dr * P4_Q8_ROW_BYTES;
+    const unsigned char * so_row = own_flat  + (size_t) r * P4_Q4_ROW_BYTES;
+    const unsigned char * sp_row = peer_flat + (size_t) r * P4_Q4_ROW_BYTES;
+    unsigned char * d_row = (mine ? dst_local : dst_send) + (size_t) dr * P4_Q4_ROW_BYTES;
     #pragma unroll
     for (int p = 0; p < 2; p++) {
         const int d = p * 1024 + t * 4, blk = d >> 5;
-        const unsigned qo = *(const unsigned *) (so_row + d);
-        const unsigned qp = *(const unsigned *) (sp_row + d);
-        const float so = __half2float(((const __half *) (so_row + D))[blk]);
-        const float sp = __half2float(((const __half *) (sp_row + D))[blk]);
+        const unsigned qo = *(const unsigned short *) (so_row + (d >> 1));
+        const unsigned qp = *(const unsigned short *) (sp_row + (d >> 1));
+        const float so = __half2float(((const __half *) (so_row + D / 2))[blk]);
+        const float sp = __half2float(((const __half *) (sp_row + D / 2))[blk]);
         auto add1 = [&](int shift) -> float {
-            const float a = (float) (int8_t) (qo >> shift) * so;
-            const float b = (float) (int8_t) (qp >> shift) * sp;
+            const float a = (float) ((int) ((qo >> shift) & 15u) - 8) * so;
+            const float b = (float) ((int) ((qp >> shift) & 15u) - 8) * sp;
             return card_bit0 == 0 ? __fadd_rn(a, b) : __fadd_rn(b, a);
         };
-        const float v0 = add1(0), v1 = add1(8), v2 = add1(16), v3 = add1(24);
+        const float v0 = add1(0), v1 = add1(4), v2 = add1(8), v3 = add1(12);
         float ax = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
         ax = fmaxf(ax, __shfl_xor(ax, 1, 8));
         ax = fmaxf(ax, __shfl_xor(ax, 2, 8));
         ax = fmaxf(ax, __shfl_xor(ax, 4, 8));
-        const float sc = ax / 127.f, id = qz_q8_inv(sc);
-        const unsigned packed = ((unsigned) qz_q8_code(v0, id) & 0xffu) |
-                                (((unsigned) qz_q8_code(v1, id) & 0xffu) << 8) |
-                                (((unsigned) qz_q8_code(v2, id) & 0xffu) << 16) |
-                                (((unsigned) qz_q8_code(v3, id) & 0xffu) << 24);
-        *(unsigned *) (d_row + d) = packed;
-        if (l8 == 0) ((__half *) (d_row + D))[blk] = __float2half(sc);
+        const float sc = ax / 7.f, id = (ax > 0.f) ? (7.f / ax) : 0.f;
+        auto q4 = [&](float x) -> unsigned {
+            int v = __float2int_rn(x * id);
+            v = v < -7 ? -7 : (v > 7 ? 7 : v);
+            return (unsigned) (v + 8);
+        };
+        const unsigned short packed = (unsigned short) (q4(v0) | (q4(v1) << 4) | (q4(v2) << 8) | (q4(v3) << 12));
+        *(unsigned short *) (d_row + (d >> 1)) = packed;
+        if (l8 == 0) ((__half *) (d_row + D / 2))[blk] = __float2half(sc);
     }
 }
 __global__ void __launch_bounds__(256) k4_combine_q8_flat(
@@ -985,22 +988,22 @@ __global__ void __launch_bounds__(256) k4_combine_q8_flat(
         const unsigned char * __restrict__ own_flat, const unsigned char * __restrict__ peer_flat, int card) {
     const int row = blockIdx.x, t = threadIdx.x;
     float * xr = R + (size_t) row * HCD;
-    const unsigned char * so_row = own_flat  + (size_t) row * P4_Q8_ROW_BYTES;
-    const unsigned char * sp_row = peer_flat + (size_t) row * P4_Q8_ROW_BYTES;
+    const unsigned char * so_row = own_flat  + (size_t) row * P4_Q4_ROW_BYTES;
+    const unsigned char * sp_row = peer_flat + (size_t) row * P4_Q4_ROW_BYTES;
     float4 vv[2];
     #pragma unroll
     for (int p = 0; p < 2; p++) {
         const int d = p * 1024 + t * 4, blk = d >> 5;
-        const unsigned qo = *(const unsigned *) (so_row + d);
-        const unsigned qp = *(const unsigned *) (sp_row + d);
-        const float so = __half2float(((const __half *) (so_row + D))[blk]);
-        const float sp = __half2float(((const __half *) (sp_row + D))[blk]);
+        const unsigned qo = *(const unsigned short *) (so_row + (d >> 1));
+        const unsigned qp = *(const unsigned short *) (sp_row + (d >> 1));
+        const float so = __half2float(((const __half *) (so_row + D / 2))[blk]);
+        const float sp = __half2float(((const __half *) (sp_row + D / 2))[blk]);
         auto add1 = [&](int shift) -> float {
-            const float a = (float) (int8_t) (qo >> shift) * so;
-            const float b = (float) (int8_t) (qp >> shift) * sp;
+            const float a = (float) ((int) ((qo >> shift) & 15u) - 8) * so;
+            const float b = (float) ((int) ((qp >> shift) & 15u) - 8) * sp;
             return (card & 1) == 0 ? __fadd_rn(a, b) : __fadd_rn(b, a);
         };
-        vv[p] = make_float4(add1(0), add1(8), add1(16), add1(24));
+        vv[p] = make_float4(add1(0), add1(4), add1(8), add1(12));
     }
     #pragma unroll
     for (int s = 0; s < HC; s++) {
@@ -1022,22 +1025,22 @@ __global__ void __launch_bounds__(256) k4_combine_mixnorm_q8_flat(
     __shared__ float red4[4][HC];
     const int row = blockIdx.x, t = threadIdx.x, wave = t >> 6, lane = t & 63, l8 = t & 7;
     float * xr = R + (size_t) row * HCD;
-    const unsigned char * so_row = own_flat  + (size_t) row * P4_Q8_ROW_BYTES;
-    const unsigned char * sp_row = peer_flat + (size_t) row * P4_Q8_ROW_BYTES;
+    const unsigned char * so_row = own_flat  + (size_t) row * P4_Q4_ROW_BYTES;
+    const unsigned char * sp_row = peer_flat + (size_t) row * P4_Q4_ROW_BYTES;
     float4 vv[2];
     #pragma unroll
     for (int p = 0; p < 2; p++) {
         const int d = p * 1024 + t * 4, blk = d >> 5;
-        const unsigned qo = *(const unsigned *) (so_row + d);
-        const unsigned qp = *(const unsigned *) (sp_row + d);
-        const float so = __half2float(((const __half *) (so_row + D))[blk]);
-        const float sp = __half2float(((const __half *) (sp_row + D))[blk]);
+        const unsigned qo = *(const unsigned short *) (so_row + (d >> 1));
+        const unsigned qp = *(const unsigned short *) (sp_row + (d >> 1));
+        const float so = __half2float(((const __half *) (so_row + D / 2))[blk]);
+        const float sp = __half2float(((const __half *) (sp_row + D / 2))[blk]);
         auto add1 = [&](int shift) -> float {
-            const float a = (float) (int8_t) (qo >> shift) * so;
-            const float b = (float) (int8_t) (qp >> shift) * sp;
+            const float a = (float) ((int) ((qo >> shift) & 15u) - 8) * so;
+            const float b = (float) ((int) ((qp >> shift) & 15u) - 8) * sp;
             return (card & 1) == 0 ? __fadd_rn(a, b) : __fadd_rn(b, a);
         };
-        vv[p] = make_float4(add1(0), add1(8), add1(16), add1(24));
+        vv[p] = make_float4(add1(0), add1(4), add1(8), add1(12));
     }
     float4 rv[HC][2];
     #pragma unroll
@@ -3177,17 +3180,17 @@ __global__ void __launch_bounds__(256) k4_moe_reduce_q8_flat(
     ax = fmaxf(ax, fmaxf(fmaxf(fabsf(b.x), fabsf(b.y)), fmaxf(fabsf(b.z), fabsf(b.w))));
     ax = fmaxf(ax, __shfl_xor(ax, 1, 4));
     ax = fmaxf(ax, __shfl_xor(ax, 2, 4));
-    const float d = ax / 127.f, id = qz_q8_inv(d);
-    auto pk4 = [&](float x0, float x1, float x2, float x3) -> unsigned {
-        return ((unsigned) qz_q8_code(x0, id) & 0xffu) |
-               (((unsigned) qz_q8_code(x1, id) & 0xffu) << 8) |
-               (((unsigned) qz_q8_code(x2, id) & 0xffu) << 16) |
-               (((unsigned) qz_q8_code(x3, id) & 0xffu) << 24);
+    const float d = ax / 7.f, id = (ax > 0.f) ? (7.f / ax) : 0.f;
+    auto q4 = [&](float x) -> unsigned {
+        int v = __float2int_rn(x * id);
+        v = v < -7 ? -7 : (v > 7 ? 7 : v);
+        return (unsigned) (v + 8);
     };
-    const uint2 qv = make_uint2(pk4(a.x, a.y, a.z, a.w), pk4(b.x, b.y, b.z, b.w));
-    unsigned char * dst = out_flat + (size_t) r * P4_Q8_ROW_BYTES;
-    *(uint2 *) (dst + d0) = qv;
-    if ((t & 3) == 0) ((__half *) (dst + D))[t >> 2] = __float2half(d);
+    const unsigned packed = q4(a.x) | (q4(a.y) << 4) | (q4(a.z) << 8) | (q4(a.w) << 12) |
+                            (q4(b.x) << 16) | (q4(b.y) << 20) | (q4(b.z) << 24) | (q4(b.w) << 28);
+    unsigned char * dst = out_flat + (size_t) r * P4_Q4_ROW_BYTES;
+    *(unsigned *) (dst + (d0 >> 1)) = packed;
+    if ((t & 3) == 0) ((__half *) (dst + D / 2))[t >> 2] = __float2half(d);
 }
 #endif
 
@@ -3556,12 +3559,12 @@ struct q4p_engine : q4c_engine {
             const size_t mb_qmax = mb_max / 4 + 16;
             for (int j = 0; j < 2; j++) {
                 b.MB_AG[j]       = alloc<unsigned char>(mb_max * P4_AG_MOE_ROW_BYTES, false);
-                b.MB_RS1_OWN[j]  = alloc<unsigned char>(mb_max * P4_Q8_ROW_BYTES, false);
-                b.MB_RS1_PEER[j] = alloc<unsigned char>(mb_max * P4_Q8_ROW_BYTES, false);
+                b.MB_RS1_OWN[j]  = alloc<unsigned char>(mb_max * P4_Q4_ROW_BYTES, false);
+                b.MB_RS1_PEER[j] = alloc<unsigned char>(mb_max * P4_Q4_ROW_BYTES, false);
                 for (int k = 0; k < 2; k++) {
-                    b.MB_RS2_OWN[j][k]  = alloc<unsigned char>(mb_qmax * P4_Q8_ROW_BYTES, false);
-                    b.MB_RS2_SEND[j][k] = alloc<unsigned char>(mb_qmax * P4_Q8_ROW_BYTES, false);
-                    b.MB_RS2_PEER[j][k] = alloc<unsigned char>(mb_qmax * P4_Q8_ROW_BYTES, false);
+                    b.MB_RS2_OWN[j][k]  = alloc<unsigned char>(mb_qmax * P4_Q4_ROW_BYTES, false);
+                    b.MB_RS2_SEND[j][k] = alloc<unsigned char>(mb_qmax * P4_Q4_ROW_BYTES, false);
+                    b.MB_RS2_PEER[j][k] = alloc<unsigned char>(mb_qmax * P4_Q4_ROW_BYTES, false);
                 }
             }
 #endif
@@ -4057,8 +4060,8 @@ struct q4p_engine : q4c_engine {
                 const int c = c0 + lc, ph = (lc & 1) ^ 1;
                 on(c);
                 QR_CHECK(hipStreamWaitEvent(P[c].xst, P[c].ev_mb_rs1_rdy[mb], 0));
-                const size_t off = (size_t) sp[mb].h0[ph] * P4_Q8_ROW_BYTES;
-                const size_t bytes = (size_t) sp[mb].hl[ph] * P4_Q8_ROW_BYTES;
+                const size_t off = (size_t) sp[mb].h0[ph] * P4_Q4_ROW_BYTES;
+                const size_t bytes = (size_t) sp[mb].hl[ph] * P4_Q4_ROW_BYTES;
                 QR_CHECK(hipMemcpyAsync(P[c ^ 1].MB_RS1_PEER[mb] + off, P[c].MB_RS1_OWN[mb] + off, bytes, hipMemcpyDeviceToDevice, P[c].xst));
                 QR_CHECK(hipEventRecord(P[c].ev_mb_rs1_done[mb], P[c].xst));
             }
@@ -4068,7 +4071,7 @@ struct q4p_engine : q4c_engine {
                 const int c = c0 + lc;
                 on(c);
                 QR_CHECK(hipStreamWaitEvent(P[c].xst, P[c].ev_mb_rs2_rdy[rxb][mb], 0));
-                const size_t bytes = (size_t) sp[mb].ml[lc ^ 2] * P4_Q8_ROW_BYTES;
+                const size_t bytes = (size_t) sp[mb].ml[lc ^ 2] * P4_Q4_ROW_BYTES;
                 QR_CHECK(hipMemcpyAsync(P[c ^ 2].MB_RS2_PEER[rxb][mb], P[c].MB_RS2_SEND[rxb][mb], bytes, hipMemcpyDeviceToDevice, P[c].xst));
                 QR_CHECK(hipEventRecord(P[c].ev_mb_rs2_done[rxb][mb], P[c].xst));
             }
@@ -4086,36 +4089,36 @@ struct q4p_engine : q4c_engine {
                 float * INJ_sp = b.INJ + (size_t) gr0 * HC;
                 float * MIX_sp = b.MIX + (size_t) gr0 * D;
                 if (do_combine) {
-                    QR_CHECK(hipStreamWaitEvent(b.st, P[c ^ 2].ev_mb_rs2_done[prev_rxb][mb], 0));
-                    k4_combine_mixnorm_q8_flat<<<ml, 256, 0, b.st>>>(
+                    QR_CHECK(hipStreamWaitEvent(b.aux, P[c ^ 2].ev_mb_rs2_done[prev_rxb][mb], 0));
+                    k4_combine_mixnorm_q8_flat<<<ml, 256, 0, b.aux>>>(
                         R_sp, INJ_sp, b.MB_RS2_OWN[prev_rxb][mb], b.MB_RS2_PEER[prev_rxb][mb], lc >> 1,
                         l.hc_norm[slot], hp.eps, INV_sp, b.P8K.q, b.P8K.s, Mp_sp);
                 } else {
-                    k4_mixnorm<<<ml, 256, 0, b.st>>>(R_sp, l.hc_norm[slot], hp.eps, INV_sp, b.P8K.q, b.P8K.s, Mp_sp);
+                    k4_mixnorm<<<ml, 256, 0, b.aux>>>(R_sp, l.hc_norm[slot], hp.eps, INV_sp, b.P8K.q, b.P8K.s, Mp_sp);
                 }
                 const qw & di = l.hc_di[slot], & up = l.hc_up[slot];
                 if (ml <= 640)
-                    k4_hc_di_lo_t32<<<dim3((di.N + 31) / 32, (ml + 31) / 32), 128, 0, b.st>>>(
+                    k4_hc_di_lo_t32<<<dim3((di.N + 31) / 32, (ml + 31) / 32), 128, 0, b.aux>>>(
                         b.P8K.q, b.P8K.s, Mp_sp, (const char *) di.v, di.s, (int) di.ldv, di.K, di.N, ml, b.P256.q, b.P256.s, INJ_sp);
                 else
-                    k4_hc_di_lo<<<dim3((di.N + 31) / 32, Mp_sp / PF_MT), 256, 0, b.st>>>(
+                    k4_hc_di_lo<<<dim3((di.N + 31) / 32, Mp_sp / PF_MT), 256, 0, b.aux>>>(
                         b.P8K.q, b.P8K.s, Mp_sp, (const char *) di.v, di.s, (int) di.ldv, di.K, di.N, ml, b.P256.q, b.P256.s, INJ_sp);
-                k4_hc_up_mixed<<<dim3(D / 32, Mp_sp / PF_MT), 256, 0, b.st>>>(
+                k4_hc_up_mixed<<<dim3(D / 32, Mp_sp / PF_MT), 256, 0, b.aux>>>(
                     b.P256.q, b.P256.s, Mp_sp, (const char *) up.v, up.s, (int) up.ldv, R_sp, INV_sp, l.hc_norm[slot], ml, MIX_sp, b.P2K_SP.q, b.P2K_SP.s);
                 if (is_moe) {
-                    k4_sg_dot<<<(ml + 3) / 4, 256, 0, b.st>>>(MIX_sp, l.sgw, b.SG + gr0, ml);
+                    k4_sg_dot<<<(ml + 3) / 4, 256, 0, b.aux>>>(MIX_sp, l.sgw, b.SG + gr0, ml);
                     if (ml <= 128)
-                        k4_router_sm<<<dim3((ml + 15) / 16, NE / 16), 64, 0, b.st>>>(MIX_sp, l.router, b.RL + (size_t) gr0 * NE, ml);
+                        k4_router_sm<<<dim3((ml + 15) / 16, NE / 16), 64, 0, b.aux>>>(MIX_sp, l.router, b.RL + (size_t) gr0 * NE, ml);
                     else
-                        k4_router<<<dim3((ml + RT4_R - 1) / RT4_R, NE / RT4_E), 256, 0, b.st>>>(MIX_sp, l.router, b.RL + (size_t) gr0 * NE, ml);
-                    k4_topk<<<(ml + 3) / 4, 256, 0, b.st>>>(b.RL + (size_t) gr0 * NE, hp.expert_scale, b.IDS + (size_t) gr0 * NE_USED, b.WTS + (size_t) gr0 * NE_USED, ml);
+                        k4_router<<<dim3((ml + RT4_R - 1) / RT4_R, NE / RT4_E), 256, 0, b.aux>>>(MIX_sp, l.router, b.RL + (size_t) gr0 * NE, ml);
+                    k4_topk<<<(ml + 3) / 4, 256, 0, b.aux>>>(b.RL + (size_t) gr0 * NE, hp.expert_scale, b.IDS + (size_t) gr0 * NE_USED, b.WTS + (size_t) gr0 * NE_USED, ml);
                 }
-                k4_ag_pack_local<<<ml, 256, 0, b.st>>>(
+                k4_ag_pack_local<<<ml, 256, 0, b.aux>>>(
                     b.P2K_SP.q, b.P2K_SP.s, Mp_sp, r0, b.MB_AG[mb], row_B,
                     is_moe ? (b.IDS + (size_t) mb_off[mb] * NE_USED) : nullptr,
                     is_moe ? (b.WTS + (size_t) mb_off[mb] * NE_USED) : nullptr,
                     is_moe ? (b.SG  + mb_off[mb]) : nullptr);
-                QR_CHECK(hipEventRecord(b.ev_mb_ag_rdy[mb], b.st));
+                QR_CHECK(hipEventRecord(b.ev_mb_ag_rdy[mb], b.aux));
             }
         };
         auto run_gdn_attn = [&](int il, int mb) {
@@ -4215,24 +4218,39 @@ struct q4p_engine : q4c_engine {
             for (int lc = 0; lc < Q4_TP; lc++) {
                 const int c = c0 + lc, h = lc & 1;
                 on(c);
-                QR_CHECK(hipStreamWaitEvent(P[c].st, P[c ^ 1].ev_mb_rs1_done[mb], 0));
-                k4_pair_sum_rs_q8_flat<<<sp[mb].hl[h], 256, 0, P[c].st>>>(
+                QR_CHECK(hipStreamWaitEvent(P[c].aux, P[c].ev_mb_rs1_rdy[mb], 0));
+                QR_CHECK(hipStreamWaitEvent(P[c].aux, P[c ^ 1].ev_mb_rs1_done[mb], 0));
+                k4_pair_sum_rs_q8_flat<<<sp[mb].hl[h], 256, 0, P[c].aux>>>(
                     P[c].MB_RS1_OWN[mb], P[c].MB_RS1_PEER[mb], c & 1,
                     sp[mb].h0[h], sp[mb].r0[lc], sp[mb].r0[lc] + sp[mb].ml[lc], sp[mb].r0[lc ^ 2],
                     P[c].MB_RS2_OWN[rxb][mb], P[c].MB_RS2_SEND[rxb][mb]);
-                QR_CHECK(hipEventRecord(P[c].ev_mb_rs2_rdy[rxb][mb], P[c].st));
+                QR_CHECK(hipEventRecord(P[c].ev_mb_rs2_rdy[rxb][mb], P[c].aux));
             }
         };
 
-        bool has_rs2 = false;
+        // Ensure b.aux sees b.R written by PLE / prior stage on b.st before prologue mix_pack.
+        for (int lc = 0; lc < Q4_TP; lc++) {
+            const int c = c0 + lc;
+            on(c);
+            QR_CHECK(hipEventRecord(P[c].ev_sh0, P[c].st));
+            QR_CHECK(hipStreamWaitEvent(P[c].aux, P[c].ev_sh0, 0));
+        }
+        // Prologue: launch slot-0 AG for mb=0 and mb=1 of first layer.
+        run_mix_pack(lb_start, 0, 0, false, 0, false);
+        launch_ag_sdma(0, P4_Q8_ROW_BYTES);
+        run_mix_pack(lb_start, 0, 1, false, 0, false);
+        launch_ag_sdma(1, P4_Q8_ROW_BYTES);
+
         int rxb = 0;
         for (int il = lb_start; il < le; il++) {
             const int prev_rxb = rxb ^ 1;
             if (il == NL - 1 && !use_mtp && !dump.full() && !df_cache) {
-                run_mix_pack(il, 0, 0, has_rs2, prev_rxb, false);
-                launch_ag_sdma(0, P4_Q8_ROW_BYTES);
-                run_mix_pack(il, 0, 1, has_rs2, prev_rxb, false);
-                launch_ag_sdma(1, P4_Q8_ROW_BYTES);
+                if (il > lb_start) {
+                    run_pair_sum(prev_rxb, 1);
+                    launch_rs2_sdma(prev_rxb, 1);
+                    run_mix_pack(il, 0, 1, true, prev_rxb, false);
+                    launch_ag_sdma(1, P4_Q8_ROW_BYTES);
+                }
                 for (int mb = 0; mb < 2; mb++) {
                     const int mm_len = mb_m[mb], mm_mp = mb_mp[mb], p0_mb = p0 + mb_off[mb];
                     if (sparse_attention) prefill_index_sp(stage, il, p0_mb, mm_len, sp[mb], mm, mb_off[mb]);
@@ -4258,36 +4276,44 @@ struct q4p_engine : q4c_engine {
                 }
                 return;
             }
-            // ---- Sub-layer 0: GDN / Attention
-            run_mix_pack(il, 0, 0, has_rs2, prev_rxb, false);
-            launch_ag_sdma(0, P4_Q8_ROW_BYTES);
-            run_mix_pack(il, 0, 1, has_rs2, prev_rxb, false);
-            launch_ag_sdma(1, P4_Q8_ROW_BYTES);
+            // ---- Sub-layer 0: GDN / Attention (zero-bubble ping-pong across mb=0 and mb=1)
             run_gdn_attn(il, 0);
+            if (il > lb_start) {
+                run_pair_sum(prev_rxb, 1);
+                launch_rs2_sdma(prev_rxb, 1);
+                run_mix_pack(il, 0, 1, true, prev_rxb, false);
+                launch_ag_sdma(1, P4_Q8_ROW_BYTES);
+            }
             launch_rs1_sdma(0);
             run_gdn_attn(il, 1);
             run_pair_sum(rxb, 0);
             launch_rs2_sdma(rxb, 0);
+            run_mix_pack(il, 1, 0, true, rxb, true);
+            launch_ag_sdma(0, P4_AG_MOE_ROW_BYTES);
             launch_rs1_sdma(1);
-            run_pair_sum(rxb, 1);
-            launch_rs2_sdma(rxb, 1);
-            has_rs2 = true;
-            rxb ^= 1;
 
             // ---- Sub-layer 1: MoE FFN
-            const int prev_rxb2 = rxb ^ 1;
-            run_mix_pack(il, 1, 0, true, prev_rxb2, true);
-            launch_ag_sdma(0, P4_AG_MOE_ROW_BYTES);
-            run_mix_pack(il, 1, 1, true, prev_rxb2, true);
-            launch_ag_sdma(1, P4_AG_MOE_ROW_BYTES);
             run_moe(il, 0);
-            launch_rs1_sdma(0);
-            run_moe(il, 1);
-            run_pair_sum(rxb, 0);
-            launch_rs2_sdma(rxb, 0);
-            launch_rs1_sdma(1);
             run_pair_sum(rxb, 1);
             launch_rs2_sdma(rxb, 1);
+            run_mix_pack(il, 1, 1, true, rxb, true);
+            launch_ag_sdma(1, P4_AG_MOE_ROW_BYTES);
+            rxb ^= 1;
+            launch_rs1_sdma(0);
+            run_moe(il, 1);
+            if (il + 1 < le) {
+                run_pair_sum(rxb, 0);
+                launch_rs2_sdma(rxb, 0);
+                run_mix_pack(il + 1, 0, 0, true, rxb, false);
+                launch_ag_sdma(0, P4_Q8_ROW_BYTES);
+                launch_rs1_sdma(1);
+            } else {
+                run_pair_sum(rxb, 0);
+                launch_rs2_sdma(rxb, 0);
+                launch_rs1_sdma(1);
+                run_pair_sum(rxb, 1);
+                launch_rs2_sdma(rxb, 1);
+            }
             rxb ^= 1;
         }
         // Finalize last layer's R combine + All-Gather R when use_mtp
@@ -4298,6 +4324,7 @@ struct q4p_engine : q4c_engine {
                 on(c);
                 p4_card & b = P[c];
                 const int gr0 = mb_off[mb] + sp[mb].r0[lc], ml = sp[mb].ml[lc];
+                QR_CHECK(hipStreamWaitEvent(b.st, b.ev_mb_rs2_rdy[last_rxb][mb], 0));
                 QR_CHECK(hipStreamWaitEvent(b.st, P[c ^ 2].ev_mb_rs2_done[last_rxb][mb], 0));
                 k4_combine_q8_flat<<<ml, 256, 0, b.st>>>(
                     b.R + (size_t) gr0 * HCD, b.INJ + (size_t) gr0 * HC,
