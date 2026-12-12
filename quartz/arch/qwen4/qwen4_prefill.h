@@ -831,13 +831,15 @@ __global__ void __launch_bounds__(SS) k4_gdn_out(const float * o, const float * 
 // q (heads 0 .. HQL-1 -> q16) and k (head HQL -> kc, vc): RMS norm, rope, f16 store.
 // With rope3 (per prompt position, absolute) pair i of row r ropes at rope3's (t, y, x)
 // chosen by i % 3 - the imrope sections - and at pos without it.
-template <bool KV_ONLY = false>
+template <bool KV_ONLY = false, bool KV_Q8 = false>
 __global__ void __launch_bounds__(HD) k4_attn_prep(const float * __restrict__ qg, const float * __restrict__ kr,
                                                    const float * __restrict__ vr, const float * __restrict__ qnw,
                                                    const float * __restrict__ knw, __half * __restrict__ q16,
                                                    __half * __restrict__ kc, __half * __restrict__ vc,
                                                    int p0, float base, float eps, const int * rope3 = nullptr,
-                                                   const int * __restrict__ ptab = nullptr) {
+                                                   const int * __restrict__ ptab = nullptr,
+                                                   int8_t * __restrict__ kc_q = nullptr, __half * __restrict__ kc_s = nullptr,
+                                                   int8_t * __restrict__ vc_q = nullptr, __half * __restrict__ vc_s = nullptr) {
     __shared__ float sx[HD], red[HD / 64];
     constexpr int heads = KV_ONLY ? 1 : QR_HQL + 1;
     const int row = blockIdx.x / heads, h = KV_ONLY ? QR_HQL : blockIdx.x % heads;
@@ -864,7 +866,16 @@ __global__ void __launch_bounds__(HD) k4_attn_prep(const float * __restrict__ qg
         o = t < ROPE / 2 ? sx[i] * c - sx[i + ROPE / 2] * sn : sx[i] * sn + sx[i + ROPE / 2] * c;
     }
     if (h < QR_HQL) q16[((size_t) row * QR_HQL + h) * HD + t] = __float2half(o);
-    else { const int pr = q4_phys_row(ptab, pos); kc[(size_t) pr * HD + t] = __float2half(o); vc[(size_t) pr * HD + t] = __float2half(vr[(size_t) row * HD + t]); }
+    else {
+        const int pr = q4_phys_row(ptab, pos);
+        if constexpr (KV_Q8) {
+            q4_kv_store_q8(o, kc_q, kc_s, (size_t) pr, t);
+            q4_kv_store_q8(vr[(size_t) row * HD + t], vc_q, vc_s, (size_t) pr, t);
+        } else {
+            kc[(size_t) pr * HD + t] = __float2half(o);
+            vc[(size_t) pr * HD + t] = __float2half(vr[(size_t) row * HD + t]);
+        }
+    }
 }
 
 typedef _Float16 p4_h2 __attribute__((ext_vector_type(2)));
@@ -913,12 +924,15 @@ __global__ void __launch_bounds__(256) p4_tile_list(const uint8_t * __restrict__
 }
 
 // p4_flash2: qwen35's register-tiled f16 causal attention (HD 256, 1 KV head/card, 8 Q heads/card)
+template <bool KV_Q8 = false>
 __global__ void __launch_bounds__(512, 1) p4_flash2(
         const __half * __restrict__ q16, const __half * __restrict__ kv_k, const __half * __restrict__ kv_v,
         const float * __restrict__ qg, int p0, int n, float * __restrict__ out,
         const uint8_t * keep, int first_sparse, int index_stride,
         const int * __restrict__ tiles, const int * __restrict__ tcount, int tstride,
-        const int * __restrict__ ptab = nullptr) {
+        const int * __restrict__ ptab = nullptr,
+        const int8_t * __restrict__ kv_kq = nullptr, const __half * __restrict__ kv_ks = nullptr,
+        const int8_t * __restrict__ kv_vq = nullptr, const __half * __restrict__ kv_vs = nullptr) {
     constexpr int KT = 16, KS = 264, NW = 8, NT = 512, DW = 256 / NW, QB = 64, QL = 2, KG = 2, KL = KT / KG;
     __shared__ __attribute__((aligned(16))) __half Ks[KT * KS], Vs[KT * KS];
     __shared__ __attribute__((aligned(16))) float Sp[NW][QB][KT];
@@ -951,26 +965,60 @@ __global__ void __launch_bounds__(512, 1) p4_flash2(
     constexpr int LPT = KT * 32 / NT;
     uint4 nk[LPT];
     uint2 ve = make_uint2(0, 0), vo = make_uint2(0, 0);
+    uint2 nk_q[LPT];
+    __half nk_s[LPT];
+    unsigned ve_q = 0u, vo_q = 0u;
+    __half ve_s = __float2half(0.f), vo_s = __float2half(0.f);
     auto load = [&](int kt) {
         const int pb = q4_phys_row(ptab, kt);
-        #pragma unroll
-        for (int u = 0; u < LPT; u++) {
-            const int idx = t + u * NT, lk = idx >> 5, lc = (idx & 31) * 8;
-            nk[u] = make_uint4(0, 0, 0, 0);
-            if (kt + lk <= kmax) nk[u] = *(const uint4 *) (kv_k + (size_t) (pb + lk) * HD + lc);
-        }
-        {
-            const int ke = kt + 2 * w, dd = lane * 4;
-            ve = vo = make_uint2(0, 0);
-            if (ke <= kmax)     ve = *(const uint2 *) (kv_v + (size_t) (pb + 2 * w) * HD + dd);
-            if (ke + 1 <= kmax) vo = *(const uint2 *) (kv_v + (size_t) (pb + 2 * w + 1) * HD + dd);
+        if constexpr (KV_Q8) {
+            #pragma unroll
+            for (int u = 0; u < LPT; u++) {
+                const int idx = t + u * NT, lk = idx >> 5, lc = (idx & 31) * 8;
+                nk_q[u] = make_uint2(0, 0);
+                nk_s[u] = __float2half(0.f);
+                if (kt + lk <= kmax) {
+                    const int pr = pb + lk;
+                    nk_q[u] = *(const uint2 *) (kv_kq + (size_t) pr * HD + lc);
+                    nk_s[u] = kv_ks[(size_t) pr * (HD / 32) + (lc >> 5)];
+                }
+            }
+            {
+                const int ke = kt + 2 * w, dd = lane * 4, vb = lane >> 3;
+                ve_q = vo_q = 0u;
+                ve_s = vo_s = __float2half(0.f);
+                if (ke <= kmax) {
+                    const int pr = pb + 2 * w;
+                    ve_q = *(const unsigned *) (kv_vq + (size_t) pr * HD + dd);
+                    ve_s = kv_vs[(size_t) pr * (HD / 32) + vb];
+                }
+                if (ke + 1 <= kmax) {
+                    const int pr = pb + 2 * w + 1;
+                    vo_q = *(const unsigned *) (kv_vq + (size_t) pr * HD + dd);
+                    vo_s = kv_vs[(size_t) pr * (HD / 32) + vb];
+                }
+            }
+        } else {
+            #pragma unroll
+            for (int u = 0; u < LPT; u++) {
+                const int idx = t + u * NT, lk = idx >> 5, lc = (idx & 31) * 8;
+                nk[u] = make_uint4(0, 0, 0, 0);
+                if (kt + lk <= kmax) nk[u] = *(const uint4 *) (kv_k + (size_t) (pb + lk) * HD + lc);
+            }
+            {
+                const int ke = kt + 2 * w, dd = lane * 4;
+                ve = vo = make_uint2(0, 0);
+                if (ke <= kmax)     ve = *(const uint2 *) (kv_v + (size_t) (pb + 2 * w) * HD + dd);
+                if (ke + 1 <= kmax) vo = *(const uint2 *) (kv_v + (size_t) (pb + 2 * w + 1) * HD + dd);
+            }
         }
     };
     auto storeK = [&]() {
         #pragma unroll
         for (int u = 0; u < LPT; u++) {
             const int idx = t + u * NT, lk = idx >> 5, lc = (idx & 31) * 8;
-            *(uint4 *) &Ks[lk * KS + kcol(lk, lc)] = nk[u];
+            if constexpr (KV_Q8) *(uint4 *) &Ks[lk * KS + kcol(lk, lc)] = q4_kv_dequant8(nk_q[u], nk_s[u]);
+            else *(uint4 *) &Ks[lk * KS + kcol(lk, lc)] = nk[u];
         }
     };
     const int * tl = tiles ? tiles + (size_t) (m0 / QB) * tstride : nullptr;
@@ -982,8 +1030,15 @@ __global__ void __launch_bounds__(512, 1) p4_flash2(
         {
             auto lo = [](uint32_t a, uint32_t b) { return __builtin_amdgcn_perm(b, a, 0x05040100u); };
             auto hi = [](uint32_t a, uint32_t b) { return __builtin_amdgcn_perm(b, a, 0x07060302u); };
-            *(uint4 *) ((uint32_t *) Vs + w * KS + lane * 4) =
-                make_uint4(lo(ve.x, vo.x), hi(ve.x, vo.x), lo(ve.y, vo.y), hi(ve.y, vo.y));
+            if constexpr (KV_Q8) {
+                const uint2 ve_h = q4_kv_dequant4(ve_q, ve_s);
+                const uint2 vo_h = q4_kv_dequant4(vo_q, vo_s);
+                *(uint4 *) ((uint32_t *) Vs + w * KS + lane * 4) =
+                    make_uint4(lo(ve_h.x, vo_h.x), hi(ve_h.x, vo_h.x), lo(ve_h.y, vo_h.y), hi(ve_h.y, vo_h.y));
+            } else {
+                *(uint4 *) ((uint32_t *) Vs + w * KS + lane * 4) =
+                    make_uint4(lo(ve.x, vo.x), hi(ve.x, vo.x), lo(ve.y, vo.y), hi(ve.y, vo.y));
+            }
         }
         storeK();
         p4_lds_barrier();
@@ -1109,10 +1164,13 @@ __global__ void __launch_bounds__(256) k4_qsa_compact_rows(
 
 // O(1)-in-context gather-based sparse prefill flash attention: 1 block per query row,
 // 4 waves (256 threads) = 2 Q heads per wave sharing each 16 KB half-tile in LDS (<= 19 KB -> 2-3 WGs/CU).
+template <bool KV_Q8 = false>
 __global__ void __launch_bounds__(256, 3) p4_flash_gather(
         const __half * __restrict__ q16, const __half * __restrict__ kv_k, const __half * __restrict__ kv_v,
         const float * __restrict__ qg, int p0, int first_sparse, const int * __restrict__ glist_all,
-        float * __restrict__ out, const int * __restrict__ ptab = nullptr) {
+        float * __restrict__ out, const int * __restrict__ ptab = nullptr,
+        const int8_t * __restrict__ kv_kq = nullptr, const __half * __restrict__ kv_ks = nullptr,
+        const int8_t * __restrict__ kv_vq = nullptr, const __half * __restrict__ kv_vs = nullptr) {
     __shared__ __attribute__((aligned(16))) __half buf[Q4_FL_TP * (HD / 2)];
     __shared__ __attribute__((aligned(16))) __half pw[QR_HQL * Q4_FL_TP];
     __shared__ int s_pbase[QSA_KEEP + 1];
@@ -1142,33 +1200,74 @@ __global__ void __launch_bounds__(256, 3) p4_flash_gather(
         const int kp0 = tid >> 3, kp1 = kp0 + 32, kc = tid & 7;
         const int vk = tid >> 4, vc = tid & 15;
         cy_v4 rk0, rk1, rk2, rk3;
+        uint2 rq0, rq1, rq2, rq3;
+        __half rs0, rs1, rs2, rs3;
+        auto to_v4 = [](uint4 u) { return cy_v4{ u.x, u.y, u.z, u.w }; };
 #define PF_LOAD_K(tl_, doff_) do { \
             const int pk0_ = min((tl_) * Q4_FL_TP + kp0, npv - 1); \
             const int pk1_ = min((tl_) * Q4_FL_TP + kp1, npv - 1); \
-            const __half * s0_ = kv_k + (size_t) (s_pbase[pk0_ >> 2] + (pk0_ & 3)) * HD + (doff_) + kc * 8; \
-            const __half * s1_ = kv_k + (size_t) (s_pbase[pk1_ >> 2] + (pk1_ & 3)) * HD + (doff_) + kc * 8; \
-            rk0 = *(const cy_v4 *) (s0_); rk1 = *(const cy_v4 *) (s0_ + 64); \
-            rk2 = *(const cy_v4 *) (s1_); rk3 = *(const cy_v4 *) (s1_ + 64); } while (0)
+            const int r0_ = s_pbase[pk0_ >> 2] + (pk0_ & 3); \
+            const int r1_ = s_pbase[pk1_ >> 2] + (pk1_ & 3); \
+            if constexpr (KV_Q8) { \
+                const int8_t * s0_ = kv_kq + (size_t) r0_ * HD + (doff_) + kc * 8; \
+                const int8_t * s1_ = kv_kq + (size_t) r1_ * HD + (doff_) + kc * 8; \
+                const int b0_ = ((doff_) >> 5) + (kc >> 2); \
+                rq0 = *(const uint2 *) (s0_); rq1 = *(const uint2 *) (s0_ + 64); \
+                rq2 = *(const uint2 *) (s1_); rq3 = *(const uint2 *) (s1_ + 64); \
+                rs0 = kv_ks[(size_t) r0_ * (HD / 32) + b0_]; \
+                rs1 = kv_ks[(size_t) r0_ * (HD / 32) + b0_ + 2]; \
+                rs2 = kv_ks[(size_t) r1_ * (HD / 32) + b0_]; \
+                rs3 = kv_ks[(size_t) r1_ * (HD / 32) + b0_ + 2]; \
+            } else { \
+                const __half * s0_ = kv_k + (size_t) r0_ * HD + (doff_) + kc * 8; \
+                const __half * s1_ = kv_k + (size_t) r1_ * HD + (doff_) + kc * 8; \
+                rk0 = *(const cy_v4 *) (s0_); rk1 = *(const cy_v4 *) (s0_ + 64); \
+                rk2 = *(const cy_v4 *) (s1_); rk3 = *(const cy_v4 *) (s1_ + 64); \
+            } } while (0)
 #define PF_STORE_K() do { \
             const int x_ = kp0 & 7; \
             __half * d0_ = buf + kp0 * (HD / 2); \
             __half * d1_ = buf + kp1 * (HD / 2); \
-            *(cy_v4 *) (d0_ + ((kc ^ x_) * 8)) = rk0; *(cy_v4 *) (d0_ + (((kc + 8) ^ x_) * 8)) = rk1; \
-            *(cy_v4 *) (d1_ + ((kc ^ x_) * 8)) = rk2; *(cy_v4 *) (d1_ + (((kc + 8) ^ x_) * 8)) = rk3; } while (0)
+            if constexpr (KV_Q8) { \
+                *(cy_v4 *) (d0_ + ((kc ^ x_) * 8)) = to_v4(q4_kv_dequant8(rq0, rs0)); \
+                *(cy_v4 *) (d0_ + (((kc + 8) ^ x_) * 8)) = to_v4(q4_kv_dequant8(rq1, rs1)); \
+                *(cy_v4 *) (d1_ + ((kc ^ x_) * 8)) = to_v4(q4_kv_dequant8(rq2, rs2)); \
+                *(cy_v4 *) (d1_ + (((kc + 8) ^ x_) * 8)) = to_v4(q4_kv_dequant8(rq3, rs3)); \
+            } else { \
+                *(cy_v4 *) (d0_ + ((kc ^ x_) * 8)) = rk0; *(cy_v4 *) (d0_ + (((kc + 8) ^ x_) * 8)) = rk1; \
+                *(cy_v4 *) (d1_ + ((kc ^ x_) * 8)) = rk2; *(cy_v4 *) (d1_ + (((kc + 8) ^ x_) * 8)) = rk3; \
+            } } while (0)
 #define PF_LOAD_V(tl_, voff_) do { \
             const int p_ = (tl_) * Q4_FL_TP + (voff_) + 2 * vk; \
             const int p0_ = min(p_, npv - 1); \
             const int r0_ = s_pbase[p0_ >> 2] + (p0_ & 3); \
             const int r1_ = (p_ + 1 < npv) ? (r0_ + 1) : r0_; \
-            const __half * s0_ = kv_v + (size_t) r0_ * HD + vc * 8; \
-            const __half * s1_ = kv_v + (size_t) r1_ * HD + vc * 8; \
-            rk0 = *(const cy_v4 *) (s0_); rk1 = *(const cy_v4 *) (s1_); \
-            rk2 = *(const cy_v4 *) (s0_ + 128); rk3 = *(const cy_v4 *) (s1_ + 128); } while (0)
+            if constexpr (KV_Q8) { \
+                const int8_t * s0_ = kv_vq + (size_t) r0_ * HD + vc * 8; \
+                const int8_t * s1_ = kv_vq + (size_t) r1_ * HD + vc * 8; \
+                const int b0_ = vc >> 2; \
+                rq0 = *(const uint2 *) (s0_); rq1 = *(const uint2 *) (s1_); \
+                rq2 = *(const uint2 *) (s0_ + 128); rq3 = *(const uint2 *) (s1_ + 128); \
+                rs0 = kv_vs[(size_t) r0_ * (HD / 32) + b0_]; \
+                rs1 = kv_vs[(size_t) r1_ * (HD / 32) + b0_]; \
+                rs2 = kv_vs[(size_t) r0_ * (HD / 32) + b0_ + 4]; \
+                rs3 = kv_vs[(size_t) r1_ * (HD / 32) + b0_ + 4]; \
+            } else { \
+                const __half * s0_ = kv_v + (size_t) r0_ * HD + vc * 8; \
+                const __half * s1_ = kv_v + (size_t) r1_ * HD + vc * 8; \
+                rk0 = *(const cy_v4 *) (s0_); rk1 = *(const cy_v4 *) (s1_); \
+                rk2 = *(const cy_v4 *) (s0_ + 128); rk3 = *(const cy_v4 *) (s1_ + 128); \
+            } } while (0)
 #define PF_STORE_V(tl_, voff_) do { \
             const int p_ = (tl_) * Q4_FL_TP + (voff_) + 2 * vk; \
             const unsigned int m0_ = p_ < npv ? ~0u : 0u, m1_ = p_ + 1 < npv ? ~0u : 0u; \
             __half * dst_ = buf + ((size_t) vk * HD + vc * 8) * 2; \
-            cy_fl_pair(rk0 & m0_, rk1 & m1_, dst_); cy_fl_pair(rk2 & m0_, rk3 & m1_, dst_ + 16 * 8 * 2); } while (0)
+            if constexpr (KV_Q8) { \
+                cy_fl_pair(to_v4(q4_kv_dequant8(rq0, rs0)) & m0_, to_v4(q4_kv_dequant8(rq1, rs1)) & m1_, dst_); \
+                cy_fl_pair(to_v4(q4_kv_dequant8(rq2, rs2)) & m0_, to_v4(q4_kv_dequant8(rq3, rs3)) & m1_, dst_ + 16 * 8 * 2); \
+            } else { \
+                cy_fl_pair(rk0 & m0_, rk1 & m1_, dst_); cy_fl_pair(rk2 & m0_, rk3 & m1_, dst_ + 16 * 8 * 2); \
+            } } while (0)
         auto qk_half = [&](int doff, float & s00, float & s01, float & s10, float & s11) {
             const __half * kr = buf + lane * (HD / 2);
             const int sw = lane & 7;
@@ -2060,7 +2159,7 @@ struct q4p_engine : q4c_engine {
         df_end = pos;
     }
 
-    void fill_df(int pos, int rows) {
+    void fill_df(int pos, int rows, int src_row_off = 0) {
         if (!df_cache) return;
         if (pos < df_end) {
             fprintf(stderr, "qwen4 dflash2: context append at %d, expected >= %d\n", pos, df_end);
@@ -2069,7 +2168,7 @@ struct q4p_engine : q4c_engine {
         for (int lc = 0; lc < 2; ++lc) {
             const int c = Q4_HEAD0 + lc;
             on(c);
-            df_cache->fill(lc, pos, rows, P[c].st);
+            df_cache->fill(lc, pos, rows, P[c].st, src_row_off);
         }
     }
 
@@ -2343,8 +2442,13 @@ struct q4p_engine : q4c_engine {
             std::swap(b.R, b.mtp_R);
             gemm(c, b.P2K, l.wk, b.KR, HD, HD, m, Mp);
             gemm(c, b.P2K, l.wv, b.VR, HD, HD, m, Mp);
-            k4_attn_prep<true><<<m, HD, 0, b.st>>>(nullptr, b.KR, b.VR, nullptr, l.kn, nullptr,
-                K.kc[MTP], K.vc[MTP], p0, hp.rope_base, hp.eps, mm ? mm->rope3[lc] : nullptr, pt);
+            if (kv_q8)
+                k4_attn_prep<true, true><<<m, HD, 0, b.st>>>(nullptr, b.KR, b.VR, nullptr, l.kn, nullptr,
+                    nullptr, nullptr, p0, hp.rope_base, hp.eps, mm ? mm->rope3[lc] : nullptr, pt,
+                    K.kc_q[MTP], K.kc_s[MTP], K.vc_q[MTP], K.vc_s[MTP]);
+            else
+                k4_attn_prep<true, false><<<m, HD, 0, b.st>>>(nullptr, b.KR, b.VR, nullptr, l.kn, nullptr,
+                    K.kc[MTP], K.vc[MTP], p0, hp.rope_base, hp.eps, mm ? mm->rope3[lc] : nullptr, pt);
             if (sparse_attention) prefill_index(b, l.index, p0, m, p0 + m, nullptr, mm ? mm->rope3[lc] : nullptr, pt);
             if (!input)
                 QR_CHECK(hipMemcpyAsync(K.mtp_hidden, b.R + (size_t) (m - 1) * HCD,
@@ -2406,8 +2510,13 @@ struct q4p_engine : q4c_engine {
                     mix(c, l.hc_norm[0], l.hc_di[0], l.hc_up[0], m, Mp, nullptr, pre_normed);
                     gemm(c, b.P2K, l.wk, b.KR, HD, HD, m, Mp);
                     gemm(c, b.P2K, l.wv, b.VR, HD, HD, m, Mp);
-                    k4_attn_prep<true><<<m, HD, 0, b.st>>>(nullptr, b.KR, b.VR, nullptr, l.kn, nullptr,
-                        K.kc[il], K.vc[il], p0, hp.rope_base, hp.eps, mm ? mm->rope3[lc] : nullptr, K.ptab_d);
+                    if (kv_q8)
+                        k4_attn_prep<true, true><<<m, HD, 0, b.st>>>(nullptr, b.KR, b.VR, nullptr, l.kn, nullptr,
+                            nullptr, nullptr, p0, hp.rope_base, hp.eps, mm ? mm->rope3[lc] : nullptr, K.ptab_d,
+                            K.kc_q[il], K.kc_s[il], K.vc_q[il], K.vc_s[il]);
+                    else
+                        k4_attn_prep<true, false><<<m, HD, 0, b.st>>>(nullptr, b.KR, b.VR, nullptr, l.kn, nullptr,
+                            K.kc[il], K.vc[il], p0, hp.rope_base, hp.eps, mm ? mm->rope3[lc] : nullptr, K.ptab_d);
                     if (sparse_attention) prefill_index(b, l.index, p0, m, p0 + m, nullptr, mm ? mm->rope3[lc] : nullptr, K.ptab_d);
                 }
                 break;
@@ -2447,7 +2556,12 @@ struct q4p_engine : q4c_engine {
                     gemm(c, b.P2K, l.wq, b.QG, QR_HQL * 2 * HD, QR_HQL * 2 * HD, m, Mp);
                     gemm(c, b.P2K, l.wk, b.KR, HD, HD, m, Mp);
                     gemm(c, b.P2K, l.wv, b.VR, HD, HD, m, Mp);
-                    k4_attn_prep<><<<m * (QR_HQL + 1), HD, 0, b.st>>>(b.QG, b.KR, b.VR, l.qn, l.kn, b.Q16, K.kc[il], K.vc[il], p0, hp.rope_base, hp.eps, mm ? mm->rope3[lc] : nullptr, K.ptab_d);
+                    if (kv_q8)
+                        k4_attn_prep<false, true><<<m * (QR_HQL + 1), HD, 0, b.st>>>(b.QG, b.KR, b.VR, l.qn, l.kn, b.Q16,
+                            nullptr, nullptr, p0, hp.rope_base, hp.eps, mm ? mm->rope3[lc] : nullptr, K.ptab_d,
+                            K.kc_q[il], K.kc_s[il], K.vc_q[il], K.vc_s[il]);
+                    else
+                        k4_attn_prep<false, false><<<m * (QR_HQL + 1), HD, 0, b.st>>>(b.QG, b.KR, b.VR, l.qn, l.kn, b.Q16, K.kc[il], K.vc[il], p0, hp.rope_base, hp.eps, mm ? mm->rope3[lc] : nullptr, K.ptab_d);
                     if (sparse_attention) QR_CHECK(hipStreamWaitEvent(b.st, b.ev_sh1, 0));
                     const bool masked = sparse_attention && p0 + m > first_sparse;
                     const bool skip = masked;   // skip the 16-key tiles no row of a query tile sees
@@ -2457,16 +2571,28 @@ struct q4p_engine : q4c_engine {
                             k4_qsa_compact_rows<<<sparse_rows, 256, 0, b.st>>>(
                                 b.index_keep, first_sparse, capacity / CRATIO, b.glist);
                         }
-                        p4_flash_gather<<<sparse_rows, 256, 0, b.st>>>(
-                            b.Q16, K.kc[il], K.vc[il], b.QG, p0, first_sparse, b.glist, b.AO, K.ptab_d);
+                        if (kv_q8)
+                            p4_flash_gather<true><<<sparse_rows, 256, 0, b.st>>>(
+                                b.Q16, nullptr, nullptr, b.QG, p0, first_sparse, b.glist, b.AO, K.ptab_d,
+                                K.kc_q[il], K.kc_s[il], K.vc_q[il], K.vc_s[il]);
+                        else
+                            p4_flash_gather<false><<<sparse_rows, 256, 0, b.st>>>(
+                                b.Q16, K.kc[il], K.vc[il], b.QG, p0, first_sparse, b.glist, b.AO, K.ptab_d);
                     } else {
                         if (skip)
                             p4_tile_list<<<(m + P4_QB - 1) / P4_QB, 256, 0, b.st>>>(
                                 b.index_keep, p0, m, first_sparse, capacity / CRATIO, b.tile_list, b.tile_count, capacity / P4_KT + 1);
-                        p4_flash2<<<dim3(QR_HQL, (m + 63) / 64), 512, 0, b.st>>>(
-                            b.Q16, K.kc[il], K.vc[il], b.QG, p0, m, b.AO,
-                            masked ? b.index_keep : nullptr, first_sparse, capacity / CRATIO,
-                            skip ? b.tile_list : nullptr, b.tile_count, capacity / P4_KT + 1, K.ptab_d);
+                        if (kv_q8)
+                            p4_flash2<true><<<dim3(QR_HQL, (m + 63) / 64), 512, 0, b.st>>>(
+                                b.Q16, nullptr, nullptr, b.QG, p0, m, b.AO,
+                                masked ? b.index_keep : nullptr, first_sparse, capacity / CRATIO,
+                                skip ? b.tile_list : nullptr, b.tile_count, capacity / P4_KT + 1, K.ptab_d,
+                                K.kc_q[il], K.kc_s[il], K.vc_q[il], K.vc_s[il]);
+                        else
+                            p4_flash2<false><<<dim3(QR_HQL, (m + 63) / 64), 512, 0, b.st>>>(
+                                b.Q16, K.kc[il], K.vc[il], b.QG, p0, m, b.AO,
+                                masked ? b.index_keep : nullptr, first_sparse, capacity / CRATIO,
+                                skip ? b.tile_list : nullptr, b.tile_count, capacity / P4_KT + 1, K.ptab_d);
                     }
                     pf_quant<<<m, 256, 0, b.st>>>(b.AO, QR_HQL * HD, QR_HQL * HD, b.PA.q, b.PA.s, Mp, 0);
                     gemm_part(c, b.PA, l.wo, m, Mp);
@@ -2611,9 +2737,12 @@ struct q4p_engine : q4c_engine {
     void chunk(const int32_t * tok, int p0, int m, int df_floor = 0, const q4_mm_view * mm = nullptr) {
         const int Mp = (m + PF_MT - 1) / PF_MT * PF_MT;
 #if QZ_NC == 4
-        // Two stages (no DFlash2, no images): stage 0 runs this chunk while stage 1 may still
+        // Two stages (no images): stage 0 runs this chunk while stage 1 may still
         // run the previous one; the stages hand R over through two slots.
-        (void) df_floor; (void) mm;
+        (void) mm;
+        const int df_start = std::max(p0, std::max(df_floor, p0 + m - DF_KV_WINDOW));
+        const int df_skip = df_start - p0;
+        const int df_rows = std::max(0, m - df_skip);
         const int slot = pp_slot;
         if (pp_free_rec[slot])   // stage 1 has taken the slot's previous rows
             for (int lc = 0; lc < 2; ++lc) { on(2 + lc); QR_CHECK(hipEventSynchronize(P[2 + lc].ev_pp_free[slot])); }
@@ -2644,7 +2773,12 @@ struct q4p_engine : q4c_engine {
             QR_CHECK(hipMemcpyAsync(P[c].R, P[c].R_pp[slot], (size_t) m * HCD * 4, hipMemcpyDeviceToDevice, P[c].st));
             QR_CHECK(hipEventRecord(P[c].ev_pp_free[slot], P[c].st));
         }
-        chunk_stage(1, p0, m, Mp);
+        chunk_stage(1, p0, m, Mp, df_skip, df_rows);
+        if (df_cache && df_rows > 0) {
+            for (int lc = 0; lc < 2; ++lc) { on(2 + lc); QR_CHECK(hipStreamSynchronize(P[2 + lc].st)); }
+            fill_df(df_start, df_rows);
+            commit_df(df_start + df_rows, df_start);
+        }
         if (use_mtp) mtp_fill(tok, p0, m);
         pp_free_rec[slot] = true;
         pp_slot ^= 1;

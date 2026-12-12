@@ -7,6 +7,8 @@ struct q4_df_cache {
     static constexpr int tap_rows = P4_M < DF_KV_WINDOW ? P4_M : DF_KV_WINDOW;
     static constexpr size_t plane = (size_t) DF_KV_WINDOW * head;
 
+    static inline int dev_of(int lc) { return qz_dev_of(Q4_HEAD0 + lc); }
+
     struct card {
         qz_loader weights;
         const qz_dev_tensor * fc = nullptr, * key[layers] = {}, * value[layers] = {};
@@ -16,6 +18,9 @@ struct q4_df_cache {
         __half * ring_k = nullptr, * ring_v = nullptr;
         double * freq = nullptr;
         __half * slot_k[8] = {}, * slot_v[8] = {};   // the batch slots' rings (allocated on first use)
+        int * fill_pos_d = nullptr, * fill_pos_h = nullptr;
+        hipGraphExec_t fill_graph[9] = {};
+        bool fill_graphs = true;
     } cards[2];
     float eps = 0;
 
@@ -25,14 +30,17 @@ struct q4_df_cache {
 
     ~q4_df_cache() {
         for (int c = 0; c < 2; ++c) {
-            if (hipSetDevice(qz_dev_of(c)) != hipSuccess) continue;
+            if (hipSetDevice(dev_of(c)) != hipSuccess) continue;
             (void) hipDeviceSynchronize();
             auto & b = cards[c];
+            for (int n = 0; n < 9; ++n)
+                if (b.fill_graph[n]) { (void) hipGraphExecDestroy(b.fill_graph[n]); b.fill_graph[n] = nullptr; }
+            if (b.fill_pos_h) { (void) hipHostFree(b.fill_pos_h); b.fill_pos_h = nullptr; }
             for (const auto & t : b.weights.ts) {
                 if (t.vals) (void) qz_dfree(t.vals);
                 if (t.scal) (void) qz_dfree(t.scal);
             }
-            void * arrays[] = {b.taps, b.scales, b.enc, b.k, b.v, b.codes, b.ring_k, b.ring_v, b.freq};
+            void * arrays[] = {b.taps, b.scales, b.enc, b.k, b.v, b.codes, b.ring_k, b.ring_v, b.freq, b.fill_pos_d};
             for (void * p : arrays) if (p) (void) qz_dfree(p);
             for (int sl = 0; sl < 8; ++sl) {
                 if (b.slot_k[sl]) (void) qz_dfree(b.slot_k[sl]);
@@ -89,7 +97,7 @@ struct q4_df_cache {
         for (int c = 0; c < 2; ++c) {
             auto & b = cards[c];
             set_policy(b.weights);
-            if (!b.weights.load(path, g, qz_dev_of(c), c)) return false;
+            if (!b.weights.load(path, g, dev_of(c), c)) return false;
             b.fc = b.weights.get("fc.weight");
             b.enc_norm = static_cast<const float *>(b.weights.get("enc.output_norm.weight")->vals);
             for (int il = 0; il < layers; ++il) {
@@ -107,6 +115,9 @@ struct q4_df_cache {
             QR_CHECK(qz_dmalloc(&b.ring_v, layers * plane * sizeof(__half), "dflash2 K/V"));
             QR_CHECK(qz_dmalloc(&b.freq, sizeof(freq), "dflash2 RoPE"));
             QR_CHECK(hipMemcpy(b.freq, freq.data(), sizeof(freq), hipMemcpyHostToDevice));
+            QR_CHECK(qz_dmalloc(&b.fill_pos_d, sizeof(int), "dflash2 fill pos"));
+            QR_CHECK(hipHostMalloc(&b.fill_pos_h, sizeof(int), hipHostMallocDefault));
+            b.fill_graphs = !qz_env_on("QZ_NO_GRAPHS");
         }
         return true;
     }
@@ -122,23 +133,15 @@ struct q4_df_cache {
         const int gx = (out + 3) / 4;
         const char * wv = static_cast<const char *>(w.vals);
         const __half * ws = static_cast<const __half *>(w.scal);
-        int r = 0;
-        if (n >= 8) {
-            const int n8 = n & ~7;
-            df_context_gemv_t<8><<<dim3(gx, n8 / 8), 256, 0, stream>>>(b.codes, b.scales, wv, ws, w.ne0, out, n8, dst);
-            r = n8;
+        if (n == 1) {
+            df_context_gemv_t<1><<<dim3(gx, 1), 256, 0, stream>>>(b.codes, b.scales, wv, ws, w.ne0, out, 1, dst);
+        } else if (n == 2) {
+            df_context_gemv_t<2><<<dim3(gx, 1), 256, 0, stream>>>(b.codes, b.scales, wv, ws, w.ne0, out, 2, dst);
+        } else if (n <= 4) {
+            df_context_gemv_t<4><<<dim3(gx, 1), 256, 0, stream>>>(b.codes, b.scales, wv, ws, w.ne0, out, n, dst);
+        } else {
+            df_context_gemv_t<8><<<dim3(gx, (n + 7) / 8), 256, 0, stream>>>(b.codes, b.scales, wv, ws, w.ne0, out, n, dst);
         }
-        const auto tail = [&](auto nt) {
-            constexpr int NT = decltype(nt)::value;
-            if (n - r >= NT) {
-                df_context_gemv_t<NT><<<dim3(gx, 1), 256, 0, stream>>>(b.codes + (size_t) r * w.ne0, b.scales + (size_t) r * (w.ne0 >> 5),
-                                                                      wv, ws, w.ne0, out, NT, dst + (size_t) r * out);
-                r += NT;
-            }
-        };
-        tail(std::integral_constant<int, 4>{});
-        tail(std::integral_constant<int, 2>{});
-        tail(std::integral_constant<int, 1>{});
     }
 
     // the batch slots' drafter context: slot sl's ring, a copy of the live one at its take
@@ -175,12 +178,41 @@ struct q4_df_cache {
         QR_CHECK(hipGetLastError());
     }
 
-    void fill(int c, int first_pos, int rows, hipStream_t stream) {
+    void fill(int c, int first_pos, int rows, hipStream_t stream, int src_row_off = 0) {
         auto & b = cards[c];
+        if (rows >= 1 && rows <= 8 && src_row_off == 0 && b.fill_graphs && b.fill_pos_d && b.fill_pos_h) {
+            if (!b.fill_graph[rows]) {
+                QR_CHECK(hipStreamSynchronize(stream));
+                const hipError_t err = qz_graph_capture(stream, hipStreamCaptureModeThreadLocal, b.fill_graph[rows], [&] {
+                    const int n = rows;
+                    auto project = [&](const qz_dev_tensor & w, float * dst) { proj(b, w, dst, n, stream); };
+                    df_context_quant<<<n * (input / 256), 256, 0, stream>>>(b.taps, b.codes, b.scales);
+                    project(*b.fc, b.enc);
+                    df_context_norm<<<n, 256, 0, stream>>>(b.enc, b.enc_norm, eps);
+                    df_context_quant<<<n * (D / 256), 256, 0, stream>>>(b.enc, b.codes, b.scales);
+                    for (int il = 0; il < layers; ++il) {
+                        project(*b.key[il], b.k);
+                        project(*b.value[il], b.v);
+                        df_context_key<<<dim3(1, n), 64, 0, stream>>>(b.k, b.key_norm[il], nullptr, b.freq, eps, 1, 0, b.fill_pos_d);
+                        df_kv_store<<<n, head, 0, stream>>>(b.k, b.v, b.ring_k + il * plane, b.ring_v + il * plane, 0, b.fill_pos_d);
+                    }
+                    return hipGetLastError();
+                });
+                if (err != hipSuccess) {
+                    b.fill_graphs = false;
+                }
+            }
+            if (b.fill_graphs && b.fill_graph[rows]) {
+                *b.fill_pos_h = first_pos;
+                QR_CHECK(hipMemcpyAsync(b.fill_pos_d, b.fill_pos_h, sizeof(int), hipMemcpyHostToDevice, stream));
+                QR_CHECK(hipGraphLaunch(b.fill_graph[rows], stream));
+                return;
+            }
+        }
         for (int offset = 0; offset < rows; offset += tile) {
             const int n = std::min(tile, rows - offset);
             auto project = [&](const qz_dev_tensor & w, float * dst) { proj(b, w, dst, n, stream); };
-            df_context_quant<<<n * (input / 256), 256, 0, stream>>>(b.taps + (size_t) offset * input, b.codes, b.scales);
+            df_context_quant<<<n * (input / 256), 256, 0, stream>>>(b.taps + (size_t) (src_row_off + offset) * input, b.codes, b.scales);
             project(*b.fc, b.enc);
             df_context_norm<<<n, 256, 0, stream>>>(b.enc, b.enc_norm, eps);
             df_context_quant<<<n * (D / 256), 256, 0, stream>>>(b.enc, b.codes, b.scales);

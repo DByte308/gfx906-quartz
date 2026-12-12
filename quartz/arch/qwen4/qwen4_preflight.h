@@ -28,11 +28,18 @@ inline bool q40_mtp_enabled() {
            (!q40_dflash2_enabled() || q40_switch_enabled()) && qz_env_int("QWEN4_PREFILL", 1) != 0;
 }
 
+inline bool q40_kv_q8_enabled() {
+    return qz_env_on("QZ_KV_Q8");
+}
+
 // Trunk KV, and for sparse attention the replicated raw and pooled keys, converted
 // indexer weights, and the query, score and keep buffers for prefill and decode.
 inline double q40_ctx_bytes(int ctx) {
     const int layers = q4_stage_attn(Q4_PP - 1) + (q40_mtp_enabled() ? 1 : 0);
-    const double kv = (double) layers * (HKV / 2) * HD * 2 * sizeof(__half) * ctx;
+    const double row_bytes = q40_kv_q8_enabled()
+        ? (double) (HD * sizeof(int8_t) + (HD / 32) * sizeof(__half))
+        : (double) (HD * sizeof(__half));
+    const double kv = (double) layers * (HKV / 2) * 2 * row_bytes * ctx;
     if (ctx <= QSA_FIRST) return kv;
     const int pools = ctx / CRATIO;
     const double keys = (double) layers * (ctx + pools) * IDXD * sizeof(__half);

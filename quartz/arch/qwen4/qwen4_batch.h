@@ -266,7 +266,7 @@ void q4_ctx::decode_batch(qz_req * const * rs, int n) {
     // the streams, shared by acceptance); a round without runs the batch megakernel, whose
     // taps fill the rings too
     static const bool wide_df = qz_env_int("QZ_Q4_WIDE_DF", 1) != 0;
-    const bool df_batch = wide_df && engine.df_cache && fast_draft && engine.Y[0].v8_ws && engine.Y[1].v8_ws;
+    const bool df_batch = Q4_PP == 1 && wide_df && engine.df_cache && fast_draft && engine.Y[0].v8_ws && engine.Y[1].v8_ws;
     double df_prop_ms = 0, df_fill_ms = 0;
     long df_props = 0, df_acc = 0, df_calls = 0, df_chk = 0, df_bad = 0, wide_rounds = 0;
     double df_ms_n[Q4_BMAX + 1] = {};
@@ -369,7 +369,7 @@ void q4_ctx::decode_batch(qz_req * const * rs, int n) {
         df_draft_dist dists[Q4_BMAX];
         int zof[Q4_BMAX];
         {
-            int nd = 0, dz[Q4_BMAX], anc[Q4_BMAX], dpos[Q4_BMAX];
+            int nd = 0, dz[Q4_BMAX], anc[Q4_BMAX], dpos[Q4_BMAX], dmin[Q4_BMAX];
             const __half * rk[Q4_BMAX][2], * rv[Q4_BMAX][2];
             df_samp_cfg scfg[Q4_BMAX];
             const df_samp_cfg * sc[Q4_BMAX];
@@ -394,10 +394,12 @@ void q4_ctx::decode_batch(qz_req * const * rs, int n) {
                     for (int r = 0; r < DFF_P; ++r) f.u[r] = uf(b.sp.rng);
                     f.q_temp_scale = 1.0f;   // the stream's temperature (0.8 and 1.25 measured no better)
                     f.q_unfiltered = 0;
+                    f.keyed = b.sp.keyed ? 1 : 0;
+                    f.seed = b.ms.seed;
                     sc[nd] = &f;
                     any_sc = true;
                 }
-                dz[nd] = j; anc[nd] = b.anchor; dpos[nd] = b.pos;
+                dz[nd] = j; anc[nd] = b.anchor; dpos[nd] = b.pos; dmin[nd] = bs[b.set].dfb;
                 for (int c = 0; c < 2; ++c) {
                     rk[nd][c] = engine.df_cache->cards[c].slot_k[b.set];
                     rv[nd][c] = engine.df_cache->cards[c].slot_v[b.set];
@@ -406,14 +408,14 @@ void q4_ctx::decode_batch(qz_req * const * rs, int n) {
             }
             if (nd) {
                 const auto p0 = std::chrono::steady_clock::now();
-                const char * emb_v[2] = {reinterpret_cast<const char *>(engine.C[0].emb_v), reinterpret_cast<const char *>(engine.C[1].emb_v)};
-                const __half * emb_s[2] = {engine.C[0].emb_s, engine.C[1].emb_s};
-                const char * out_v[2] = {reinterpret_cast<const char *>(engine.C[0].out_w.v), reinterpret_cast<const char *>(engine.C[1].out_w.v)};
-                const __half * out_s[2] = {engine.C[0].out_w.s, engine.C[1].out_w.s};
+                const char * emb_v[2] = {reinterpret_cast<const char *>(engine.C[Q4_HEAD0].emb_v), reinterpret_cast<const char *>(engine.C[Q4_HEAD0 + 1].emb_v)};
+                const __half * emb_s[2] = {engine.C[Q4_HEAD0].emb_s, engine.C[Q4_HEAD0 + 1].emb_s};
+                const char * out_v[2] = {reinterpret_cast<const char *>(engine.C[Q4_HEAD0].out_w.v), reinterpret_cast<const char *>(engine.C[Q4_HEAD0 + 1].out_w.v)};
+                const __half * out_s[2] = {engine.C[Q4_HEAD0].out_w.s, engine.C[Q4_HEAD0 + 1].out_w.s};
                 const double * inv_freq[2] = {engine.df_cache->cards[0].freq, engine.df_cache->cards[1].freq};
                 std::array<int, DFF_P> drafts[Q4_BMAX];
                 if (!fast_draft->propose_streams(nd, anc, dpos, emb_v, emb_s, out_v, out_s, inv_freq, rk, rv, drafts,
-                                                        any_sc ? sc : nullptr, dists)) {
+                                                        any_sc ? sc : nullptr, dists, dmin)) {
                     throw qr_error{};
                 }
                 const double pms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - p0).count();
@@ -430,7 +432,7 @@ void q4_ctx::decode_batch(qz_req * const * rs, int n) {
                     for (int z = 0; z < nd; ++z) {
                         std::array<int, DFF_P> ref{};
                         df_draft_dist rd{};
-                        if (!fast_draft->propose_checked(anc[z], dpos[z], emb_v, emb_s, out_v, out_s, inv_freq, rk[z], rv[z], ref, sc[z], &rd))
+                        if (!fast_draft->propose_checked(anc[z], dpos[z], emb_v, emb_s, out_v, out_s, inv_freq, rk[z], rv[z], ref, sc[z], &rd, dmin[z]))
                             throw qr_error{};
                         df_chk++;
                         bool same = ref == drafts[z];
@@ -447,8 +449,6 @@ void q4_ctx::decode_batch(qz_req * const * rs, int n) {
                 }
                 for (int z = 0; z < nd; ++z) {
                     const int j = dz[z];
-                    if (L[j]->smp && L[j]->sp.keyed)   // the drafts with the stream's noise (as solo)
-                        q4_keyed_drafts(L[j]->ms.seed, L[j]->pos + 1, dists[z], drafts[z].data(), DFF_P);
                     for (int k = 1; k < nrow[j]; ++k) vtoks[r0[j] + k] = drafts[z][k - 1];
                 }
             }
@@ -479,7 +479,7 @@ void q4_ctx::decode_batch(qz_req * const * rs, int n) {
         if (df_batch) engine.wide_init();   // its taps buffer (w_taps) for the megakernel rounds too
         bool any_draft = false;
         for (int j = 0; j < S; ++j) any_draft |= nrow[j] >= 2;
-        const bool wide = df_batch ? any_draft : (wide_min > 0 && S >= wide_min && engine.Y[0].v8_ws && engine.Y[1].v8_ws);
+        const bool wide = df_batch ? any_draft : (Q4_PP == 1 && wide_min > 0 && S >= wide_min && engine.Y[0].v8_ws && engine.Y[1].v8_ws);
         if (wide) {
             engine.wide_round(S, slots, nrow, vtoks, poses, prev1, prev2, nrep, best_toks, df_batch, any_smp);
         } else {
@@ -869,7 +869,7 @@ void q4_ctx::mschk(int anchor, int pos) {
     for (int i = 0; i < 4; ++i) {
         const int T = Ts[i];
         if (!E.Y[H].rows[T - 1].R) continue;                       // rows not allocated
-        const bool v8 = Q4_PP == 1 && (T == V8_T || T == 4) && E.Y[0].v8_ws && E.Y[1].v8_ws;
+        const bool v8 = (T == V8_T || T == 4) && E.Y[0].v8_ws && E.Y[QZ_NC - 1].v8_ws;
         if (T == 8 && !v8) continue;
         restore();
         int best[Q4_TMAX] = {};
@@ -972,7 +972,7 @@ void q4_ctx::mschk(int anchor, int pos) {
                 tline += b;
             }
             // the same rows through the verify rounds (QZ_Q4_PF_WIDE's path)
-            if (E.use_verify && E.Y[0].v8_ws && E.Y[1].v8_ws)
+            if (Q4_PP == 1 && E.use_verify && E.Y[0].v8_ws && E.Y[1].v8_ws)
                 for (int m : {2, 4, 8, 16, 32, 48, 64}) {
                     snprintf(b, sizeof b, " V%d %.2f", m, timed([&] {
                         engine.chunk_verify(ct.data(), pos, m);
@@ -1349,7 +1349,7 @@ void q4_ctx::mschk(int anchor, int pos) {
     // the graph verifier's T8 round on that stream's tokens (rows past the stream's are
     // causal, so the first T match), and its second round at the same n_rep. Then the
     // replay round's time per shape and the first round's for 16-row shapes (graph, median of 5).
-    if (mschk_mode == 7 && E.Y[0].v8_ws && E.Y[1].v8_ws && E.use_batch && pos + QW_G < E.capacity && n > 64) {
+    if (Q4_PP == 1 && mschk_mode == 7 && E.Y[0].v8_ws && E.Y[1].v8_ws && E.use_batch && pos + QW_G < E.capacity && n > 64) {
         const auto own_tail = [&](int j) {
             for (int lp = pos >> 6; lp <= (pos + QW_G - 1) >> 6 && lp < (int) bs[j].tab.size(); ++lp) {
                 const int p = bs[j].tab[lp];

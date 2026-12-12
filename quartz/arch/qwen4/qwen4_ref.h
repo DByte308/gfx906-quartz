@@ -127,6 +127,8 @@ struct qr_card {
     // state
     float * gdn_hist[NL] = {}, * gdn_state[NL] = {};
     __half * kc[NLA] = {}, * vc[NLA] = {};
+    int8_t * kc_q[NLA] = {}, * vc_q[NLA] = {};
+    __half * kc_s[NLA] = {}, * vc_s[NLA] = {};
     float * recurrent = nullptr, * ple_hist = nullptr;
     int pool_pages = 0;            // physical 64-row pages (last page is unmapped sink)
     int * ptab_d = nullptr;        // device page table [n_logical]
@@ -167,6 +169,7 @@ struct qr_engine {
     int capacity = QR_MAXCTX;
     bool sparse_attention = false;
     bool use_mtp = false;
+    bool kv_q8 = false;
 
     struct allocation {
         int device;
@@ -212,6 +215,8 @@ struct qr_engine {
     void on(int c) { QR_CHECK(hipSetDevice(C[c].dev)); }
 
     bool load(const char * model, const qz_gguf & g) {
+        kv_q8 = q40_kv_q8_enabled();
+        if (kv_q8) fprintf(stderr, "qwen4: Q8_0 block-32 KV cache enabled (272 B/row vs 512 B/row fp16)\n");
         std::vector<qz_load_target> targets;
         for (int c = 0; c < QZ_NC; c++) {
             qr_card & K = C[c];
@@ -270,8 +275,15 @@ struct qr_engine {
                     l.wo = qr_q8(L, bn(il, "attn_output.weight"));
                     l.qn = qr_f32(L, bn(il, "attn_q_norm.weight"));
                     l.kn = qr_f32(L, bn(il, "attn_k_norm.weight"));
-                    K.kc[il] = alloc<__half>(pool_rows * HD);
-                    K.vc[il] = alloc<__half>(pool_rows * HD);
+                    if (kv_q8) {
+                        K.kc_q[il] = alloc<int8_t>(pool_rows * HD);
+                        K.kc_s[il] = alloc<__half>(pool_rows * (HD / 32));
+                        K.vc_q[il] = alloc<int8_t>(pool_rows * HD);
+                        K.vc_s[il] = alloc<__half>(pool_rows * (HD / 32));
+                    } else {
+                        K.kc[il] = alloc<__half>(pool_rows * HD);
+                        K.vc[il] = alloc<__half>(pool_rows * HD);
+                    }
                     if (sparse_attention) {
                         auto weight = [&](const char * name, int rows, const uint16_t *& raw_out) {
                             const int n = rows * D;
@@ -388,8 +400,13 @@ struct qr_engine {
         gemv(K, l.wq, K.qg, l.wq.N);
         gemv(K, l.wk, K.kr, HD);
         gemv(K, l.wv, K.vr, HD);
-        qr_attn_prep<<<QR_HQL + 1, HD>>>(K.qg, K.kr, K.vr, l.qn, l.kn, K.kc[il], K.vc[il], pos, hp.rope_base, hp.eps);
-        qr_attn<<<QR_HQL, HD, (size_t) (pos + 1) * 4>>>(K.qg, K.kc[il], K.vc[il], pos, K.ao);
+        if (kv_q8) {
+            qr_attn_prep_q8<<<QR_HQL + 1, HD>>>(K.qg, K.kr, K.vr, l.qn, l.kn, K.kc_q[il], K.kc_s[il], K.vc_q[il], K.vc_s[il], pos, hp.rope_base, hp.eps);
+            qr_attn_q8<<<QR_HQL, HD, (size_t) (pos + 1) * 4>>>(K.qg, K.kc_q[il], K.kc_s[il], K.vc_q[il], K.vc_s[il], pos, K.ao);
+        } else {
+            qr_attn_prep<<<QR_HQL + 1, HD>>>(K.qg, K.kr, K.vr, l.qn, l.kn, K.kc[il], K.vc[il], pos, hp.rope_base, hp.eps);
+            qr_attn<<<QR_HQL, HD, (size_t) (pos + 1) * 4>>>(K.qg, K.kc[il], K.vc[il], pos, K.ao);
+        }
         quant(K, K.ao, QR_HQL * HD);
         gemv(K, l.wo, K.part, D);
     }

@@ -94,7 +94,8 @@ __global__ void df_context_norm(float * x, const float * weight, float eps) {
 // (a, b) -> (a*cos - b*sin, a*sin + b*cos). Compute the phase in F64
 // so large absolute positions do not amplify rounding of the frequencies.
 __global__ void df_context_key(float * k, const float * weight, const int * positions,
-                               const double * inv_freq, float eps, int n_heads, int first_pos) {
+                               const double * inv_freq, float eps, int n_heads, int first_pos,
+                               const int * first_pos_d = nullptr) {
     const int r = threadIdx.x;
     float * kh = k + ((size_t) blockIdx.y * n_heads + blockIdx.x) * 128;
     const float a = kh[r];
@@ -103,7 +104,8 @@ __global__ void df_context_key(float * k, const float * weight, const int * posi
     const float s = sqrtf(sum / 128.0f + eps);
     const float an = a / s * weight[r];
     const float bn = b / s * weight[r + 64];
-    const int pos = positions ? positions[blockIdx.y] : first_pos + (int) blockIdx.y;
+    const int fp = first_pos_d ? *first_pos_d : first_pos;
+    const int pos = positions ? positions[blockIdx.y] : fp + (int) blockIdx.y;
     const double theta = pos * inv_freq[r];
     double sin_theta, cos_theta;
     sincos(theta, &sin_theta, &cos_theta);
