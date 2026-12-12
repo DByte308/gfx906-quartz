@@ -933,8 +933,9 @@ __global__ void __launch_bounds__(512, 1) p4_flash2(
         const int * __restrict__ ptab = nullptr,
         const int8_t * __restrict__ kv_kq = nullptr, const __half * __restrict__ kv_ks = nullptr,
         const int8_t * __restrict__ kv_vq = nullptr, const __half * __restrict__ kv_vs = nullptr) {
-    constexpr int KT = 16, KS = 264, NW = 8, NT = 512, DW = 256 / NW, QB = 64, QL = 2, KG = 2, KL = KT / KG;
+    constexpr int KT = 16, KS = 264, KSQ = 272, NW = 8, NT = 512, DW = 256 / NW, QB = 64, QL = 2, KG = 2, KL = KT / KG;
     __shared__ __attribute__((aligned(16))) __half Ks[KT * KS], Vs[KT * KS];
+    __shared__ __attribute__((aligned(16))) __half Ks_s[KT][NW];
     __shared__ __attribute__((aligned(16))) float Sp[NW][QB][KT];
     auto spc = [](int q, int c) { return c ^ ((q >> 1) & 3); };
     auto qkey = [](int kg, int j) { return kg * KL + j; };
@@ -947,12 +948,25 @@ __global__ void __launch_bounds__(512, 1) p4_flash2(
     const int kmax = p0 + min(m0 + QB - 1, n - 1);
     const int qg_i = lane / KG, kg = lane % KG;
     p4_h2 qv[QL][DW / 2];
+    uint32_t qv_q[QL][8];
+    float qv_s[QL];
     #pragma unroll
     for (int r = 0; r < QL; r++) {
         const int m = m0 + qg_i + (QB / QL) * r;
-        const p4_h2 * src = (const p4_h2 *) (q16 + ((size_t) (m < n ? m : 0) * QR_HQL + h) * HD + w * DW);
-        #pragma unroll
-        for (int i = 0; i < DW / 2; i++) qv[r][i] = m < n ? src[i] : p4_h2{ 0, 0 };
+        const __half * src_h = q16 + ((size_t) (m < n ? m : 0) * QR_HQL + h) * HD + w * DW;
+        if constexpr (KV_Q8) {
+            if (m < n) {
+                qv_s[r] = __half2float(q4_quant_q_block32_h(src_h, qv_q[r]));
+            } else {
+                #pragma unroll
+                for (int i = 0; i < 8; i++) qv_q[r][i] = 0u;
+                qv_s[r] = 0.f;
+            }
+        } else {
+            const p4_h2 * src = (const p4_h2 *) src_h;
+            #pragma unroll
+            for (int i = 0; i < DW / 2; i++) qv[r][i] = m < n ? src[i] : p4_h2{ 0, 0 };
+        }
     }
     const int sq = t >> 3, sqpos = p0 + m0 + sq;
     float mx = -INFINITY, l = 0.f;
@@ -1014,11 +1028,16 @@ __global__ void __launch_bounds__(512, 1) p4_flash2(
         }
     };
     auto storeK = [&]() {
+        int8_t * Ksq = (int8_t *) Ks;
         #pragma unroll
         for (int u = 0; u < LPT; u++) {
             const int idx = t + u * NT, lk = idx >> 5, lc = (idx & 31) * 8;
-            if constexpr (KV_Q8) *(uint4 *) &Ks[lk * KS + kcol(lk, lc)] = q4_kv_dequant8(nk_q[u], nk_s[u]);
-            else *(uint4 *) &Ks[lk * KS + kcol(lk, lc)] = nk[u];
+            if constexpr (KV_Q8) {
+                *(uint2 *) &Ksq[lk * KSQ + lc] = nk_q[u];
+                if ((lc & 31) == 0) Ks_s[lk][lc >> 5] = nk_s[u];
+            } else {
+                *(uint4 *) &Ks[lk * KS + kcol(lk, lc)] = nk[u];
+            }
         }
     };
     const int * tl = tiles ? tiles + (size_t) (m0 / QB) * tstride : nullptr;
@@ -1049,7 +1068,22 @@ __global__ void __launch_bounds__(512, 1) p4_flash2(
             for (int r = 0; r < QL; r++)
                 #pragma unroll
                 for (int j = 0; j < KL; j++) s[r][j] = 0.f;
-            {
+            if constexpr (KV_Q8) {
+                const int8_t * Ksq = (const int8_t *) Ks;
+                const uint4 qa0 = make_uint4(qv_q[0][0], qv_q[0][1], qv_q[0][2], qv_q[0][3]);
+                const uint4 qb0 = make_uint4(qv_q[0][4], qv_q[0][5], qv_q[0][6], qv_q[0][7]);
+                const uint4 qa1 = make_uint4(qv_q[1][0], qv_q[1][1], qv_q[1][2], qv_q[1][3]);
+                const uint4 qb1 = make_uint4(qv_q[1][4], qv_q[1][5], qv_q[1][6], qv_q[1][7]);
+                #pragma unroll
+                for (int j = 0; j < KL; j++) {
+                    const int row = qkey(kg, j);
+                    const uint4 k0 = *(const uint4 *) &Ksq[row * KSQ + w * DW + 0];
+                    const uint4 k1 = *(const uint4 *) &Ksq[row * KSQ + w * DW + 16];
+                    const float ks = __half2float(Ks_s[row][w]);
+                    s[0][j] = (float) q4_dot32_q8(qa0, qb0, k0, k1) * (qv_s[0] * ks);
+                    s[1][j] = (float) q4_dot32_q8(qa1, qb1, k0, k1) * (qv_s[1] * ks);
+                }
+            } else {
                 constexpr int NS = DW / 8 * KL;
                 // Load one score fragment at a time to limit VGPR pressure.
                 #pragma unroll
@@ -1173,6 +1207,7 @@ __global__ void __launch_bounds__(256, 3) p4_flash_gather(
         const int8_t * __restrict__ kv_vq = nullptr, const __half * __restrict__ kv_vs = nullptr) {
     __shared__ __attribute__((aligned(16))) __half buf[Q4_FL_TP * (HD / 2)];
     __shared__ __attribute__((aligned(16))) __half pw[QR_HQL * Q4_FL_TP];
+    __shared__ __attribute__((aligned(16))) __half ks_buf[KV_Q8 ? Q4_FL_TP * (HD / 32) : 1];
     __shared__ int s_pbase[QSA_KEEP + 1];
     __builtin_amdgcn_s_dcache_inv();
     const int r = blockIdx.x;
@@ -1193,47 +1228,64 @@ __global__ void __launch_bounds__(256, 3) p4_flash_gather(
     float m_run0 = Q4_FBIG, l_ln0 = 0.f, a00 = 0.f, a01 = 0.f, a02 = 0.f, a03 = 0.f;
     float m_run1 = Q4_FBIG, l_ln1 = 0.f, a10 = 0.f, a11 = 0.f, a12 = 0.f, a13 = 0.f;
     if (ntile > 0) {
+        int qq0_lane = 0, qq1_lane = 0;
+        float qs0_lane = 0.f, qs1_lane = 0.f;
+        if constexpr (KV_Q8) {
+            const int qb = lane >> 3, qi = lane & 7;
+            uint32_t qblk[8];
+            qs0_lane = __half2float(q4_quant_q_block32_h(qrow0 + qb * 32, qblk));
+            qq0_lane = (int) (qi == 0 ? qblk[0] : qi == 1 ? qblk[1] : qi == 2 ? qblk[2] : qi == 3 ? qblk[3]
+                            : qi == 4 ? qblk[4] : qi == 5 ? qblk[5] : qi == 6 ? qblk[6] : qblk[7]);
+            qs1_lane = __half2float(q4_quant_q_block32_h(qrow1 + qb * 32, qblk));
+            qq1_lane = (int) (qi == 0 ? qblk[0] : qi == 1 ? qblk[1] : qi == 2 ? qblk[2] : qi == 3 ? qblk[3]
+                            : qi == 4 ? qblk[4] : qi == 5 ? qblk[5] : qi == 6 ? qblk[6] : qblk[7]);
+        }
         if (tid < nkp) s_pbase[tid] = q4_phys_row(ptab, glist[1 + tid] * CRATIO);
         if (tid + 256 < nkp) s_pbase[tid + 256] = q4_phys_row(ptab, glist[1 + tid + 256] * CRATIO);
         if (tid == 0) s_pbase[nkp] = (plim > c4) ? q4_phys_row(ptab, c4) : 0;
         __syncthreads();
         const int kp0 = tid >> 3, kp1 = kp0 + 32, kc = tid & 7;
+        const int kp_q8 = tid >> 2, kc_q8 = tid & 3;
         const int vk = tid >> 4, vc = tid & 15;
         cy_v4 rk0, rk1, rk2, rk3;
+        uint4 kq4_0, kq4_1, kq4_2, kq4_3;
         uint2 rq0, rq1, rq2, rq3;
         __half rs0, rs1, rs2, rs3;
         auto to_v4 = [](uint4 u) { return cy_v4{ u.x, u.y, u.z, u.w }; };
 #define PF_LOAD_K(tl_, doff_) do { \
-            const int pk0_ = min((tl_) * Q4_FL_TP + kp0, npv - 1); \
-            const int pk1_ = min((tl_) * Q4_FL_TP + kp1, npv - 1); \
-            const int r0_ = s_pbase[pk0_ >> 2] + (pk0_ & 3); \
-            const int r1_ = s_pbase[pk1_ >> 2] + (pk1_ & 3); \
             if constexpr (KV_Q8) { \
-                const int8_t * s0_ = kv_kq + (size_t) r0_ * HD + (doff_) + kc * 8; \
-                const int8_t * s1_ = kv_kq + (size_t) r1_ * HD + (doff_) + kc * 8; \
-                const int b0_ = ((doff_) >> 5) + (kc >> 2); \
-                rq0 = *(const uint2 *) (s0_); rq1 = *(const uint2 *) (s0_ + 64); \
-                rq2 = *(const uint2 *) (s1_); rq3 = *(const uint2 *) (s1_ + 64); \
-                rs0 = kv_ks[(size_t) r0_ * (HD / 32) + b0_]; \
-                rs1 = kv_ks[(size_t) r0_ * (HD / 32) + b0_ + 2]; \
-                rs2 = kv_ks[(size_t) r1_ * (HD / 32) + b0_]; \
-                rs3 = kv_ks[(size_t) r1_ * (HD / 32) + b0_ + 2]; \
+                const int pk_ = min((tl_) * Q4_FL_TP + kp_q8, npv - 1); \
+                const int r_ = s_pbase[pk_ >> 2] + (pk_ & 3); \
+                const int8_t * s_ = kv_kq + (size_t) r_ * HD + kc_q8 * 64; \
+                kq4_0 = *(const uint4 *) (s_ + 0);  kq4_1 = *(const uint4 *) (s_ + 16); \
+                kq4_2 = *(const uint4 *) (s_ + 32); kq4_3 = *(const uint4 *) (s_ + 48); \
+                rs0 = kv_ks[(size_t) r_ * (HD / 32) + kc_q8 * 2 + 0]; \
+                rs1 = kv_ks[(size_t) r_ * (HD / 32) + kc_q8 * 2 + 1]; \
             } else { \
+                const int pk0_ = min((tl_) * Q4_FL_TP + kp0, npv - 1); \
+                const int pk1_ = min((tl_) * Q4_FL_TP + kp1, npv - 1); \
+                const int r0_ = s_pbase[pk0_ >> 2] + (pk0_ & 3); \
+                const int r1_ = s_pbase[pk1_ >> 2] + (pk1_ & 3); \
                 const __half * s0_ = kv_k + (size_t) r0_ * HD + (doff_) + kc * 8; \
                 const __half * s1_ = kv_k + (size_t) r1_ * HD + (doff_) + kc * 8; \
                 rk0 = *(const cy_v4 *) (s0_); rk1 = *(const cy_v4 *) (s0_ + 64); \
                 rk2 = *(const cy_v4 *) (s1_); rk3 = *(const cy_v4 *) (s1_ + 64); \
             } } while (0)
 #define PF_STORE_K() do { \
-            const int x_ = kp0 & 7; \
-            __half * d0_ = buf + kp0 * (HD / 2); \
-            __half * d1_ = buf + kp1 * (HD / 2); \
             if constexpr (KV_Q8) { \
-                *(cy_v4 *) (d0_ + ((kc ^ x_) * 8)) = to_v4(q4_kv_dequant8(rq0, rs0)); \
-                *(cy_v4 *) (d0_ + (((kc + 8) ^ x_) * 8)) = to_v4(q4_kv_dequant8(rq1, rs1)); \
-                *(cy_v4 *) (d1_ + ((kc ^ x_) * 8)) = to_v4(q4_kv_dequant8(rq2, rs2)); \
-                *(cy_v4 *) (d1_ + (((kc + 8) ^ x_) * 8)) = to_v4(q4_kv_dequant8(rq3, rs3)); \
+                const int x_ = kp_q8 & 7; \
+                int8_t * d_ = (int8_t *) buf + kp_q8 * HD; \
+                const int c0_ = kc_q8 * 4; \
+                *(uint4 *) (d_ + (((c0_ + 0) ^ x_) * 16)) = kq4_0; \
+                *(uint4 *) (d_ + (((c0_ + 1) ^ x_) * 16)) = kq4_1; \
+                *(uint4 *) (d_ + (((c0_ + 2) ^ x_) * 16)) = kq4_2; \
+                *(uint4 *) (d_ + (((c0_ + 3) ^ x_) * 16)) = kq4_3; \
+                ks_buf[kp_q8 * (HD / 32) + kc_q8 * 2 + 0] = rs0; \
+                ks_buf[kp_q8 * (HD / 32) + kc_q8 * 2 + 1] = rs1; \
             } else { \
+                const int x_ = kp0 & 7; \
+                __half * d0_ = buf + kp0 * (HD / 2); \
+                __half * d1_ = buf + kp1 * (HD / 2); \
                 *(cy_v4 *) (d0_ + ((kc ^ x_) * 8)) = rk0; *(cy_v4 *) (d0_ + (((kc + 8) ^ x_) * 8)) = rk1; \
                 *(cy_v4 *) (d1_ + ((kc ^ x_) * 8)) = rk2; *(cy_v4 *) (d1_ + (((kc + 8) ^ x_) * 8)) = rk3; \
             } } while (0)
@@ -1338,16 +1390,56 @@ __global__ void __launch_bounds__(256, 3) p4_flash_gather(
         };
         PF_LOAD_K(0, 0);
         for (int tl = 0; tl < ntile; tl++) {
-            PF_STORE_K();
-            __syncthreads();
-            PF_LOAD_K(tl, 128);
             float s00 = 0.f, s01 = 0.f, s10 = 0.f, s11 = 0.f;
-            qk_half(0, s00, s01, s10, s11);
-            __syncthreads();
-            PF_STORE_K();
-            __syncthreads();
-            PF_LOAD_V(tl, 0);
-            qk_half(128, s00, s01, s10, s11);
+            if constexpr (KV_Q8) {
+                // Single-pass full 64x256 INT8 K in LDS (zero K dequant, 2 fewer barriers/tile, 53.6 TOPS sdot4!)
+                PF_STORE_K();
+                __syncthreads();
+                PF_LOAD_V(tl, 0);
+                const int8_t * kr = (const int8_t *) buf + lane * HD;
+                const int sw = lane & 7;
+                #pragma unroll 1
+                for (int b = 0; b < 8; ++b) {
+                    const uint4 k0 = *(const uint4 *) (kr + (((b * 2 + 0) ^ sw) * 16));
+                    const uint4 k1 = *(const uint4 *) (kr + (((b * 2 + 1) ^ sw) * 16));
+                    const float ks = __half2float(ks_buf[lane * (HD / 32) + b]);
+                    const int b8 = b * 8;
+                    const uint4 qa0 = make_uint4(
+                        (unsigned int) __builtin_amdgcn_readlane(qq0_lane, b8 + 0),
+                        (unsigned int) __builtin_amdgcn_readlane(qq0_lane, b8 + 1),
+                        (unsigned int) __builtin_amdgcn_readlane(qq0_lane, b8 + 2),
+                        (unsigned int) __builtin_amdgcn_readlane(qq0_lane, b8 + 3));
+                    const uint4 qb0 = make_uint4(
+                        (unsigned int) __builtin_amdgcn_readlane(qq0_lane, b8 + 4),
+                        (unsigned int) __builtin_amdgcn_readlane(qq0_lane, b8 + 5),
+                        (unsigned int) __builtin_amdgcn_readlane(qq0_lane, b8 + 6),
+                        (unsigned int) __builtin_amdgcn_readlane(qq0_lane, b8 + 7));
+                    const float qs0 = cy_rl(qs0_lane, b8);
+                    s00 += (float) q4_dot32_q8(qa0, qb0, k0, k1) * (qs0 * ks);
+                    const uint4 qa1 = make_uint4(
+                        (unsigned int) __builtin_amdgcn_readlane(qq1_lane, b8 + 0),
+                        (unsigned int) __builtin_amdgcn_readlane(qq1_lane, b8 + 1),
+                        (unsigned int) __builtin_amdgcn_readlane(qq1_lane, b8 + 2),
+                        (unsigned int) __builtin_amdgcn_readlane(qq1_lane, b8 + 3));
+                    const uint4 qb1 = make_uint4(
+                        (unsigned int) __builtin_amdgcn_readlane(qq1_lane, b8 + 4),
+                        (unsigned int) __builtin_amdgcn_readlane(qq1_lane, b8 + 5),
+                        (unsigned int) __builtin_amdgcn_readlane(qq1_lane, b8 + 6),
+                        (unsigned int) __builtin_amdgcn_readlane(qq1_lane, b8 + 7));
+                    const float qs1 = cy_rl(qs1_lane, b8);
+                    s10 += (float) q4_dot32_q8(qa1, qb1, k0, k1) * (qs1 * ks);
+                }
+            } else {
+                PF_STORE_K();
+                __syncthreads();
+                PF_LOAD_K(tl, 128);
+                qk_half(0, s00, s01, s10, s11);
+                __syncthreads();
+                PF_STORE_K();
+                __syncthreads();
+                PF_LOAD_V(tl, 0);
+                qk_half(128, s00, s01, s10, s11);
+            }
             const int p = tl * Q4_FL_TP + lane;
             {
                 const float s = p < npv ? (s00 + s01) * SC : Q4_FBIG;
