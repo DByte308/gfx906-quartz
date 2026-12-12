@@ -347,7 +347,7 @@ struct qr_engine {
             while (lr < le && !K.ly[lr].recr) ++lr;
             while (la < le &&  K.ly[la].recr) ++la;
             const qr_layer & l0 = K.ly[lr];
-            if (l0.qkvz.N != QR_CCHL + QR_HVL * SS || l0.ge.N != NE * FFE / 2 || l0.de.K != FFE / 2 || l0.de.N != NE * D || l0.ssm_out.K != QR_HVL * SS
+            if (l0.qkvz.N != QR_CCHL + QR_HVL * SS || l0.ge.N != NE * FFE / Q4_TP || l0.de.K != FFE / Q4_TP || l0.de.N != NE * D || l0.ssm_out.K != QR_HVL * SS
                 || K.ly[la].wq.N != QR_HQL * 2 * HD || K.ly[la].wo.K != QR_HQL * HD) {
                 fprintf(stderr, "qwen4 m2: card %d slice shapes: qkvz %d ge %d de %dx%d ssm_out K %d wq %d wo K %d\n", c,
                         l0.qkvz.N, l0.ge.N, l0.de.K, l0.de.N, l0.ssm_out.K, K.ly[la].wq.N, K.ly[la].wo.K);
@@ -359,8 +359,8 @@ struct qr_engine {
             K.aq = alloc<int8_t>(HCD, false); K.as = alloc<float>(HCD / 32);
             K.y = alloc<float>(l0.qkvz.N); K.bav = alloc<float>(2 * QR_HVL); K.conv = alloc<float>(QR_CCHL); K.core = alloc<float>(QR_HVL * SS); K.fo = alloc<float>(QR_HVL * SS);
             K.qg = alloc<float>(QR_HQL * 2 * HD); K.kr = alloc<float>(HD); K.vr = alloc<float>(HD); K.ao = alloc<float>(QR_HQL * HD);
-            K.logits_r = alloc<float>(NE); K.g = alloc<float>(NE_USED * FFE / 2); K.u = alloc<float>(NE_USED * FFE / 2); K.act = alloc<float>(NE_USED * FFE / 2);
-            K.yd = alloc<float>((size_t) NE_USED * D); K.g2 = alloc<float>(FFS / 2); K.u2 = alloc<float>(FFS / 2); K.act2 = alloc<float>(FFS / 2);
+            K.logits_r = alloc<float>(NE); K.g = alloc<float>(NE_USED * FFE / Q4_TP); K.u = alloc<float>(NE_USED * FFE / Q4_TP); K.act = alloc<float>(NE_USED * FFE / Q4_TP);
+            K.yd = alloc<float>((size_t) NE_USED * D); K.g2 = alloc<float>(FFS / Q4_TP); K.u2 = alloc<float>(FFS / Q4_TP); K.act2 = alloc<float>(FFS / Q4_TP);
             K.ys = alloc<float>(D); K.sg = alloc<float>(1); K.wts = alloc<float>(NE_USED);
             K.ids = alloc<int>(NE_USED, false);
             K.emb = alloc<float>(PLE_HEADS * PLE_DIM); K.key = alloc<float>(HCD); K.val = alloc<float>(D); K.pgate = alloc<float>(HC);

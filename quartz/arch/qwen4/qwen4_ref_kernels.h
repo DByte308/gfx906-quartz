@@ -183,7 +183,7 @@ __global__ void qr_swiglu(const float * g, const float * u, float * act, int n) 
 }
 
 // ---- GDN (one card's heads: HK / 2 k heads, HV / 2 v heads)
-constexpr int QR_HKL = HK / 2, QR_HVL = HV / 2;
+constexpr int QR_HKL = HK / Q4_TP, QR_HVL = HV / Q4_TP;
 constexpr int QR_CCHL = 2 * QR_HKL * SS + QR_HVL * SS;   // local conv channels q | k | v
 
 // the causal conv over the qkv rows: out = silu(w0 h[t-3] + w1 h[t-2] + w2 h[t-1] + w3 x),
@@ -230,7 +230,7 @@ __global__ void qr_gdn_step(const float * conv, const float * z, const float * b
 }
 
 // ---- attention (one card: HQ / 2 q heads, one kv head)
-constexpr int QR_HQL = HQ / 2;
+constexpr int QR_HQL = HQ / Q4_TP;
 
 // Split-plane Q8_0 block-32 KV cache helpers (256 int8 values + 8 fp16 scales = 272 B/row).
 __device__ __forceinline__ void q4_kv_store_q8(float v, int8_t * __restrict__ q, __half * __restrict__ s, size_t pr, int t) {

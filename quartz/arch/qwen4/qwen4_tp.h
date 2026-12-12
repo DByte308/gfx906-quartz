@@ -56,8 +56,10 @@ static inline bool q40_tp_spec(const char * name, int card, int nc, int64_t ne1,
         for (int j = 0; j < vl; j++) q40_range(s.cols, q40_vhead(c, j, nc) * (SS / 32), SS / 32);
     } else if (is("attn_q.weight")) {                 // 16 heads x (256 q + 256 gate)
         q40_range(s.rows, AQ / nc * c, AQ / nc);
-    } else if (is("attn_k.weight") || is("attn_v.weight")) {   // 2 kv heads x 256
-        q40_range(s.rows, AKV / nc * c, AKV / nc);
+    } else if (is("attn_k.weight") || is("attn_v.weight")) {   // 2 kv heads x 256 (pair-replicated when nc > HKV)
+        const int kvn = nc > HKV ? HKV : nc;
+        const int kvc = nc > HKV ? (c * HKV / nc) : c;
+        q40_range(s.rows, AKV / kvn * kvc, AKV / kvn);
     } else if (is("attn_output.weight")) {            // contraction: 128 blocks of 32
         q40_range(s.cols, HQ * HD / 32 / nc * c, HQ * HD / 32 / nc);
     } else if (is("ffn_gate_exps.weight") || is("ffn_up_exps.weight")) {   // rows: expert e's FFE rows at e * FFE
@@ -74,16 +76,23 @@ static inline bool q40_tp_spec(const char * name, int card, int nc, int64_t ne1,
     return true;
 }
 
-// Pipeline-parallel pairs (2x2 when QZ_NC == 4: two TP2 pairs, layers [0,21) on cards 0,1
-// and layers [21,40) + MTP + LM head on cards 2,3). When QZ_NC == 2 (Q4_PP == 1), all
-// stage helpers constant-fold away with zero overhead on the TP2 build.
-constexpr int Q4_PP     = QZ_NC / 2;
-constexpr int Q4_SPLIT  = 21;
+// Pipeline-parallel pairs (2x2 when QZ_NC == 4 without QZ_QWEN4_TP4) or true 4-way TP4
+// (Q4_TP == 4, Q4_PP == 1 when QZ_NC == 4 && QZ_QWEN4_TP4). When Q4_PP == 1, all stage
+// helpers constant-fold away with zero overhead.
+#if QZ_NC == 4 && defined(QZ_QWEN4_TP4)
+#define Q4_TP 4
+#define Q4_PP 1
+constexpr int Q4_HEAD0  = 0;
+#else
+#define Q4_TP 2
+#define Q4_PP (QZ_NC / 2)
 constexpr int Q4_HEAD0  = QZ_NC - 2;   // first card of the head-owning TP2 pair (0 for TP2, 2 for 2x2)
+#endif
+constexpr int Q4_SPLIT  = 21;
 constexpr int Q4_PP_ROW = HCD + D;     // PP2 mailbox stride per row: R[HCD] + optional DFlash2 tap-0[D]
 
 static inline constexpr int  q4_stage(int c) { return Q4_PP == 1 ? 0 : (c >> 1); }
-static inline constexpr int  q4_local(int c) { return c & 1; }
+static inline constexpr int  q4_local(int c) { return Q4_PP == 1 ? c : (c & 1); }
 static inline constexpr int  q4_peer(int c)  { return c ^ 1; }
 static inline constexpr int  q4_layer_begin(int c) { return Q4_PP == 1 ? 0 : (c < 2 ? 0 : Q4_SPLIT); }
 static inline constexpr int  q4_layer_end(int c)   { return Q4_PP == 1 ? NL : (c < 2 ? Q4_SPLIT : NL); }
@@ -101,9 +110,9 @@ static inline constexpr int  q4_stage_attn(int stage) {
     return stage == 0 ? (Q4_SPLIT / ATT_EVERY) : (NL / ATT_EVERY - Q4_SPLIT / ATT_EVERY);
 }
 
-// the loader's hook: TP2 slice inside each card's pair
+// the loader's hook: TP slice inside each card's group (TP2 or TP4)
 static inline bool q40_tp_slice(const char * name, int card, int64_t ne1, qz_slice & s) {
-    return q40_tp_spec(name, q4_local(card), 2, ne1, s);
+    return q40_tp_spec(name, q4_local(card), Q4_TP, ne1, s);
 }
 
 // the tensors read a few rows at a time, in pinned host memory once for every card

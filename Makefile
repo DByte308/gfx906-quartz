@@ -14,7 +14,7 @@ OBJECTS := $(addprefix $(BIN)/obj/,$(SOURCES:.cpp=.o))
 DEPS    := $(OBJECTS:.o=.d)
 CONFIG  := $(BIN)/obj/build-config
 
-.PHONY: all lib tp4 clean FORCE
+.PHONY: all lib tp4 tp4_tp clean FORCE
 .DELETE_ON_ERROR:
 all: lib
 lib: $(BIN)/libquartz.so
@@ -28,6 +28,10 @@ else
 tp4:
 	$(MAKE) BIN=build/tp4 CXXFLAGS="$(CXXFLAGS) -DQZ_NC=4" lib
 endif
+
+# True 4-way tensor-parallel build for Qwen4 (Q4_TP=4, Q4_PP=1), into build/tp4_tp.
+tp4_tp:
+	$(MAKE) BIN=build/tp4_tp CXXFLAGS="$(CXXFLAGS) -DQZ_NC=4 -DQZ_QWEN4_TP4" lib
 
 # Rebuild cached objects if the compiler or flags change in this output directory.
 quote = '$(subst ','"'"',$(1))'
@@ -44,7 +48,7 @@ $(CONFIG):
 # activations as uint4 / unsigned int, floats as float4): with strict aliasing the optimizer
 # may reorder those accesses, and q4_verify<3, sparse> computed wrong rows in some layouts
 # (deterministic, layout dependent: QZ_Q4_MSCHK T3 differed from T2).
-$(BIN)/obj/quartz/arch/qwen4/%.o: CXXFLAGS += -fno-strict-aliasing
+$(BIN)/obj/quartz/arch/qwen4/%.o: override CXXFLAGS += -fno-strict-aliasing
 
 $(BIN)/obj/%.o: %.cpp $(CONFIG) Makefile
 	@mkdir -p $(@D)

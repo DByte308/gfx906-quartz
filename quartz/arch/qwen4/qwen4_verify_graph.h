@@ -833,8 +833,8 @@ __global__ void __launch_bounds__(512) k_v8_quant_d(const q4c_args * Ap, WS * ws
 template <int VT, int DST_KIND>
 __global__ void __launch_bounds__(512, 2) k_v8_gemv_2k(const q4c_args * Ap, const q4_v8_ws * ws,
                                                        const char * vb, const __half * sb, int n) {
-    static_assert(VT == 4 || VT == 6 || VT == 8, "k_v8_gemv_2k supports VT in {4, 6, 8}");
-    constexpr int VT_PAD = (VT == 4) ? 4 : 8;
+    static_assert(VT == 3 || VT == 4 || VT == 6 || VT == 8, "k_v8_gemv_2k supports VT in {3, 4, 6, 8}");
+    constexpr int VT_PAD = (VT <= 4) ? 4 : 8;
     __shared__ uint4 s_aq[VT_PAD * (D / 16)];
     __shared__ float s_as[(D / 32) * VT_PAD];
     const int tid = threadIdx.x, wave = tid >> 6, lane = tid & 63;
@@ -889,7 +889,7 @@ __global__ void __launch_bounds__(512, 2) k_v8_gemv_2k(const q4c_args * Ap, cons
         const unsigned int sh0b = __builtin_amdgcn_raw_buffer_load_b32(rs, so0 + 64u + soff, 0, 0);
         const unsigned int sh1b = __builtin_amdgcn_raw_buffer_load_b32(rs, so1 + 64u + soff, 0, 0);
 
-        if constexpr (VT != 4) {
+        if constexpr (VT > 4) {
             float fv[16];
             v8_isa_dot8x2_2k(w0a, w1a,
                              __half2float(__ushort_as_half((unsigned short) (sh0a >> sh_shift))),
@@ -919,7 +919,7 @@ __global__ void __launch_bounds__(512, 2) k_v8_gemv_2k(const q4c_args * Ap, cons
             if ((lane & 7) == 0) {
                 const int k = lane >> 3;
                 const int vt = k >> 1, vs = k & 1;
-                if (r0 + vs < n) store(vt, r0 + vs, val);
+                if (vt < VT && r0 + vs < n) store(vt, r0 + vs, val);
             }
         }
     }
@@ -1471,7 +1471,12 @@ __global__ void __launch_bounds__(512) k_v8_flash_dense(const q4c_args * Ap, con
     const q4c_layer & L = Ap[0].L[il];
     const int half = blockIdx.y;
     const uint8_t * keep[4] = {nullptr, nullptr, nullptr, nullptr};
-    if constexpr (VT == 6) {
+    if constexpr (VT == 3) {
+        const uint8_t * keep3[3] = {nullptr, nullptr, nullptr};
+        cy_fl_flash_t<3>(L.kc, L.vc, Ap, ws->meta.pos0,
+                         s_buf, s_pw, threadIdx.x, ns, keep3, nullptr,
+                         L.kc_q, L.kc_s, L.vc_q, L.vc_s);
+    } else if constexpr (VT == 6) {
         if (half == 0) {
             cy_fl_flash_t<4>(L.kc, L.vc, Ap, ws->meta.pos0,
                              s_buf, s_pw, threadIdx.x, ns, keep, nullptr,
@@ -2677,7 +2682,7 @@ __global__ void __launch_bounds__(512) k_v8_exch_sum(const q4c_args * Ap, q4_v8_
 // ---- 9. Single-pass VT=4/8 ISA vocabulary head (120 blocks x 512 threads = 16 waves/CU, <=64 VGPRs!) ----
 template <int VT>
 __global__ void __launch_bounds__(512, 4) k_v8_vocab(const q4c_args * Ap, q4_v8_ws * ws) {
-    constexpr int VT_PAD = (VT == 4) ? 4 : 8;
+    constexpr int VT_PAD = (VT <= 4) ? 4 : 8;
     __shared__ uint4 s_aq[VT_PAD * (D / 16)];
     __shared__ float s_as[(D / 32) * VT_PAD];
     __shared__ float s_bv[VT][16];
@@ -2732,7 +2737,7 @@ __global__ void __launch_bounds__(512, 4) k_v8_vocab(const q4c_args * Ap, q4_v8_
         const unsigned short sh0b = __builtin_amdgcn_raw_buffer_load_b16(rs, so0 + 64u + soff, 0, 0);
         const unsigned short sh1b = __builtin_amdgcn_raw_buffer_load_b16(rs, so1 + 64u + soff, 0, 0);
 
-        if constexpr (VT != 4) {
+        if constexpr (VT > 4) {
             float fv[16];
             v8_isa_dot8x2_2k(w0a, w1a, __half2float(__ushort_as_half(sh0a)), __half2float(__ushort_as_half(sh1a)),
                              lds_a0, lds_s0, fv, true);
@@ -2762,14 +2767,14 @@ __global__ void __launch_bounds__(512, 4) k_v8_vocab(const q4c_args * Ap, q4_v8_
                 const int k = lane >> 3;
                 const int vt = k >> 1, vs = k & 1;
                 const int rr = r0 + vs;
-                if (rr < nvl) {
+                if (vt < VT && rr < nvl) {
                     if (write_logits) Ap[vt].logits[rr] = val;
                     if (val > bv || (val == bv && rr < bi)) { bv = val; bi = rr; }
                 }
             }
         }
     }
-    if constexpr (VT != 4) {
+    if constexpr (VT > 4) {
         if ((lane & 3) == 0) {
             const int k = lane >> 2;
             const int vt = k >> 1, vs = k & 1;
@@ -2782,8 +2787,10 @@ __global__ void __launch_bounds__(512, 4) k_v8_vocab(const q4c_args * Ap, q4_v8_
         if ((lane & 7) == 0) {
             const int k = lane >> 3;
             const int vt = k >> 1, vs = k & 1;
-            s_bv[vt][wave * 2 + vs] = bv;
-            s_bi[vt][wave * 2 + vs] = bi;
+            if (vt < VT) {
+                s_bv[vt][wave * 2 + vs] = bv;
+                s_bi[vt][wave * 2 + vs] = bi;
+            }
         }
     }
     __syncthreads();
@@ -2863,7 +2870,7 @@ __global__ void __launch_bounds__(VT * 64) k_v8_argmax(const q4c_args * Ap, cons
 inline void (*q4_vg_mark)(int kind, hipStream_t st) = nullptr;
 #define Q4VGM(k) do { if (q4_vg_mark) q4_vg_mark((k), st); } while (0)
 
-#if QZ_NC == 4
+#if Q4_PP == 2
 // Stage 0 -> Stage 1 pipeline handoff for 4-card (2x2) k_v8 graph verification (multi-block, lock-free per-row flags).
 template <int VT>
 __global__ void __launch_bounds__(512) k_v8_pp_push(const q4c_args * Ap, q4_v8_ws * ws) {
@@ -2952,11 +2959,11 @@ __global__ void __launch_bounds__(512) k_v8_pp_pull(const q4c_args * Ap, q4_v8_w
 template <int VT, bool SPARSE>
 static inline void q4_vg_enqueue(const q4c_args & Ah, const q4c_args * verify_d, q4_v8_ws * ws_d,
                                  int * out_best_d, int ncu, hipStream_t st) {
-    static_assert(VT == 4 || VT == 6 || VT == 8, "q4_vg_enqueue supports VT in {4, 6, 8}");
+    static_assert(VT == 3 || VT == 4 || VT == 6 || VT == 8, "q4_vg_enqueue supports VT in {3, 4, 6, 8}");
     const int ns = ncu < Q4_FL_NS ? ncu : Q4_FL_NS;
     int sub_begin = 0;
     int sub_end = 2 * NL;
-#if QZ_NC == 4
+#if Q4_PP == 2
     if (Ah.stage == 0) sub_end = 2 * Q4_SPLIT - 1;
     else               sub_begin = 2 * Q4_SPLIT;
 #endif
@@ -2964,7 +2971,7 @@ static inline void q4_vg_enqueue(const q4c_args & Ah, const q4c_args * verify_d,
     if (sub_begin == 0) {
         hipLaunchKernelGGL(k_v8_embed, dim3(D / 256, VT), dim3(256), 0, st, verify_d, ws_d);
     } else {
-#if QZ_NC == 4
+#if Q4_PP == 2
         hipLaunchKernelGGL((k_v8_pp_pull<VT>), dim3(VT), dim3(512), 0, st, verify_d, ws_d);
 #endif
     }
@@ -3069,7 +3076,7 @@ static inline void q4_vg_enqueue(const q4c_args & Ah, const q4c_args * verify_d,
         Q4VGM(12);
     }
 
-#if QZ_NC == 4
+#if Q4_PP == 2
     if (Ah.stage == 0) {
         hipLaunchKernelGGL((k_v8_pp_push<VT>), dim3(VT), dim3(512), 0, st, verify_d, ws_d);
         return;
