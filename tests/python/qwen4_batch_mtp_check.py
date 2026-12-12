@@ -3,6 +3,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -50,7 +51,8 @@ def compare(args, tmp):
     for flag in ("0", "1"):
         output = tmp / f"{flag}.json"
         env = dict(os.environ, QZ_SCHED_LOG="1", QZ_SCHED_BATCH="1", QZ_QWEN4_MTP="1",
-                   QZ_Q4_KEYED="1", QZ_Q4_WIDE_MTP=flag, QZ_QWEN4_DFLASH2="0")
+                   QZ_Q4_KEYED="1", QZ_Q4_WIDE_MTP=flag, QZ_QWEN4_DFLASH2="0",
+                   QZ_Q4_MTP_FUSE="1", QZ_Q4_MTP_HEAD="2")
         proc = subprocess.run([sys.executable, __file__, args.model, "--lib", args.lib,
                                "--output", str(output)], env=env, stderr=subprocess.PIPE, text=True)
         sys.stderr.write(proc.stderr)
@@ -58,6 +60,11 @@ def compare(args, tmp):
         batches = [line for line in proc.stderr.splitlines() if "qz_sched: batch S=" in line]
         if len(batches) < 3 or (flag == "1" and sum(" proposals in " in line for line in batches) < 3):
             raise RuntimeError("Expected all three batches to exercise the requested decode path")
+        if flag == "1":
+            checks = re.findall(r"head picks checked (\d+), (\d+) differ", proc.stderr)
+            if len(checks) < 3 or any(int(n) == 0 or int(bad) for n, bad in checks):
+                raise AssertionError(f"Expected matching MTP picks in all three batches, got {checks}")
+            print(f"{sum(int(n) for n, _ in checks)} MTP picks matched serial launches")
         runs.append(json.loads(output.read_text()))
     for mode, streams in runs[0].items():
         for j, expected in enumerate(streams):

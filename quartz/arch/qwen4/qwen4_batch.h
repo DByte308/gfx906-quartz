@@ -382,9 +382,8 @@ void q4_ctx::decode_batch(qz_req * const * rs, int n) {
         df_draft_dist dists[Q4_BMAX];
         int zof[Q4_BMAX];
         if (mtp_batch && R > S) {
-            // Batch MTP (QZ_Q4_WIDE_MTP): one proposal per drafting stream. Each stream's MTP
-            // block runs on the head pair in stream order (the launches share the solo
-            // scratch), catching up its accepted rows first; the round's results are read once.
+            // Batch MTP (QZ_Q4_WIDE_MTP): one proposal per drafting stream. One grid per head
+            // card handles all drafting streams, including their accepted catch-up rows.
             // The DFlash2 counters (df_props, df_calls, df_prop_ms, df_acc) count MTP's here.
             const auto start = std::chrono::steady_clock::now();
             // QZ_Q4_MTP_HEAD (on; 0 turns it off): with 2 or more drafting streams each
@@ -395,6 +394,9 @@ void q4_ctx::decode_batch(qz_req * const * rs, int n) {
             int mh_t[Q4_BMAX], mh_n = 0;
             for (int j = 0; j < S; ++j) mh_t[j] = nrow[j] >= 2 ? mh_n++ : -1;
             const bool mh = mh_mode && mh_n >= 2 && engine.Y[Q4_HEAD0].mh_x;
+            static const bool fuse = qz_env_int("QZ_Q4_MTP_FUSE", 1) != 0;
+            const bool fused = mh && fuse && std::min(engine.Y[0].ncu, engine.Y[1].ncu) / mh_n >= HC;
+            q4_mtp_round round[2]{};
             if (mh)
                 for (int lc = 0; lc < 2; ++lc) {
                     engine.on(Q4_HEAD0 + lc);
@@ -428,7 +430,9 @@ void q4_ctx::decode_batch(qz_req * const * rs, int n) {
                     };
                     if (!mh) launch(b.smp ? nullptr : Q.out_drafts + j, nullptr);
                     else {
-                        launch(nullptr, Q.mh_x + (size_t) mh_t[j] * D);
+                        if (fused)
+                            round[c].rows[mh_t[j]] = {Q.slot_draft[b.set], nc, b.anchor, b.pos, Q.slot_mtp_h[b.set], cu};
+                        else launch(nullptr, Q.mh_x + (size_t) mh_t[j] * D);
                         if (mh_mode == 2) launch(Q.out_drafts + j, nullptr);   // the reference pick (its K/V writes the same)
                     }
                 }
@@ -441,6 +445,14 @@ void q4_ctx::decode_batch(qz_req * const * rs, int n) {
                     const int c = Q4_HEAD0 + lc;
                     engine.on(c);
                     auto & Q = engine.Y[c];
+                    if (fused) {
+                        round[c].splits = std::min(Q.ncu, Q4_FL_NS);
+                        QR_CHECK(hipMemsetAsync(Q.mh_bar, 0, mh_n * sizeof(qz_barrier_state), 0));
+                        hipLaunchKernelGGL((q4_mtp_cycle<3, true>), dim3(Q.ncu / mh_n, mh_n), dim3(CY_T), 0, 0,
+                                           Q.mh_bar, nullptr, 0, round[c], 0, 0, nullptr, nullptr,
+                                           nullptr, nullptr, -1, -1, Q.mh_x);
+                        QR_CHECK(hipGetLastError());
+                    }
                     q4_mtp_dst dst{};
                     for (int j = 0; j < S; ++j)
                         if (mh_t[j] >= 0 && L[j]->smp) dst.p[mh_t[j]] = Q.rows[slots[j]].logits;   // the slot's draft logits (its top-k read)

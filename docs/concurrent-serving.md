@@ -214,8 +214,8 @@ is loaded. The round takes any stream count, one included.
    then each drafting stream gets a first draft. Remaining rows go to the likeliest
    next drafts (`QZ_Q4_DF_MIN`). With eight streams and high acceptance, the verifier
    can expand to 24 rows (`QZ_Q4_WIDE_R=16` disables expansion). Batch MTP
-   (`QZ_Q4_WIDE_MTP=1`) instead gives each eligible stream one MTP proposal: the
-   streams' MTP blocks run in turn on the head pair, then one vocabulary pass picks all
+   (`QZ_Q4_WIDE_MTP=1`) gives each eligible stream one MTP proposal. Each head
+   card runs the streams together in one grid (`QZ_Q4_MTP_FUSE`), then one vocabulary pass picks all
    their proposals (`QZ_Q4_MTP_HEAD`). See [configuration](configuration.md).
    A DFlash2 round with a sampled stream drafts
    only when a time model gives more tokens per ms. A stream whose

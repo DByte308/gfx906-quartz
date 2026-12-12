@@ -5,7 +5,7 @@
 #include "qwen4_verify_graph.h"
 #include "qwen4_wide.h"
 
-constexpr int Q4_BMAX = 8;
+
 constexpr int Q4_BRHIST = 256;
 
 // ---- host: the bring-up engine's weights and state, one cycle launch per card per token
@@ -22,6 +22,10 @@ struct q4c_card {
     float * slot_ple_pending[Q4_BMAX] = {};
     int * slot_ptab_d[Q4_BMAX] = {};
     std::vector<int> slot_ptab_h[Q4_BMAX];
+    qz_barrier_state * mh_bar = nullptr;
+    unsigned int * mh_seq = nullptr;
+    unsigned int * mh_flags = nullptr;
+    q4c_args slot_args[Q4_BMAX];
     q4c_args * slot_draft[Q4_BMAX] = {};
     float * slot_mtp_h[Q4_BMAX] = {};
     float * slot_R_hist[Q4_BMAX] = {};
@@ -204,6 +208,7 @@ struct q4c_engine : qr_engine {
                 ks.push_back({(const void *) q4_verify<8, true,  true>, 0, "q4_batch8s"});
             }
             if (use_mtp && q4_owns_head(c)) {
+                if (batch_mtp) ks.push_back({(const void *) q4_mtp_cycle<3, true>, 0, "q4_mtp_batch"});
                 ks.push_back({(const void *) q4_mtp_cycle<2>, 0, "q4_mtp2"});
                 ks.push_back({(const void *) q4_mtp_cycle<3>, 0, "q4_mtp3"});
             }
@@ -346,6 +351,9 @@ struct q4c_engine : qr_engine {
                         if (use_mtp && q4_owns_head(c)) {
                             if (batch_mtp) Q.slot_draft[sl] = alloc<q4c_args>(Q4_MTP_TMAX, false);
                             if (batch_mtp && sl == 0) {
+                                Q.mh_bar = alloc<qz_barrier_state>(Q4_BMAX, false);
+                                Q.mh_seq = alloc<unsigned int>(Q4_BMAX);
+                                Q.mh_flags = mailbox<unsigned int>(64, c, "qwen4 proposal flags");
                                 Q.mh_x = alloc<float>((size_t) Q4_BMAX * D, false);
                                 Q.mh_lg = alloc<float>((size_t) Q4_BMAX * nvl, false);
                                 Q.mh_key = alloc<unsigned long long>(Q4_BMAX, false);
@@ -394,9 +402,8 @@ struct q4c_engine : qr_engine {
             M.mtp_enorm = K.mtp_enorm;
             M.mtp_hnorm = K.mtp_hnorm;
             M.mtp_hidden = K.mtp_hidden;
-            QR_CHECK(hipMemcpy(Q.draft, &M, sizeof(q4c_args), hipMemcpyHostToDevice));
             Q.draft_h[0] = M;
-            for (int t = 1; t < Q4_MTP_TMAX; ++t) {
+            auto catch_up = [&]() {
                 q4c_args M_cu = M;
                 M_cu.R = alloc<float>(HCD, false);
                 M_cu.inv = alloc<float>(HC, false);
@@ -405,8 +412,32 @@ struct q4c_engine : qr_engine {
                 M_cu.emb = alloc<float>(D, false);
                 M_cu.kr = alloc<float>(HD, false);
                 M_cu.vr = alloc<float>(HD, false);
-                QR_CHECK(hipMemcpy(Q.draft + t, &M_cu, sizeof(q4c_args), hipMemcpyHostToDevice));
-                Q.draft_h[t] = M_cu;
+                return M_cu;
+            };
+            for (int t = 1; t < Q4_MTP_TMAX; ++t) Q.draft_h[t] = catch_up();
+            QR_CHECK(hipMemcpy(Q.draft, Q.draft_h, sizeof(Q.draft_h), hipMemcpyHostToDevice));
+            if (batch_mtp) for (int sl = 0; sl < Q4_BMAX; ++sl) {
+                auto a = Q.rows[sl];  // verifier scratch is idle until proposals finish
+                a.L[0] = M.L[0];
+                a.head_norm = M.head_norm;
+                a.head_down = M.head_down;
+                a.head_up = M.head_up;
+                a.mtp_eh = M.mtp_eh;
+                a.mtp_enorm = M.mtp_enorm;
+                a.mtp_hnorm = M.mtp_hnorm;
+                a.R = alloc<float>(HCD, false);
+                // Borrow two verifier mailbox rows per slot. Flags and generations
+                // are independent because each slot advances at its own rate.
+                a.xin_mine += Q4_XV_OFF + 2 * sl * D;
+                a.xin_px += Q4_XV_OFF + 2 * sl * D;
+                a.xseq = Q.mh_seq + sl;
+                a.xflag_mine = Q.mh_flags + sl;
+                a.xflag_px = Y[q4_peer(c)].mh_flags + sl;
+                Q.slot_args[sl] = a;
+                for (int t = 1; t < Q4_MTP_TMAX; ++t) {
+                    auto row = catch_up();
+                    QR_CHECK(hipMemcpy(Q.slot_draft[sl] + t, &row, sizeof(row), hipMemcpyHostToDevice));
+                }
             }
         }
         fprintf(stderr, "qwen4 m2b: cycle grids %d / %d blocks of %d\n", Y[0].ncu, Y[1].ncu, CY_T);
@@ -691,15 +722,13 @@ struct q4c_engine : qr_engine {
             }
             if (Y[c].slot_draft[sl]) {
                 auto & Q = Y[c];
-                // The rows reuse solo scratch. Only row zero supplies attention metadata.
-                q4c_args a = Q.draft_h[0];
+                q4c_args a = Q.slot_args[sl];
                 a.logits = Q.rows[sl].logits;   // sampled proposals survive until the shared top-k read
                 a.ptab = Q.slot_ptab_d[sl];
                 a.rope_shift = slot_rope_shift[sl];
                 a.rope3 = n3 ? Q.slot_rope3[sl] : nullptr;
                 a.rope3_n = n3;
                 QR_CHECK(hipMemcpy(Q.slot_draft[sl], &a, sizeof(a), hipMemcpyHostToDevice));
-                QR_CHECK(hipMemcpy(Q.slot_draft[sl] + 1, Q.draft_h + 1, (Q4_MTP_TMAX - 1) * sizeof(a), hipMemcpyHostToDevice));
             }
         }
         batch_bound_S = 0;   // the rows rebind to the slot's rope
