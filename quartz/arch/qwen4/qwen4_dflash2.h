@@ -54,6 +54,8 @@ struct df_samp_cfg {
     float u[DFF_P] = {};
     float q_temp_scale = 1.0f;   // draft temperature calibration multiplier (T_q = q_temp_scale * temp)
     int q_unfiltered = 0;        // 1 = full softmax over all DFF_TOP candidates (no top_p/min_p cut on draft)
+    int keyed = 0;               // 1 = keyed Gumbel-max pick on-device (matches core/sampler.h qz_keyed_gumbel)
+    uint32_t seed = 0;
 };
 
 struct df_draft_dist {
@@ -883,7 +885,7 @@ __global__ void __launch_bounds__(256, 3) dff_attn_split(
             if (ok) {
                 const int nb = p - n_scan;
                 if (nb >= 0) ok = (nb <= r);
-                else if (lo > 0) ok = (p >= r);
+                else ok = (lo + p >= meta->abs_pos + r - (DFF_WIN - 1));
             }
             s[k] = ok ? v2[k] : -3e30f;
             tmax = fmaxf(tmax, s[k]);
@@ -1269,16 +1271,18 @@ __global__ void __launch_bounds__(256, 3) dff_vocab_gemv_top32(
     const int blk_r1 = min(blk_r0 + ROWS_PER_BLK, DFF_VL);
     const int r_init = blk_r0 + wave * 2;
 
-    struct WB { qz_v4u w0, w1; unsigned short sh0, sh1; };
+    const int sh_shift = ((lane >> 1) & 1) << 4;
+    const unsigned soff_b32 = (unsigned)(((lane >> 1) & ~1) * 2);
+    struct WB { qz_v4u w0, w1; unsigned int sh0, sh1; };
     auto ld_c = [&](int r, int c_idx, WB & b) {
         const unsigned vo = (unsigned)(c_idx * 1024) + voff_l0;
-        const unsigned so = (unsigned)(c_idx * 64) + soff_l0;
+        const unsigned so = (unsigned)(c_idx * 64) + soff_b32;
         const int r0 = min(r, DFF_VL - 1);
         const int r1 = min(r + 1, DFF_VL - 1);
         b.w0  = __builtin_bit_cast(qz_v4u, __builtin_amdgcn_raw_buffer_load_b128(rw, (unsigned)r0 * (unsigned)DFF_D + vo, 0, 2));
         b.w1  = __builtin_bit_cast(qz_v4u, __builtin_amdgcn_raw_buffer_load_b128(rw, (unsigned)r1 * (unsigned)DFF_D + vo, 0, 2));
-        b.sh0 = __builtin_amdgcn_raw_buffer_load_b16(rs, (unsigned)r0 * 128u + so, 0, 0);
-        b.sh1 = __builtin_amdgcn_raw_buffer_load_b16(rs, (unsigned)r1 * 128u + so, 0, 0);
+        b.sh0 = __builtin_amdgcn_raw_buffer_load_b32(rs, (unsigned)r0 * 128u + so, 0, 0);
+        b.sh1 = __builtin_amdgcn_raw_buffer_load_b32(rs, (unsigned)r1 * 128u + so, 0, 0);
     };
 
     auto compact_row = [&](int vt) {
@@ -1314,10 +1318,14 @@ __global__ void __launch_bounds__(256, 3) dff_vocab_gemv_top32(
             float fv[16];
             ld_c(r, 0, cur);
             ld_c(r, 1, nxt);
-            dff_isa_dot7x2(cur.w0, cur.w1, __half2float(__ushort_as_half(cur.sh0)),
-                           __half2float(__ushort_as_half(cur.sh1)), lds_a0, lds_s0, fv, true);
-            dff_isa_dot7x2(nxt.w0, nxt.w1, __half2float(__ushort_as_half(nxt.sh0)),
-                           __half2float(__ushort_as_half(nxt.sh1)), lds_a1, lds_s1, fv, false);
+            dff_isa_dot7x2(cur.w0, cur.w1,
+                           __half2float(__ushort_as_half((unsigned short) (cur.sh0 >> sh_shift))),
+                           __half2float(__ushort_as_half((unsigned short) (cur.sh1 >> sh_shift))),
+                           lds_a0, lds_s0, fv, true);
+            dff_isa_dot7x2(nxt.w0, nxt.w1,
+                           __half2float(__ushort_as_half((unsigned short) (nxt.sh0 >> sh_shift))),
+                           __half2float(__ushort_as_half((unsigned short) (nxt.sh1 >> sh_shift))),
+                           lds_a1, lds_s1, fv, false);
             fv[14] = 0.f; fv[15] = 0.f;
 
             const float val = dff_tsum_even<16>(fv, lane);
@@ -1814,6 +1822,18 @@ __global__ void __launch_bounds__(256) dff_top16_b(
 //     Waits for Card 1's top-32, merges 64 -> 32 per row, walks rows 0..6,
 //     writes 7 final token IDs to out_ids[7] (+ normalized q to out_dist).
 // =========================================================================
+__device__ __forceinline__ double dff_keyed_gumbel(uint32_t seed, int64_t idx, int id) {
+    auto mix = [](uint64_t x) {
+        x += 0x9E3779B97F4A7C15ull;
+        x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
+        x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
+        return x ^ (x >> 31);
+    };
+    const uint64_t h = mix(mix(mix((uint64_t) seed) ^ (uint64_t) idx) ^ (uint64_t) (uint32_t) id);
+    const double u = ((double) (h >> 11) + 0.5) * (1.0 / 9007199254740992.0);
+    return -log(-log(u));
+}
+
 __global__ void __launch_bounds__(512) dff_merge_and_select(
         const float * __restrict__ v0, const int * __restrict__ i0,
         const float * __restrict__ v1, const int * __restrict__ i1,
@@ -1837,6 +1857,8 @@ __global__ void __launch_bounds__(512) dff_merge_and_select(
     __shared__ float  s_sc[DFF_TOP];
     __shared__ int    s_cid[DFF_TOP];
     __shared__ double s_wd[DFF_TOP];
+    __shared__ double s_gumbel[DFF_TOP];
+    __shared__ int    s_n;
     __shared__ int    cur_prev;
 
     const int tid  = threadIdx.x;
@@ -1896,6 +1918,14 @@ __global__ void __launch_bounds__(512) dff_merge_and_select(
         if (lane16 == 0) cand_score[cand] = top_v[row][cand] + dot;
         __syncthreads();
 
+        if (meta->sampled && wave == 0) {
+            float v = (lane < DFF_TOP) ? cand_score[lane] : -INFINITY;
+            int  id = (lane < DFF_TOP) ? top_i[row][lane] : 0x7fffffff;
+            dff_bitonic64_desc(v, id, lane);
+            if (lane < DFF_TOP) { s_sc[lane] = v; s_cid[lane] = id; }
+        }
+        __syncthreads();
+
         if (tid == 0) {
             if (!meta->sampled) {
                 // Keep exact top-16 greedy selector parity
@@ -1913,16 +1943,6 @@ __global__ void __launch_bounds__(512) dff_merge_and_select(
                 }
                 cur_prev = best_id;
             } else {
-                for (int k = 0; k < DFF_TOP; ++k) { s_sc[k] = cand_score[k]; s_cid[k] = top_i[row][k]; }
-                for (int i = 1; i < DFF_TOP; ++i) {
-                    const float ks = s_sc[i];
-                    const int ki = s_cid[i];
-                    int j = i - 1;
-                    while (j >= 0 && (ks > s_sc[j] || (ks == s_sc[j] && ki < s_cid[j]))) {
-                        s_sc[j + 1] = s_sc[j]; s_cid[j + 1] = s_cid[j]; --j;
-                    }
-                    s_sc[j + 1] = ks; s_cid[j + 1] = ki;
-                }
                 int n = DFF_TOP;
                 const df_samp_cfg & sp = meta->smp;
                 if (sp.temp <= 0.0f) {
@@ -1970,16 +1990,48 @@ __global__ void __launch_bounds__(512) dff_merge_and_select(
                     }
                 }
                 if (n < 1) n = 1;
-                int picked = 0;
+                s_n = n;
                 out_dist->n[row] = n;
                 if (n == 1) {
                     out_dist->ids[row * DFF_TOP] = s_cid[0];
                     out_dist->q[row * DFF_TOP] = 1.0f;
                     out_dist->picked_q[row] = 1.0f;
+                    const int best_id = s_cid[0];
+                    out_ids[row] = best_id;
+                    cur_prev = best_id;
+                }
+            }
+        }
+        __syncthreads();
+        if (meta->sampled && s_n > 1) {
+            const int n = s_n;
+            const df_samp_cfg & sp = meta->smp;
+            if (tid < DFF_TOP) {
+                const float max_l = s_sc[0];
+                if (tid < n) {
+                    s_wd[tid] = (double) expf(s_sc[tid] - max_l);
+                    if (sp.keyed) {
+                        const int64_t idx = (int64_t) meta->abs_pos + 1 + row;
+                        s_gumbel[tid] = (double) (s_sc[tid] - max_l) + dff_keyed_gumbel(sp.seed, idx, s_cid[tid]);
+                    }
+                }
+            }
+            // All 32 threads are in wave 0 (lockstep); compiler barrier ensures s_wd/s_gumbel stores precede tid==0 reads.
+            __builtin_amdgcn_wave_barrier();
+            if (tid == 0) {
+                double sum = 0.0;
+                for (int i = 0; i < n; ++i) sum += s_wd[i];
+                int picked = 0;
+                if (sp.keyed) {
+                    double best_v = -INFINITY;
+                    for (int i = 0; i < n; ++i) {
+                        const float qi = (float) (s_wd[i] / sum);
+                        out_dist->ids[row * DFF_TOP + i] = s_cid[i];
+                        out_dist->q[row * DFF_TOP + i] = qi;
+                        const double v = s_gumbel[i];
+                        if (v > best_v) { best_v = v; picked = i; }
+                    }
                 } else {
-                    const float max_l = s_sc[0];
-                    double sum = 0.0;
-                    for (int i = 0; i < n; ++i) { s_wd[i] = (double) expf(s_sc[i] - max_l); sum += s_wd[i]; }
                     const double tgt = (double) sp.u[row] * sum;
                     double run = 0.0;
                     picked = n - 1;
@@ -1991,14 +2043,14 @@ __global__ void __launch_bounds__(512) dff_merge_and_select(
                         run += s_wd[i];
                         if (!found && run >= tgt) { picked = i; found = true; }
                     }
-                    out_dist->picked_q[row] = out_dist->q[row * DFF_TOP + picked];
                 }
+                out_dist->picked_q[row] = out_dist->q[row * DFF_TOP + picked];
                 const int best_id = s_cid[picked];
                 out_ids[row] = best_id;
                 cur_prev = best_id;
             }
+            __syncthreads();
         }
-        __syncthreads();
     }
     if (tid == 0) __threadfence_system();
 }
@@ -2039,6 +2091,8 @@ struct q4_df_fast {
         const __half * const * ring_tab = nullptr;
         float * logits = nullptr;   // the batched vocab head's [NSB][P][VL]
     };
+    static inline int card_of(int lc) { return (QZ_NC - 2) + lc; }
+    static inline int dev_of(int lc) { return qz_dev_of(card_of(lc)); }
     struct card_state {
         qz_loader weights;
         hipStream_t st = nullptr;
@@ -2128,7 +2182,7 @@ struct q4_df_fast {
 
     ~q4_df_fast() {
         for (int c = 0; c < 2; ++c) {
-            if (hipSetDevice(qz_dev_of(c)) != hipSuccess) continue;
+            if (hipSetDevice(dev_of(c)) != hipSuccess) continue;
             auto & b = C[c];
             for (auto & g : b.graph) if (g) (void)hipGraphExecDestroy(g);
             for (auto & e : ring_graphs) if (e.g[c]) (void)hipGraphExecDestroy(e.g[c]);
@@ -2238,10 +2292,10 @@ struct q4_df_fast {
         eps = g.f32("dflash.attention.layer_norm_rms_epsilon");
         mask = g.u32("tokenizer.ggml.mask_token_id");
         for (int c = 0; c < 2; ++c) {
-            if (hipSetDevice(qz_dev_of(c)) != hipSuccess) return false;
+            if (hipSetDevice(dev_of(c)) != hipSuccess) return false;
             auto & b = C[c];
             set_policy(b.weights, c, load_kv);
-            if (!b.weights.load(path, g, qz_dev_of(c), c)) return false;
+            if (!b.weights.load(path, g, dev_of(c), c)) return false;
             if (hipStreamCreateWithFlags(&b.st, hipStreamNonBlocking) != hipSuccess) return false;
             if (hipHostMalloc(&b.meta_h, sizeof(df_round_meta), hipHostMallocPortable) != hipSuccess) return false;
             if (hipHostMalloc(&b.xerr_h, sizeof(int), hipHostMallocPortable | hipHostMallocMapped) != hipSuccess) return false;
@@ -2281,14 +2335,14 @@ struct q4_df_fast {
                     !dalloc(&b.tk_v, (size_t)DFF_P * DFF_TOP, "df_fast topk") ||
                     !dalloc(&b.tk_i, (size_t)DFF_P * DFF_TOP, "df_fast topk"))
                     return false;
-                if (qz_xalloc((void **)&b.peer_tk_v, (size_t)DFF_P * DFF_TOP * sizeof(float), c, "df_fast xtkv") != hipSuccess ||
-                    qz_xalloc((void **)&b.peer_tk_i, (size_t)DFF_P * DFF_TOP * sizeof(int), c, "df_fast xtki") != hipSuccess)
+                if (qz_xalloc((void **)&b.peer_tk_v, (size_t)DFF_P * DFF_TOP * sizeof(float), card_of(c), "df_fast xtkv") != hipSuccess ||
+                    qz_xalloc((void **)&b.peer_tk_i, (size_t)DFF_P * DFF_TOP * sizeof(int), card_of(c), "df_fast xtki") != hipSuccess)
                     return false;
             }
             for (int p = 0; p < 2; ++p)
-                if (qz_xalloc((void **)&b.peer_part[p], (size_t)DFF_T * DFF_D * sizeof(float), c, "df_fast xpart") != hipSuccess)
+                if (qz_xalloc((void **)&b.peer_part[p], (size_t)DFF_T * DFF_D * sizeof(float), card_of(c), "df_fast xpart") != hipSuccess)
                     return false;
-            if (qz_xalloc((void **)&b.xflags, DFF_XSITES * sizeof(unsigned), c, "df_fast xflags") != hipSuccess)
+            if (qz_xalloc((void **)&b.xflags, DFF_XSITES * sizeof(unsigned), card_of(c), "df_fast xflags") != hipSuccess)
                 return false;
 
             // Bind tensor pointers
@@ -2437,7 +2491,7 @@ struct q4_df_fast {
                     dff_gemv_isa8x2_ms<4, 16, 32, 1, true><<<nb * ny, 1024, 0, st>>>(
                         B.aq, B.as, DFF_HQL * DFF_HD, G, ngr, NS);
                 } else {
-                    dff_gemv_isa8x2<4, 32, 0, 4, false><<<(180) * NS, 256, 0, st>>>(
+                    dff_gemv_isa8x2<4, 32, 0, 4, false><<<(256) * NS, 256, 0, st>>>(
                         B.aq, B.as, DFF_HQL * DFF_HD, G, ngr, NS);
                 }
                 constexpr int N4 = (DFF_T * DFF_D) / 4;
@@ -2571,7 +2625,7 @@ struct q4_df_fast {
         for (int c = 0; c < 2; ++c) {
             auto & b = C[c];
             if (b.bat_on) continue;
-            if (hipSetDevice(qz_dev_of(c)) != hipSuccess) return false;
+            if (hipSetDevice(dev_of(c)) != hipSuccess) return false;
             bufs & B = b.bat;
             B.ns = DFF_NSB; B.fs = DFF_NSB;
             constexpr size_t N = DFF_NSB;
@@ -2581,7 +2635,7 @@ struct q4_df_fast {
                 return hipMemset(*p, 0, n * sizeof(**p)) == hipSuccess;
             };
             auto xal = [&](auto ** p, size_t n) -> bool {
-                if (qz_xalloc((void **) p, n * sizeof(**p), c, "df_fast batch x") != hipSuccess) return false;
+                if (qz_xalloc((void **) p, n * sizeof(**p), card_of(c), "df_fast batch x") != hipSuccess) return false;
                 b.bat_x.push_back((void *) *p);
                 return true;
             };
@@ -2623,15 +2677,17 @@ struct q4_df_fast {
                          const double * const inv_freq[2],
                          const __half * const (*rk)[2], const __half * const (*rv)[2],
                          std::array<int, DFF_P> * out,
-                         const df_samp_cfg * const * smp = nullptr, df_draft_dist * dist = nullptr) {
+                         const df_samp_cfg * const * smp = nullptr, df_draft_dist * dist = nullptr,
+                         const int * min_pos = nullptr) {
         if (NS < 1 || NS > DFF_NSB || !bat_init()) return false;
         const unsigned tok = ++xtok;
         for (int c = 0; c < 2; ++c) {
-            if (hipSetDevice(qz_dev_of(c)) != hipSuccess) return false;
+            if (hipSetDevice(dev_of(c)) != hipSuccess) return false;
             auto & b = C[c];
             for (int z = 0; z < NS; ++z) {
                 df_round_meta m{};
-                const int lo = std::max(0, abs_pos[z] - (DFF_WIN - 1));
+                const int mp = min_pos ? min_pos[z] : 0;
+                const int lo = std::min(abs_pos[z], std::max(mp, std::max(0, abs_pos[z] - (DFF_WIN - 1))));
                 const int n_scan = abs_pos[z] - lo;
                 const int total = n_scan + DFF_T;
                 const int nspl = choose_nspl(total);
@@ -2655,12 +2711,12 @@ struct q4_df_fast {
         };
         static const bool prof = qz_env_on("QZ_DF_PROF");
         if (prof && !prof_ev[0]) {
-            (void) hipSetDevice(qz_dev_of(0));
+            (void) hipSetDevice(dev_of(0));
             for (auto & e : prof_ev) (void) hipEventCreate(&e);
         }
         if (prof) {
             for (int c = 1; c >= 0; --c) {
-                (void) hipSetDevice(qz_dev_of(c));
+                (void) hipSetDevice(dev_of(c));
                 if (c == 0) (void) hipEventRecord(prof_ev[0], C[0].st);
                 prof_live = c == 0;
                 const hipError_t e = enq(c);
@@ -2668,7 +2724,7 @@ struct q4_df_fast {
                 if (c == 0) (void) hipEventRecord(prof_ev[3], C[0].st);
                 if (e != hipSuccess) return false;
             }
-            for (int c = 0; c < 2; ++c) { (void) hipSetDevice(qz_dev_of(c)); (void) hipStreamSynchronize(C[c].st); }
+            for (int c = 0; c < 2; ++c) { (void) hipSetDevice(dev_of(c)); (void) hipStreamSynchronize(C[c].st); }
             float t[4] = {};
             for (int i = 0; i < 3; ++i) (void) hipEventElapsedTime(&t[i], prof_ev[i], prof_ev[i + 1]);
             if (prof_split_vocab) (void) hipEventElapsedTime(&t[3], prof_ev[4], prof_ev[2]);
@@ -2681,18 +2737,18 @@ struct q4_df_fast {
         if (use_graphs) {
             for (int c = 0; c < 2; ++c) {
                 if (C[c].bat_graph[NS]) continue;
-                (void) hipSetDevice(qz_dev_of(c));
+                (void) hipSetDevice(dev_of(c));
                 if (qz_graph_capture(C[c].st, hipStreamCaptureModeThreadLocal, C[c].bat_graph[NS], [&] { return enq(c); }) != hipSuccess)
                     return false;
             }
         }
         for (int c = 0; c < 2; ++c) {
-            (void) hipSetDevice(qz_dev_of(c));
+            (void) hipSetDevice(dev_of(c));
             const hipError_t e = use_graphs ? hipGraphLaunch(C[c].bat_graph[NS], C[c].st) : enq(c);
             if (e != hipSuccess) return false;
         }
         for (int c = 0; c < 2; ++c) {
-            (void) hipSetDevice(qz_dev_of(c));
+            (void) hipSetDevice(dev_of(c));
             if (hipStreamSynchronize(C[c].st) != hipSuccess) return false;
         }
     done:
@@ -2716,9 +2772,10 @@ struct q4_df_fast {
             const __half * const ring_k[2], const __half * const ring_v[2],
             std::array<int, DFF_P> & out,
             const df_samp_cfg * smp = nullptr,
-            df_draft_dist * out_dist = nullptr) {
+            df_draft_dist * out_dist = nullptr,
+            int min_pos = 0) {
         out.fill(-1);
-        const int lo = std::max(0, abs_pos - (DFF_WIN - 1));
+        const int lo = std::min(abs_pos, std::max(min_pos, std::max(0, abs_pos - (DFF_WIN - 1))));
         const int n_scan = abs_pos - lo;
         const int total = n_scan + DFF_T;
         const int nspl = choose_nspl(total);
@@ -2727,15 +2784,18 @@ struct q4_df_fast {
         const unsigned tok = ++xtok;
 
         // Prepare both rank graphs before dispatching either card; fall back to direct on capture/instantiate failure.
-        hipGraphExec_t * gp[2] = {graph_of(0, ring_k[0], nspl), graph_of(1, ring_k[0], nspl)};
+        // Constant DFF_NSPL grid (dff_attn_split guards sp >= meta->nspl) avoids 30 capture stalls per request!
+        hipGraphExec_t * gp[2] = {graph_of(0, ring_k[0], DFF_NSPL), graph_of(1, ring_k[0], DFF_NSPL)};
         if (use_graphs && (!*gp[0] || !*gp[1])) {
             bool cap_ok = true;
             for (int c = 0; c < 2 && cap_ok; ++c) {
                 if (*gp[c]) continue;
-                hipError_t err = hipSetDevice(qz_dev_of(c));
+                hipError_t err = hipSetDevice(dev_of(c));
+                if (err == hipSuccess)
+                    err = hipStreamSynchronize(C[c].st);
                 if (err == hipSuccess)
                     err = qz_graph_capture(C[c].st, hipStreamCaptureModeThreadLocal, *gp[c], [&] {
-                        return enqueue_card(c, nspl, emb_v[c], emb_s[c], out_v[c], out_s[c],
+                        return enqueue_card(c, DFF_NSPL, emb_v[c], emb_s[c], out_v[c], out_s[c],
                                             inv_freq[c], ring_k[c], ring_v[c]);
                     });
                 if (err != hipSuccess) {
@@ -2747,7 +2807,7 @@ struct q4_df_fast {
             if (!cap_ok) {
                 for (int c = 0; c < 2; ++c) {
                     if (*gp[c]) {
-                        (void)hipSetDevice(qz_dev_of(c));
+                        (void)hipSetDevice(dev_of(c));
                         (void)hipGraphExecDestroy(*gp[c]);
                         *gp[c] = nullptr;
                     }
@@ -2760,7 +2820,7 @@ struct q4_df_fast {
         int launched = 0;
         // Stage meta_d H2D on both cards first to minimize inter-card launch skew!
         for (int c = 0; c < 2; ++c) {
-            hipError_t err = hipSetDevice(qz_dev_of(c));
+            hipError_t err = hipSetDevice(dev_of(c));
             auto & b = C[c];
             df_round_meta m{};
             m.anchor = anchor; m.abs_pos = abs_pos; m.lo = lo; m.n_scan = n_scan;
@@ -2779,7 +2839,7 @@ struct q4_df_fast {
         }
         if (launch_err == hipSuccess) {
             for (int c = 0; c < 2; ++c) {
-                hipError_t err = hipSetDevice(qz_dev_of(c));
+                hipError_t err = hipSetDevice(dev_of(c));
                 auto & b = C[c];
                 if (err == hipSuccess) {
                     if (use_graphs && *gp[c]) {
@@ -2802,7 +2862,7 @@ struct q4_df_fast {
         // Always synchronize every launched card so buffers/flags are idle before returning.
         hipError_t sync_err = hipSuccess;
         for (int c = 0; c < launched; ++c) {
-            hipError_t e1 = hipSetDevice(qz_dev_of(c));
+            hipError_t e1 = hipSetDevice(dev_of(c));
             hipError_t e2 = (e1 == hipSuccess) ? hipStreamSynchronize(C[c].st) : e1;
             if (e2 != hipSuccess && sync_err == hipSuccess) {
                 sync_err = e2;

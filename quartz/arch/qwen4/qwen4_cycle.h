@@ -386,20 +386,21 @@ __device__ __forceinline__ void cy_dot_2k_pair_raw(
     const int64_t rb = (int64_t) __builtin_amdgcn_readfirstlane((unsigned int) prow) |
                        ((int64_t) __builtin_amdgcn_readfirstlane((unsigned int) ((uint64_t) prow >> 32)) << 32);
     const int k32 = lane >> 1;
+    const int sh_shift = (k32 & 1) << 4;
     const __amdgpu_buffer_rsrc_t rv1 = __builtin_amdgcn_make_buffer_rsrc((void *) (vb1 + (rb << 11)), (short) 0, 2048, 0x00027000);
     const __amdgpu_buffer_rsrc_t rs1 = __builtin_amdgcn_make_buffer_rsrc((void *) (sb1 + (rb << 6)), (short) 0, 128, 0x00027000);
     const __amdgpu_buffer_rsrc_t rv2 = __builtin_amdgcn_make_buffer_rsrc((void *) (vb2 + (rb << 11)), (short) 0, 2048, 0x00027000);
     const __amdgpu_buffer_rsrc_t rs2 = __builtin_amdgcn_make_buffer_rsrc((void *) (sb2 + (rb << 6)), (short) 0, 128, 0x00027000);
     qz_v4u w1[2], w2[2];
-    unsigned short sh1[2], sh2[2];
+    unsigned int sh1[2], sh2[2];
     #pragma unroll
     for (int c = 0; c < 2; c++) {
         const unsigned int voff = (unsigned int) (c * 1024 + lane * 16);
-        const unsigned int soff = (unsigned int) ((c * 32 + k32) * 2);
+        const unsigned int soff = (unsigned int) ((c * 32 + (k32 & ~1)) * 2);
         w1[c]  = __builtin_bit_cast(qz_v4u, __builtin_amdgcn_raw_buffer_load_b128(rv1, voff, 0, 3));
-        sh1[c] = __builtin_amdgcn_raw_buffer_load_b16(rs1, soff, 0, 3);
+        sh1[c] = __builtin_amdgcn_raw_buffer_load_b32(rs1, soff, 0, 3);
         w2[c]  = __builtin_bit_cast(qz_v4u, __builtin_amdgcn_raw_buffer_load_b128(rv2, voff, 0, 3));
-        sh2[c] = __builtin_amdgcn_raw_buffer_load_b16(rs2, soff, 0, 3);
+        sh2[c] = __builtin_amdgcn_raw_buffer_load_b32(rs2, soff, 0, 3);
     }
     asm volatile ("" : "+v"(w1[0].x) : "v"(w2[1].w), "v"(sh2[1]));
     const uint4 a0 = *(const uint4 *) (aq + lane * 16);
@@ -415,8 +416,8 @@ __device__ __forceinline__ void cy_dot_2k_pair_raw(
     d11 += __builtin_amdgcn_update_dpp(0, d11, 0xB1, 0xF, 0xF, true);
     d21 += __builtin_amdgcn_update_dpp(0, d21, 0xB1, 0xF, 0xF, true);
     float acc[2] = {
-        (float) d10 * __half2float(__ushort_as_half(sh1[0])) * sa0 + (float) d11 * __half2float(__ushort_as_half(sh1[1])) * sa1,
-        (float) d20 * __half2float(__ushort_as_half(sh2[0])) * sa0 + (float) d21 * __half2float(__ushort_as_half(sh2[1])) * sa1
+        (float) d10 * __half2float(__ushort_as_half((unsigned short) (sh1[0] >> sh_shift))) * sa0 + (float) d11 * __half2float(__ushort_as_half((unsigned short) (sh1[1] >> sh_shift))) * sa1,
+        (float) d20 * __half2float(__ushort_as_half((unsigned short) (sh2[0] >> sh_shift))) * sa0 + (float) d21 * __half2float(__ushort_as_half((unsigned short) (sh2[1] >> sh_shift))) * sa1
     };
     cy_wsum_even32_batch<2>(acc);
     out1 = acc[0]; out2 = acc[1];
@@ -431,27 +432,28 @@ __device__ __forceinline__ void cy_dot_2k_pair_t_raw(
     const int64_t rb = (int64_t) __builtin_amdgcn_readfirstlane((unsigned int) prow) |
                        ((int64_t) __builtin_amdgcn_readfirstlane((unsigned int) ((uint64_t) prow >> 32)) << 32);
     const int k32 = lane >> 1;
+    const int sh_shift = (k32 & 1) << 4;
     const __amdgpu_buffer_rsrc_t rv1 = __builtin_amdgcn_make_buffer_rsrc((void *) (vb1 + (rb << 11)), (short) 0, 2048, 0x00027000);
     const __amdgpu_buffer_rsrc_t rs1 = __builtin_amdgcn_make_buffer_rsrc((void *) (sb1 + (rb << 6)), (short) 0, 128, 0x00027000);
     const __amdgpu_buffer_rsrc_t rv2 = __builtin_amdgcn_make_buffer_rsrc((void *) (vb2 + (rb << 11)), (short) 0, 2048, 0x00027000);
     const __amdgpu_buffer_rsrc_t rs2 = __builtin_amdgcn_make_buffer_rsrc((void *) (sb2 + (rb << 6)), (short) 0, 128, 0x00027000);
     qz_v4u w1[2], w2[2];
-    unsigned short sh1[2], sh2[2];
+    unsigned int sh1[2], sh2[2];
     #pragma unroll
     for (int c = 0; c < 2; c++) {
         const unsigned int voff = (unsigned int) (c * 1024 + lane * 16);
-        const unsigned int soff = (unsigned int) ((c * 32 + k32) * 2);
+        const unsigned int soff = (unsigned int) ((c * 32 + (k32 & ~1)) * 2);
         w1[c]  = __builtin_bit_cast(qz_v4u, __builtin_amdgcn_raw_buffer_load_b128(rv1, voff, 0, 3));
-        sh1[c] = __builtin_amdgcn_raw_buffer_load_b16(rs1, soff, 0, 3);
+        sh1[c] = __builtin_amdgcn_raw_buffer_load_b32(rs1, soff, 0, 3);
         w2[c]  = __builtin_bit_cast(qz_v4u, __builtin_amdgcn_raw_buffer_load_b128(rv2, voff, 0, 3));
-        sh2[c] = __builtin_amdgcn_raw_buffer_load_b16(rs2, soff, 0, 3);
+        sh2[c] = __builtin_amdgcn_raw_buffer_load_b32(rs2, soff, 0, 3);
     }
     asm volatile ("" : "+v"(w1[0].x) : "v"(w2[1].w), "v"(sh2[1]));
     float acc[2 * T];
     #pragma unroll
     for (int c = 0; c < 2; c++) {
-        const float sw1 = __half2float(__ushort_as_half(sh1[c]));
-        const float sw2 = __half2float(__ushort_as_half(sh2[c]));
+        const float sw1 = __half2float(__ushort_as_half((unsigned short) (sh1[c] >> sh_shift)));
+        const float sw2 = __half2float(__ushort_as_half((unsigned short) (sh2[c] >> sh_shift)));
         #pragma unroll
         for (int t = 0; t < T; t++) {
             const uint4 at = *(const uint4 *) (aq + t * D + c * 1024 + lane * 16);
@@ -480,24 +482,25 @@ __device__ __forceinline__ void cy_dot_2k_pair_masked_raw(
     const int64_t rb = (int64_t) __builtin_amdgcn_readfirstlane((unsigned int) prow) |
                        ((int64_t) __builtin_amdgcn_readfirstlane((unsigned int) ((uint64_t) prow >> 32)) << 32);
     const int k32 = lane >> 1;
+    const int sh_shift = (k32 & 1) << 4;
     const __amdgpu_buffer_rsrc_t rv1 = __builtin_amdgcn_make_buffer_rsrc((void *) (vb1 + (rb << 11)), (short) 0, 2048, 0x00027000);
     const __amdgpu_buffer_rsrc_t rs1 = __builtin_amdgcn_make_buffer_rsrc((void *) (sb1 + (rb << 6)), (short) 0, 128, 0x00027000);
     const __amdgpu_buffer_rsrc_t rv2 = __builtin_amdgcn_make_buffer_rsrc((void *) (vb2 + (rb << 11)), (short) 0, 2048, 0x00027000);
     const __amdgpu_buffer_rsrc_t rs2 = __builtin_amdgcn_make_buffer_rsrc((void *) (sb2 + (rb << 6)), (short) 0, 128, 0x00027000);
     qz_v4u w1[2], w2[2];
-    unsigned short sh1[2], sh2[2];
+    unsigned int sh1[2], sh2[2];
     #pragma unroll
     for (int c = 0; c < 2; c++) {
         const unsigned int voff = (unsigned int) (c * 1024 + lane * 16);
-        const unsigned int soff = (unsigned int) ((c * 32 + k32) * 2);
+        const unsigned int soff = (unsigned int) ((c * 32 + (k32 & ~1)) * 2);
         w1[c]  = __builtin_bit_cast(qz_v4u, __builtin_amdgcn_raw_buffer_load_b128(rv1, voff, 0, 3));
-        sh1[c] = __builtin_amdgcn_raw_buffer_load_b16(rs1, soff, 0, 3);
+        sh1[c] = __builtin_amdgcn_raw_buffer_load_b32(rs1, soff, 0, 3);
         w2[c]  = __builtin_bit_cast(qz_v4u, __builtin_amdgcn_raw_buffer_load_b128(rv2, voff, 0, 3));
-        sh2[c] = __builtin_amdgcn_raw_buffer_load_b16(rs2, soff, 0, 3);
+        sh2[c] = __builtin_amdgcn_raw_buffer_load_b32(rs2, soff, 0, 3);
     }
     asm volatile ("" : "+v"(w1[0].x) : "v"(w2[1].w), "v"(sh2[1]));
-    const float sw10 = __half2float(__ushort_as_half(sh1[0])), sw11 = __half2float(__ushort_as_half(sh1[1]));
-    const float sw20 = __half2float(__ushort_as_half(sh2[0])), sw21 = __half2float(__ushort_as_half(sh2[1]));
+    const float sw10 = __half2float(__ushort_as_half((unsigned short) (sh1[0] >> sh_shift))), sw11 = __half2float(__ushort_as_half((unsigned short) (sh1[1] >> sh_shift)));
+    const float sw20 = __half2float(__ushort_as_half((unsigned short) (sh2[0] >> sh_shift))), sw21 = __half2float(__ushort_as_half((unsigned short) (sh2[1] >> sh_shift)));
     const unsigned int m = __builtin_amdgcn_readfirstlane(active_mask);
     // one row's two partial sums (gate, up) before the wave reduction
     auto part = [&](int t, float & p1, float & p2) {
@@ -1620,6 +1623,7 @@ __global__ void __launch_bounds__(CY_T) q4_cycle(qz_barrier_state * bst, const q
         } fl;
         qsa_sort<CY_T>::storage_type index_sort;
         qsa_radix_storage<CY_T> index_radix;
+        qsa_fast12_storage fast12;
     } sm;
     int8_t * const s_aq = sm.w.aq;
     float * const s_as = sm.w.as;
@@ -2577,6 +2581,7 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
         } fl;
         qsa_sort<CY_T>::storage_type index_sort;
         qsa_radix_storage<CY_T> index_radix;
+        qsa_fast12_storage fast12;
     } sm;
     int8_t * const s_aq = sm.w.aq;
     float * const s_as = sm.w.as;
@@ -2995,15 +3000,17 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
                 }
             }
         } else
-        // Fused hc_up + mix3 across all T rows (loads up weights ONCE, reads LDS activations per-t to save 8*T VGPRs!)
+        // Fused hc_up + mix3 across all T rows: 8 lanes/dim (256 tasks <= 480 waves -> ZERO 2nd-wave tail!)
+        // with b32 scale loads (zero b16 v_perm stalls).
         {
             const int sub = lane >> 3, li = lane & 7, k32 = li >> 1;
+            const int sh_shift = (k32 & 1) << 4;
             const int gw = wave * nb + blockIdx.x, nw_g = nb * CY_W;
             const char * uv_base = qz_sptr((const char *) up.v);
             const __half * us_base = qz_sptr(up.s);
             const int64_t uldv = up.ldv;
             const unsigned int voff = (unsigned int) (sub * (int) uldv + li * 16);
-            const unsigned int soff = (unsigned int) ((sub * 8 + k32) * 2);
+            const unsigned int soff = (unsigned int) ((sub * 8 + (k32 & ~1)) * 2);
             const unsigned int vlim = (unsigned int) (8 * uldv);
             for (int d0 = gw * 8; d0 < D; d0 += nw_g * 8) {
                 const int d = d0 + sub;
@@ -3036,17 +3043,17 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
                     const __amdgpu_buffer_rsrc_t rs1 = __builtin_amdgcn_make_buffer_rsrc((void *) (us_base + p1 * 8), (short) 0, 128, 0x00027000);
                     qz_v4u w0a = __builtin_bit_cast(qz_v4u, __builtin_amdgcn_raw_buffer_load_b128(rv0, voff, 0, 3));
                     const qz_v4u w0b = __builtin_bit_cast(qz_v4u, __builtin_amdgcn_raw_buffer_load_b128(rv0, voff + 128u, 0, 3));
-                    const unsigned short sh0a = __builtin_amdgcn_raw_buffer_load_b16(rs0, soff, 0, 3);
-                    const unsigned short sh0b = __builtin_amdgcn_raw_buffer_load_b16(rs0, soff + 8u, 0, 3);
+                    const unsigned int sh0a = __builtin_amdgcn_raw_buffer_load_b32(rs0, soff, 0, 3);
+                    const unsigned int sh0b = __builtin_amdgcn_raw_buffer_load_b32(rs0, soff + 8u, 0, 3);
                     const qz_v4u w1a = __builtin_bit_cast(qz_v4u, __builtin_amdgcn_raw_buffer_load_b128(rv1, voff, 0, 3));
                     const qz_v4u w1b = __builtin_bit_cast(qz_v4u, __builtin_amdgcn_raw_buffer_load_b128(rv1, voff + 128u, 0, 3));
-                    const unsigned short sh1a = __builtin_amdgcn_raw_buffer_load_b16(rs1, soff, 0, 3);
-                    const unsigned short sh1b = __builtin_amdgcn_raw_buffer_load_b16(rs1, soff + 8u, 0, 3);
+                    const unsigned int sh1a = __builtin_amdgcn_raw_buffer_load_b32(rs1, soff, 0, 3);
+                    const unsigned int sh1b = __builtin_amdgcn_raw_buffer_load_b32(rs1, soff + 8u, 0, 3);
                     asm volatile ("" : "+v"(w0a.x) : "v"(w1b.w), "v"(sh1b));
-                    const float sw0a = __half2float(__ushort_as_half(sh0a));
-                    const float sw0b = __half2float(__ushort_as_half(sh0b));
-                    const float sw1a = __half2float(__ushort_as_half(sh1a));
-                    const float sw1b = __half2float(__ushort_as_half(sh1b));
+                    const float sw0a = __half2float(__ushort_as_half((unsigned short) (sh0a >> sh_shift)));
+                    const float sw0b = __half2float(__ushort_as_half((unsigned short) (sh0b >> sh_shift)));
+                    const float sw1a = __half2float(__ushort_as_half((unsigned short) (sh1a >> sh_shift)));
+                    const float sw1b = __half2float(__ushort_as_half((unsigned short) (sh1b >> sh_shift)));
                     float g0[T], g1[T];
                     #pragma unroll
                     for (int t = 0; t < T; ++t) {
@@ -3499,13 +3506,16 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
                                 const int pos_t = batch_p->pos[t];
                                 if (pos_t < QSA_FIRST) continue;
                                 const int complete = (pos_t + 1) / CRATIO;
-                                if (complete <= QSA_SHORT_POOLS)
+                                if (complete <= QSA_SHORT_POOLS) {
                                     qsa_select<CY_T>(s_rp[t].index_scores, s_rp[t].index_keep, complete, sm.index_sort);
-                                else
+                                    if (Ap[0].index_gather) {
+                                        __syncthreads();
+                                        qsa_compact<CY_T>(s_rp[t].index_keep, complete, s_rp[t].index_list);
+                                    }
+                                } else if (Ap[0].index_gather) {
+                                    qsa_select_fast12(s_rp[t].index_scores, s_rp[t].index_keep, complete, sm.fast12, s_rp[t].index_list);
+                                } else {
                                     qsa_select_large<CY_T>(s_rp[t].index_scores, s_rp[t].index_keep, complete, sm.index_radix);
-                                if (Ap[0].index_gather) {
-                                    __syncthreads();
-                                    qsa_compact<CY_T>(s_rp[t].index_keep, complete, s_rp[t].index_list);
                                 }
                             }
                             bar();
@@ -3560,13 +3570,16 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
                                 const int complete = (pos + 1) / CRATIO;
                                 // step's select variant (the score-only cutoff takes the same
                                 // set, but the full-key radix is the code the solo path runs)
-                                if (complete <= QSA_SHORT_POOLS)
+                                if (complete <= QSA_SHORT_POOLS) {
                                     qsa_select<CY_T>(s_rp[t].index_scores, s_rp[t].index_keep, complete, sm.index_sort);
-                                else
+                                    if (Ap[0].index_gather) {
+                                        __syncthreads();
+                                        qsa_compact<CY_T>(s_rp[t].index_keep, complete, s_rp[t].index_list);
+                                    }
+                                } else if (Ap[0].index_gather) {
+                                    qsa_select_fast12(s_rp[t].index_scores, s_rp[t].index_keep, complete, sm.fast12, s_rp[t].index_list);
+                                } else {
                                     qsa_select_large<CY_T>(s_rp[t].index_scores, s_rp[t].index_keep, complete, sm.index_radix);
-                                if (Ap[0].index_gather) {
-                                    __syncthreads();
-                                    qsa_compact<CY_T>(s_rp[t].index_keep, complete, s_rp[t].index_list);
                                 }
                             }
                             bar();
@@ -3864,6 +3877,7 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
             // so L2 keeps most of the sharing.
             {
                 const int sub = lane >> 3, li = lane & 7, k32 = li >> 1;
+                const int sh_shift = (k32 & 1) << 4;
                 const int gw = wave * nb + blockIdx.x, nw = nb * CY_W;
                 float sg_v[T];
                 #pragma unroll
@@ -3875,7 +3889,7 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
                 const __half * dss_base = qz_sptr(L.ds.s);
                 const int64_t dsldv = L.ds.ldv;
                 const unsigned int voff = (unsigned int) (sub * (int) deldv + li * 16);
-                const unsigned int soff = (unsigned int) ((sub * 8 + k32) * 2);
+                const unsigned int soff = (unsigned int) ((sub * 8 + (k32 & ~1)) * 2);
                 const unsigned int vlim = (unsigned int) (8 * deldv);
                 auto dot256_down = [&](qz_v4u wa, qz_v4u wb, float swa, float swb, int t, int aoff, int soff_s) -> float {
                     const uint4 a0 = *(const uint4 *) (s_aq + t * CY_ACT + aoff + li * 16);
@@ -3892,18 +3906,14 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
                     v += __shfl_xor(v, 4, 8);
                     return v;
                 };
-                // Bit-exact deduplicated MoE down: load each unique expert ONCE across all
-                // T rows, stash each (t, slot) weighted dot in conflict-free LDS, then sum
-                // each row in its exact 0..NE_USED-1 slot order + shared expert.
+                // Bit-exact deduplicated MoE down: 8 lanes/dim (256 tasks <= 480 waves -> ZERO 2nd-wave tail!)
+                // with b32 scale loads.
                 {
                     const int nu = s_nu;
                     for (int d0 = gw * 8; d0 < D; d0 += nw * 8) {
                         const int d = d0 + sub;
                         const int64_t db = (int64_t) __builtin_amdgcn_readfirstlane((unsigned int) d0);
-                        // the unique experts two at a time, the next pair's loads issued before
-                        // this pair's dots (a pass is a chain of nu / 2 load rounds otherwise).
-                        // Past the end the load repeats expert nu - 1 (a cache hit, no dots).
-                        struct dex { qz_v4u a, b; unsigned short sa, sb; };
+                        struct dex { qz_v4u a, b; unsigned int sa, sb; };
                         auto ld = [&](int k) -> dex {
                             const int kk = k < nu ? k : nu - 1;
                             const int eid = __builtin_amdgcn_readfirstlane(s_ueid[kk]);
@@ -3913,14 +3923,14 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
                             dex x;
                             x.a = __builtin_bit_cast(qz_v4u, __builtin_amdgcn_raw_buffer_load_b128(rv, voff, 0, 3));
                             x.b = __builtin_bit_cast(qz_v4u, __builtin_amdgcn_raw_buffer_load_b128(rv, voff + 128u, 0, 3));
-                            x.sa = __builtin_amdgcn_raw_buffer_load_b16(rs, soff, 0, 3);
-                            x.sb = __builtin_amdgcn_raw_buffer_load_b16(rs, soff + 8u, 0, 3);
+                            x.sa = __builtin_amdgcn_raw_buffer_load_b32(rs, soff, 0, 3);
+                            x.sb = __builtin_amdgcn_raw_buffer_load_b32(rs, soff + 8u, 0, 3);
                             return x;
                         };
                         auto run = [&](int k, const dex & x) {
                             if (k >= nu) return;
-                            const float swa = __half2float(__ushort_as_half(x.sa));
-                            const float swb = __half2float(__ushort_as_half(x.sb));
+                            const float swa = __half2float(__ushort_as_half((unsigned short) (x.sa >> sh_shift)));
+                            const float swb = __half2float(__ushort_as_half((unsigned short) (x.sb >> sh_shift)));
                             unsigned int m0 = __builtin_amdgcn_readfirstlane(s_umask[k]);
                             while (m0) {
                                 const int t = __ffs(m0) - 1;
@@ -3943,11 +3953,11 @@ __global__ void __launch_bounds__(CY_T) q4_verify(qz_barrier_state * bst, const 
                             const __amdgpu_buffer_rsrc_t rs = __builtin_amdgcn_make_buffer_rsrc((void *) (dss_base + db * 8), (short) 0, 128, 0x00027000);
                             qz_v4u w0 = __builtin_bit_cast(qz_v4u, __builtin_amdgcn_raw_buffer_load_b128(rv, voff, 0, 3));
                             const qz_v4u w1 = __builtin_bit_cast(qz_v4u, __builtin_amdgcn_raw_buffer_load_b128(rv, voff + 128u, 0, 3));
-                            const unsigned short sha = __builtin_amdgcn_raw_buffer_load_b16(rs, soff, 0, 3);
-                            const unsigned short shb = __builtin_amdgcn_raw_buffer_load_b16(rs, soff + 8u, 0, 3);
+                            const unsigned int sha = __builtin_amdgcn_raw_buffer_load_b32(rs, soff, 0, 3);
+                            const unsigned int shb = __builtin_amdgcn_raw_buffer_load_b32(rs, soff + 8u, 0, 3);
                             asm volatile ("" : "+v"(w0.x) : "v"(w1.w), "v"(shb));
-                            const float swa = __half2float(__ushort_as_half(sha));
-                            const float swb = __half2float(__ushort_as_half(shb));
+                            const float swa = __half2float(__ushort_as_half((unsigned short) (sha >> sh_shift)));
+                            const float swb = __half2float(__ushort_as_half((unsigned short) (shb >> sh_shift)));
                             #pragma unroll 1
                             for (int t = 0; t < T; ++t) {
                                 const float sh_v = sg_v[t] * dot256_down(w0, w1, swa, swb, t, NE_USED * FL, NE_USED * (FL / 32));
@@ -4117,6 +4127,7 @@ __global__ void __launch_bounds__(CY_T) q4_mtp_cycle(
         } fl;
         qsa_sort<CY_T>::storage_type index_sort;
         qsa_radix_storage<CY_T> index_radix;
+        qsa_fast12_storage fast12;
     } sm;
     __shared__ float s_red[CY_W];
     __shared__ float s_red2[MT][CY_W];
@@ -4560,13 +4571,16 @@ __global__ void __launch_bounds__(CY_T) q4_mtp_cycle(
                    wave * nb + blockIdx.x, nb * CY_W, A.ptab);
         bar();
         if (blockIdx.x == 0) {
-            if (complete <= QSA_SHORT_POOLS)
+            if (complete <= QSA_SHORT_POOLS) {
                 qsa_select<CY_T>(A.index_scores, A.index_keep, complete, sm.index_sort);
-            else
+                if (A.index_gather) {
+                    __syncthreads();
+                    qsa_compact<CY_T>(A.index_keep, complete, A.index_list);
+                }
+            } else if (A.index_gather) {
+                qsa_select_fast12(A.index_scores, A.index_keep, complete, sm.fast12, A.index_list);
+            } else {
                 qsa_select_large<CY_T>(A.index_scores, A.index_keep, complete, sm.index_radix);
-            if (A.index_gather) {
-                __syncthreads();
-                qsa_compact<CY_T>(A.index_keep, complete, A.index_list);
             }
         }
         bar();
@@ -5158,5 +5172,210 @@ __global__ void __launch_bounds__(CY_T) q4_commit(const q4c_args * Ap, int pos0,
         }
         #pragma unroll
         for (int i = 0; i < 16; i++) __builtin_nontemporal_store(s[i], st + i * SS);
+    }
+}
+
+// ---- On-GPU 0-ULP keyed-Gumbel sampler for sampled MTP (matches qz_sampler::sample_row bit-for-bit) ----
+struct q4c_samp_cfg {
+    float temp;
+    float top_p;
+    float min_p;
+    int top_k;
+    int min_keep;
+    int n_order;
+    uint32_t seed;
+    int order[8];
+};
+
+__device__ __forceinline__ double q4c_keyed_gumbel(uint32_t seed, int64_t idx, int id) {
+    auto mix = [](uint64_t x) {
+        x += 0x9E3779B97F4A7C15ull;
+        x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
+        x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
+        return x ^ (x >> 31);
+    };
+    const uint64_t h = mix(mix(mix((uint64_t) seed) ^ (uint64_t) idx) ^ (uint64_t) (uint32_t) id);
+    const double u = ((double) (h >> 11) + 0.5) * (1.0 / 9007199254740992.0);
+    return -log(-log(u));
+}
+
+__device__ __forceinline__ bool q4c_tk_gt(float va, int ia, float vb, int ib) {
+    return va > vb || (va == vb && ia < ib);
+}
+
+// 64-element descending bitonic sort within a single wave64 (exact desc tie-break: lower id wins).
+__device__ __forceinline__ void q4c_bitonic64_desc(float & v, int & id, int lane) {
+    #pragma unroll
+    for (int k = 2; k <= 64; k <<= 1) {
+        const bool desc_dir = (lane & k) == 0;
+        #pragma unroll
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            const float ov = __shfl_xor(v, j, 64);
+            const int   oi = __shfl_xor(id, j, 64);
+            const bool hi_lane = (lane & j) != 0;
+            const bool want_hi = (desc_dir != hi_lane);
+            const bool o_better = q4c_tk_gt(ov, oi, v, id);
+            if (o_better == want_hi) { v = ov; id = oi; }
+        }
+    }
+}
+
+// Merge two 64-element descending sorted lists (in LDS) -> exact top-64 descending in registers.
+__device__ __forceinline__ void q4c_merge128_top64(
+        const float * a_v, const int * a_i, const float * b_v, const int * b_i,
+        float & v, int & id, int lane) {
+    const float va = a_v[lane], vb = b_v[63 - lane];
+    const int   ia = a_i[lane], ib = b_i[63 - lane];
+    if (q4c_tk_gt(va, ia, vb, ib)) { v = va; id = ia; }
+    else                           { v = vb; id = ib; }
+    q4c_bitonic64_desc(v, id, lane);
+}
+
+// 1-block (512t) kernel: reduces QZ_TOPK_NB * QZ_TOPK (1024) candidates -> local top-64,
+// P2P-exchanges 64 candidates (512 B) via A.xin_px/xflag_px, merges global top-64,
+// runs exact row_chain + parallel wave-0 keyed Gumbel, writes out_drafts[0] (+ batch_out on 2-card!).
+__global__ void __launch_bounds__(512) k_q4_mtp_sample_keyed(
+        const q4c_args * Ap, const float2 * __restrict__ tk,
+        q4c_samp_cfg sp, int64_t key_idx,
+        int * out_drafts, q4c_batch * batch_out, const hparams * hp_d,
+        int anchor, int prev1, int prev2) {
+    static_assert(QZ_TOPK == 64 && QZ_TOPK_NB == 16, "k_q4_mtp_sample_keyed assumes 16x64 topk");
+    __shared__ float  s_v[8][64];
+    __shared__ int    s_i[8][64];
+    __shared__ float  s_p[64];
+    __shared__ double s_g[64];
+    __shared__ int    s_n;
+
+    const int tid = threadIdx.x, wave = tid >> 6, lane = tid & 63;
+
+    // Pass 0: each of 8 waves sorts 2 chunks of 64 (16 chunks total = 1024) and merges 128 -> 64.
+    float v0, v1; int i0, i1;
+    {
+        const float2 e0 = tk[(2 * wave + 0) * 64 + lane];
+        const float2 e1 = tk[(2 * wave + 1) * 64 + lane];
+        i0 = __float_as_int(e0.y); v0 = (i0 >= 0) ? e0.x : -INFINITY; if (i0 < 0) i0 = 0x7fffffff;
+        i1 = __float_as_int(e1.y); v1 = (i1 >= 0) ? e1.x : -INFINITY; if (i1 < 0) i1 = 0x7fffffff;
+        q4c_bitonic64_desc(v0, i0, lane);
+        q4c_bitonic64_desc(v1, i1, lane);
+        // Reverse chunk 1 via shfl_xor(63) -> bitonic half-cleaner -> top 64
+        const float v1r = __shfl_xor(v1, 63, 64);
+        const int   i1r = __shfl_xor(i1, 63, 64);
+        if (q4c_tk_gt(v1r, i1r, v0, i0)) { v0 = v1r; i0 = i1r; }
+        q4c_bitonic64_desc(v0, i0, lane);
+        s_v[wave][lane] = v0;
+        s_i[wave][lane] = i0;
+    }
+    __syncthreads();
+
+    // Tree merge: 8 -> 4 -> 2 -> 1 (each wave merges 2 sorted 64-elem lists -> top 64)
+    if (wave < 4) {
+        q4c_merge128_top64(s_v[2 * wave], s_i[2 * wave], s_v[2 * wave + 1], s_i[2 * wave + 1], v0, i0, lane);
+    }
+    __syncthreads();
+    if (wave < 4) { s_v[wave][lane] = v0; s_i[wave][lane] = i0; }
+    __syncthreads();
+    if (wave < 2) {
+        q4c_merge128_top64(s_v[2 * wave], s_i[2 * wave], s_v[2 * wave + 1], s_i[2 * wave + 1], v0, i0, lane);
+    }
+    __syncthreads();
+    if (wave < 2) { s_v[wave][lane] = v0; s_i[wave][lane] = i0; }
+    __syncthreads();
+    if (wave == 0) {
+        q4c_merge128_top64(s_v[0], s_i[0], s_v[1], s_i[1], v0, i0, lane);
+        s_v[0][lane] = v0; s_i[0][lane] = i0;
+
+        // Cross-card P2P top-64 exchange (512 B) via existing mailbox
+        const q4c_args & A = Ap[0];
+        const unsigned int xs = *(volatile unsigned int *) A.xseq + 1u;
+        float * px = A.xin_px + (size_t) (xs & 1u) * D;
+        px[2 * lane + 0] = v0;
+        px[2 * lane + 1] = __int_as_float(i0);
+        __builtin_amdgcn_wave_barrier();
+        if (lane == 0) {
+            __threadfence_system();
+            __hip_atomic_store(A.xflag_px, xs, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+            cy_wait_flag(A, xs);
+            *(volatile unsigned int *) A.xseq = xs;
+        }
+        __builtin_amdgcn_wave_barrier();
+        __builtin_amdgcn_buffer_wbinvl1();
+        const float * pm = A.xin_mine + (size_t) (xs & 1u) * D;
+        s_v[1][lane] = __builtin_nontemporal_load(pm + 2 * lane + 0);
+        s_i[1][lane] = __float_as_int(__builtin_nontemporal_load(pm + 2 * lane + 1));
+        __builtin_amdgcn_wave_barrier();
+
+        // Merge local top-64 + peer top-64 -> exact global sorted top-64
+        q4c_merge128_top64(s_v[0], s_i[0], s_v[1], s_i[1], v0, i0, lane);
+        s_v[0][lane] = v0; s_i[0][lane] = i0;
+        __builtin_amdgcn_wave_barrier();
+
+        // Exact qz_sampler::row_chain on thread 0
+        if (lane == 0) {
+            int n = 64;
+            while (n > 0 && s_i[0][n - 1] == 0x7fffffff) --n;
+            for (int k = 0; k < sp.n_order && n > 0; ++k) {
+                switch (sp.order[k]) {
+                    case 2:
+                        if (sp.top_k > 0 && sp.top_k < n) n = sp.top_k;
+                        break;
+                    case 3:
+                        if (sp.top_p < 1.0f) {
+                            const float max_l = s_v[0][0];
+                            float sum = 0.0f;
+                            for (int i = 0; i < n; ++i) { s_p[i] = expf(s_v[0][i] - max_l); sum += s_p[i]; }
+                            float cum = 0.0f;
+                            int last = n;
+                            for (int i = 0; i < n; ++i) {
+                                cum += s_p[i] / sum;
+                                if (cum >= sp.top_p && i + 1 >= sp.min_keep) { last = i + 1; break; }
+                            }
+                            n = last;
+                        }
+                        break;
+                    case 4:
+                        if (sp.min_p > 0.0f) {
+                            const float min_logit = s_v[0][0] + logf(sp.min_p);
+                            int i = 1;
+                            for (; i < n; ++i) if (s_v[0][i] < min_logit && i >= sp.min_keep) break;
+                            n = i;
+                        }
+                        break;
+                    case 7:
+                        if (sp.temp <= 0.0f) n = 1;
+                        else for (int i = 0; i < n; ++i) s_v[0][i] /= sp.temp;
+                        break;
+                    default:
+                        break;
+                }
+            }
+            if (n < 1) n = 1;
+            s_n = n;
+        }
+        __builtin_amdgcn_wave_barrier();
+
+        // Parallel wave-0 FP64 keyed Gumbel (all 64 lanes in parallel!)
+        const int n = s_n;
+        if (n > 1 && lane < n) {
+            s_g[lane] = (double) (s_v[0][lane] - s_v[0][0]) + q4c_keyed_gumbel(sp.seed, key_idx, s_i[0][lane]);
+        }
+        __builtin_amdgcn_wave_barrier();
+
+        if (lane == 0) {
+            int best = s_i[0][0];
+            if (n > 1) {
+                double bv = -INFINITY;
+                for (int i = 0; i < n; ++i) {
+                    const double gv = s_g[i];
+                    if (gv > bv) { bv = gv; best = s_i[0][i]; }
+                }
+            }
+            if (out_drafts) out_drafts[0] = best;
+            if (batch_out && hp_d) {
+                batch_out->tok[0] = anchor;
+                q40_ple_rows(anchor, prev1, prev2, *hp_d, batch_out->rows[0].r);
+                batch_out->tok[1] = best;
+                q40_ple_rows(best, anchor, prev1, *hp_d, batch_out->rows[1].r);
+            }
+        }
     }
 }

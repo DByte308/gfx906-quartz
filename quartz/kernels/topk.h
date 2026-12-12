@@ -15,10 +15,12 @@ __device__ __forceinline__ unsigned qz_fkey(float v) {   // float order as unsig
 // block (b, t) writes the exact top QZ_TOPK of chunk b of row t as logit / id
 // pairs, by radix select. The id -1 pads a short chunk.
 __device__ __forceinline__ void qz_topk_block(const float * row, int n, int id0, float2 * out) {
-    __shared__ unsigned hist[256];
+    __shared__ unsigned hist[4][256];
     __shared__ unsigned s_prefix, s_need;
     __shared__ int s_gt, s_eq;
     const int t = blockIdx.y, b = blockIdx.x;
+    const int wave = threadIdx.x >> 6;
+    const int lane = threadIdx.x & 63;
     const int chunk = (n + gridDim.x - 1) / gridDim.x;
     const int i0 = b * chunk, i1 = min(n, i0 + chunk);
     const int total = max(0, min(QZ_TOPK, i1 - i0));
@@ -28,21 +30,22 @@ __device__ __forceinline__ void qz_topk_block(const float * row, int n, int id0,
     for (int d = 3; d >= 0 && total > 0; d--) {
         const int shift = d * 8;
         const unsigned hmask = d == 3 ? 0u : (0xFFFFFFFFu << (shift + 8));
-        for (int i = threadIdx.x; i < 256; i += blockDim.x) hist[i] = 0;
-        __syncthreads();
+        for (int i = lane; i < 256; i += 64) hist[wave][i] = 0;
         const unsigned pre = s_prefix;
         for (int i = i0 + threadIdx.x; i < i1; i += blockDim.x) {
             const unsigned k = qz_fkey(row[i]);
-            if ((k & hmask) == (pre & hmask)) atomicAdd(&hist[(k >> shift) & 255], 1u);
+            if ((k & hmask) == (pre & hmask)) atomicAdd(&hist[wave][(k >> shift) & 255], 1u);
         }
+        __syncthreads();
+        hist[0][threadIdx.x] += hist[1][threadIdx.x] + hist[2][threadIdx.x] + hist[3][threadIdx.x];
         __syncthreads();
         if (threadIdx.x == 0) {
             const unsigned need = s_need;
             unsigned cum = 0;
             int bin = 255;
             for (; bin > 0; bin--) {
-                if (cum + hist[bin] >= need) break;
-                cum += hist[bin];
+                if (cum + hist[0][bin] >= need) break;
+                cum += hist[0][bin];
             }
             s_need = need - cum;
             s_prefix = pre | ((unsigned) bin << shift);

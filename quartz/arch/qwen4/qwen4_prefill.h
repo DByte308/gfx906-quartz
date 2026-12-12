@@ -2060,7 +2060,7 @@ struct q4p_engine : q4c_engine {
         df_end = pos;
     }
 
-    void fill_df(int pos, int rows) {
+    void fill_df(int pos, int rows, int src_row_off = 0) {
         if (!df_cache) return;
         if (pos < df_end) {
             fprintf(stderr, "qwen4 dflash2: context append at %d, expected >= %d\n", pos, df_end);
@@ -2069,7 +2069,7 @@ struct q4p_engine : q4c_engine {
         for (int lc = 0; lc < 2; ++lc) {
             const int c = Q4_HEAD0 + lc;
             on(c);
-            df_cache->fill(lc, pos, rows, P[c].st);
+            df_cache->fill(lc, pos, rows, P[c].st, src_row_off);
         }
     }
 
@@ -2611,9 +2611,12 @@ struct q4p_engine : q4c_engine {
     void chunk(const int32_t * tok, int p0, int m, int df_floor = 0, const q4_mm_view * mm = nullptr) {
         const int Mp = (m + PF_MT - 1) / PF_MT * PF_MT;
 #if QZ_NC == 4
-        // Two stages (no DFlash2, no images): stage 0 runs this chunk while stage 1 may still
+        // Two stages (no images): stage 0 runs this chunk while stage 1 may still
         // run the previous one; the stages hand R over through two slots.
-        (void) df_floor; (void) mm;
+        (void) mm;
+        const int df_start = std::max(p0, std::max(df_floor, p0 + m - DF_KV_WINDOW));
+        const int df_skip = df_start - p0;
+        const int df_rows = std::max(0, m - df_skip);
         const int slot = pp_slot;
         if (pp_free_rec[slot])   // stage 1 has taken the slot's previous rows
             for (int lc = 0; lc < 2; ++lc) { on(2 + lc); QR_CHECK(hipEventSynchronize(P[2 + lc].ev_pp_free[slot])); }
@@ -2644,7 +2647,12 @@ struct q4p_engine : q4c_engine {
             QR_CHECK(hipMemcpyAsync(P[c].R, P[c].R_pp[slot], (size_t) m * HCD * 4, hipMemcpyDeviceToDevice, P[c].st));
             QR_CHECK(hipEventRecord(P[c].ev_pp_free[slot], P[c].st));
         }
-        chunk_stage(1, p0, m, Mp);
+        chunk_stage(1, p0, m, Mp, df_skip, df_rows);
+        if (df_cache && df_rows > 0) {
+            for (int lc = 0; lc < 2; ++lc) { on(2 + lc); QR_CHECK(hipStreamSynchronize(P[2 + lc].st)); }
+            fill_df(df_start, df_rows);
+            commit_df(df_start + df_rows, df_start);
+        }
         if (use_mtp) mtp_fill(tok, p0, m);
         pp_free_rec[slot] = true;
         pp_slot ^= 1;
