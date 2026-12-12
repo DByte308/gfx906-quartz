@@ -1249,6 +1249,49 @@ Tried, reverted (R16 ms at pos 276 / 4116, base 17.21 / 18.60):
 Goal: R16 at pos 4116 <= 18 ms not met (18.60; the must, <= 20, met). `q4_dfbench` after
 54be64a, S = 2/4/8: 300/378/478 t/s (the 8-stream goal, >= 460, met).
 
+#### Wide verifier ISA tuning (2026-12-12)
+
+Compared with `a12f198` on two gfx906 cards. In `k_w_hc_di` each block now holds four
+activation rows and reuses them over up to nine output rows. Keeping 120 blocks and
+using two, three or four groups through R8, R12 and R16 gives shorter batches more
+blocks per group. R17–24 uses six groups in 180 blocks.
+
+Start each integer dot with `DOT4Z`. Each lane sends its neighbour the partial dot
+that neighbour needs. One DPP swap completes the pair. `v8_tsum_even<2>` selects the
+row pair at XOR 32 and preserves the tree of floating-point additions. This takes
+39 VGPRs and 48 SGPRs per thread/wave respectively, down from 62 and 62, with no spills.
+
+Isolated HIP event timings in ms for 81 launches with synthetic Q8 inputs. The harness
+alternated the two builds' code objects and checked the outputs bit for bit. At R16
+the table gives the median of three runs.
+
+| Rows | Before | After |
+|---|---:|---:|
+| 4 | 0.810 | 0.611 |
+| 8 | 0.852 | 0.731 |
+| 12 | 1.054 | 0.900 |
+| 16 | 1.152 | 1.037 |
+| 24 | 1.639 | 1.441 |
+
+Rejected in isolation: contiguous activation storage removed scalar waits but slowed
+R16. Deeper weight prefetch increased register use. Staggering QKVZ's two 1024-byte
+loads and sharing its weights across 16 rows in a 1024-thread block both lost to the
+existing paired eight-row kernel.
+
+Full wide round on Qwen4-35B-A3B Q8_0 with `QZ_Q4_MSCHK=7` and batch MTP
+enabled. Times are medians in ms over three prompts per position. All twelve
+shapes matched the graph verifier on both rounds, including replay.
+
+| Shape | Position | Before | After |
+|---|---:|---:|---:|
+| 8x2 | 196 | 16.28 | 16.03 |
+| 8x2 | 4116 | 18.16 | 17.84 |
+| 2x8 | 196 | 16.80 | 16.46 |
+| 2x8 | 4116 | 18.05 | 17.85 |
+
+The last median meets the 18 ms target on this workload. The three tuned
+measurements were 17.68, 17.85 and 18.96 ms.
+
 #### Later optimizations (parked 2026-12-10; after the wide round and DFlash2 work)
 
 Not on the critical path; each needs its own bit check and before/after timing.

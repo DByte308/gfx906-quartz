@@ -386,22 +386,17 @@ __global__ void __launch_bounds__(256) k_w_ple_conv(const q4c_args * Ap, const q
     }
 }
 
-// Wide hc_di: 120 blocks x 512 threads (interleaved 2x8 row halves: 60 blocks per half, exact 2 blocks/CU = 16 waves/CU).
-// Each half caches qat[8]/sat[8] once in VGPRs (zero pointer chases inside r loop, <=64 VGPRs, 0 spills)
-// and shares L.hc_di (2.1 MB/sublayer) in the 4 MB L2 cache across concurrent half-pairs.
-// Wide hc_di: 120 blocks x 512 threads (2 blocks/CU = 16 waves/CU, 63 VGPRs, 0 spills).
-// Same-CU paired 8-row halves (half = blockIdx.x & 1, blk = blockIdx.x >> 1) share L.hc_di in L1/L2.
-// Even/odd lane pairing packs rows (2p, 2p+1) into (even, odd) lanes, halving cy_wsum_even32_batch
-// and scale/cvt math; 1-ahead weight prefetch overlaps HBM loads with reduction + __syncthreads().
-constexpr int QW_DI_R = 5;   // k_w_hc_di's rows a block pair, N <= 60 * 5
-template <int NG = 2>
+// Four activation rows per block, at least 30 blocks per group. A block reuses
+// its four inputs across up to nine weight rows (HCR + HC outputs).
+constexpr int QW_DI_R = (HCR + HC + 29) / 30;
+template <int NG>
 __global__ void __launch_bounds__(512, 2) k_w_hc_di(const q4c_args * Ap, const char * dv_base,
                                                      const __half * ds_base, int64_t ldv, int N, int nr) {
-    constexpr int H = 8;
-    const int half = blockIdx.x % NG;   // its group of 8 rows (adjacent blocks: the same weights)
+    constexpr int H = 4;
+    const int group = blockIdx.x % NG;   // adjacent blocks read the same weights
     const int blk = blockIdx.x / NG;
     const int nblk = gridDim.x / NG;
-    const int t0 = half * H;
+    const int t0 = group * H;
     if (t0 >= nr) return;
     const int nrem = (nr - t0) < H ? (nr - t0) : H;
 
@@ -445,10 +440,10 @@ __global__ void __launch_bounds__(512, 2) k_w_hc_di(const q4c_args * Ap, const c
     };
 
     if (blk >= N) return;
-    // the block's rows blk + i * nblk (at most QW_DI_R: N <= 300 at 60 pairs), each with its
-    // own LDS sums, one barrier after all of them: the 1-ahead prefetch flows across rows
+    // Each output blk + i * nblk has its own LDS sums. A single barrier
+    // after all outputs lets the prefetch run across rows
     // (a barrier waits on every load in flight). Unrolled, two buffers, no register copies.
-    __shared__ float s_red5[QW_DI_R][H][CY_W];
+    __shared__ float s_red[QW_DI_R][H][CY_W];
     qz_v4u wbuf[2];
     unsigned short shbuf[2];
     ld_row(blk, wbuf[0], shbuf[0]);
@@ -463,21 +458,19 @@ __global__ void __launch_bounds__(512, 2) k_w_hc_di(const q4c_args * Ap, const c
         float acc[H / 2];
         #pragma unroll
         for (int p = 0; p < H / 2; ++p) {
-            int dt0 = 0, dt1 = 0;
-            DOT4(dt0, w_cur.x, qat[2 * p].x);     DOT4(dt1, w_cur.x, qat[2 * p + 1].x);
+            int dt0, dt1;
+            DOT4Z(dt0, w_cur.x, qat[2 * p].x);     DOT4Z(dt1, w_cur.x, qat[2 * p + 1].x);
             DOT4(dt0, w_cur.y, qat[2 * p].y);     DOT4(dt1, w_cur.y, qat[2 * p + 1].y);
             DOT4(dt0, w_cur.z, qat[2 * p].z);     DOT4(dt1, w_cur.z, qat[2 * p + 1].z);
             DOT4(dt0, w_cur.w, qat[2 * p].w);     DOT4(dt1, w_cur.w, qat[2 * p + 1].w);
-            dt0 += __builtin_amdgcn_update_dpp(0, dt0, 0xB1, 0xF, 0xF, true);
-            dt1 += __builtin_amdgcn_update_dpp(0, dt1, 0xB1, 0xF, 0xF, true);
-            const int dt = odd ? dt1 : dt0;
+            const int send = odd ? dt0 : dt1;
+            const int dt = (odd ? dt1 : dt0) + __builtin_amdgcn_update_dpp(0, send, 0xB1, 0xF, 0xF, true);
             acc[p] = (float) dt * sw * sat_p[p];
         }
-        cy_wsum_even32_batch<H / 2>(acc);
-        if (lane < 2) {
-            #pragma unroll
-            for (int p = 0; p < H / 2; ++p) s_red5[i][2 * p + lane][wave] = acc[p];
-        }
+        // The first XOR (32) selects the pair, lane parity selects its row.
+        // Lanes 0, 1, 32, 33 hold the four sums in the original reduction order.
+        const float sum = v8_tsum_even<2>(acc, lane);
+        if ((lane & 30) == 0) s_red[i][(lane >> 5) * 2 + zi][wave] = sum;
     }
     __syncthreads();
     if (tid < QW_DI_R * H) {
@@ -486,7 +479,7 @@ __global__ void __launch_bounds__(512, 2) k_w_hc_di(const q4c_args * Ap, const c
         if (r < N && t < nrem) {
             float s = 0.f;
             #pragma unroll
-            for (int wv = 0; wv < CY_W; wv++) s += s_red5[i][t][wv];
+            for (int wv = 0; wv < CY_W; wv++) s += s_red[i][t][wv];
             li_out[r] = s;
         }
     }
@@ -1340,9 +1333,18 @@ static inline void q4w_enqueue_part(const q4w_launch & k, int part) {
     if (!pre_q)
         hipLaunchKernelGGL(k_v8_prequant, dim3(R), dim3(512), 0, st, Ap, nw);
     const int NG = q4w_ng(R);
-    if (di.N > 60 * QW_DI_R) { fprintf(stderr, "q4 wide: hc_di N %d > %d\n", (int) di.N, 60 * QW_DI_R); abort(); }
-    if (NG == 3) hipLaunchKernelGGL((k_w_hc_di<3>), dim3(180), dim3(512), 0, st, Ap, (const char *) di.v, di.s, di.ldv, di.N, R);
-    else         hipLaunchKernelGGL((k_w_hc_di<2>), dim3(120), dim3(512), 0, st, Ap, (const char *) di.v, di.s, di.ldv, di.N, R);
+    if (di.N > 30 * QW_DI_R) { fprintf(stderr, "q4 wide: hc_di N %d > %d\n", (int) di.N, 30 * QW_DI_R); abort(); }
+    // Keep 120 blocks through 16 rows. Fewer groups give short batches
+    // more blocks per group and fewer serial weight rows per block.
+    const auto down = [&](auto groups, int blocks) {
+        constexpr int G = decltype(groups)::value;
+        hipLaunchKernelGGL((k_w_hc_di<G>), dim3(blocks), dim3(512), 0, st,
+                           Ap, (const char *) di.v, di.s, di.ldv, di.N, R);
+    };
+    if (R <= 8)       down(std::integral_constant<int, 2>{}, 120);
+    else if (R <= 12) down(std::integral_constant<int, 3>{}, 120);
+    else if (R <= 16) down(std::integral_constant<int, 4>{}, 120);
+    else              down(std::integral_constant<int, 6>{}, 180);
     const int tap = (k.taps && !is_head && slot == 0) ? df_tap_index(il) : -1;
     // Split the third group across two 12-row tiles. Keep quantization and
     // the up projection fused, with one wave per row in each tile.
