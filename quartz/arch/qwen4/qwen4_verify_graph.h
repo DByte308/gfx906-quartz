@@ -2866,10 +2866,17 @@ __global__ void __launch_bounds__(512) k_v8_pp_push(const q4c_args * Ap, q4_v8_w
     const int tid = threadIdx.x;
     const int row = blockIdx.x;
     const unsigned int pps = *(volatile unsigned int *) Ap[0].pp_seq + 1u;
-    float4 * dst = (float4 *) (Ap[0].pp_in_dst + (size_t) (pps & 1u) * (size_t) VT * HCD);
+    float4 * dst = (float4 *) (Ap[0].pp_in_dst + (size_t) (pps & 1u) * (size_t) VT * Q4_PP_ROW);
     const float4 * src = (const float4 *) Ap[row].R;
-    float4 * drow = dst + (size_t) row * (HCD / 4);
+    float4 * drow = dst + (size_t) row * (Q4_PP_ROW / 4);
     for (int i = tid; i < HCD / 4; i += 512) drow[i] = src[i];
+    if constexpr (Q4_SPLIT > DF_TAP_LAYERS[0]) {
+        if (Ap[0].df_taps) {
+            const float4 * tsrc = (const float4 *) (Ap[0].df_taps + (size_t) (row * 5) * D);
+            float4 * tdrow = drow + HCD / 4;
+            for (int i = tid; i < D / 4; i += 512) tdrow[i] = tsrc[i];
+        }
+    }
     __syncthreads();
     if (tid == 0) {
         __threadfence_system();
@@ -2912,12 +2919,22 @@ __global__ void __launch_bounds__(512) k_v8_pp_pull(const q4c_args * Ap, q4_v8_w
     __syncthreads();
     __builtin_amdgcn_buffer_wbinvl1();
     const unsigned int pps = s_pps;
-    const qz_v4u * src = (const qz_v4u *) (Ap[0].pp_in_mine + (size_t) (pps & 1u) * (size_t) VT * HCD);
+    const qz_v4u * src = (const qz_v4u *) (Ap[0].pp_in_mine + (size_t) (pps & 1u) * (size_t) VT * Q4_PP_ROW);
     float4 * drow = (float4 *) Ap[row].R;
-    const qz_v4u * srow = src + (size_t) row * (HCD / 4);
+    const qz_v4u * srow = src + (size_t) row * (Q4_PP_ROW / 4);
     for (int i = tid; i < HCD / 4; i += 512) {
         const qz_v4u v = __builtin_nontemporal_load(srow + i);
         drow[i] = __builtin_bit_cast(float4, v);
+    }
+    if constexpr (Q4_SPLIT > DF_TAP_LAYERS[0]) {
+        if (Ap[0].df_taps) {
+            float4 * tdrow = (float4 *) (Ap[0].df_taps + (size_t) (row * 5) * D);
+            const qz_v4u * tsrow = srow + HCD / 4;
+            for (int i = tid; i < D / 4; i += 512) {
+                const qz_v4u v = __builtin_nontemporal_load(tsrow + i);
+                tdrow[i] = __builtin_bit_cast(float4, v);
+            }
+        }
     }
     __syncthreads();
     if (tid == 0 && atomicAdd(&ws->px_done[0], 1u) == (unsigned int) (VT - 1)) {
