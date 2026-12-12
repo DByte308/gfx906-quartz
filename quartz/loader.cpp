@@ -4,11 +4,16 @@
 
 #include <algorithm>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <fcntl.h>
+#include <functional>
 #include <future>
+#include <mutex>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <thread>
 #include <unistd.h>
 
 #define CHECK(x) do { hipError_t e_ = (x); if (e_ != hipSuccess) { \
@@ -115,14 +120,93 @@ struct allocation_timing {
     load_seconds host_wait{};
 };
 
+struct load_pool {
+    unsigned n = 1;
+    std::mutex mu;
+    std::condition_variable cv_work, cv_done;
+    std::vector<std::thread> workers;
+    const std::function<void(unsigned, unsigned)> * task = nullptr;
+    uint64_t gen = 0;
+    unsigned pending = 0;
+    bool stop = false;
+
+    load_pool() {
+        unsigned want = std::thread::hardware_concurrency();
+        if (want == 0) want = 1;
+        if (want > 16) want = 16;
+        if (const char * env = std::getenv("QZ_LOAD_THREADS")) {
+            char * end = nullptr;
+            long v = std::strtol(env, &end, 10);
+            if (end != env && v >= 1) want = (unsigned) std::min<long>(v, 64);
+        }
+        workers.reserve(want > 1 ? want - 1 : 0);
+        for (unsigned w = 0; w + 1 < want; w++) {
+            try {
+                workers.emplace_back([this, w]() {
+                    uint64_t my_gen = 0;
+                    for (;;) {
+                        const std::function<void(unsigned, unsigned)> * fn = nullptr;
+                        {
+                            std::unique_lock<std::mutex> lk(mu);
+                            cv_work.wait(lk, [&]() { return stop || gen != my_gen; });
+                            if (stop) return;
+                            my_gen = gen;
+                            fn = task;
+                        }
+                        (*fn)(w, n);
+                        {
+                            std::lock_guard<std::mutex> lk(mu);
+                            if (--pending == 0) cv_done.notify_one();
+                        }
+                    }
+                });
+            } catch (const std::system_error &) {
+                break;
+            }
+        }
+        n = (unsigned) workers.size() + 1;
+    }
+
+    ~load_pool() {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            stop = true;
+        }
+        cv_work.notify_all();
+        for (auto & t : workers) if (t.joinable()) t.join();
+    }
+
+    template <typename F>
+    void parallel(F && fn) {
+        if (n <= 1) {
+            fn(0u, 1u);
+            return;
+        }
+        std::function<void(unsigned, unsigned)> bound(std::forward<F>(fn));
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            task = &bound;
+            pending = n - 1;
+            ++gen;
+        }
+        cv_work.notify_all();
+        bound(n - 1, n);
+        {
+            std::unique_lock<std::mutex> lk(mu);
+            cv_done.wait(lk, [&]() { return pending == 0; });
+            task = nullptr;
+        }
+    }
+};
+
 bool pin_host_weight(qz_dev_tensor & t) {
     // Mapped and portable so every GPU can read the owner's copy.
     const unsigned flags = hipHostMallocPortable | hipHostMallocMapped;
     if (t.type == GGML_TYPE_Q8_0) {
-        CHECK(hipHostMalloc(&t.vals, (size_t)(t.vstride * t.ne1), flags));
-        CHECK(hipHostMalloc(&t.scal, (size_t)(t.ne0 * t.ne1 / 16), flags));
+        CHECK(qz_host_alloc(&t.vals, (size_t)(t.vstride * t.ne1), flags));
+        CHECK(qz_host_alloc(&t.scal, (size_t)(t.ne0 * t.ne1 / 16), flags));
     } else {
-        CHECK(hipHostMalloc(&t.vals, (size_t) t.bytes(), flags));
+        CHECK(qz_host_alloc(&t.vals, (size_t) t.bytes(), flags));
     }
     return true;
 }
@@ -170,8 +254,8 @@ struct weight_rollback {
             for (auto & d : target.loader->ts) {
                 if (d.shared) continue;
                 if (d.host) {
-                    if (d.vals) (void) hipHostFree(d.vals);
-                    if (d.scal) (void) hipHostFree(d.scal);
+                    if (d.vals) (void) qz_host_free(d.vals);
+                    if (d.scal) (void) qz_host_free(d.scal);
                 } else {
                     (void) qz_dfree(d.vals);
                     (void) qz_dfree(d.scal);
@@ -211,7 +295,7 @@ struct weight_upload {
         return true;
     }
 
-    bool stage(qz_dev_tensor & d, weight_file & file, size_t off, size_t discard_page) {
+    bool stage(qz_dev_tensor & d, weight_file & file, size_t off, size_t discard_page, load_pool & pool) {
         const uint8_t * src = file.data + off;
         auto take = [&]() -> uint8_t * {
             cur ^= 1;
@@ -248,7 +332,19 @@ struct weight_upload {
                 auto * dst = (uint8_t *) d.vals + o;
                 uint8_t * buf = d.host ? dst : take();
                 if (!buf) return false;
-                memcpy(buf, src + o, n);
+                if (pool.n > 1 && n >= ((size_t) 4 << 20)) {
+                    const size_t blk = 65536;
+                    const size_t nblk = (n + blk - 1) / blk;
+                    pool.parallel([&](unsigned w, unsigned nw) {
+                        const size_t b0 = (nblk * w) / nw;
+                        const size_t b1 = (nblk * (w + 1)) / nw;
+                        const size_t s0 = b0 * blk;
+                        const size_t s1 = std::min(n, b1 * blk);
+                        if (s1 > s0) memcpy(buf + s0, src + o + s0, s1 - s0);
+                    });
+                } else {
+                    memcpy(buf, src + o, n);
+                }
                 file.discard_before(off + o + n, discard_page);
                 if (d.host) continue;
                 if (!submit(dst, buf, n)) return false;
@@ -274,22 +370,33 @@ struct weight_upload {
             uint32_t * vals = (uint32_t *) buf;
             uint16_t * scal = (uint16_t *)(d.host ? dst_scal : buf + nr * VS);
             if (VS != K) memset(buf, 0, (size_t)(nr * VS));
-            for (int64_t i = 0; i < nr; i++) {
-                const int64_t sr = d.slice.rows.empty() ? r + i : d.slice.rows[r + i];
-                if (sr == QZ_SLICE_ZERO) {
-                    memset(vals + i * (VS / 4), 0, (size_t) K);
-                    memset(scal + i * (K / 32), 0, (size_t)(K / 16));
-                    continue;
+            auto repack_range = [&](int64_t i0, int64_t i1) {
+                for (int64_t i = i0; i < i1; i++) {
+                    const int64_t sr = d.slice.rows.empty() ? r + i : d.slice.rows[r + i];
+                    if (sr == QZ_SLICE_ZERO) {
+                        memset(vals + i * (VS / 4), 0, (size_t) K);
+                        memset(scal + i * (K / 32), 0, (size_t)(K / 16));
+                        continue;
+                    }
+                    const uint8_t * srow = src + sr * src_raw;
+                    uint32_t * row_vals = vals + i * (VS / 4);
+                    uint16_t * row_scales = scal + i * (K / 32);
+                    if (contiguous) {
+                        qz_repack_row_q8(srow + col_offset, (int) K, row_vals, row_scales);
+                    } else {
+                        for (size_t b = 0; b < cols.size(); b++)
+                            qz_repack_q8_block(srow + (size_t) cols[b] * 34, row_vals + b * 8, row_scales + b);
+                    }
                 }
-                const uint8_t * srow = src + sr * src_raw;
-                uint32_t * row_vals = vals + i * (VS / 4);
-                uint16_t * row_scales = scal + i * (K / 32);
-                if (contiguous) {
-                    qz_repack_row_q8(srow + col_offset, (int) K, row_vals, row_scales);
-                } else {
-                    for (size_t b = 0; b < cols.size(); b++)
-                        qz_repack_q8_block(srow + (size_t) cols[b] * 34, row_vals + b * 8, row_scales + b);
-                }
+            };
+            if (pool.n > 1 && nr >= 64 && nr * K >= (int64_t)(256 * 1024)) {
+                pool.parallel([&](unsigned w, unsigned nw) {
+                    const int64_t i0 = (nr * (int64_t) w) / (int64_t) nw;
+                    const int64_t i1 = (nr * (int64_t)(w + 1)) / (int64_t) nw;
+                    if (i1 > i0) repack_range(i0, i1);
+                });
+            } else {
+                repack_range(0, nr);
             }
             if (d.slice.rows.empty()) file.discard_before(off + (r + nr) * src_raw, discard_page);
             if (d.host) continue;
@@ -403,6 +510,7 @@ bool qz_load_weights(const char * path, const qz_gguf & g, const std::vector<qz_
         }
     }
 
+    load_pool pool;
     size_t next_host_job = 0;
     const auto stream_start = load_clock::now();
     const bool drop_cache = !qz_env_on("QZ_KEEP_PAGECACHE");
@@ -432,7 +540,7 @@ bool qz_load_weights(const char * path, const qz_gguf & g, const std::vector<qz_
                 if (log_timing) timing.host_wait += load_clock::now() - wait_start;
             }
             CHECK(hipSetDevice(targets[i].dev));
-            if (!uploads[i].stage(d, file, off, discard_page)) {
+            if (!uploads[i].stage(d, file, off, discard_page, pool)) {
                 fprintf(stderr, "qz_loader: streaming %s to device %d failed\n", d.name.c_str(), targets[i].dev);
                 return false;
             }

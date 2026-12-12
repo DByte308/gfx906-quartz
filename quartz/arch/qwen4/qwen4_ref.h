@@ -155,7 +155,7 @@ static const float * qr_f32(const qz_loader & L, const std::string & name) { ret
 static void free_weights(qz_loader & L) {
     for (qz_dev_tensor & t : L.ts) {
         if (t.shared) continue;
-        if (t.host) { if (t.vals) (void) hipHostFree(t.vals); if (t.scal) (void) hipHostFree(t.scal); }
+        if (t.host) { if (t.vals) (void) qz_host_free(t.vals); if (t.scal) (void) qz_host_free(t.scal); }
         else        { if (t.vals) (void) qz_dfree(t.vals);    if (t.scal) (void) qz_dfree(t.scal); }
         t.vals = t.scal = nullptr;
     }
