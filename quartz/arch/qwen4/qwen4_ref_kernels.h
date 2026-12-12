@@ -257,6 +257,39 @@ __device__ __forceinline__ uint4 q4_kv_dequant8(uint2 q8, __half sc) {
     return make_uint4(lo.x, lo.y, hi.x, hi.y);
 }
 
+// Native gfx906 INT8 (v_dot4_i32_i8) Q8_0 Q-quantization & 32-elem dot product helpers
+// (adapted from llama.cpp-gfx906 fattn-q8.cuh: keeps K in INT8 in LDS, runs 53.6 TOPS sdot4).
+__device__ __forceinline__ __half q4_quant_q_block32_h(const __half * __restrict__ src, uint32_t * __restrict__ dst_q) {
+    float am = 0.f;
+    #pragma unroll 1
+    for (int i = 0; i < 32; ++i) {
+        am = fmaxf(am, fabsf(__half2float(src[i])));
+    }
+    const float d = am / 127.f;
+    const float id = qz_q8_inv(d);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        dst_q[i] = ((unsigned int) qz_q8_code(__half2float(src[4 * i + 0]), id) & 0xffu)
+                 | (((unsigned int) qz_q8_code(__half2float(src[4 * i + 1]), id) & 0xffu) << 8)
+                 | (((unsigned int) qz_q8_code(__half2float(src[4 * i + 2]), id) & 0xffu) << 16)
+                 | (((unsigned int) qz_q8_code(__half2float(src[4 * i + 3]), id) & 0xffu) << 24);
+    }
+    return __float2half(d);
+}
+
+__device__ __forceinline__ int q4_dot32_q8(uint4 qa, uint4 qb, uint4 ka, uint4 kb) {
+    int acc = 0;
+    acc = __builtin_amdgcn_sdot4(qa.x, ka.x, acc, false);
+    acc = __builtin_amdgcn_sdot4(qa.y, ka.y, acc, false);
+    acc = __builtin_amdgcn_sdot4(qa.z, ka.z, acc, false);
+    acc = __builtin_amdgcn_sdot4(qa.w, ka.w, acc, false);
+    acc = __builtin_amdgcn_sdot4(qb.x, kb.x, acc, false);
+    acc = __builtin_amdgcn_sdot4(qb.y, kb.y, acc, false);
+    acc = __builtin_amdgcn_sdot4(qb.z, kb.z, acc, false);
+    acc = __builtin_amdgcn_sdot4(qb.w, kb.w, acc, false);
+    return acc;
+}
+
 // q rows [QR_HQL][q HD | gate HD], k / v [HD]: rms norm of q heads and k, rope (neox pairs
 // (i, i + ROPE / 2) over the first ROPE dims), k and v into the cache at pos.
 // Blocks 0 .. QR_HQL - 1 the q heads, block QR_HQL the k head. HD threads.
