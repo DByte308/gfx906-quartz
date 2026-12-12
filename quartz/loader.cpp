@@ -325,6 +325,12 @@ struct weight_upload {
             return d.host || (submit(d.vals, buf, (size_t) d.bytes()) &&
                               hipEventRecord(ev[cur], st) == hipSuccess);
         }
+        auto touch_pages = [](const uint8_t * p, size_t len) {
+            volatile uint8_t acc = 0;
+            for (size_t o = 0; o < len; o += 4096) acc ^= p[o];
+            if (len) acc ^= p[len - 1];
+            (void) acc;
+        };
         if (d.type != GGML_TYPE_Q8_0) {
             const size_t nb = (size_t) d.bytes();
             for (size_t o = 0; o < nb; o += CHUNK) {
@@ -333,6 +339,8 @@ struct weight_upload {
                 uint8_t * buf = d.host ? dst : take();
                 if (!buf) return false;
                 if (pool.n > 1 && n >= ((size_t) 4 << 20)) {
+                    // Fault pages sequentially on one thread to preserve kernel read-ahead on cold storage.
+                    touch_pages(src + o, n);
                     const size_t blk = 65536;
                     const size_t nblk = (n + blk - 1) / blk;
                     pool.parallel([&](unsigned w, unsigned nw) {
@@ -390,6 +398,15 @@ struct weight_upload {
                 }
             };
             if (pool.n > 1 && nr >= 64 && nr * K >= (int64_t)(256 * 1024)) {
+                // Fault source pages sequentially on one thread before fanning out repack.
+                if (d.slice.rows.empty()) {
+                    touch_pages(src + r * src_raw, (size_t)(nr * src_raw));
+                } else {
+                    for (int64_t i = 0; i < nr; i++) {
+                        const int64_t sr = d.slice.rows[r + i];
+                        if (sr != QZ_SLICE_ZERO) touch_pages(src + sr * src_raw, (size_t) src_raw);
+                    }
+                }
                 pool.parallel([&](unsigned w, unsigned nw) {
                     const int64_t i0 = (nr * (int64_t) w) / (int64_t) nw;
                     const int64_t i1 = (nr * (int64_t)(w + 1)) / (int64_t) nw;
