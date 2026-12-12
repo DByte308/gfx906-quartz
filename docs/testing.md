@@ -72,8 +72,8 @@ Qwen DSpine's 12-row rounds can differ from the 8-row ones at near-ties, where
 two tokens have almost the same score. A difference that starts at such a
 token is not a bug.
 
-Qwen4 greedy output is bit-identical with MTP 2 (the default), MTP 3 and
-`QZ_QWEN4_MTP=0`, with the DFlash2 drafter, and solo against any batch (8 streams,
+Qwen4 greedy output is bit-identical with MTP and `QZ_QWEN4_MTP=0`
+(prefill both with `QZ_Q4_PF_WIDE=0`), with the DFlash2 drafter, and solo against any batch (8 streams,
 twice). Seeded sampled output is too (`QZ_Q4_KEYED`, on): solo, in a batch, after a
 yield and on a retry. Run them and compare them with each other as well as across builds. `QZ_Q4_FAST=1` is the exception: it
 can differ at near-ties. The

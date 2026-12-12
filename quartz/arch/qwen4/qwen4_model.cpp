@@ -709,7 +709,7 @@ public:
                             cu[c].hid[k] = prev_cu_hid[c][idx + k];
                         }
                     const float * h3[2] = {prev_cu_hid[0][idx + 2], prev_cu_hid[1][idx + 2]};
-                    engine.launch_mtp(2, cu, prev_cu_tok[idx + 2], prev_cu_pos[idx + 2], h3, 1, nullptr);
+                    engine.launch_mtp(2, cu, prev_cu_tok[idx + 2], prev_cu_pos[idx + 2], h3, nullptr);
                     idx += 3;
                 }
                 const int rem = n_acc - idx;
@@ -720,7 +720,7 @@ public:
                         cu[c].pos[k] = prev_cu_pos[idx + k];
                         cu[c].hid[k] = prev_cu_hid[c][idx + k];
                     }
-                engine.launch_mtp(rem, cu, anc_tok, anc_pos, anc_hid, 1, out_d0);
+                engine.launch_mtp(rem, cu, anc_tok, anc_pos, anc_hid, out_d0);
             };
             const float * draft_hid[2] = {engine.Y[Q4_HEAD0].h.R, engine.Y[Q4_HEAD0 + 1].h.R};
             // An accepted draft row k (token tok at position p): the next MTP round's catch-up input.
@@ -825,12 +825,7 @@ public:
                 const bool sw_log = qz_sw_log_on();
                 const int max_t_df = qz_env_int("QZ_QWEN4_DFLASH2_T", 8);
                 const bool dyn_t = qz_env_int("QZ_QWEN4_DFLASH2_DYN", 1) != 0;
-                int T_mtp = 2;
-                if (const char * ev = getenv("QZ_QWEN4_MTP")) {
-                    const int v = atoi(ev);
-                    if (v >= 2 && v <= 3) T_mtp = v;
-                }
-                if (smp) T_mtp = 2;
+                constexpr int T_mtp = 2;   // the anchor and the head's one draft
                 const int n_draft_mtp = T_mtp - 1;
                 const int promote_streak = std::max(1, qz_env_int("QZ_Q4SW_PROMOTE", 2));
                 const int cooldown_base  = std::max(0, qz_env_int("QZ_Q4SW_COOLDOWN", 4));
@@ -946,11 +941,11 @@ public:
                         if (T_run == 0) {
                             if (!win.grow(seq, pos, T_mtp - 1)) { why = -1; break; }
                             if (smp) {
-                                engine.launch_mtp(prev_n_acc, prev_cu, anchor, pos, draft_hid, 1, nullptr);
+                                engine.launch_mtp(prev_n_acc, prev_cu, anchor, pos, draft_hid, nullptr);
                                 vtoks[1] = sample(draft_sampler, pos + 1);
                                 engine.verify(T_mtp, vtoks, pos, prev_n_acc, nullptr);
                             } else {
-                                engine.mtp_and_verify(T_mtp, prev_n_acc, prev_cu, anchor, pos, draft_hid, vtoks + 1, vbest);
+                                engine.mtp_and_verify(prev_n_acc, prev_cu, anchor, pos, draft_hid, vtoks + 1, vbest);
                             }
                         } else {
                             if (!win.grow(seq, pos, T_run - 1)) { why = -1; break; }
@@ -1444,12 +1439,7 @@ public:
                     for (int c = 0; c < 2; ++c) draft_hid[c] = engine.Y[Q4_HEAD0 + c].rows[prev_n_acc].R;
                 } else next = smp ? sample(sampler, (int64_t) engine.toks.size()) : next;
                 ++st.decode_cycles;
-                int T = 2;
-                if (const char * ev = getenv("QZ_QWEN4_MTP")) {
-                    const int v = atoi(ev);
-                    if (v >= 2 && v <= 3) T = v;
-                }
-                if (smp) T = 2;   // the sampled head round runs T=2 (lookup rounds are wider)
+                constexpr int T = 2;   // the anchor and the head's one draft (lookup rounds are wider)
                 const int pl_max_t = engine.use_verify ? pl_max_t_cfg() : 0;
                 const int n_draft = T - 1;
                 int proposals = 0, accepted = 0, pl_hits = 0, pl_acc = 0;
@@ -1476,11 +1466,11 @@ public:
                         // the plain round: the fused MTP + verify (greedy), the head's draw (sampled)
                         if (!win.grow(seq, pos, T - 1)) { why = -1; break; }
                         if (smp) {
-                            engine.launch_mtp(prev_n_acc, prev_cu, anchor, pos, draft_hid, 1, nullptr);
+                            engine.launch_mtp(prev_n_acc, prev_cu, anchor, pos, draft_hid, nullptr);
                             vtoks[1] = sample(draft_sampler, pos + 1);
                             engine.verify(T, vtoks, pos, prev_n_acc, nullptr);
                         } else {
-                            engine.mtp_and_verify(T, prev_n_acc, prev_cu, anchor, pos, draft_hid, vtoks + 1, vbest);
+                            engine.mtp_and_verify(prev_n_acc, prev_cu, anchor, pos, draft_hid, vtoks + 1, vbest);
                         }
                     } else {
                         // the lookup round, or the head's T=2 round after a wide one (the head ran)

@@ -468,8 +468,8 @@ struct q4c_engine : qr_engine {
 
     void launch_mtp(int n_cu, const q4c_mtp_cu (&cu)[2],
                     int draft_tok, int draft_pos, const float * const * draft_hidden,
-                    int n_draft, int * drafts_out) {
-        const bool need3 = (n_cu >= 2) || (n_draft >= 2);
+                    int * drafts_out) {
+        const bool need3 = n_cu >= 2;
         for (int lc = 0; lc < 2; lc++) {   // the head pair (cards 0, 1 on two cards)
             const int c = Q4_HEAD0 + lc;
             on(c);
@@ -480,14 +480,14 @@ struct q4c_engine : qr_engine {
                                    Q.bst, Q.draft,
                                    n_cu, cu[lc],
                                    draft_tok, draft_pos, draft_hidden[lc],
-                                   n_draft, drafts_out ? Q.out_drafts : nullptr,
+                                   drafts_out ? Q.out_drafts : nullptr,
                                    (q4c_batch *) nullptr, (const hparams *) nullptr, -1, -1);
             else
                 hipLaunchKernelGGL((q4_mtp_cycle<3>), dim3(Q.ncu), dim3(CY_T), 0, 0,
                                    Q.bst, Q.draft,
                                    n_cu, cu[lc],
                                    draft_tok, draft_pos, draft_hidden[lc],
-                                   n_draft, drafts_out ? Q.out_drafts : nullptr,
+                                   drafts_out ? Q.out_drafts : nullptr,
                                    (q4c_batch *) nullptr, (const hparams *) nullptr, -1, -1);
             QR_CHECK(hipGetLastError());
         }
@@ -499,7 +499,7 @@ struct q4c_engine : qr_engine {
         }
         if (drafts_out) {
             on(Q4_HEAD0);
-            QR_CHECK(hipMemcpy(drafts_out, Y[Q4_HEAD0].out_drafts, (size_t) n_draft * sizeof(int), hipMemcpyDeviceToHost));
+            QR_CHECK(hipMemcpy(drafts_out, Y[Q4_HEAD0].out_drafts, sizeof(int), hipMemcpyDeviceToHost));
         }
     }
 
@@ -1042,24 +1042,20 @@ struct q4c_engine : qr_engine {
         }
     }
 
-    // Back-to-back greedy MTP draft + verify with ZERO host sync or H2D copy between kernels!
-    void mtp_and_verify(int T, int n_cu, const q4c_mtp_cu (&cu)[2],
+    // Back-to-back greedy MTP draft + 2-row verify with ZERO host sync or H2D copy between kernels!
+    void mtp_and_verify(int n_cu, const q4c_mtp_cu (&cu)[2],
                         int anchor, int pos, const float * const * draft_hidden,
                         int * drafts_out, int * best_out) {
         if constexpr (Q4_PP == 2) {
             // the fused pair launch is one pair's; with two stages the head pair drafts, then
             // both stages verify
-            const int n_draft = T - 1;
-            launch_mtp(n_cu, cu, anchor, pos, draft_hidden, n_draft, drafts_out);
-            int vtoks[Q4_MTP_TMAX];
-            vtoks[0] = anchor;
-            for (int k = 0; k < n_draft; ++k) vtoks[1 + k] = drafts_out[k];
-            verify(T, vtoks, pos, n_cu, best_out);
+            launch_mtp(n_cu, cu, anchor, pos, draft_hidden, drafts_out);
+            const int vtoks[2] = {anchor, drafts_out[0]};
+            verify(2, vtoks, pos, n_cu, best_out);
             return;
         }
-        const int n_draft = T - 1;
-        const bool need3 = (n_cu >= 2) || (n_draft >= 2);
-        const bool sp = sparse_attention && (pos + T - 1) >= QSA_FIRST;
+        const bool need3 = n_cu >= 2;
+        const bool sp = sparse_attention && (pos + 1) >= QSA_FIRST;
         const int n = (int) toks.size();
         const int prev1 = n >= 1 ? toks[n - 1] : -1;
         const int prev2 = n >= 2 ? toks[n - 2] : -1;
@@ -1072,23 +1068,18 @@ struct q4c_engine : qr_engine {
                                    Q.bst, Q.draft,
                                    n_cu, cu[c],
                                    anchor, pos, draft_hidden[c],
-                                   n_draft, Q.out_drafts,
+                                   Q.out_drafts,
                                    Q.batch_d, Q.hp_d, prev1, prev2);
             else
                 hipLaunchKernelGGL((q4_mtp_cycle<3>), dim3(Q.ncu), dim3(CY_T), 0, 0,
                                    Q.bst, Q.draft,
                                    n_cu, cu[c],
                                    anchor, pos, draft_hidden[c],
-                                   n_draft, Q.out_drafts,
+                                   Q.out_drafts,
                                    Q.batch_d, Q.hp_d, prev1, prev2);
             QR_CHECK(hipMemsetAsync(Q.bst, 0, sizeof(qz_barrier_state), 0));
-            if (T == 2) {
-                if (sp) hipLaunchKernelGGL((q4_verify<2, true>),  dim3(Q.ncu), dim3(CY_T), 0, 0, Q.bst, Q.verify, Q.batch_d, pos, n_cu, Q.out_drafts + Q4_MTP_TMAX);
-                else    hipLaunchKernelGGL((q4_verify<2, false>), dim3(Q.ncu), dim3(CY_T), 0, 0, Q.bst, Q.verify, Q.batch_d, pos, n_cu, Q.out_drafts + Q4_MTP_TMAX);
-            } else {
-                if (sp) hipLaunchKernelGGL((q4_verify<3, true>),  dim3(Q.ncu), dim3(CY_T), 0, 0, Q.bst, Q.verify, Q.batch_d, pos, n_cu, Q.out_drafts + Q4_MTP_TMAX);
-                else    hipLaunchKernelGGL((q4_verify<3, false>), dim3(Q.ncu), dim3(CY_T), 0, 0, Q.bst, Q.verify, Q.batch_d, pos, n_cu, Q.out_drafts + Q4_MTP_TMAX);
-            }
+            if (sp) hipLaunchKernelGGL((q4_verify<2, true>),  dim3(Q.ncu), dim3(CY_T), 0, 0, Q.bst, Q.verify, Q.batch_d, pos, n_cu, Q.out_drafts + Q4_MTP_TMAX);
+            else    hipLaunchKernelGGL((q4_verify<2, false>), dim3(Q.ncu), dim3(CY_T), 0, 0, Q.bst, Q.verify, Q.batch_d, pos, n_cu, Q.out_drafts + Q4_MTP_TMAX);
             QR_CHECK(hipGetLastError());
         }
         for (int c = 0; c < 2; c++) {
@@ -1099,8 +1090,8 @@ struct q4c_engine : qr_engine {
         int res[2 * Q4_MTP_TMAX];
         on(0);
         QR_CHECK(hipMemcpy(res, Y[0].out_drafts, sizeof(res), hipMemcpyDeviceToHost));
-        for (int k = 0; k < n_draft; ++k) drafts_out[k] = res[k];
-        for (int k = 0; k < T; ++k) best_out[k] = res[Q4_MTP_TMAX + k];
+        drafts_out[0] = res[0];
+        for (int k = 0; k < 2; ++k) best_out[k] = res[Q4_MTP_TMAX + k];
     }
 
     int step(int tok, int pos, bool capture_mix = false) {

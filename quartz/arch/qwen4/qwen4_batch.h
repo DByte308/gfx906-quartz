@@ -419,11 +419,11 @@ void q4_ctx::decode_batch(qz_req * const * rs, int n) {
                         if (nc == 2)
                             hipLaunchKernelGGL((q4_mtp_cycle<3>), dim3(Q.ncu), dim3(CY_T), 0, 0,
                                                Q.bst, Q.slot_draft[b.set], nc, cu, b.anchor, b.pos,
-                                               Q.slot_mtp_h[b.set], 1, out, (q4c_batch *) nullptr, (const hparams *) nullptr, -1, -1, hx);
+                                               Q.slot_mtp_h[b.set], out, (q4c_batch *) nullptr, (const hparams *) nullptr, -1, -1, hx);
                         else
                             hipLaunchKernelGGL((q4_mtp_cycle<2>), dim3(Q.ncu), dim3(CY_T), 0, 0,
                                                Q.bst, Q.slot_draft[b.set], nc, cu, b.anchor, b.pos,
-                                               Q.slot_mtp_h[b.set], 1, out, (q4c_batch *) nullptr, (const hparams *) nullptr, -1, -1, hx);
+                                               Q.slot_mtp_h[b.set], out, (q4c_batch *) nullptr, (const hparams *) nullptr, -1, -1, hx);
                         QR_CHECK(hipGetLastError());
                     };
                     if (!mh) launch(b.smp ? nullptr : Q.out_drafts + j, nullptr);
@@ -1120,10 +1120,8 @@ void q4_ctx::mschk(int anchor, int pos) {
         if (E.use_mtp) {   // one MTP draft (no catch-up rows), as the solo loop launches it
             const q4c_mtp_cu cu[2] = {};
             const float * dh[2] = {E.Y[H].h.R, E.Y[H + 1].h.R};
-            int dr[2];
-            snprintf(b, sizeof b, " D1 %.2f", timed([&] { E.launch_mtp(0, cu, anchor, pos, dh, 1, dr); }));
-            tline += b;
-            snprintf(b, sizeof b, " D2 %.2f", timed([&] { E.launch_mtp(0, cu, anchor, pos, dh, 2, dr); }));
+            int dr[1];
+            snprintf(b, sizeof b, " D1 %.2f", timed([&] { E.launch_mtp(0, cu, anchor, pos, dh, dr); }));
             tline += b;
         }
         // the prefill chunk's kernels at small M (the shape a wide verify would build on):

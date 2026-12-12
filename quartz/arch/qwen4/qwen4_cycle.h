@@ -4154,7 +4154,7 @@ __global__ void __launch_bounds__(CY_T) q4_mtp_cycle(
         qz_barrier_state * bst, const q4c_args * Mp,
         int n_cu, q4c_mtp_cu cu,
         int draft_tok, int draft_pos, const float * draft_hidden,
-        int n_draft, int * out_drafts,
+        int * out_drafts,
         q4c_batch * batch_out = nullptr, const hparams * hp_d = nullptr,
         int prev1 = -1, int prev2 = -1, float * head_out = nullptr) {
     __shared__ __attribute__((aligned(16))) union {
@@ -4192,15 +4192,14 @@ __global__ void __launch_bounds__(CY_T) q4_mtp_cycle(
     const float eps = A.eps;
     unsigned int xs = *(volatile unsigned int *) A.xseq;
 
-    for (int step = 0; step < (MT == 2 ? 1 : n_draft); ++step) {
-    tid = tid_k;
     asm volatile ("" : "+v"(tid));
     wave = tid >> 6; lane = tid & 63;
-    const int cur_cu = (step == 0) ? n_cu : 0;
+    // one draft (the head's native step): the draft row and up to MT - 1 catch-up rows
+    const int cur_cu = n_cu;
     const int nrows = 1 + cur_cu;
-    const int cur_tok = (step == 0) ? draft_tok : *(volatile int *) &out_drafts[step - 1];
-    const int cur_pos = draft_pos + step;
-    const float * cur_hid = (step == 0) ? draft_hidden : Mp[1].R;
+    const int cur_tok = draft_tok;
+    const int cur_pos = draft_pos;
+    const float * cur_hid = draft_hidden;
 
     // 1. Dequantize token embedding(s) for draft (row 0) and optional catch-up (rows 1..cur_cu)
     for (int r = 0; r < nrows; ++r) {
@@ -5111,12 +5110,7 @@ __global__ void __launch_bounds__(CY_T) q4_mtp_cycle(
             const float pv = __builtin_nontemporal_load(pm);
             const int pi = __float_as_int(__builtin_nontemporal_load(pm + 1));
             const int win = (pv > v || (pv == v && pi < gid)) ? pi : gid;
-            out_drafts[step] = win;
-        }
-        if (step + 1 < n_draft) {
-            // Copy MTP output residual A.R -> Mp[1].R as hidden input for the next chained draft step
-            for (int i = cy_gt(); i < HCD; i += nb * CY_T) Mp[1].R[i] = A.R[i];
-            bar();
+            out_drafts[0] = win;
         }
     } else if (blockIdx.x == 0 && tid == 0) {
         float v = A.best_v[1]; int i = A.best_i[1];
@@ -5126,20 +5120,12 @@ __global__ void __launch_bounds__(CY_T) q4_mtp_cycle(
             }
         A.best_v[0] = v; A.best_i[0] = i + A.card * A.nvl;
     }
-    } // end for (step = 0 .. n_draft - 1)
     if (blockIdx.x == 0 && tid == 0) {
         if (batch_out && hp_d && out_drafts) {
-            constexpr int ND_MAX = (MT == 2) ? 1 : (MT - 1);
-            const int nd = (MT == 2) ? 1 : n_draft;
             batch_out->tok[0] = draft_tok;
             q40_ple_rows(draft_tok, prev1, prev2, *hp_d, batch_out->rows[0].r);
-            for (int k = 0; k < nd && k < ND_MAX; ++k) {
-                const int tk = out_drafts[k];
-                batch_out->tok[k + 1] = tk;
-                const int p1 = (k == 0) ? draft_tok : out_drafts[k - 1];
-                const int p2 = (k == 0) ? prev1 : (k == 1 ? draft_tok : out_drafts[k - 2]);
-                q40_ple_rows(tk, p1, p2, *hp_d, batch_out->rows[k + 1].r);
-            }
+            batch_out->tok[1] = out_drafts[0];
+            q40_ple_rows(out_drafts[0], draft_tok, prev1, *hp_d, batch_out->rows[1].r);
         }
         *(volatile unsigned int *) A.xseq = xs;
     }
