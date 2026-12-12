@@ -4,6 +4,7 @@
 
 #include <hip/hip_runtime.h>
 #include "core/env.h"
+#include "core/host_pinned.h"
 
 #include "mem.h"
 
