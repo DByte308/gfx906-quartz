@@ -1292,6 +1292,46 @@ shapes matched the graph verifier on both rounds, including replay.
 The last median meets the 18 ms target on this workload. The three tuned
 measurements were 17.68, 17.85 and 18.96 ms.
 
+#### Full-round MoE down projection at R16 (2026-12-12)
+
+At R16, gate/up already reads each routed expert once. Down used two independent
+eight-row lists. In eight-stream greedy MTP traces, 19.2 experts per layer on
+short prompts and 14.1 on the long prompt appeared in both lists. Counting the
+shared expert too, one list cuts the requested Q8 weight bytes by 24% and 18%.
+These estimates count logical loads. Some repeated loads can hit in cache.
+
+`k_v8_moe_down_full16` uses one block per CU and keeps all 16 rows in LDS.
+Nine waves handle up to 36 output dimensions per block. Each wave prefetches
+two experts ahead and reads two packed words of slot indices per expert.
+Lane zero of each 16-lane group writes weighted dots into LDS. After a wave
+barrier, each lane owns one row and sums its eight slots in order, then adds
+the shared expert. The gfx906 build uses 64,960 bytes LDS, 32 VGPRs and
+no spills. Other row counts keep the two-half kernel.
+
+The first full-list version slowed down at nine waves per CU. Splitting
+the expert list between waves also lost. The improvements came from staging
+the shared activations, packing slots and parallelizing the final sums.
+
+Against `94a7687` on Qwen4-35B-A3B Q8_0, `QZ_Q4_MSCHK=7` at position 196
+gave a median 8x2 verify time of 16.145 → 15.885 ms across four prompts.
+All 12 shapes matched on both rounds. `QZ_Q4_MSCHK=4` matched the individual
+MoE outputs at R16 and R12 on both cards.
+
+In rocprofv3, grouping dispatches by `k_w_embed` and keeping only R16,
+the 40 down kernels took the following mean ms on Agent 1. The same
+eight-stream greedy MTP workload ran for 160 generated tokens per stream.
+The 16000 setting of `rounds.py` gave about 14,690 actual prompt tokens.
+The round counts differ because streams join and leave at different times.
+
+| Prompt | R16 rounds before / after | Before | After |
+|---|---:|---:|---:|
+| Short | 77 / 75 | 2.994 | 2.670 |
+| Long | 60 / 59 | 3.019 | 2.728 |
+
+An isolated comparison with synthetic Q8 weights and activations matched
+all output bits across 40 layers for 77 short and 65 long routing masks
+and for each distinct expert count from 8 to 128.
+
 #### Later optimizations (parked 2026-12-10; after the wide round and DFlash2 work)
 
 Not on the critical path; each needs its own bit check and before/after timing.

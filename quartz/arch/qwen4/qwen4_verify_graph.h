@@ -1821,6 +1821,135 @@ __global__ void __launch_bounds__(VT > 16 ? 1024 : 512, VT > 16 ? 1 : 2) k_v8_mo
     }
 }
 
+// Full R16: a block owns all rows for up to 36 output dimensions. Use the
+// router's whole dedup list, including experts shared by rows 0..7 and 8..15.
+// The activations and per-slot results together fit in one CU's 64 KiB LDS.
+template <class WS>
+__global__ void __launch_bounds__(576, 1) k_v8_moe_down_full16(const q4c_args * Ap, const WS * ws, int il) {
+    constexpr int H = 16, FL = FFE / 2;
+    constexpr int ACT_E16 = CY_ACT / 16, ACT_E32 = CY_ACT / 32;
+    static_assert(NE_USED == 8 && FL == 256 && FFS == FFE && D == 2048);
+    __shared__ uint4 s_aq[H * ACT_E16];
+    __shared__ float s_as[H * ACT_E32];
+    __shared__ float s_wts[H * NE_USED], s_sg[H];
+    __shared__ float * s_part[H];
+    __shared__ int s_ueid[H * NE_USED];
+    __shared__ unsigned int s_umask[H * NE_USED], s_uslot[H * NE_USED * 2];
+
+    const int tid = threadIdx.x, wave = tid >> 6, lane = tid & 63;
+    if (tid < H) {
+        s_sg[tid] = qz_gp(Ap[tid].sg)[0];
+        s_part[tid] = Ap[tid].part;
+    }
+    const int nu = ws->nu;
+    const uint4 * aq4 = reinterpret_cast<const uint4 *>(ws->aq);
+    for (int i = tid; i < H * ACT_E16; i += 576) s_aq[i] = aq4[i];
+    for (int i = tid; i < H * ACT_E32; i += 576) s_as[i] = ws->as[i];
+    if (tid < H * NE_USED) s_wts[tid] = ws->wts[tid];
+    if (tid < nu) {
+        s_ueid[tid] = ws->ueid[tid];
+        s_umask[tid] = ws->umask[tid];
+    }
+    // Two words per expert. Only slots for rows in umask are consumed.
+    if (tid < nu * 2) {
+        unsigned int slots = 0;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) slots |= (ws->uslot[tid * 8 + i] & 7u) << (4 * i);
+        s_uslot[tid] = slots;
+    }
+    __syncthreads();
+
+    const int block = blockIdx.x;
+    const int extra = D / 4 - 60 * 8;
+    if (wave == 8 && block >= extra) return;
+    const int sub = lane >> 4, li = lane & 15, k32 = li >> 1;
+    const int d0 = (block * 8 + min(block, extra) + wave) * 4;
+    const int d = d0 + sub;
+    const int64_t db = (int64_t) __builtin_amdgcn_readfirstlane((unsigned int) d0);
+
+    const q4c_layer & L = Ap[0].L[il];
+    const char * dev_base = qz_sptr((const char *) L.de.v);
+    const __half * des_base = qz_sptr(L.de.s);
+    const int64_t deldv = L.de.ldv;
+    const char * dsv_base = qz_sptr((const char *) L.ds.v);
+    const __half * dss_base = qz_sptr(L.ds.s);
+    const int64_t dsldv = L.ds.ldv;
+    const unsigned int voff = (unsigned int) (sub * (int) deldv + li * 16);
+    const unsigned int soff = (unsigned int) ((sub * 8 + k32) * 2);
+    const unsigned int vlim = (unsigned int) (4 * deldv);
+
+    auto ld_exp = [&](int k, qz_v4u & w, unsigned short & sh) {
+        const int64_t p = (int64_t) __builtin_amdgcn_readfirstlane(s_ueid[k]) * D + db;
+        const __amdgpu_buffer_rsrc_t rv = __builtin_amdgcn_make_buffer_rsrc((void *) (dev_base + p * deldv), (short) 0, vlim, 0x00027000);
+        const __amdgpu_buffer_rsrc_t rs = __builtin_amdgcn_make_buffer_rsrc((void *) (des_base + p * 8), (short) 0, 64, 0x00027000);
+        w  = __builtin_bit_cast(qz_v4u, __builtin_amdgcn_raw_buffer_load_b128(rv, voff, 0, 2));
+        sh = __builtin_amdgcn_raw_buffer_load_b16(rs, soff, 0, 0);
+    };
+
+    // Lane zero of each 16-lane group records the weighted dot for its
+    // output dimension. Each (row, slot) appears exactly once in the list.
+    __shared__ float shval[36][H], dots[36][H][NE_USED];
+    const int di = wave * 4 + sub;
+    auto proc_exp = [&](int k, const qz_v4u & w, unsigned short sh) {
+        const float sw = __half2float(__ushort_as_half(sh));
+        unsigned int m = __builtin_amdgcn_readfirstlane(s_umask[k]);
+        const unsigned int lo = __builtin_amdgcn_readfirstlane(s_uslot[k * 2]);
+        const unsigned int hi = __builtin_amdgcn_readfirstlane(s_uslot[k * 2 + 1]);
+        while (m) {
+            const int t = __ffs(m) - 1;
+            m &= m - 1;
+            const int sl = ((t < 8 ? lo : hi) >> ((t & 7) * 4)) & 7;
+            const uint4 av = s_aq[t * ACT_E16 + sl * (FL / 16) + li];
+            const float sa = s_as[t * ACT_E32 + sl * (FL / 32) + k32];
+            const float dot = v8_dot256_16lane(w, sw, av, sa, li);
+            if (li == 0) dots[di][t][sl] = s_wts[t * NE_USED + sl] * dot;
+        }
+    };
+
+    // Two experts ahead, rotating three buffers without register copies.
+    // Even identical rows select at least NE_USED distinct experts.
+    qz_v4u w0, w1, w2;
+    unsigned short s0, s1, s2;
+    ld_exp(0, w0, s0);
+    ld_exp(1, w1, s1);
+    int k = 0;
+    #pragma unroll 1
+    for (; k + 4 < nu; k += 3) {
+        ld_exp(k + 2, w2, s2); proc_exp(k, w0, s0);
+        ld_exp(k + 3, w0, s0); proc_exp(k + 1, w1, s1);
+        ld_exp(k + 4, w1, s1); proc_exp(k + 2, w2, s2);
+    }
+    if (k + 2 < nu) ld_exp(k + 2, w2, s2);
+    proc_exp(k, w0, s0);
+    if (k + 3 < nu) ld_exp(k + 3, w0, s0);
+    proc_exp(k + 1, w1, s1);
+    if (k + 2 < nu) proc_exp(k + 2, w2, s2);
+    if (k + 3 < nu) proc_exp(k + 3, w0, s0);
+
+    {
+        const __amdgpu_buffer_rsrc_t rv = __builtin_amdgcn_make_buffer_rsrc((void *) (dsv_base + db * dsldv), (short) 0, (unsigned int) (4 * dsldv), 0x00027000);
+        const __amdgpu_buffer_rsrc_t rs = __builtin_amdgcn_make_buffer_rsrc((void *) (dss_base + db * 8), (short) 0, 64, 0x00027000);
+        const qz_v4u w = __builtin_bit_cast(qz_v4u, __builtin_amdgcn_raw_buffer_load_b128(rv, voff, 0, 2));
+        const unsigned short sh = __builtin_amdgcn_raw_buffer_load_b16(rs, soff, 0, 0);
+        const float sw = __half2float(__ushort_as_half(sh));
+        #pragma unroll 4
+        for (int t = 0; t < H; ++t) {
+            const uint4 av = s_aq[t * ACT_E16 + NE_USED * (FL / 16) + li];
+            const float sa = s_as[t * ACT_E32 + NE_USED * (FL / 32) + k32];
+            const float sh_v = s_sg[t] * v8_dot256_16lane(w, sw, av, sa, li);
+            if (li == 0) shval[di][t] = sh_v;
+        }
+    }
+    // Each wave owns its four dimensions. Switch to one row per lane
+    // and sum in the verifier's slot order, shared expert last.
+    __builtin_amdgcn_wave_barrier();
+    float acc = 0.f;
+    #pragma unroll
+    for (int sl = 0; sl < NE_USED; ++sl) acc += dots[di][li][sl];
+    acc += shval[di][li];
+    qz_gp(s_part[li])[d] = acc;
+}
+
 // Each row half spreads its output tiles across 60 blocks. The first 32
 // blocks get nine tiles and the rest get eight. Each tile takes one wave.
 template <int VT, class WS>

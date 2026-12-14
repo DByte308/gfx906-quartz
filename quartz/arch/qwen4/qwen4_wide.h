@@ -263,7 +263,10 @@ static inline void q4w_moe(const q4c_args * Ap, WS * ws, int il, int nr, hipStre
         mk(2);
         hipLaunchKernelGGL(k_v8_moe_quant<WS>, dim3(nr), dim3(512), 0, st, Ap, ws);
         mk(3);
-        hipLaunchKernelGGL((k_v8_moe_down_wide<VT, WS>), dim3(60, 2), dim3(576), 0, st, Ap, ws, il, nr);
+        if (VT == 16 && nr == 16)
+            hipLaunchKernelGGL(k_v8_moe_down_full16<WS>, dim3(60), dim3(576), 0, st, Ap, ws, il);
+        else
+            hipLaunchKernelGGL((k_v8_moe_down_wide<VT, WS>), dim3(60, 2), dim3(576), 0, st, Ap, ws, il, nr);
         mk(4);
     } else {
         hipLaunchKernelGGL((k_v8_moe_gsus_router<VT, WS>), dim3(((FSL / 2) + NE + 1 + 3) / 4), dim3(256), 0, st, Ap, ws, il, nr);
