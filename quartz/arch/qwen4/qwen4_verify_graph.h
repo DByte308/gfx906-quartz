@@ -612,7 +612,7 @@ __global__ void __launch_bounds__(1024) k_v8_hc_upq(const q4c_args * Ap, WS * ws
         float am = fmaxf(fmaxf(fabsf(x0), fabsf(x1)), fmaxf(fabsf(x2), fabsf(x3)));
         am = fmaxf(am, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(am), 0xB1, 0xF, 0xF, true)));
         am = fmaxf(am, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(am), 0x4E, 0xF, 0xF, true)));
-        am = fmaxf(am, __shfl_xor(am, 4, 8));
+        am = fmaxf(am, v8_vxor<4>(am));
         const float dq = am / 127.f;
         const float id = am > 0.f ? 127.f / am : 0.f;
         ((unsigned int *) (s_aq + tw * HCR))[lane] = ((unsigned int) qz_q8_code(x0, id) & 0xffu)
@@ -624,28 +624,36 @@ __global__ void __launch_bounds__(1024) k_v8_hc_upq(const q4c_args * Ap, WS * ws
     }
     __syncthreads();
 
-    #pragma unroll
+    // Even and odd lanes finish different channels of the pair. Each
+    // adjacent pair shares both weight scales and activation scales.
+    const int channel = li & 1;
+    const float swa = __half2float(__ushort_as_half((unsigned short) (sha[channel] >> ((sa & 2u) * 8u))));
+    const float swb = __half2float(__ushort_as_half((unsigned short) (shb[channel] >> ((sb & 2u) * 8u))));
+    // Guard each row independently so partial tiles can still unroll.
+    #pragma unroll 16
     for (int t = 0; t < VT; ++t) {
-        if (t >= nr) break;
+        if (t >= nr) continue;
         const uint4 a0 = *(const uint4 *) (s_aq + t * HCR + li * 16);
         const uint4 a1 = *(const uint4 *) (s_aq + t * HCR + 128 + li * 16);
         const float sa0 = s_as[t * (HCR / 32) + k32];
         const float sa1 = s_as[t * (HCR / 32) + 4 + k32];
+        int da[2], dbb[2];
         #pragma unroll
         for (int j = 0; j < 2; ++j) {
-            const float swa = __half2float(__ushort_as_half((unsigned short) (sha[j] >> ((sa & 2u) * 8u))));
-            const float swb = __half2float(__ushort_as_half((unsigned short) (shb[j] >> ((sb & 2u) * 8u))));
-            int da = 0, dbb = 0;
-            DOT4(da, wa[j].x, a0.x); DOT4(da, wa[j].y, a0.y); DOT4(da, wa[j].z, a0.z); DOT4(da, wa[j].w, a0.w);
-            DOT4(dbb, wb[j].x, a1.x); DOT4(dbb, wb[j].y, a1.y); DOT4(dbb, wb[j].z, a1.z); DOT4(dbb, wb[j].w, a1.w);
-            da += __builtin_amdgcn_update_dpp(0, da, 0xB1, 0xF, 0xF, true);
-            dbb += __builtin_amdgcn_update_dpp(0, dbb, 0xB1, 0xF, 0xF, true);
-            float v = (li & 1) == 0 ? ((float) da * swa * sa0 + (float) dbb * swb * sa1) : 0.f;
-            v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x4E, 0xF, 0xF, true));
-            // lane li = 0: v + lane + 4's v (row_ror 12), as __shfl_xor(v, 4, 8)
-            const float gg = v + __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x12C, 0xF, 0xF, true));
-            if (li == 0) s_g[2 * ch + j][t][ld] = gg;
+            DOT4Z(da[j], wa[j].x, a0.x); DOT4(da[j], wa[j].y, a0.y); DOT4(da[j], wa[j].z, a0.z); DOT4(da[j], wa[j].w, a0.w);
+            DOT4Z(dbb[j], wb[j].x, a1.x); DOT4(dbb[j], wb[j].y, a1.y); DOT4(dbb[j], wb[j].z, a1.z); DOT4(dbb[j], wb[j].w, a1.w);
         }
+        #pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            da[j] += __builtin_amdgcn_update_dpp(0, da[j], 0xB1, 0xF, 0xF, true);
+            dbb[j] += __builtin_amdgcn_update_dpp(0, dbb[j], 0xB1, 0xF, 0xF, true);
+        }
+        // XOR 2 and the read from lane +4 preserve parity. Lanes 0 and 1
+        // get the same sum tree as lane 0 in two separate reductions.
+        float v = (float) da[channel] * swa * sa0 + (float) dbb[channel] * swb * sa1;
+        v += qz_dpp<0x4E>(v);
+        const float gg = v + qz_dpp<0x12C>(v);
+        if (li < 2) s_g[2 * ch + channel][t][ld] = gg;
     }
     __syncthreads();
     if (wave < nr) {
@@ -660,9 +668,9 @@ __global__ void __launch_bounds__(1024) k_v8_hc_upq(const q4c_args * Ap, WS * ws
         float am = fabsf(mv);
         am = fmaxf(am, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(am), 0xB1, 0xF, 0xF, true)));
         am = fmaxf(am, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(am), 0x4E, 0xF, 0xF, true)));
-        am = fmaxf(am, __shfl_xor(am, 4, 32));
-        am = fmaxf(am, __shfl_xor(am, 8, 32));
-        am = fmaxf(am, __shfl_xor(am, 16, 32));
+        am = fmaxf(am, v8_vxor<4>(am));
+        am = fmaxf(am, v8_vxor<8>(am));
+        am = fmaxf(am, v8_vxor<16>(am));
         const float sc = am / 127.f;
         const float id = am > 0.f ? 127.f / am : 0.f;
         ws->aq[(base + tw) * D + dl] = (int8_t) qz_q8_code(mv, id);
