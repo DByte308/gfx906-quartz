@@ -281,7 +281,8 @@ public:
     std::vector<img> imgs;
     unsigned long img_clock = 0;
     int img_next = 0;
-    float * img_dev[2] = {};
+    float * img_host = nullptr;   // pinned, portable + mapped: the rows live in host RAM
+    float * img_dev[2] = {};      // img_host as each card addresses it
     size_t img_cap = 0;
     // the prompt's per-row data on both cards: irow[m] the image row position m reads
     // (-1 for a token), rope3[3m..] its M-RoPE (t, y, x). The QSA indexer's pools and
@@ -356,11 +357,11 @@ public:
         }
         for (int c = 0; c < 2; ++c) {
             (void) hipSetDevice(qz_dev_of(c));
-            if (img_dev[c]) (void) qz_dfree(img_dev[c]);
             if (irow_dev[c]) (void) qz_dfree(irow_dev[c]);
             if (rope3_dev[c]) (void) qz_dfree(rope3_dev[c]);
             if (topk_h[c]) (void) hipHostFree(topk_h[c]);
         }
+        if (img_host) (void) hipHostFree(img_host);
         if (vis) qwen3vl::qz_vision_free(vis);
     }
 
@@ -557,27 +558,43 @@ public:
                     k++;
                 }
                 if (k != n_images) return invalid("the image count does not match the image runs");
-                // the device buffers, grow-on-demand: the rows back to back per card, then
-                // the prompt's irow and (t, y, x)
+                // the image rows, grow-on-demand, back to back in one pinned host buffer that
+                // both cards map (portable + mapped): prefill reads only the rows of the
+                // positions it computes, one D-float row each, so they need not take VRAM.
+                // A pi session re-sends every screenshot each turn: 41 images on both cards
+                // was the allocation that failed at 287K tokens with the cards at budget.
+                // Before the host write, the cards drain: the old hipMemcpy on the null
+                // stream waited for the (blocking) prefill streams, a memcpy does not.
+                for (int c = 0; c < 2; c++) {
+                    (void) hipSetDevice(qz_dev_of(c));
+                    QR_CHECK(hipDeviceSynchronize());
+                }
                 if (R > img_cap) {
+                    if (img_host) (void) hipHostFree(img_host);
+                    img_host = nullptr;
+                    img_dev[0] = img_dev[1] = nullptr;
+                    img_cap = 0;
+                    if (hipHostMalloc((void **) &img_host, R * D * sizeof(float),
+                                      hipHostMallocPortable | hipHostMallocMapped) != hipSuccess) {
+                        img_host = nullptr;
+                        return invalid("no pinned host memory for the image rows");
+                    }
                     for (int c = 0; c < 2; c++) {
                         (void) hipSetDevice(qz_dev_of(c));
-                        if (img_dev[c]) (void) qz_dfree(img_dev[c]);
-                        img_dev[c] = nullptr;
-                        qz_mem_scope mem("images");
-                        if (qz_dmalloc(&img_dev[c], R * D * sizeof(float)) != hipSuccess) {
-                            img_cap = 0;
-                            return invalid("no device memory for the image rows");
+                        if (hipHostGetDevicePointer((void **) &img_dev[c], img_host, 0) != hipSuccess) {
+                            (void) hipHostFree(img_host);
+                            img_host = nullptr;
+                            img_dev[0] = img_dev[1] = nullptr;
+                            return invalid("the image rows could not be mapped on a card");
                         }
                     }
                     img_cap = R;
                 }
-                for (int c = 0; c < 2; c++) {
-                    (void) hipSetDevice(qz_dev_of(c));
+                {
                     size_t off = 0;
                     for (int j = 0; j < n_images; j++) {
                         const size_t b = (size_t) im[j]->nx * im[j]->ny * D;
-                        QR_CHECK(hipMemcpy(img_dev[c] + off, im[j]->rows.data(), b * sizeof(float), hipMemcpyHostToDevice));
+                        memcpy(img_host + off, im[j]->rows.data(), b * sizeof(float));
                         off += b;
                     }
                 }
