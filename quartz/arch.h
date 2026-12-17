@@ -102,6 +102,14 @@ struct qz_ctx {
     virtual int    vision_attach(const char *) { return -1; }
     virtual int    image_add(const void *, size_t, int *, int *) { return -1; }
     virtual double image_last_ms() const { return 0.0; }
+    // KV residency for the server's /stats (qz_kv_stats): the rows of KV the engine
+    // physically holds right now, and the context ceiling. The archs with a sequence
+    // store answer from the store's page pool; the base answers what a ctx without a
+    // store can: 0 resident, its own max_ctx.
+    virtual void kv_stats(int & resident_tokens, int & total_ctx_tokens) const {
+        resident_tokens = 0;
+        total_ctx_tokens = max_ctx();
+    }
 };
 
 // arch entry points, nullptr on failure with a message printed

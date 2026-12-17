@@ -322,6 +322,13 @@ public:
         return r.greedy || qz_sampling_from_c(&r.smp, m);
     }
     void decode_batch(qz_req * const * rs, int n) override;   // qwen4_batch.h
+    // qz_kv_stats: the rows the store's page pool physically holds (the live table,
+    // the batch slots, the VRAM-parked entries - each page once); the arena's
+    // committed rows when the pool is off
+    void kv_stats(int & resident_tokens, int & total_ctx_tokens) const override {
+        resident_tokens = seq.resident_rows();
+        total_ctx_tokens = max_ctx();
+    }
     void take_slot(int sl, int end);
     bool grow_slot(int sl, int upto);
     void clear_slot(int sl, bool upload = true);

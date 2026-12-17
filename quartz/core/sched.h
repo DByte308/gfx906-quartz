@@ -182,6 +182,16 @@ struct qz_sched {
         if ((cur || !curb.empty()) && abort_ctx) abort_ctx();
     }
 
+    // the queue's depth for the server's /stats (qz_sched_stats): requests waiting,
+    // requests running (the solo one, the batch's members, and the members a
+    // batch_left hold keeps readable after the leave). Under mu, like every state
+    // transition; the caller (the HTTP thread) never waits on the engine thread.
+    void depth(int * queued, int * running) {
+        std::lock_guard<std::mutex> lk(mu);
+        if (queued) *queued = (int) queue.size();
+        if (running) *running = (cur ? 1 : 0) + (int) curb.size() + (int) held.size();
+    }
+
     // runs f where the requests run (on the engine thread once it exists, else on the
     // caller's) and waits for it: the test entry points and the image calls must not
     // overlap a generate.

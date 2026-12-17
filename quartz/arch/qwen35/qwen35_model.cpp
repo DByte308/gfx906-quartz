@@ -143,6 +143,13 @@ struct q35_ctx : qz_ctx {
         return mvb_ok() && pf_ok && (r.greedy || qz_sampling_from_c(&r.smp, ms)) && (r.images.empty() || vis) && r.n_prompt >= 32;
     }
     void decode_batch(qz_req * const * rs, int n) override;   // mvs_batch.h
+    // qz_kv_stats: the rows the store's page pool physically holds (the live table,
+    // the mvs slots, the VRAM-parked entries - each page once); the arena's committed
+    // rows when the pool is off
+    void kv_stats(int & resident_tokens, int & total_ctx_tokens) const override {
+        resident_tokens = seq.resident_rows();
+        total_ctx_tokens = max_ctx();
+    }
     int    vision_attach(const char * mmproj) override;
     int    image_add(const void * bytes, size_t n, int * nx, int * ny) override;
     double image_last_ms() const override;

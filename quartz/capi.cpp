@@ -112,6 +112,36 @@ int qz_wait(qz_ctx * c, int id, qz_stats * out) {
 
 void qz_abort_id(qz_ctx * c, int id) { if (c) c->sched.abort_id(id); }
 
+// the scheduler's depth (capi.h): its own count under its lock, never an estimate. It
+// takes no engine thread: the queue's state only changes under mu, so the numbers are
+// the queue's at that instant, safe beside a running generate.
+int qz_sched_stats(qz_ctx * c, int * queued, int * running) {
+    if (!c) {
+        if (queued) *queued = 0;
+        if (running) *running = 0;
+        return -1;
+    }
+    c->sched.depth(queued, running);
+    return 0;
+}
+
+// the real KV residency (capi.h): the arch answers from its sequence store (arch.h
+// kv_stats); a ctx without one reports 0 resident and its own ceiling. The store's
+// counters are atomics the engine thread writes as the pool moves pages, so this reads
+// beside a running generate without pausing it.
+int qz_kv_stats(qz_ctx * c, int * resident_tokens, int * total_ctx_tokens) {
+    if (!c) {
+        if (resident_tokens) *resident_tokens = 0;
+        if (total_ctx_tokens) *total_ctx_tokens = 0;
+        return -1;
+    }
+    int res = 0, tot = 0;
+    c->kv_stats(res, tot);
+    if (resident_tokens) *resident_tokens = res;
+    if (total_ctx_tokens) *total_ctx_tokens = tot;
+    return 0;
+}
+
 // the image calls touch the GPU: they run where the requests run, never next to one
 int qz_vision_attach(qz_ctx * c, const char * mmproj) {
     if (!c || !mmproj) return -1;

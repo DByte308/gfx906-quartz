@@ -124,6 +124,22 @@ int      qz_wait(qz_ctx * c, int id, qz_stats * out);
 // ends one request: a queued one is dropped (stop 2, rc 0), the running one is aborted as
 // qz_abort aborts its call. An id that already ended changes nothing.
 void     qz_abort_id(qz_ctx * c, int id);
+
+// the scheduler's depth for the server's /stats (the accessor behind `queued`): the
+// requests waiting in the queue, and the requests running (the solo one, the batch's
+// members, and the members the batch driver still reads after its leave). Counted under
+// the scheduler's lock; callable any time, it never waits for the engine thread.
+// A null pointer: that field is not wanted. 0 ok, -1 no ctx (both fields then 0).
+int      qz_sched_stats(qz_ctx * c, int * queued, int * running);
+// the real KV residency for the server's /stats: KV rows (tokens) the engine physically
+// holds right now, and the context ceiling (as qz_max_ctx). With the page pool on the
+// number is the pool's physical pages under a reference, each counted once: the live
+// table, the batch slots' pages, and the sequences parked in VRAM. The window maps rows
+// ahead of the decode, so the number reads larger than the running sequences while one
+// runs. With the pool off the arena's committed rows stand in. A null pointer: that
+// field is not wanted. 0 ok, -1 no ctx (both fields then 0).
+int      qz_kv_stats(qz_ctx * c, int * resident_tokens, int * total_ctx_tokens);
+
 void     qz_destroy(qz_ctx * c);
 
 #ifdef __cplusplus

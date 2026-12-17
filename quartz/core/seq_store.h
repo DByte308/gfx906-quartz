@@ -24,6 +24,7 @@
 #include "prefix_cache.h"       // qz_blob (a pcache slot is one blob source)
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -368,10 +369,21 @@ public:
     int npg = 0;                  // physical pages under management (0: pool off, identity table)
     std::vector<int> ref;         // per physical page: its holders (live table, VRAM entries)
     std::vector<int> freel;       // pages nobody holds, popped from the back
+    std::atomic<int> nfree{0};    // freel.size() as an atomic mirror: the KV residency accessor
     std::vector<int> tab;         // the live table: logical page -> physical (-1: unmapped)
     bool dirty = false;           // tab changed since the last commit
     const std::vector<uint64_t> * live_keys = nullptr;   // the live sequence's keys
-    int live_rows = 0;            // rows of live_keys the live table really holds
+    std::atomic<int> live_rows{0};// rows of live_keys the live table really holds (atomic:
+                                  // qz_kv_stats reads it while the engine thread writes it)
+    // KV rows the engine physically holds right now (qz_kv_stats): with the page pool,
+    // its pages under a reference (npg - free), each physical page counted once - the
+    // live table, the batch slots' pages, and the entries parked in VRAM. The window
+    // maps ahead of the decode (seq_rows.h), so the number reads larger than the
+    // running sequences. Without the pool, the arena's committed rows stand in.
+    int resident_rows() const {
+        return npg ? (npg - nfree.load(std::memory_order_relaxed)) * 64   // 64 rows a page
+                   : live_rows.load(std::memory_order_relaxed);
+    }
 
     // batched decode: a mvs slot's page table grows on pages of its own, like
     // the live one does through ensure. The slot's one reference is its own (the entry
@@ -388,6 +400,7 @@ public:
         ref.assign(npg, 0);
         freel.clear();
         for (int p = npg - 1; p >= 0; p--) freel.push_back(p);
+        nfree = npg;
         tab.assign(n_logical, -1);
         dirty = true;
     }
@@ -707,7 +720,7 @@ private:
 
     // ---- page pool internals ----
     void unref(int p) {
-        if (--ref[p] == 0) freel.push_back(p);
+        if (--ref[p] == 0) { freel.push_back(p); nfree.fetch_add(1, std::memory_order_relaxed); }
     }
     // a free physical page with one reference, paging VRAM entries out to host (least
     // recently used first) until one frees; never `keep`. -1: none left.
@@ -725,6 +738,7 @@ private:
         }
         const int p = freel.back();
         freel.pop_back();
+        nfree.fetch_sub(1, std::memory_order_relaxed);
         ref[p] = 1;
         return p;
     }
@@ -742,7 +756,7 @@ private:
     // host pool has no room.
     void page_out(entry & e, const entry * keep) {
         const auto t0 = std::chrono::steady_clock::now();
-        int d = live_keys ? std::min(lcp(e.keys, *live_keys), live_rows) : 0;
+        int d = live_keys ? std::min(lcp(e.keys, *live_keys), live_rows.load(std::memory_order_relaxed)) : 0;
         d = std::min(d, e.claim);
         entry x;
         x.pg0 = d >> 6;

@@ -160,7 +160,7 @@ inline bool qz_seq_swap_in(qz_seq_store & seq, qz_pcache & pc, const qz_seq_swap
     size_t bytes = 0;
     const bool vram = !best->vpg.empty();
     // a page-out during the load sees the live table as holding rows below bs only
-    seq.live_rows = std::min(seq.live_rows, bs);
+    seq.live_rows = std::min(seq.live_rows.load(std::memory_order_relaxed), bs);
     if (vram) seq.bind_entry(*best, bpos >> 6);
     else seq.load_pages(*best, bs, &bytes);
     seq.live_rows = bpos + 1;
