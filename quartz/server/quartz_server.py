@@ -289,6 +289,17 @@ class Engine:
                                    ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int)]
         L.qz_image_last_ms.restype = ctypes.c_double
         L.qz_image_last_ms.argtypes = [ctypes.c_void_p]
+        # The scheduler / KV accessors (capi.h): /stats' `queued`, the scheduler's running
+        # count, and the engine's real KV residency. A library that predates them leaves
+        # those stats null — the server runs on an old lib and answers null, not a guess.
+        self.stats_accessor = hasattr(L, "qz_sched_stats") and hasattr(L, "qz_kv_stats")
+        if self.stats_accessor:
+            L.qz_sched_stats.restype = ctypes.c_int
+            L.qz_sched_stats.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int),
+                                         ctypes.POINTER(ctypes.c_int)]
+            L.qz_kv_stats.restype = ctypes.c_int
+            L.qz_kv_stats.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int),
+                                      ctypes.POINTER(ctypes.c_int)]
         self.L = L
         self.vision = False
         self.reuse, self.reuse_lock = [], threading.Lock()
@@ -582,6 +593,31 @@ class Engine:
             finish = "length"
         return state["text"], state["ids"], st, finish
 
+    def sched_stats(self):
+        """The engine's queue: (queued, running) from qz_sched_stats — the scheduler's
+        own count under its lock. It takes the scheduler's mutex only, never the engine
+        thread, so a monitor poll never queues behind a generate. (None, None) when the
+        library predates the accessor (the /stats rule: null, not a guess)."""
+        if not getattr(self, "stats_accessor", False):
+            return None, None
+        q, r = ctypes.c_int(0), ctypes.c_int(0)
+        if self.L.qz_sched_stats(self.ctx, ctypes.byref(q), ctypes.byref(r)) != 0:
+            return None, None
+        return q.value, r.value
+
+    def kv_stats(self):
+        """Real KV residency: (resident_tokens, total_ctx_tokens) from qz_kv_stats —
+        the KV rows the engine physically holds right now (page pool: the live table,
+        the batch slots and the VRAM-parked entries, each physical page once; pool off:
+        the arena's committed rows). Reads atomic counters, no engine contact beyond
+        them. (None, None) when the library predates the accessor."""
+        if not getattr(self, "stats_accessor", False):
+            return None, None
+        res, tot = ctypes.c_int(0), ctypes.c_int(0)
+        if self.L.qz_kv_stats(self.ctx, ctypes.byref(res), ctypes.byref(tot)) != 0:
+            return None, None
+        return res.value, tot.value
+
 
 # QZ_TRACE=<dir>: one JSON file per request, with flags for answers that look cut
 # short. Read them with quartz/server/quartz_trace.py.
@@ -864,7 +900,7 @@ def live_numbers():
             "per_stream": rows, "progress_streams": progress_streams}
 
 
-def ctx_numbers(ceiling):
+def ctx_numbers(ceiling, kv=None):
     """How full the context window is: rows in use, and their share of the model's ceiling.
 
     A request's window is its prompt rows plus the rows it has emitted — what the engine
@@ -879,7 +915,14 @@ def ctx_numbers(ceiling):
     convention — rows **processed**, the prefix cache's rows subtracted — so `cache_n` is added
     back: a cached row occupies the window exactly like a freshly prefilled one, and a session
     with a long cached prefix would otherwise read 10.000 rows too empty. No ceiling, and no
-    request yet, answer null — the same rule as `queued`."""
+    request yet, answer null — the same rule as `queued`.
+
+    The engine's real KV residency rides along as `kv_resident` / `kv_pct` (the
+    qz_kv_stats answer, Engine.kv_stats): the KV rows the engine physically holds right
+    now — the page pool's occupancy, the window's rows mapped ahead of the decode and
+    the sequences parked in VRAM included. It complements `used`, it does not replace
+    it: `used` is the running conversations' rows, `kv_resident` the arena's fill.
+    null when the library predates the accessor — the same rule as `queued`."""
     with LIVE["mu"]:
         rows = [{"prompt_n": x["p"], "gen_n": x["n"], "tokens": x["p"] + x["n"]}
                 for x in LIVE["by"].values()]
@@ -893,9 +936,13 @@ def ctx_numbers(ceiling):
             source = "last"
         else:
             used, source = None, None
+    kv_res = kv[0] if kv and kv[0] is not None else None
+    kv_tot = kv[1] if kv and kv[1] else None
     return {"used": used, "source": source, "streams": rows,
             "max_ctx": ceiling,
-            "pct": round(100.0 * used / ceiling, 2) if used is not None and ceiling else None}
+            "pct": round(100.0 * used / ceiling, 2) if used is not None and ceiling else None,
+            "kv_resident": kv_res,
+            "kv_pct": round(100.0 * kv_res / kv_tot, 2) if kv_res is not None and kv_tot else None}
 
 
 def trace_files(limit=5):
@@ -912,10 +959,12 @@ def trace_files(limit=5):
 def stats_json():
     """GET /stats: the model, the run label, what is in flight, what is decoding, the last request,
     the totals, the cards, the host. Every value is derivable without the engine's C API.
-    `queued` is the one number the Python side cannot see — the engine's queue depth wants a
-    scheduler accessor the server does not expose — so it answers null, not a guess. `ctx` is
-    the context window's fill, from the counters the server already keeps (see ctx_numbers).
-    The key is reported as present or absent, never as its value."""
+    `queued` and `live.running` are the engine's scheduler depth via qz_sched_stats, and
+    `ctx.kv_resident` its real KV residency via qz_kv_stats — the numbers the Python side
+    could not see before those accessors; they answer null only when the loaded library
+    predates them, never as a guess. `ctx` is the context window's fill, from the counters
+    the server already keeps (see ctx_numbers). The key is reported as present or absent,
+    never as its value."""
     eng = getattr(Handler, "eng", None)
     model = None
     if eng is not None:
@@ -931,6 +980,12 @@ def stats_json():
                                 or (getattr(eng, "info", None) and eng.info.vision)),
                  "dspine": bool(getattr(eng, "info", None) and eng.info.dspine)}
     live = live_numbers()
+    queued, running, kv = None, None, None
+    if eng is not None:
+        queued, running = eng.sched_stats()
+        kv = eng.kv_stats()
+        if running is not None:
+            live["running"] = running
     with STATS["mu"]:
         in_flight, last, totals = STATS["in_flight"], STATS["last"], dict(STATS["totals"])
     if last:
@@ -941,8 +996,8 @@ def stats_json():
     return {"model": model,
             "run": env_str("QZ_RUN") or (os.path.basename(TRACE) if TRACE else None),
             "trace_dir": TRACE, "trace_files": trace_files(),
-            "in_flight": in_flight, "queued": None,
-            "live": live, "ctx": ctx_numbers(ceiling),
+            "in_flight": in_flight, "queued": queued,
+            "live": live, "ctx": ctx_numbers(ceiling, kv),
             "last": last, "totals": totals,
             "gpu": gpu_cards(), "host": host_numbers(), "cpu": cpu_numbers(),
             "uptime_s": uptime_s(), "pid": os.getpid(),

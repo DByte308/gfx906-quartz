@@ -153,7 +153,11 @@ def main():
         q.Handler.args = SimpleNamespace(tp=2, lib="/work/build/bin/libquartz.so")
         q.Handler.eng = SimpleNamespace(arch="qwen4exp", max_ctx=262144,
                                         info=SimpleNamespace(name=b"Qwen4-35B-A3B", vision=0, dspine=1),
-                                        drafter_name=lambda st: "mtp")
+                                        drafter_name=lambda st: "mtp",
+                                        # a library that predates the scheduler / KV accessors:
+                                        # the server asks, the engine answers null, /stats keeps null
+                                        sched_stats=lambda: (None, None),
+                                        kv_stats=lambda: (None, None))
         q.Handler.model_id = "quartz-qwen4-35b-a3b"
         q.Handler.key = KEY
 
@@ -208,11 +212,32 @@ def main():
         check("the five newest traces, newest first",
               d["trace_files"] == ["trace-6.json", "trace-5.json", "trace-4.json",
                                    "trace-3.json", "trace-2.json"], "got %r" % d["trace_files"])
-        check("a queue depth the Python side cannot see is null, not a guess",
+        check("a scheduler call that answers null (a library before the accessors) keeps the rule: null, not a guess",
               d["queued"] is None, "got %r" % d["queued"])
+
+        # the accessor era: the scheduler's depth, its running count, and the engine's real
+        # KV residency become numbers the monitor can show — measured on a 2x MI50 box (17.12.):
+        # peaks queued 2 / running 8 under eight streams, kv_resident rising in 64-row page steps
+        q.Handler.eng.sched_stats = lambda: (2, 1)
+        q.Handler.eng.kv_stats = lambda: (12288, 262144)
+        code, _, body = request(port, "GET", "/stats", auth)
+        d2 = json.loads(body)
+        check("with the accessors on the library, queued and live.running are the scheduler's own counts",
+              code == 200 and d2["queued"] == 2 and d2["live"].get("running") == 1,
+              "got %r / %r" % (d2["queued"], d2["live"].get("running")))
+        check("the engine's real KV residency rides in the ctx block beside the window's rows",
+              d2["ctx"]["kv_resident"] == 12288 and d2["ctx"]["kv_pct"] == 4.69,
+              "got %r" % d2["ctx"])
+        q.Handler.eng.sched_stats = lambda: (None, None)
+        q.Handler.eng.kv_stats = lambda: (None, None)
+        code, _, body = request(port, "GET", "/stats", auth)
+        d3 = json.loads(body)
+        check("a scheduler answering null drops running from live and keeps kv null: the rule survives the accessor",
+              d3["queued"] is None and "running" not in d3["live"]
+              and d3["ctx"]["kv_resident"] is None, "got %r / %r" % (d3["queued"], d3["ctx"]))
         check("with no request yet the context block answers null and says so",
               d["ctx"] == {"used": None, "source": None, "streams": [], "max_ctx": 262144,
-                            "pct": None}, "got %r" % d["ctx"])
+                            "pct": None, "kv_resident": None, "kv_pct": None}, "got %r" % d["ctx"])
 
         # ---- the cards, from the fake tree
         by = {c["card"]: c for c in d["gpu"]}
@@ -408,7 +433,9 @@ def main():
               d["ctx"]["max_ctx"] is None and d["ctx"]["pct"] is None, "got %r" % d["ctx"])
         q.Handler.eng = SimpleNamespace(arch="qwen4exp", max_ctx=262144,
                                         info=SimpleNamespace(name=b"Qwen4-35B-A3B", vision=0, dspine=1),
-                                        drafter_name=lambda st: "mtp")
+                                        drafter_name=lambda st: "mtp",
+                                        sched_stats=lambda: (None, None),
+                                        kv_stats=lambda: (None, None))
         q.DRM_ROOT = os.path.join(tmp, "absent")
         q.TRACE = os.path.join(tmp, "absent-trace")
         d = json.loads(request(port, "GET", "/stats", auth)[2])
