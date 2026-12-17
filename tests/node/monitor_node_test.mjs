@@ -214,6 +214,25 @@ async function main() {
     check("in-flight is read from the answer", t["In flight"].startsWith("0|"), t["In flight"]);
     check("the queue depth says 'not exposed', because the server answers it null: no queue accessor on the server",
           /not exposed/.test(t["In flight"]), t["In flight"]);
+
+    // the accessor era: the scheduler answers numbers (a 2x MI50 box, 17.12.:
+    // queued 1-2 under load, running up to 8, kv_resident in 64-row page steps)
+    const withAcc = flat({ queued: 2,
+      ctx: { used: 3129, source: "last", streams: [], max_ctx: 262144, pct: 1.19,
+             kv_resident: 12288, kv_pct: 4.69 },
+      live: { ...flat().live, running: 1 } });
+    const tAcc = Object.fromEntries(M.tiles(withAcc).map((x) => [x.k, x.v + "|" + x.sub]));
+    check("a scheduler depth the accessor answers is shown as a number, running beside it",
+          /queue 2 · running 1/.test(tAcc["In flight"]), tAcc["In flight"]);
+    check("the context tile shows the engine's real KV beside the window's rows",
+          /engine KV 12,288 tok \(4.7 %\)/.test(tAcc["Context"]), tAcc["Context"]);
+    const tAcc0 = Object.fromEntries(M.tiles(flat({ queued: 0,
+      ctx: { used: 0, source: "live", streams: [], max_ctx: 262144, pct: 0,
+             kv_resident: 0, kv_pct: 0 },
+      live: { ...flat().live, running: 0 } })).map((x) => [x.k, x.v + "|" + x.sub]));
+    check("an idle engine shows zero, not the dash: 0 is a number, not a missing answer",
+          /queue 0 · running 0/.test(tAcc0["In flight"]) && /engine KV 0 tok/.test(tAcc0["Context"]),
+          tAcc0["In flight"] + " | " + tAcc0["Context"]);
     check("an idling engine reads 0 tok/s, not a blank and not an invented rate",
           t["Decode tok/s"].startsWith("0|") && /idle/.test(t["Decode tok/s"]), t["Decode tok/s"]);
     check("prefill and tok/round are labelled as the last request's values",

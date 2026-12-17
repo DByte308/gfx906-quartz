@@ -757,7 +757,8 @@ function tiles(s) {
   const add = (k, v, sub) => out.push({ k, v: String(v), sub: sub || "" });
 
   add("In flight", fmt(s.in_flight, 0),
-      "queue " + (gbn(s.queued) === null ? "– (not exposed)" : fmt(s.queued, 0)));
+      "queue " + (gbn(s.queued) === null ? "– (not exposed)" : fmt(s.queued, 0))
+      + (gbn(live.running) === null ? "" : " · running " + fmt(live.running, 0)));
   const ctxb = s.ctx || {};
   add("Context", gbn(ctxb.used) === null ? "–" : fmt(ctxb.used, 0) + " tok",
       (gbn(ctxb.pct) === null ? "no ctx ceiling in the answer"
@@ -765,7 +766,10 @@ function tiles(s) {
       + " · " + (ctxb.source === "live"
         ? (gbn(ctxb.streams ? ctxb.streams.length : null) || 0) + " stream(s) in flight"
         : ctxb.source === "last" ? "the last request's window"
-        : "no request yet"));
+        : "no request yet")
+      + (gbn(ctxb.kv_resident) === null ? ""
+        : " · engine KV " + fmt(ctxb.kv_resident, 0) + " tok"
+          + (gbn(ctxb.kv_pct) === null ? "" : " (" + fmt(ctxb.kv_pct, 1) + " %)")));
   add("Decode tok/s", fmt(live.decode_tps, 1),
       live.decoding ? live.decoding + " stream(s) decoding" : "engine idle");
   add("tok / round", fmt(live.tokens_per_round, 2), "last request");
