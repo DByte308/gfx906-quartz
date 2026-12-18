@@ -152,6 +152,7 @@ struct nc_card {
 
     // Scratch buffers (sized for max chunk M_MAX)
     int32_t * toks_d = nullptr;
+    int32_t * irow_d = nullptr;
     float * streams = nullptr;     // [M_MAX * 3 * D]
     float * cur = nullptr;         // [M_MAX * D]
     float * shortcut = nullptr;    // [M_MAX * D]
@@ -189,6 +190,7 @@ struct nc_card {
 
     // Pinned host staging + device metadata for zero-stall async H2D/D2H & HIP Graph replay
     int32_t * toks_h = nullptr;    // [M_MAX] pinned
+    int32_t * irow_h = nullptr;    // [M_MAX] pinned
     int32_t * meta_h = nullptr;    // [3] pinned: {tok, p0, ar_base}
     int32_t * meta_d = nullptr;    // [3] device: {tok, p0, ar_base}
     float * argmax_vh = nullptr;   // [1] pinned
@@ -282,7 +284,7 @@ struct nc_engine {
             for (auto * p : K.snap_ch) if (p) (void) qz_dfree(p);
             for (auto * p : K.snap_st) if (p) (void) qz_dfree(p);
             void * bufs[] = {
-                K.toks_d, K.meta_d, K.streams, K.cur, K.shortcut, K.upd, K.peer_buf,
+                K.toks_d, K.irow_d, K.meta_d, K.streams, K.cur, K.shortcut, K.upd, K.peer_buf,
                 K.q_buf, K.k_buf, K.v_buf, K.g_buf, K.conv_out, K.ssm_g, K.ssm_b, K.attn_out,
                 K.wy_WQT, K.wy_Kt, K.wy_U, K.wy_M, K.wy_ec,
                 K.idx_q, K.idx_k, K.idx_w, K.idx_tmp, K.dsa_scores, K.dsa_sel,
@@ -304,6 +306,7 @@ struct nc_engine {
                 if (K.ver_exec_sparse[t]) (void) hipGraphExecDestroy(K.ver_exec_sparse[t]);
             }
             if (K.toks_h)    (void) hipHostFree(K.toks_h);
+            if (K.irow_h)    (void) hipHostFree(K.irow_h);
             if (K.meta_h)    (void) hipHostFree(K.meta_h);
             if (K.argmax_vh) (void) hipHostFree(K.argmax_vh);
             if (K.argmax_ih) (void) hipHostFree(K.argmax_ih);
@@ -691,6 +694,7 @@ struct nc_engine {
             const int conv_c = h_ssm_loc * (128 + 3 * 128 + 3 * 64);
 
             NC_CHECK(qz_dmalloc(&K.toks_d,    (size_t) M_MAX * sizeof(int32_t), "nc scratch"));
+            NC_CHECK(qz_dmalloc(&K.irow_d,    (size_t) M_MAX * sizeof(int32_t), "nc scratch"));
             NC_CHECK(qz_dmalloc(&K.streams,   (size_t) M_MAX * 3 * D * sizeof(float), "nc scratch"));
             NC_CHECK(qz_dmalloc(&K.cur,       (size_t) M_MAX * D * sizeof(float), "nc scratch"));
             NC_CHECK(qz_dmalloc(&K.shortcut,  (size_t) M_MAX * D * sizeof(float), "nc scratch"));
@@ -769,6 +773,7 @@ struct nc_engine {
             NC_CHECK(qz_dmalloc(&K.argmax_i,  (size_t) NC_MTP_MAX_T * sizeof(int32_t), "nc scratch"));
             NC_CHECK(qz_dmalloc(&K.meta_d,    3 * sizeof(int32_t), "nc scratch"));
             NC_CHECK(hipHostMalloc(&K.toks_h,    (size_t) M_MAX * sizeof(int32_t), hipHostMallocDefault));
+            NC_CHECK(hipHostMalloc(&K.irow_h,    (size_t) M_MAX * sizeof(int32_t), hipHostMallocDefault));
             NC_CHECK(hipHostMalloc(&K.meta_h,    3 * sizeof(int32_t), hipHostMallocDefault));
             NC_CHECK(hipHostMalloc(&K.argmax_vh, (size_t) NC_MTP_MAX_T * sizeof(float), hipHostMallocDefault));
             NC_CHECK(hipHostMalloc(&K.argmax_ih, (size_t) NC_MTP_MAX_T * sizeof(int32_t), hipHostMallocDefault));
@@ -1682,7 +1687,8 @@ struct nc_engine {
 
     // Populate blk.40 MTP KV cache during prefill (chunked to <=512 rows so 2*D FP16 fits inside K.q_buf!).
     // Also saves final token's unnormalized hc_head_read(streams) into K.mtp_h[0..D-1] for drafting.
-    void prefill_mtp_kv(const int32_t * toks, int m, int p0) {
+    void prefill_mtp_kv(const int32_t * toks, int m, int p0,
+                        const float * const * img_embd = nullptr, bool has_irow = false) {
         if (!has_mtp() || m <= 0) return;
         const int D = hp.n_embd;
         const int ml_idx = hp.n_layer;
@@ -1691,13 +1697,15 @@ struct nc_engine {
             on(c);
             auto & K = C[c];
             const auto & ml = K.ly[ml_idx];
+            const float * ie = img_embd ? img_embd[c] : nullptr;
+            const int32_t * ir = has_irow ? K.irow_d : nullptr;
             // Unnormalized h_main[0..m-1] -> K.upd (free at end of forward_chunk!)
             k_nc_hc_read_raw<<<m, 256, 0, K.st>>>(K.streams, K.hc_head_read, K.upd, D, m);
             // If p0 > 0, populate boundary position p0-1 using saved K.mtp_h[0] and toks[0]
             if (p0 > 0 && p0 - 1 < capacity) {
                 k_nc_mtp_eh_concat_f16<<<1, 256, 0, K.st>>>(
                     (const uint16_t *) K.tok_embd.v, K.toks_d, K.mtp_h,
-                    ml.nextn_enorm, ml.nextn_hnorm, (__half *) K.q_buf, D, hp.rms_eps, 1);
+                    ml.nextn_enorm, ml.nextn_hnorm, (__half *) K.q_buf, D, hp.rms_eps, 1, ie, ir);
                 rocblas_gemm_ex(K.rb, rocblas_operation_transpose, rocblas_operation_none,
                                 D, 1, 2 * D, &ah, ml.nextn_eh_proj.v, rocblas_datatype_f16_r, 2 * D,
                                 K.q_buf, rocblas_datatype_f16_r, 2 * D, &bh,
@@ -1719,7 +1727,8 @@ struct nc_engine {
                 const int b = std::min(512, std::min(nm - off, capacity - (p0 + off)));
                 k_nc_mtp_eh_concat_f16<<<b, 256, 0, K.st>>>(
                     (const uint16_t *) K.tok_embd.v, K.toks_d + 1 + off, K.upd + (size_t) off * D,
-                    ml.nextn_enorm, ml.nextn_hnorm, (__half *) K.q_buf, D, hp.rms_eps, b);
+                    ml.nextn_enorm, ml.nextn_hnorm, (__half *) K.q_buf, D, hp.rms_eps, b,
+                    ie, ir ? (ir + 1 + off) : nullptr);
                 rocblas_gemm_ex(K.rb, rocblas_operation_transpose, rocblas_operation_none,
                                 D, b, 2 * D, &ah, ml.nextn_eh_proj.v, rocblas_datatype_f16_r, 2 * D,
                                 K.q_buf, rocblas_datatype_f16_r, 2 * D, &bh,
@@ -2184,15 +2193,17 @@ struct nc_engine {
     }
 
     // Forward pass for m tokens (1 <= m <= M_MAX) starting at position p0; returns greedy argmax of last token if want_logits.
-    int forward_chunk(const int32_t * toks, int m, int p0, bool want_logits) {
+    int forward_chunk(const int32_t * toks, int m, int p0, bool want_logits,
+                      const float * const * img_embd = nullptr, const int32_t * irow_host = nullptr) {
         const int D = hp.n_embd;
+        const bool has_img = (img_embd != nullptr && irow_host != nullptr);
         const bool do_prof = (m == 1 && want_logits && prof_left > 0 && p0 >= 40) ||
                              (m >= 64 && pf_prof_left > 0);
         if (m >= 64 && pf_prof_left > 0) --pf_prof_left;
         if constexpr (TP == 4) {
             static const bool use_cycle = (getenv("QZ_USE_CYCLE") && atoi(getenv("QZ_USE_CYCLE")) != 0);
             static const bool no_graphs = (getenv("QZ_NO_GRAPHS") && atoi(getenv("QZ_NO_GRAPHS")) != 0);
-            if (!do_prof && qz_link == QZ_LINK_P2P && m == 1 && want_logits) {
+            if (!has_img && !do_prof && qz_link == QZ_LINK_P2P && m == 1 && want_logits) {
                 if (use_cycle && p0 < hp.idx_top_k) return run_decode_cycle(toks[0], p0);
                 if (!no_graphs) return run_decode_graph(toks[0], p0, p0 >= hp.idx_top_k ? 3 : 0);
             }
@@ -2249,7 +2260,12 @@ struct nc_engine {
             auto & K = C[c];
             memcpy(K.toks_h, toks, (size_t) m * sizeof(int32_t));
             NC_CHECK(hipMemcpyAsync(K.toks_d, K.toks_h, (size_t) m * sizeof(int32_t), hipMemcpyHostToDevice, K.st));
-            k_nc_embd_init_bf16<<<m, 256, 0, K.st>>>((const uint16_t *) K.tok_embd.v, K.toks_d, K.streams, D, m);
+            if (has_img) {
+                memcpy(K.irow_h, irow_host, (size_t) m * sizeof(int32_t));
+                NC_CHECK(hipMemcpyAsync(K.irow_d, K.irow_h, (size_t) m * sizeof(int32_t), hipMemcpyHostToDevice, K.st));
+            }
+            k_nc_embd_init_bf16<<<m, 256, 0, K.st>>>((const uint16_t *) K.tok_embd.v, K.toks_d, K.streams, D, m,
+                                                     has_img ? img_embd[c] : nullptr, has_img ? K.irow_d : nullptr);
         }
         P.mark(0);
 
@@ -2793,7 +2809,7 @@ struct nc_engine {
         }
 
         pos_cur = p0 + m;
-        if ((m > 1 || p0 > 0) && has_mtp()) prefill_mtp_kv(toks, m, p0);
+        if ((m > 1 || p0 > 0) && has_mtp()) prefill_mtp_kv(toks, m, p0, has_img ? img_embd : nullptr, has_img);
         if (!want_logits) {
             for (int c = 0; c < TP; ++c) { on(c); NC_CHECK(hipStreamSynchronize(C[c].st)); }
             P.dump(m);

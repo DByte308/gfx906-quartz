@@ -1594,17 +1594,21 @@ __global__ __launch_bounds__(256) void k_nc_mtp_eh_concat_f16(
         const uint16_t * __restrict__ tok_embd, const int32_t * __restrict__ toks,
         const float * __restrict__ h_in,
         const float * __restrict__ enorm, const float * __restrict__ hnorm,
-        __half * __restrict__ out_f16, int D, float rms_eps, int m) {
+        __half * __restrict__ out_f16, int D, float rms_eps, int m,
+        const float * __restrict__ img_embd = nullptr,
+        const int32_t * __restrict__ irow = nullptr) {
     __shared__ float sm_e[4], sm_h[4];
     const int row = blockIdx.x;
     if (row >= m) return;
     const int tid = threadIdx.x, wave = tid >> 6, lane = tid & 63;
+    const int ir = irow ? irow[row] : -1;
+    const float * isrc = (ir >= 0 && img_embd) ? (img_embd + (size_t) ir * D) : nullptr;
     const int tok = toks[row];
     const uint16_t * esrc = tok_embd + (size_t) tok * D;
     const float * hsrc = h_in + (size_t) row * D;
     float sse = 0.0f, ssh = 0.0f;
     for (int d = tid; d < D; d += 256) {
-        const float ev = nc_bf16_to_f32(esrc[d]), hv = hsrc[d];
+        const float ev = isrc ? isrc[d] : nc_bf16_to_f32(esrc[d]), hv = hsrc[d];
         sse += ev * ev; ssh += hv * hv;
     }
     sse = nc_wsum64(sse); ssh = nc_wsum64(ssh);
@@ -1614,7 +1618,8 @@ __global__ __launch_bounds__(256) void k_nc_mtp_eh_concat_f16(
     const float invh = rsqrtf((sm_h[0] + sm_h[1] + sm_h[2] + sm_h[3]) / (float) D + rms_eps);
     __half * dst = out_f16 + (size_t) row * (2 * D);
     for (int d = tid; d < D; d += 256) {
-        dst[d]     = __float2half_rn(nc_bf16_to_f32(esrc[d]) * inve * enorm[d]);
+        const float ev = isrc ? isrc[d] : nc_bf16_to_f32(esrc[d]);
+        dst[d]     = __float2half_rn(ev * inve * enorm[d]);
         dst[D + d] = __float2half_rn(hsrc[d] * invh * hnorm[d]);
     }
 }

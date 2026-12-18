@@ -75,14 +75,25 @@ __device__ __forceinline__ float nc_amax32(float v) {
 // Repeat BF16 token embedding into 3 residual streams: streams[m][3][D] (row-major [m*3 + s][d])
 __global__ void k_nc_embd_init_bf16(const uint16_t * __restrict__ emb_w,
                                     const int32_t * __restrict__ toks,
-                                    float * __restrict__ streams, int D, int m) {
+                                    float * __restrict__ streams, int D, int m,
+                                    const float * __restrict__ img_embd = nullptr,
+                                    const int32_t * __restrict__ irow = nullptr) {
     const int row = blockIdx.x;
     if (row >= m) return;
-    const int tok = toks[row];
-    const uint16_t * src = emb_w + (size_t) tok * D;
     float * s0 = streams + (size_t) (row * 3 + 0) * D;
     float * s1 = streams + (size_t) (row * 3 + 1) * D;
     float * s2 = streams + (size_t) (row * 3 + 2) * D;
+    const int ir = irow ? irow[row] : -1;
+    if (ir >= 0 && img_embd) {
+        const float * isrc = img_embd + (size_t) ir * D;
+        for (int d = threadIdx.x; d < D; d += blockDim.x) {
+            const float v = isrc[d];
+            s0[d] = v; s1[d] = v; s2[d] = v;
+        }
+        return;
+    }
+    const int tok = toks[row];
+    const uint16_t * src = emb_w + (size_t) tok * D;
     for (int d = threadIdx.x; d < D; d += blockDim.x) {
         const float v = nc_bf16_to_f32(src[d]);
         s0[d] = v; s1[d] = v; s2[d] = v;

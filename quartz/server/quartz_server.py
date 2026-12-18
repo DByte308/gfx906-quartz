@@ -392,13 +392,18 @@ class Engine:
         return out
 
     def expand_images(self, prompt, imgs):
-        """Expand each <|image_pad|> to nx * ny tokens, one pad per image."""
+        """Expand each image pad token to its encoded vision tokens, one pad per image."""
         out, k = [], 0
         for t in prompt:
             if t == self.img_pad:
                 if k >= len(imgs):
                     raise ValueError("more image tokens than images")
-                out += [t] * (imgs[k][1] * imgs[k][2])
+                nx, ny = imgs[k][1], imgs[k][2]
+                if self.arch == "nemochonk":
+                    # Pixtral: nx*ny merged patches + (ny-1) [IMG_BREAK] rows encoded in vision, followed by [IMG_END] (13)
+                    out += [t] * (nx * ny + ny - 1) + [13]
+                else:
+                    out += [t] * (nx * ny)
                 k += 1
             else:
                 out.append(t)
@@ -2259,8 +2264,8 @@ def main():
         check.argtypes = [ctypes.c_char_p, ctypes.c_char_p]
         check.restype = ctypes.c_int
         sys.exit(0 if check(os.fsencode(args.model), os.fsencode(args.drafter)) == 0 else 1)
-    if args.tp != 2 and args.mmproj:
-        ap.error("--mmproj is two cards only (the vision encoders split in two)")
+    if args.tp not in (2, 4) and args.mmproj:
+        ap.error("--mmproj requires --tp 2 or --tp 4")
     os.environ["QZ_TP"] = str(args.tp)           # read by the engine's device selection
     if args.reasoning_effort == "template":
         args.reasoning_effort = None

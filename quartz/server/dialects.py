@@ -345,6 +345,7 @@ class NemoChonk(Dialect):
         "[MODEL_SETTINGS]", "[/MODEL_SETTINGS]", "[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]",
         "[AVAILABLE_TOOLS]", "[/AVAILABLE_TOOLS]", "[TOOL_CALLS]", "[TOOL_RESULTS]",
         "[/TOOL_RESULTS]", "[TOOL_CONTENT]", "[ARGS]", "[CALL_ID]",
+        "[IMG]", "[IMG_BREAK]", "[IMG_END]",
     )
     _reason_tags = frozenset((b"[THINK]", b"[/THINK]"))
     _tool_tags = frozenset((b"[TOOL_CALLS]", b"[ARGS]", b"[CALL_ID]"))
