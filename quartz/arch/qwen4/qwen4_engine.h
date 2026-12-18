@@ -280,10 +280,16 @@ struct q4c_engine : qr_engine {
             A.best_i = alloc<int>(Q.ncu + 1, false);
             A.xin_mine = mailbox<float>((Q4_XV_OFF + 2 * (size_t) (need_v ? std::max(verify_rows, QW_G) : 1) * D) * sizeof(float), c, "qwen4 xin");   // [0, 2 D) one-row kernels, then the verify's
             A.xflag_mine = mailbox<unsigned int>(64, c, "qwen4 xflag");
+#if Q4_TP == 4
+            A.xin_mine2 = mailbox<float>((Q4_XV_OFF + 2 * (size_t) (need_v ? std::max(verify_rows, QW_G) : 1) * D) * sizeof(float), c, "qwen4 xin2");
+            A.xflag_mine2 = mailbox<unsigned int>(64, c, "qwen4 xflag2");
+            A.xin_mine3 = mailbox<float>((Q4_XV_OFF + 2 * (size_t) (need_v ? std::max(verify_rows, QW_G) : 1) * D) * sizeof(float), c, "qwen4 xin3");
+            A.xflag_mine3 = mailbox<unsigned int>(64, c, "qwen4 xflag3");
+#endif
             A.xseq = alloc<unsigned int>(1);
             A.xerr = alloc<int>(8);
             A.card = q4_local(c); A.eps = hp.eps; A.rope_base = hp.rope_base; A.escale = hp.expert_scale;
-#if QZ_NC == 4
+#if Q4_PP == 2
             // the stage handoff: stage 0 pushes its rows' R into stage 1's mailbox (2 slots)
             A.stage = q4_stage(c);
             A.pp_seq = alloc<unsigned int>(1);
@@ -391,7 +397,13 @@ struct q4c_engine : qr_engine {
         for (int c = 0; c < QZ_NC; c++) {
             Y[c].h.xin_px = Y[q4_peer(c)].h.xin_mine;
             Y[c].h.xflag_px = Y[q4_peer(c)].h.xflag_mine;
-#if QZ_NC == 4
+#if Q4_TP == 4
+            Y[c].h.xin_px2 = Y[c ^ 2].h.xin_mine2;
+            Y[c].h.xflag_px2 = Y[c ^ 2].h.xflag_mine2;
+            Y[c].h.xin_px3 = Y[c ^ 3].h.xin_mine3;
+            Y[c].h.xflag_px3 = Y[c ^ 3].h.xflag_mine3;
+#endif
+#if Q4_PP == 2
             if (q4_stage(c) == 0) {
                 Y[c].h.pp_in_dst = Y[c + 2].h.pp_in_mine;
                 Y[c].h.pp_flag_dst = Y[c + 2].h.pp_flag_mine;
@@ -407,7 +419,13 @@ struct q4c_engine : qr_engine {
             for (int t = 1; t < verify_rows; ++t) {
                 Q.rows[t].xin_px = Q.h.xin_px;
                 Q.rows[t].xflag_px = Q.h.xflag_px;
-#if QZ_NC == 4
+#if Q4_TP == 4
+                Q.rows[t].xin_px2 = Q.h.xin_px2;
+                Q.rows[t].xflag_px2 = Q.h.xflag_px2;
+                Q.rows[t].xin_px3 = Q.h.xin_px3;
+                Q.rows[t].xflag_px3 = Q.h.xflag_px3;
+#endif
+#if Q4_PP == 2
                 Q.rows[t].pp_in_dst = Q.h.pp_in_dst;
                 Q.rows[t].pp_flag_dst = Q.h.pp_flag_dst;
 #endif
@@ -495,8 +513,8 @@ struct q4c_engine : qr_engine {
         batch_bound_S = 0;
     }
     void fetch_logits() {
-        last_logits.resize((size_t) 2 * nvl);
-        for (int lc = 0; lc < 2; lc++) {
+        last_logits.resize((size_t) Q4_TP * nvl);
+        for (int lc = 0; lc < Q4_TP; lc++) {
             const int c = Q4_HEAD0 + lc;
             on(c);
             QR_CHECK(hipMemcpy(last_logits.data() + (size_t) lc * nvl, C[c].logits, (size_t) nvl * 4, hipMemcpyDeviceToHost));
@@ -520,11 +538,11 @@ struct q4c_engine : qr_engine {
         }
     }
 
-    void launch_mtp(int n_cu, const q4c_mtp_cu (&cu)[2],
+    void launch_mtp(int n_cu, const q4c_mtp_cu (&cu)[Q4_TP],
                     int draft_tok, int draft_pos, const float * const * draft_hidden,
                     int * drafts_out) {
         const bool need3 = n_cu >= 2;
-        for (int lc = 0; lc < 2; lc++) {   // the head pair (cards 0, 1 on two cards)
+        for (int lc = 0; lc < Q4_TP; lc++) {   // the head cards (0, 1 on two cards; 2, 3 with two stages; all four in 4-way)
             const int c = Q4_HEAD0 + lc;
             on(c);
             auto & Q = Y[c];
@@ -545,7 +563,7 @@ struct q4c_engine : qr_engine {
                                    (q4c_batch *) nullptr, (const hparams *) nullptr, -1, -1);
             QR_CHECK(hipGetLastError());
         }
-        for (int lc = 0; lc < 2; lc++) {
+        for (int lc = 0; lc < Q4_TP; lc++) {
             const int c = Q4_HEAD0 + lc;
             on(c);
             QR_CHECK(hipDeviceSynchronize());
@@ -558,21 +576,24 @@ struct q4c_engine : qr_engine {
     }
 
     int best_token(int row = 0) {
-        float bv[2]; int bi[2];
-        for (int lc = 0; lc < 2; lc++) {
+        float bv[Q4_TP]; int bi[Q4_TP];
+        for (int lc = 0; lc < Q4_TP; lc++) {
             const int c = Q4_HEAD0 + lc;
             on(c);
             const auto & A = row == 0 ? Y[c].h : Y[c].rows[row];
             QR_CHECK(hipMemcpy(&bv[lc], A.best_v, sizeof(float), hipMemcpyDeviceToHost));
             QR_CHECK(hipMemcpy(&bi[lc], A.best_i, sizeof(int), hipMemcpyDeviceToHost));
         }
-        return bv[1] > bv[0] ? bi[1] : bi[0];
+        int b = 0;
+        for (int lc = 1; lc < Q4_TP; lc++)
+            if (bv[lc] > bv[b] || (bv[lc] == bv[b] && bi[lc] < bi[b])) b = lc;
+        return bi[b];
     }
 
     void bind_df_taps(float * t0, float * t1) {
         float * pt[QZ_NC] = {};
         pt[Q4_HEAD0] = t0; pt[Q4_HEAD0 + 1] = t1;   // the head pair's: the drafter's
-#if QZ_NC == 4
+#if Q4_PP == 2
         // tap 0's layer (20) is stage 0's: its verify rows write it to a scratch [rows][5][D],
         // and the stage handoff carries it to the head pair's taps (cy_pp_push_R)
         if constexpr (Q4_SPLIT > DF_TAP_LAYERS[0])
@@ -602,9 +623,9 @@ struct q4c_engine : qr_engine {
         }
         const bool sp = sparse_attention && (pos + T - 1) >= QSA_FIRST;
         static const bool no_graphs = qz_env_on("QZ_NO_GRAPHS");
-        // the graph verifier: every card runs its layers (two stages: cards 0, 1 hand their
-        // rows' R to cards 2, 3, which run the head)
-        if (v8_rows(T) && Y[0].v8_ws && Y[QZ_NC - 1].v8_ws) {
+        // the graph verifier (two cards a group): every card runs its layers (two stages:
+        // cards 0, 1 hand their rows' R to cards 2, 3, which run the head)
+        if (Q4_TP == 2 && v8_rows(T) && Y[0].v8_ws && Y[QZ_NC - 1].v8_ws) {
             const int gi = v8_slot(T, sp);
             q4_v8_meta meta{};
             meta.pos0 = pos;
@@ -1100,7 +1121,7 @@ struct q4c_engine : qr_engine {
     }
 
     // Back-to-back greedy MTP draft + 2-row verify with ZERO host sync or H2D copy between kernels!
-    void mtp_and_verify(int n_cu, const q4c_mtp_cu (&cu)[2],
+    void mtp_and_verify(int n_cu, const q4c_mtp_cu (&cu)[Q4_TP],
                         int anchor, int pos, const float * const * draft_hidden,
                         int * drafts_out, int * best_out) {
         if constexpr (Q4_PP == 2) {
@@ -1116,7 +1137,9 @@ struct q4c_engine : qr_engine {
         const int n = (int) toks.size();
         const int prev1 = n >= 1 ? toks[n - 1] : -1;
         const int prev2 = n >= 2 ? toks[n - 2] : -1;
-        for (int c = 0; c < 2; c++) {
+        // Interleaved launch: kick off q4_mtp_cycle on all cards FIRST so all GPUs start simultaneously,
+        // then enqueue q4_verify while GPUs are already executing q4_mtp_cycle!
+        for (int c = 0; c < Q4_TP; c++) {
             on(c);
             auto & Q = Y[c];
             QR_CHECK(hipMemsetAsync(Q.bst, 0, sizeof(qz_barrier_state), 0));
@@ -1139,7 +1162,7 @@ struct q4c_engine : qr_engine {
             else    hipLaunchKernelGGL((q4_verify<2, false>), dim3(Q.ncu), dim3(CY_T), 0, 0, Q.bst, Q.verify, Q.batch_d, pos, n_cu, Q.out_drafts + Q4_MTP_TMAX);
             QR_CHECK(hipGetLastError());
         }
-        for (int c = 0; c < 2; c++) {
+        for (int c = 0; c < Q4_TP; c++) {
             on(c);
             QR_CHECK(hipDeviceSynchronize());
             qz_xerr_check(c, Y[c].h.xerr, (long long) pos);
@@ -1182,7 +1205,7 @@ struct q4c_engine : qr_engine {
         }
         if (dump.full()) {
             fetch_logits();
-            dump.addh("result_output", 0, last_logits.data(), {2 * (int64_t) nvl});
+            dump.addh("result_output", 0, last_logits.data(), {Q4_TP * (int64_t) nvl});
         }
         return best;
     }

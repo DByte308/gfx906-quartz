@@ -359,14 +359,17 @@ public:
             (void) hipSetDevice(qz_dev_of(c));
             if (irow_dev[c]) (void) qz_dfree(irow_dev[c]);
             if (rope3_dev[c]) (void) qz_dfree(rope3_dev[c]);
-            if (topk_h[c]) (void) hipHostFree(topk_h[c]);
+        }
+        for (int lc = 0; lc < Q4_TP; ++lc) {
+            (void) hipSetDevice(qz_dev_of(Q4_HEAD0 + lc));
+            if (topk_h[lc]) (void) hipHostFree(topk_h[lc]);
         }
         if (img_host) (void) hipHostFree(img_host);
         if (vis) qwen3vl::qz_vision_free(vis);
     }
 
     static int pl_max_t_cfg() {
-        const int cap = Q4_TMAX;
+        const int cap = Q4_TP == 4 ? 4 : Q4_TMAX;   // 4-way: q4_verify's rounds (no graph verifier), T <= 4
         if (const char * ev = getenv("QZ_QWEN4_PL")) {
             const int v = atoi(ev);
             if (v <= 0) return 0;
@@ -415,9 +418,9 @@ public:
 
     bool load(const char * model, const qz_gguf & gguf, const char * draft, const qz_gguf & dg) {
         engine.use_mtp = q40_mtp_enabled();
-        engine.use_verify = (draft != nullptr) || (engine.use_mtp && pl_max_t_cfg() > Q4_MTP_TMAX);
+        engine.use_verify = (draft != nullptr) || engine.use_mtp;
         engine.use_batch = qz_env_int("QZ_KV_POOL", 1) != 0 && qz_env_int("QZ_SCHED_BATCH", 1) != 0;
-        engine.batch_mtp = Q4_PP == 1 && engine.use_batch && engine.use_mtp && qz_env_int("QZ_Q4_WIDE_MTP", 0);
+        engine.batch_mtp = Q4_TP == 2 && Q4_PP == 1 && engine.use_batch && engine.use_mtp && qz_env_int("QZ_Q4_WIDE_MTP", 0);
         if (engine.batch_mtp) engine.use_verify = true;
         if (!engine.load(model, gguf) || !engine.pf_alloc()) return false;
         if (draft) {
@@ -469,7 +472,7 @@ public:
             prefix.init(blobs, Q40_PREFIX_SLOTS, streams, QZ_NC);
             store_init();   // the store's saves and restores go through the pcache slots
         }
-        for (int lc = 0; lc < 2; ++lc) {
+        for (int lc = 0; lc < Q4_TP; ++lc) {
             const int c = Q4_HEAD0 + lc;
             engine.on(c);
             topk[lc] = engine.alloc<float2>((size_t) std::max(Q4_TMAX, QW_G) * QZ_TOPK_NB * QZ_TOPK, false);   // a wide round's rows
@@ -710,41 +713,43 @@ public:
             bool df_ran = false;
             int last_pos = -1;
             int prev_n_acc = 0;
-            q4c_mtp_cu prev_cu[2] = {};
+            q4c_mtp_cu prev_cu[Q4_TP] = {};
             int prev_cu_tok[Q4_TMAX] = {};
             int prev_cu_pos[Q4_TMAX] = {};
-            const float * prev_cu_hid[2][Q4_TMAX] = {};
+            const float * prev_cu_hid[Q4_TP][Q4_TMAX] = {};
             const auto flush_and_mtp = [&](int n_acc, int anc_tok, int anc_pos,
                                            const float * const * anc_hid, int * out_d0) {
                 int idx = 0;
                 while (n_acc - idx >= Q4_MTP_TMAX) {
-                    q4c_mtp_cu cu[2]{};
+                    q4c_mtp_cu cu[Q4_TP]{};
                     for (int k = 0; k < 2; ++k)
-                        for (int c = 0; c < 2; ++c) {
+                        for (int c = 0; c < Q4_TP; ++c) {
                             cu[c].tok[k] = prev_cu_tok[idx + k];
                             cu[c].pos[k] = prev_cu_pos[idx + k];
                             cu[c].hid[k] = prev_cu_hid[c][idx + k];
                         }
-                    const float * h3[2] = {prev_cu_hid[0][idx + 2], prev_cu_hid[1][idx + 2]};
+                    const float * h3[Q4_TP];
+                    for (int c = 0; c < Q4_TP; ++c) h3[c] = prev_cu_hid[c][idx + 2];
                     engine.launch_mtp(2, cu, prev_cu_tok[idx + 2], prev_cu_pos[idx + 2], h3, nullptr);
                     idx += 3;
                 }
                 const int rem = n_acc - idx;
-                q4c_mtp_cu cu[2]{};
+                q4c_mtp_cu cu[Q4_TP]{};
                 for (int k = 0; k < rem; ++k)
-                    for (int c = 0; c < 2; ++c) {
+                    for (int c = 0; c < Q4_TP; ++c) {
                         cu[c].tok[k] = prev_cu_tok[idx + k];
                         cu[c].pos[k] = prev_cu_pos[idx + k];
                         cu[c].hid[k] = prev_cu_hid[c][idx + k];
                     }
                 engine.launch_mtp(rem, cu, anc_tok, anc_pos, anc_hid, out_d0);
             };
-            const float * draft_hid[2] = {engine.Y[Q4_HEAD0].h.R, engine.Y[Q4_HEAD0 + 1].h.R};
+            const float * draft_hid[Q4_TP];
+            for (int c = 0; c < Q4_TP; ++c) draft_hid[c] = engine.Y[Q4_HEAD0 + c].h.R;
             // An accepted draft row k (token tok at position p): the next MTP round's catch-up input.
             const auto keep_row = [&](int k, int tok, int p) {
                 prev_cu_tok[k] = tok;
                 prev_cu_pos[k] = p;
-                for (int c = 0; c < 2; ++c) {
+                for (int c = 0; c < Q4_TP; ++c) {
                     prev_cu_hid[c][k] = engine.Y[Q4_HEAD0 + c].rows[k].R;
                     if (k < Q4_MTP_TMAX - 1) {
                         prev_cu[c].tok[k] = tok;
@@ -870,7 +875,7 @@ public:
                 draft_sampler.keyed = sampler.keyed;   // the same noise (the seed's) as the target
 
                 if (smp) next = sample(sampler, (int64_t) engine.toks.size());
-                for (int lc = 0; lc < 2; ++lc) draft_hid[lc] = engine.C[Q4_HEAD0 + lc].mtp_hidden;
+                for (int lc = 0; lc < Q4_TP; ++lc) draft_hid[lc] = engine.C[Q4_HEAD0 + lc].mtp_hidden;
 
                 bool in_df = false;
                 int pending_rows = 0;
@@ -889,9 +894,11 @@ public:
                     const int m = (int) mtp_defer_toks.size();
                     if (m <= 0) return;
                     const auto t0 = clock::now();
-                    const float * prev_hid[2] = {engine.C[Q4_HEAD0].mtp_hidden, engine.C[Q4_HEAD0 + 1].mtp_hidden};
+                    const float * prev_hid[Q4_TP];
+                    for (int lc = 0; lc < Q4_TP; ++lc) prev_hid[lc] = engine.C[Q4_HEAD0 + lc].mtp_hidden;
                     engine.mtp_fill(mtp_defer_toks.data(), mtp_defer_p0, m, prev_hid);
-                    for (int c = Q4_HEAD0; c < Q4_HEAD0 + 2; ++c) {
+                    for (int lc = 0; lc < Q4_TP; ++lc) {
+                        const int c = Q4_HEAD0 + lc;
                         engine.on(c);
                         QR_CHECK(hipMemcpyAsync(engine.C[c].mtp_hidden,
                                                 engine.P[c].R + (size_t) (m - 1) * HCD,
@@ -1023,7 +1030,7 @@ public:
                         prev_n_acc = retained;
                         pending_rows = retained;
                         for (int k = 0; k < retained; ++k) keep_row(k, vtoks[k + 1], pos + 1 + k);
-                        for (int lc = 0; lc < 2; ++lc) draft_hid[lc] = engine.Y[Q4_HEAD0 + lc].rows[retained].R;
+                        for (int lc = 0; lc < Q4_TP; ++lc) draft_hid[lc] = engine.Y[Q4_HEAD0 + lc].rows[retained].R;
 
                         if (why || st.n_gen == max_new) break;
                         next = target;
@@ -1231,7 +1238,7 @@ public:
                             flush_mtp_defer();
                             prev_n_acc = 0;
                             last_pos = -1;   // no MTP round to carry yet (a yield here recomputes row f)
-                            for (int lc = 0; lc < 2; ++lc) draft_hid[lc] = engine.C[Q4_HEAD0 + lc].mtp_hidden;
+                            for (int lc = 0; lc < Q4_TP; ++lc) draft_hid[lc] = engine.C[Q4_HEAD0 + lc].mtp_hidden;
                             in_df = false;
                             // Exponential backoff on failed probes (exited within 2 * df_win_tok
                             // tokens, the same for T=8 and T=2/3 rounds); reset backoff if
@@ -1446,14 +1453,14 @@ public:
                     for (int k = 0; k < prev_n_acc; ++k) {
                         prev_cu_tok[k] = rr_hdr.cu_tok[k];
                         prev_cu_pos[k] = rr_hdr.cu_pos[k];
-                        for (int c = 0; c < 2; ++c) {
+                        for (int c = 0; c < Q4_TP; ++c) {
                             prev_cu[c].tok[k] = rr_hdr.cu_tok[k];
                             prev_cu[c].pos[k] = rr_hdr.cu_pos[k];
                             prev_cu[c].hid[k] = engine.Y[Q4_HEAD0 + c].rows[k].R;
                             prev_cu_hid[c][k] = engine.Y[Q4_HEAD0 + c].rows[k].R;
                         }
                     }
-                    for (int c = 0; c < 2; ++c) draft_hid[c] = engine.Y[Q4_HEAD0 + c].rows[prev_n_acc].R;
+                    for (int c = 0; c < Q4_TP; ++c) draft_hid[c] = engine.Y[Q4_HEAD0 + c].rows[prev_n_acc].R;
                 } else next = smp ? sample(sampler, (int64_t) engine.toks.size()) : next;
                 ++st.decode_cycles;
                 constexpr int T = 2;   // the anchor and the head's one draft (lookup rounds are wider)
@@ -1513,7 +1520,7 @@ public:
                             if (why || st.n_gen == max_new) break;
                         }
                         if (why || st.n_gen == max_new) break;
-                        for (int c = 0; c < 2; ++c) draft_hid[c] = engine.Y[Q4_HEAD0 + c].rows[m].R;
+                        for (int c = 0; c < Q4_TP; ++c) draft_hid[c] = engine.Y[Q4_HEAD0 + c].rows[m].R;
                         next = target;
                     } else if (smp) {
                         const qz_spec_out result = accept(sampler, draft_sampler, vtoks[1], pos + 1);
@@ -1521,13 +1528,13 @@ public:
                         if (result.accepted) {
                             engine.toks.push_back(vtoks[1]);
                             keep_row(0, vtoks[1], pos + 1);
-                            for (int c = 0; c < 2; ++c) draft_hid[c] = engine.Y[Q4_HEAD0 + c].rows[1].R;
+                            for (int c = 0; c < Q4_TP; ++c) draft_hid[c] = engine.Y[Q4_HEAD0 + c].rows[1].R;
                             ++accepted;
                             why = emit(vtoks[1]);
                             if (why || st.n_gen == max_new) break;
                             next = sample(sampler, pos + 2, 1);
                         } else {
-                            for (int lc = 0; lc < 2; ++lc) draft_hid[lc] = engine.Y[Q4_HEAD0 + lc].rows[0].R;
+                            for (int lc = 0; lc < Q4_TP; ++lc) draft_hid[lc] = engine.Y[Q4_HEAD0 + lc].rows[0].R;
                             next = result.id;
                         }
                     } else {
@@ -1547,7 +1554,7 @@ public:
                             if (why || st.n_gen == max_new) break;
                         }
                         if (why || st.n_gen == max_new) break;
-                        for (int lc = 0; lc < 2; ++lc) draft_hid[lc] = engine.Y[Q4_HEAD0 + lc].rows[m].R;
+                        for (int lc = 0; lc < Q4_TP; ++lc) draft_hid[lc] = engine.Y[Q4_HEAD0 + lc].rows[m].R;
                         next = target;
                     }
                 }
@@ -1625,11 +1632,12 @@ public:
                         const int k = std::min(prev_n_acc, std::max(0, f - 1 - last_pos));
                         if (k > 0) {
                             engine.commit_pending(f, k);
-                            const float * hid[2] = {engine.Y[Q4_HEAD0].rows[k].R, engine.Y[Q4_HEAD0 + 1].rows[k].R};
+                            const float * hid[Q4_TP];
+                            for (int lc = 0; lc < Q4_TP; ++lc) hid[lc] = engine.Y[Q4_HEAD0 + lc].rows[k].R;
                             flush_and_mtp(k, tok_f, f, hid, nullptr);
                         }
                         if (last_pos >= 0)   // the hidden of row f - 1 for the next mtp_fill
-                            for (int lc = 0; lc < 2; ++lc) {
+                            for (int lc = 0; lc < Q4_TP; ++lc) {
                                 const int c = Q4_HEAD0 + lc;
                                 engine.on(c);
                                 QR_CHECK(hipMemcpyAsync(engine.C[c].mtp_hidden, engine.Y[c].rows[k].R,
@@ -1665,8 +1673,8 @@ private:
     std::unique_ptr<q4_df_fast> fast_draft;
     std::atomic<bool> aborted{false};
     bool failed = false;
-    float2 * topk[2] = {};
-    float2 * topk_h[2] = {};   // pinned: a wide round's candidates (read_topk_wide)
+    float2 * topk[Q4_TP] = {};
+    float2 * topk_h[Q4_TP] = {};   // pinned: a wide round's candidates (read_topk_wide)
 
     qz_pcache prefix;
     std::vector<uint64_t> df_keys;   // the DFlash2 path's row keys of the last prompt
@@ -2128,13 +2136,14 @@ private:
                     engine.commit_pending(end, k);
                     if (engine.use_mtp) {
                         for (int r = 0; r < k; ++r) {
-                            const float * hid[2] = { engine.Y[Q4_HEAD0].rows[r].R, engine.Y[Q4_HEAD0 + 1].rows[r].R };
+                            const float * hid[Q4_TP];
+                            for (int lc = 0; lc < Q4_TP; ++lc) hid[lc] = engine.Y[Q4_HEAD0 + lc].rows[r].R;
                             engine.mtp_fill(&rr_hdr.cu_tok[r], rr_hdr.cu_pos[r], 1, hid);
                         }
                     }
                 }
                 if (engine.use_mtp && rr_hdr.last_pos >= 0) {
-                    for (int lc = 0; lc < 2; ++lc) {
+                    for (int lc = 0; lc < Q4_TP; ++lc) {
                         const int c = Q4_HEAD0 + lc;
                         engine.on(c);
                         QR_CHECK(hipMemcpyAsync(engine.C[c].mtp_hidden, engine.Y[c].rows[k].R,
@@ -2160,7 +2169,8 @@ private:
     // decode step (on the decode streams), whose hidden feeds the first draft
     int prefill_tail(const int32_t * prompt, int end, qz_stats & st, const q4_mm_view * mm = nullptr) {
         if (engine.use_mtp && !aborted) {
-            const float * hidden[] = {engine.C[Q4_HEAD0].mtp_hidden, engine.C[Q4_HEAD0 + 1].mtp_hidden};
+            const float * hidden[Q4_TP];
+            for (int lc = 0; lc < Q4_TP; ++lc) hidden[lc] = engine.C[Q4_HEAD0 + lc].mtp_hidden;
             engine.mtp_fill(prompt + end, end, 1, hidden, mm);
         }
         sync_prefill();
@@ -2168,7 +2178,7 @@ private:
         ++st.prefill_cycles;
         const int next = engine.prefill_last(prompt[end], end);
         if (engine.use_mtp) {
-            for (int lc = 0; lc < 2; ++lc) {
+            for (int lc = 0; lc < Q4_TP; ++lc) {
                 const int c = Q4_HEAD0 + lc;
                 engine.on(c);
                 QR_CHECK(hipMemcpyAsync(engine.C[c].mtp_hidden, engine.C[c].R, HCD * sizeof(float),
@@ -2232,7 +2242,7 @@ private:
     }
 
     void read_topk_rows(qz_sampler & sampler, int nrows) {
-        for (int lc = 0; lc < 2; ++lc) {
+        for (int lc = 0; lc < Q4_TP; ++lc) {
             const int c = Q4_HEAD0 + lc;
             engine.on(c);
             for (int r = 0; r < nrows; ++r) {
@@ -2243,7 +2253,8 @@ private:
                 QR_CHECK(hipGetLastError());
             }
         }
-        for (int lc = 0; lc < 2; ++lc) {
+        sampler.ncard = Q4_TP;
+        for (int lc = 0; lc < Q4_TP; ++lc) {
             const int c = Q4_HEAD0 + lc;
             engine.on(c);
             auto & candidates = sampler.tk[lc];
@@ -2251,7 +2262,7 @@ private:
             QR_CHECK(hipMemcpyAsync(candidates.data(), topk[lc], candidates.size() * sizeof(float2),
                                     hipMemcpyDeviceToHost, engine.P[c].st));
         }
-        for (int lc = 0; lc < 2; ++lc) {
+        for (int lc = 0; lc < Q4_TP; ++lc) {
             const int c = Q4_HEAD0 + lc;
             engine.on(c);
             QR_CHECK(hipStreamSynchronize(engine.P[c].st));
@@ -2267,7 +2278,8 @@ private:
         int nr = 0;
         for (int i = 0; i < k; ++i) nr += n[i];
         if (!nr) return;
-        for (int lc = 0; lc < 2; ++lc) {
+        for (int i = 0; i < k; ++i) sp[i]->ncard = Q4_TP;
+        for (int lc = 0; lc < Q4_TP; ++lc) {
             const int c = Q4_HEAD0 + lc;
             engine.on(c);
             qz_topk_tab tab{};
@@ -2281,7 +2293,7 @@ private:
             QR_CHECK(hipGetLastError());
             QR_CHECK(hipMemcpyAsync(topk_h[lc], topk[lc], nr * RW * sizeof(float2), hipMemcpyDeviceToHost, engine.P[c].st));
         }
-        for (int lc = 0; lc < 2; ++lc) {
+        for (int lc = 0; lc < Q4_TP; ++lc) {
             const int c = Q4_HEAD0 + lc;
             engine.on(c);
             QR_CHECK(hipStreamSynchronize(engine.P[c].st));
@@ -2291,14 +2303,15 @@ private:
     }
 
     void read_topk(qz_sampler & sampler, int row) {
-        for (int lc = 0; lc < 2; ++lc) {
+        sampler.ncard = Q4_TP;
+        for (int lc = 0; lc < Q4_TP; ++lc) {
             const int c = Q4_HEAD0 + lc;
             engine.on(c);
             const float * logits = row == 0 ? engine.C[c].logits : engine.Y[c].rows[row].logits;
             qz_topk_rows<<<QZ_TOPK_NB, 256>>>(logits, engine.nvl, lc * engine.nvl, topk[lc]);
             QR_CHECK(hipGetLastError());
         }
-        for (int lc = 0; lc < 2; ++lc) {
+        for (int lc = 0; lc < Q4_TP; ++lc) {
             const int c = Q4_HEAD0 + lc;
             engine.on(c);
             auto & candidates = sampler.tk[lc];
@@ -2385,12 +2398,16 @@ static qz_ctx * create(const char * model, const qz_create_opts & o) try {
             g.str("general.name").c_str(), (long long) gguf_get_n_tensors(g.ctx), (int) g.ctx->files.size(),
             g.str("tokenizer.ggml.pre").c_str(), hp.ctx_train);
     if (QZ_NC != 2 && QZ_NC != 4) {
-        fprintf(stderr, "qwen4: supports TP2 (2 cards) or 2x2 TP2xPP2 (4 cards), got %d\n", QZ_NC);
+        fprintf(stderr, "qwen4: supports TP2 (2 cards), or 2x2 TP2xPP2 or 4-way TP (4 cards), got %d\n", QZ_NC);
         return nullptr;
     }
     if constexpr (Q4_PP == 2) {
         fprintf(stderr, "qwen4: 2x2 mode (TP2 x PP2): cards 0,1 own layers 0..%d, cards 2,3 own layers %d..%d + head/MTP\n",
                 Q4_SPLIT - 1, Q4_SPLIT, NL - 1);
+    } else if constexpr (Q4_TP == 4) {
+        fprintf(stderr, "qwen4: 4-way TP mode: every layer, the head and MTP split across the 4 cards\n");
+        if (qz_env_str("QZ_DRAFTER"))
+            fprintf(stderr, "qwen4: the DFlash2 drafter runs on two cards a group, not in the 4-way build: MTP alone\n");
     }
     const int ctx = std::min(o.max_ctx > 0 ? o.max_ctx : QSA_MAXCTX, QSA_MAXCTX);
     if (o.max_ctx > ctx)

@@ -2546,7 +2546,7 @@ __global__ void __launch_bounds__(VT * 64) k_v8_argmax(const q4c_args * Ap, cons
 inline void (*q4_vg_mark)(int kind, hipStream_t st) = nullptr;
 #define Q4VGM(k) do { if (q4_vg_mark) q4_vg_mark((k), st); } while (0)
 
-#if QZ_NC == 4
+#if Q4_PP == 2
 // Two stages: the stage handoff of the megakernels (cy_pp_push_R, cy_pp_pull_R, one flag
 // a round), a block per row. Stage 0 ends its round with the push (and leaves its exchange
 // sequence past the round's, as the head's k_v8_argmax does on a pair); stage 1 starts with
@@ -2610,12 +2610,12 @@ static inline void q4_vg_enqueue(const q4c_args & Ah, const q4c_args * verify_d,
     static_assert(VT == 3 || VT == 4 || VT == 8, "q4_vg_enqueue supports VT=3, 4 or 8");
     const int ns = ncu < Q4_FL_NS ? ncu : Q4_FL_NS;
     int sub_begin = 0, sub_end = 2 * NL;
-#if QZ_NC == 4
+#if Q4_PP == 2
     if (Ah.stage == 0) sub_end = 2 * Q4_SPLIT - 1;
     else sub_begin = 2 * Q4_SPLIT;
 #endif
     Q4VGM(-1);
-#if QZ_NC == 4
+#if Q4_PP == 2
     if (sub_begin > 0) hipLaunchKernelGGL((k_v8_pp_pull<VT>), dim3(VT), dim3(512), 0, st, verify_d, ws_d);
     else
 #endif
@@ -2724,7 +2724,7 @@ static inline void q4_vg_enqueue(const q4c_args & Ah, const q4c_args * verify_d,
         Q4VGM(12);
     }
 
-#if QZ_NC == 4
+#if Q4_PP == 2
     if (sub_end < 2 * NL) {   // stage 0: rows to stage 1
         hipLaunchKernelGGL((k_v8_pp_push<VT>), dim3(VT), dim3(512), 0, st, verify_d, ws_d);
         return;
