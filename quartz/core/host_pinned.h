@@ -6,6 +6,13 @@
 // one byte per hugepage so the kernel backs the VMA with PMD hugepages before
 // hipHostRegister walks the page tables, and falls back to hipHostMalloc if
 // registration fails or for allocations smaller than one hugepage.
+//
+// Two addresses. The GPUs read a registered range at the address
+// hipHostGetDevicePointer gives, which on some ROCm stacks (kernel 6.12 with a
+// P2P patch, for one) is not its host address. qz_host_alloc returns that GPU
+// address, the one kernels take, as hipHostMalloc memory has a single address
+// for both; qz_host_cpu() gives the host address to write through, and
+// qz_host_free() takes the GPU one.
 #pragma once
 
 #include <hip/hip_runtime.h>
@@ -32,14 +39,35 @@ inline size_t hugepage_size() {
     return sz;
 }
 
+struct mapping {
+    void * host;      // the CPU address of the range
+    size_t bytes;     // its mapped length
+};
+
 struct registry {
     std::mutex mu;
-    std::unordered_map<void *, size_t> maps;
+    std::unordered_map<void *, mapping> maps;   // keyed by the GPU address
 };
 
 inline registry & reg() {
     static registry r;
     return r;
+}
+
+// the address every device reads the registered range `host` at; nullptr when
+// the devices disagree (one pointer could not serve them all)
+inline void * device_address(void * host) {
+    int n = 0, cur = 0;
+    if (hipGetDeviceCount(&n) != hipSuccess || hipGetDevice(&cur) != hipSuccess) return nullptr;
+    void * addr = nullptr;
+    for (int d = 0; d < n; d++) {
+        void * dp = nullptr;
+        if (hipSetDevice(d) != hipSuccess || hipHostGetDevicePointer(&dp, host, 0) != hipSuccess || !dp ||
+            (addr && dp != addr)) { addr = nullptr; break; }
+        addr = dp;
+    }
+    (void) hipSetDevice(cur);
+    return addr;
 }
 
 } // namespace qz_host_detail
@@ -76,9 +104,16 @@ inline hipError_t qz_host_alloc(void ** out, size_t bytes,
             if (flags & hipHostMallocPortable) rflags |= hipHostRegisterPortable;
             if (flags & hipHostMallocMapped)   rflags |= hipHostRegisterMapped;
             if (hipHostRegister(aligned, map_bytes, rflags) == hipSuccess) {
+                void * gpu = qz_host_detail::device_address(aligned);
+                if (!gpu) {
+                    fprintf(stderr, "host memory: the GPUs map a registered range at different addresses\n");
+                    (void) hipHostUnregister(aligned);
+                    munmap(aligned, map_bytes);
+                    return hipErrorInvalidValue;
+                }
                 std::lock_guard<std::mutex> lk(qz_host_detail::reg().mu);
-                qz_host_detail::reg().maps.emplace(aligned, map_bytes);
-                *out = aligned;
+                qz_host_detail::reg().maps.emplace(gpu, qz_host_detail::mapping{aligned, map_bytes});
+                *out = gpu;
                 return hipSuccess;
             }
             munmap(aligned, map_bytes);
@@ -87,21 +122,34 @@ inline hipError_t qz_host_alloc(void ** out, size_t bytes,
     return hipHostMalloc(out, bytes, flags);
 }
 
+// the CPU address of `p`, a pointer into a qz_host_alloc buffer (its GPU address
+// plus an offset); `p` itself for hipHostMalloc memory
+inline void * qz_host_cpu(void * p) {
+    auto & r = qz_host_detail::reg();
+    std::lock_guard<std::mutex> lk(r.mu);
+    for (const auto & m : r.maps) {
+        const uintptr_t g = (uintptr_t) m.first, a = (uintptr_t) p;
+        if (a >= g && a < g + m.second.bytes) return (char *) m.second.host + (a - g);
+    }
+    return p;
+}
+
+// takes the GPU address qz_host_alloc returned
 inline hipError_t qz_host_free(void * ptr) {
     if (!ptr) return hipSuccess;
-    size_t map_bytes = 0;
+    qz_host_detail::mapping m{nullptr, 0};
     {
         auto & r = qz_host_detail::reg();
         std::lock_guard<std::mutex> lk(r.mu);
         auto it = r.maps.find(ptr);
         if (it != r.maps.end()) {
-            map_bytes = it->second;
+            m = it->second;
             r.maps.erase(it);
         }
     }
-    if (map_bytes) {
-        hipError_t e = hipHostUnregister(ptr);
-        munmap(ptr, map_bytes);
+    if (m.host) {
+        hipError_t e = hipHostUnregister(m.host);
+        munmap(m.host, m.bytes);
         return e;
     }
     return hipHostFree(ptr);

@@ -305,6 +305,9 @@ struct weight_upload {
             return hipMemcpyAsync(dst, from, n, hipMemcpyDefault, st) == hipSuccess;
         };
         const int64_t K = d.ne0, N = d.ne1, VS = d.vstride;
+        // a host tensor's vals/scal are the GPUs' addresses: the CPU writes through its own
+        auto * host_vals = (uint8_t *) (d.host ? qz_host_cpu(d.vals) : nullptr);
+        auto * host_scal = (uint8_t *) (d.host && d.scal ? qz_host_cpu(d.scal) : nullptr);
         const bool sliced = !d.slice.rows.empty() || !d.slice.cols.empty();
         if (sliced && d.type == GGML_TYPE_F32) {
             // small tensors (conv1d, dt_bias, ssm_a): one staging buffer
@@ -313,7 +316,7 @@ struct weight_upload {
                 fprintf(stderr, "f32 slice too big %s\n", d.name.c_str());
                 return false;
             }
-            float * buf = d.host ? (float *) d.vals : (float *) take();
+            float * buf = d.host ? (float *) host_vals : (float *) take();
             if (!buf) return false;
             for (int64_t r = 0; r < N; r++) {
                 const int64_t sr = d.slice.rows.empty() ? r : d.slice.rows[r];
@@ -336,7 +339,7 @@ struct weight_upload {
             for (size_t o = 0; o < nb; o += CHUNK) {
                 const size_t n = std::min(CHUNK, nb - o);
                 auto * dst = (uint8_t *) d.vals + o;
-                uint8_t * buf = d.host ? dst : take();
+                uint8_t * buf = d.host ? host_vals + o : take();
                 if (!buf) return false;
                 if (pool.n > 1 && n >= ((size_t) 4 << 20)) {
                     // Fault pages sequentially on one thread to preserve kernel read-ahead on cold storage.
@@ -373,10 +376,10 @@ struct weight_upload {
             auto * dst_vals = (uint8_t *) d.vals + r * VS;
             auto * dst_scal = (uint8_t *) d.scal + r * K / 16;
             // Host tensors already have a CPU-writable pinned destination.
-            uint8_t * buf = d.host ? dst_vals : take();
+            uint8_t * buf = d.host ? host_vals + r * VS : take();
             if (!buf) return false;
             uint32_t * vals = (uint32_t *) buf;
-            uint16_t * scal = (uint16_t *)(d.host ? dst_scal : buf + nr * VS);
+            uint16_t * scal = (uint16_t *)(d.host ? host_scal + r * K / 16 : buf + nr * VS);
             if (VS != K) memset(buf, 0, (size_t)(nr * VS));
             auto repack_range = [&](int64_t i0, int64_t i1) {
                 for (int64_t i = i0; i < i1; i++) {
