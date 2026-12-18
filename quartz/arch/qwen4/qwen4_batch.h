@@ -1051,7 +1051,7 @@ void q4_ctx::mschk(int anchor, int pos) {
     for (int i = 0; i < 4; ++i) {
         const int T = Ts[i];
         if (!E.Y[H].rows[T - 1].R) continue;                       // rows not allocated
-        const bool v8 = (T == V8_T || T == 4) && E.Y[0].v8_ws && E.Y[QZ_NC - 1].v8_ws;
+        const bool v8 = E.v8_rows(T) && E.Y[0].v8_ws && E.Y[QZ_NC - 1].v8_ws;
         if (T == 8 && !v8) continue;
         restore();
         int best[Q4_TMAX] = {};

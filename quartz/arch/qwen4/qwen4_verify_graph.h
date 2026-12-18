@@ -708,22 +708,23 @@ __global__ void __launch_bounds__(512) k_v8_quant_d(const q4c_args * Ap, WS * ws
 template <int VT, int DST_KIND>
 __global__ void __launch_bounds__(512, 2) k_v8_gemv_2k(const q4c_args * Ap, const q4_v8_ws * ws,
                                                        const char * vb, const __half * sb, int n) {
-    static_assert(VT == 4 || VT == 8, "k_v8_gemv_2k supports VT in {4, 8}");
-    __shared__ uint4 s_aq[VT * (D / 16)];
-    __shared__ float s_as[(D / 32) * VT];
+    static_assert(VT == 3 || VT == 4 || VT == 8, "k_v8_gemv_2k supports VT in {3, 4, 8}");
+    constexpr int VP = VT == 3 ? 4 : VT;   // three rows run the four-row dot, the fourth zero
+    __shared__ uint4 s_aq[VP * (D / 16)];
+    __shared__ float s_as[(D / 32) * VP];
     const int tid = threadIdx.x, wave = tid >> 6, lane = tid & 63;
     const uint4 * av4 = reinterpret_cast<const uint4 *>(ws->aq);
-    for (int i = tid; i < VT * (D / 16); i += 512) s_aq[i] = av4[i];
-    if (tid < VT * (D / 32)) {
+    for (int i = tid; i < VP * (D / 16); i += 512) s_aq[i] = i < VT * (D / 16) ? av4[i] : uint4{};
+    if (tid < VP * (D / 32)) {   // a row past VT (VT 3) reads zeros
         const int t = tid >> 6, u = tid & 63;
-        s_as[u * VT + t] = ws->as[tid];
+        s_as[u * VP + t] = t < VT ? ws->as[tid] : 0.f;
     }
     __syncthreads();
 
     const unsigned lds_a0 = (unsigned)(size_t)&s_aq[lane];
     const unsigned lds_a1 = (unsigned)(size_t)&s_aq[64 + lane];
-    const unsigned lds_s0 = (unsigned)(size_t)&s_as[(lane >> 1) * VT];
-    const unsigned lds_s1 = (unsigned)(size_t)&s_as[(32 + (lane >> 1)) * VT];
+    const unsigned lds_s0 = (unsigned)(size_t)&s_as[(lane >> 1) * VP];
+    const unsigned lds_s1 = (unsigned)(size_t)&s_as[(32 + (lane >> 1)) * VP];
 
     const __amdgpu_buffer_rsrc_t rv = __builtin_amdgcn_make_buffer_rsrc(
         (void *) vb, (short) 0, (int64_t) n * D, 0x00027000);
@@ -783,7 +784,7 @@ __global__ void __launch_bounds__(512, 2) k_v8_gemv_2k(const q4c_args * Ap, cons
             if ((lane & 7) == 0) {
                 const int k = lane >> 3;
                 const int vt = k >> 1, vs = k & 1;
-                if (r0 + vs < n) store(vt, r0 + vs, val);
+                if (vt < VT && r0 + vs < n) store(vt, r0 + vs, val);
             }
         }
     }
@@ -1063,15 +1064,16 @@ __global__ void __launch_bounds__(512) k_v8_qsa_select_compact(const q4c_args * 
     }
 }
 
-// 2x4-row parallel split-K flash-decoding for dense rounds
+// Split-K flash-decoding for dense rounds, FT rows a block row (4; 3 for a 3-row round)
+template <int FT = 4>
 __global__ void __launch_bounds__(512) k_v8_flash_dense(const q4c_args * Ap, const q4_v8_ws * ws, int il, int ns) {
     __shared__ __half s_buf[Q4_FL_TP * HD];
-    __shared__ __half s_pw[4 * QR_HQL * Q4_FL_TP];
+    __shared__ __half s_pw[FT * QR_HQL * Q4_FL_TP];
     const q4c_layer & L = Ap[0].L[il];
     const int half = blockIdx.y;
-    const uint8_t * keep[4] = {nullptr, nullptr, nullptr, nullptr};
-    cy_fl_flash_t<4>(CY_KV(L), Ap + half * 4, ws->meta.pos0 + half * 4,
-                     s_buf, s_pw, threadIdx.x, ns, keep, nullptr);
+    const uint8_t * keep[FT] = {};
+    cy_fl_flash_t<FT>(CY_KV(L), Ap + half * FT, ws->meta.pos0 + half * FT,
+                      s_buf, s_pw, threadIdx.x, ns, keep, nullptr);
 }
 
 // Per-row parallel split-K flash-decoding for sparse rounds (all 8 rows x ns splits in one launch, bit-exact!)
@@ -2357,11 +2359,12 @@ __global__ void __launch_bounds__(512) k_v8_exch_sum(const q4c_args * Ap, q4_v8_
     }
 }
 
-// ---- 9. Single-pass VT=4/8 ISA vocabulary head (120 blocks x 512 threads = 16 waves/CU, <=64 VGPRs!) ----
+// ---- 9. Single-pass VT=3/4/8 ISA vocabulary head (120 blocks x 512 threads = 16 waves/CU, <=64 VGPRs!) ----
 template <int VT>
 __global__ void __launch_bounds__(512, 2) k_v8_vocab(const q4c_args * Ap, q4_v8_ws * ws) {
-    __shared__ uint4 s_aq[VT * (D / 16)];
-    __shared__ float s_as[(D / 32) * VT];
+    constexpr int VP = VT == 3 ? 4 : VT;   // three rows run the four-row dot, the fourth zero
+    __shared__ uint4 s_aq[VP * (D / 16)];
+    __shared__ float s_as[(D / 32) * VP];
     __shared__ float s_bv[VT][16];
     __shared__ int   s_bi[VT][16];
     const int tid = threadIdx.x, wave = tid >> 6, lane = tid & 63;
@@ -2369,17 +2372,17 @@ __global__ void __launch_bounds__(512, 2) k_v8_vocab(const q4c_args * Ap, q4_v8_
     const bool write_logits = !ws->meta.write_best;
 
     const uint4 * av4 = reinterpret_cast<const uint4 *>(ws->aq);
-    for (int i = tid; i < VT * (D / 16); i += 512) s_aq[i] = av4[i];
-    if (tid < VT * (D / 32)) {
+    for (int i = tid; i < VP * (D / 16); i += 512) s_aq[i] = i < VT * (D / 16) ? av4[i] : uint4{};
+    if (tid < VP * (D / 32)) {   // a row past VT (VT 3) reads zeros
         const int t = tid >> 6, u = tid & 63;
-        s_as[u * VT + t] = ws->as[tid];
+        s_as[u * VP + t] = t < VT ? ws->as[tid] : 0.f;
     }
     __syncthreads();
 
     const unsigned lds_a0 = (unsigned)(size_t)&s_aq[lane];
     const unsigned lds_a1 = (unsigned)(size_t)&s_aq[64 + lane];
-    const unsigned lds_s0 = (unsigned)(size_t)&s_as[(lane >> 1) * VT];
-    const unsigned lds_s1 = (unsigned)(size_t)&s_as[(32 + (lane >> 1)) * VT];
+    const unsigned lds_s0 = (unsigned)(size_t)&s_as[(lane >> 1) * VP];
+    const unsigned lds_s1 = (unsigned)(size_t)&s_as[(32 + (lane >> 1)) * VP];
 
     const auto rv = __builtin_amdgcn_make_buffer_rsrc(
             (void *) qz_sptr(Ap[0].out_w.v), (short) 0, (int64_t) nvl * D, 0x00027000);
@@ -2443,7 +2446,7 @@ __global__ void __launch_bounds__(512, 2) k_v8_vocab(const q4c_args * Ap, q4_v8_
                 const int k = lane >> 3;
                 const int vt = k >> 1, vs = k & 1;
                 const int rr = r0 + vs;
-                if (rr < nvl) {
+                if (vt < VT && rr < nvl) {
                     if (write_logits) Ap[vt].logits[rr] = val;
                     if (val > bv || (val == bv && rr < bi)) { bv = val; bi = rr; }
                 }
@@ -2461,8 +2464,10 @@ __global__ void __launch_bounds__(512, 2) k_v8_vocab(const q4c_args * Ap, q4_v8_
         if ((lane & 7) == 0) {
             const int k = lane >> 3;
             const int vt = k >> 1, vs = k & 1;
-            s_bv[vt][wave * 2 + vs] = bv;
-            s_bi[vt][wave * 2 + vs] = bi;
+            if (vt < VT) {
+                s_bv[vt][wave * 2 + vs] = bv;
+                s_bi[vt][wave * 2 + vs] = bi;
+            }
         }
     }
     __syncthreads();
@@ -2597,12 +2602,12 @@ __global__ void __launch_bounds__(512) k_v8_pp_pull(const q4c_args * Ap, q4_v8_w
 }
 #endif
 
-// Enqueue the 40-layer + lm_head T=VT (4 or 8) verifier onto stream `st` (capturable as a HIP
+// Enqueue the 40-layer + lm_head T=VT (3, 4 or 8) verifier onto stream `st` (capturable as a HIP
 // graph); with two stages, the card's stage: layers 0 .. Q4_SPLIT - 1, or the rest and the head.
 template <int VT, bool SPARSE>
 static inline void q4_vg_enqueue(const q4c_args & Ah, const q4c_args * verify_d, q4_v8_ws * ws_d,
                                  int * out_best_d, int ncu, hipStream_t st) {
-    static_assert(VT == 4 || VT == 8, "q4_vg_enqueue supports VT=4 or VT=8");
+    static_assert(VT == 3 || VT == 4 || VT == 8, "q4_vg_enqueue supports VT=3, 4 or 8");
     const int ns = ncu < Q4_FL_NS ? ncu : Q4_FL_NS;
     int sub_begin = 0, sub_end = 2 * NL;
 #if QZ_NC == 4
@@ -2684,7 +2689,7 @@ static inline void q4_vg_enqueue(const q4c_args & Ah, const q4c_args * verify_d,
                 if constexpr (SPARSE) {
                     hipLaunchKernelGGL(k_v8_flash_sparse, dim3(ns_sp, VT), dim3(512), 0, st, verify_d, ws_d, il, ns_sp);
                 } else {
-                    hipLaunchKernelGGL(k_v8_flash_dense, dim3(ns, VT / 4), dim3(512), 0, st, verify_d, ws_d, il, ns);
+                    hipLaunchKernelGGL((k_v8_flash_dense<VT < 4 ? VT : 4>), dim3(ns, VT < 4 ? 1 : VT / 4), dim3(512), 0, st, verify_d, ws_d, il, ns);
                 }
                 hipLaunchKernelGGL((k_v8_flash_reduce<VT, SPARSE>), dim3(VT * QR_HQL), dim3(256), 0, st, verify_d, ws_d, il, ns_sp);
                 Q4VGM(6);

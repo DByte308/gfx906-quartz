@@ -45,7 +45,7 @@ struct q4c_card {
     q4_v8_meta * v8_meta_h = nullptr;
     int * v8_best_h = nullptr;
     hipStream_t v8_st = nullptr;
-    hipGraphExec_t v8_graph[4] = {nullptr, nullptr, nullptr, nullptr}; // [0..1]=T8 dense/sparse, [2..3]=T4 dense/sparse
+    hipGraphExec_t v8_graph[6] = {}; // T8, T4, T3 rounds: dense, sparse
     int ncu = 0;
     // the wide round (q4w_*, docs/continuous-batching-plan.md): allocated on first use
     q4c_args w_rows[QW_G]{};          // each row's buffers (rows 0 .. Q4_TMAX - 1: the verify rows')
@@ -84,8 +84,15 @@ struct q4c_engine : qr_engine {
     int v8_w_T = V8_T;
     hipError_t v8_w_err[QZ_NC] = {};
 
+    // the round shapes the graph verifier runs (3: the default MTP round, two drafts), its graphs
+    static constexpr bool v8_rows(int T) { return T == V8_T || T == 4 || T == 3; }
+    static constexpr int v8_slot(int T, bool sp) { return (T == 3 ? 4 : T == 4 ? 2 : 0) + (sp ? 1 : 0); }
+
     static inline void vg_enqueue(int T, bool sp, const q4c_card & Q) {
-        if (T == 4) {
+        if (T == 3) {
+            if (sp) q4_vg_enqueue<3, true>(Q.h, Q.verify, Q.v8_ws, Q.out_drafts, Q.ncu, Q.v8_st);
+            else    q4_vg_enqueue<3, false>(Q.h, Q.verify, Q.v8_ws, Q.out_drafts, Q.ncu, Q.v8_st);
+        } else if (T == 4) {
             if (sp) q4_vg_enqueue<4, true>(Q.h, Q.verify, Q.v8_ws, Q.out_drafts, Q.ncu, Q.v8_st);
             else    q4_vg_enqueue<4, false>(Q.h, Q.verify, Q.v8_ws, Q.out_drafts, Q.ncu, Q.v8_st);
         } else {
@@ -97,7 +104,7 @@ struct q4c_engine : qr_engine {
     // one card's round: its meta, the graph (or the direct launches), the head card's picks
     hipError_t v8_run_card(int c, bool use_gr, bool sp, int T, bool want_best) {
         auto & Q = Y[c];
-        const int gi = (T == 4 ? 2 : 0) + (sp ? 1 : 0);
+        const int gi = v8_slot(T, sp);
         hipError_t err = hipSetDevice(qz_dev_of(c));
         if (err == hipSuccess)
             err = hipMemcpyAsync(&Q.v8_ws->meta, Q.v8_meta_h, sizeof(q4_v8_meta), hipMemcpyHostToDevice, Q.v8_st);
@@ -148,10 +155,11 @@ struct q4c_engine : qr_engine {
         for (auto & t : v8_thr)
             if (t.joinable()) t.join();
         for (int c = 0; c < QZ_NC; ++c) {
-            if (Y[c].v8_graph[0] || Y[c].v8_graph[1] || Y[c].v8_graph[2] || Y[c].v8_graph[3] ||
-                Y[c].v8_st || Y[c].v8_meta_h || Y[c].v8_best_h) {
+            bool any_gr = false;
+            for (auto g : Y[c].v8_graph) any_gr |= g != nullptr;
+            if (any_gr || Y[c].v8_st || Y[c].v8_meta_h || Y[c].v8_best_h) {
                 on(c);
-                for (int gi = 0; gi < 4; ++gi) {
+                for (int gi = 0; gi < (int) std::size(Y[c].v8_graph); ++gi) {
                     if (Y[c].v8_graph[gi]) { (void) hipGraphExecDestroy(Y[c].v8_graph[gi]); Y[c].v8_graph[gi] = nullptr; }
                 }
                 if (Y[c].v8_st) { (void) hipStreamDestroy(Y[c].v8_st); Y[c].v8_st = nullptr; }
@@ -596,8 +604,8 @@ struct q4c_engine : qr_engine {
         static const bool no_graphs = qz_env_on("QZ_NO_GRAPHS");
         // the graph verifier: every card runs its layers (two stages: cards 0, 1 hand their
         // rows' R to cards 2, 3, which run the head)
-        if ((T == V8_T || T == 4) && Y[0].v8_ws && Y[QZ_NC - 1].v8_ws) {
-            const int gi = (T == 4 ? 2 : 0) + (sp ? 1 : 0);
+        if (v8_rows(T) && Y[0].v8_ws && Y[QZ_NC - 1].v8_ws) {
+            const int gi = v8_slot(T, sp);
             q4_v8_meta meta{};
             meta.pos0 = pos;
             meta.n_rep = n_rep;
