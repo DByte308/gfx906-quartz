@@ -34,6 +34,7 @@ struct qz_dev_tensor {
     bool shared = false;           // not loaded; vals/scal point at another owner's copy
     bool host = false;             // in pinned host memory, read by every GPU over PCIe
     bool bf16 = false;             // F32 tensor stored as exact uint16_t BF16 (zero low 16 bits)
+    bool mxfp4_raw = false;        // MXFP4 values plane stored as raw E2M1 nibbles (no Low2 perm)
     void * scal = nullptr;         // Q8_0 scale plane
     int64_t src_ne0 = 0, src_ne1 = 1;   // file dims, they differ from ne0/ne1 when sliced
     int64_t ne[GGML_MAX_DIMS] = {0, 1, 1, 1};   // file dims in ggml order, ne[0] fastest
@@ -66,6 +67,8 @@ public:
     std::function<bool(const char *)> host;
     // bf16(name) packs an F32 tensor into exact uint16_t BF16 (high 16 bits, verified zero low 16 bits)
     std::function<bool(const char *)> bf16;
+    // mxfp4_raw keeps MXFP4 nibbles in raw E2M1 order instead of Low2 permutation
+    bool mxfp4_raw = false;
 
     // card >= 0 loads only that card's slices, otherwise the whole model
     bool load(const char * path, const qz_gguf & g, int dev, int card = -1);

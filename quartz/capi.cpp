@@ -8,6 +8,19 @@
 #include <cstring>
 #include <string>
 
+static qz_ctx * qz_nemochonk_dispatch(const char * path, const qz_create_opts & o) {
+    const char * eng = qz_env_str("QZ_ENGINE");
+    if (eng) {
+        if (strcmp(eng, "nemochonk") == 0 || strcmp(eng, "nc") == 0)
+            return qz_nemochonk_create(path, o);
+        if (strcmp(eng, "mistral5") == 0 || strcmp(eng, "m5") == 0)
+            return qz_mistral5_create(path, o);
+    }
+    if (qz_env_on("QZ_M5_LEGACY_NC"))
+        return qz_nemochonk_create(path, o);
+    return qz_mistral5_create(path, o);
+}
+
 struct qz_arch_entry {
     const char * arch;   // GGUF general.architecture
     qz_ctx * (*create)(const char * path, const qz_create_opts & o);
@@ -17,7 +30,7 @@ static const qz_arch_entry qz_archs[] = {
     { "qwen35",        qz_qwen35_create },
     { "qwen4exp",      qz_qwen4_create },
     { "inkling2_loop", qz_inkling2_create },
-    { "nemochonk",    qz_mistral5_create, 0 },
+    { "nemochonk",     qz_nemochonk_dispatch, 0 },
 };
 
 static qz_ctx * create_model(const char * model, const int * max_ctx, int slot_t, int adapt_slack) {

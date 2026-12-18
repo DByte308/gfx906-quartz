@@ -46,10 +46,11 @@ bool qz_loader::plan(const qz_gguf & g, int card) {
             return false;
         }
         if (card >= 0 && slice && slice(ts[t].name.c_str(), card, ts[t].ne1, ts[t].slice)) {
-            if (!mx && ts[t].type != GGML_TYPE_Q8_0 && ts[t].type != GGML_TYPE_F32) {
+            if (!mx && ts[t].type != GGML_TYPE_Q8_0 && ts[t].type != GGML_TYPE_F32 &&
+                ts[t].type != GGML_TYPE_BF16 && ts[t].type != GGML_TYPE_F16) {
                 fprintf(stderr, "qz_loader: cannot slice %s (type)\n", ts[t].name.c_str()); return false;
             }
-            const int64_t cu = ts[t].type == GGML_TYPE_F32 ? 1 : 32;
+            const int64_t cu = (mx || ts[t].type == GGML_TYPE_Q8_0) ? 32 : 1;
             if (!ts[t].slice.cols.empty()) ts[t].ne0 = (int64_t) ts[t].slice.cols.size() * cu;
             if (!ts[t].slice.rows.empty()) ts[t].ne1 = (int64_t) ts[t].slice.rows.size();
             for (int32_t r : ts[t].slice.rows) if ((r < 0 && r != QZ_SLICE_ZERO) || r >= ts[t].src_ne1) { fprintf(stderr, "qz_loader: bad row map %s\n", ts[t].name.c_str()); return false; }
@@ -59,6 +60,7 @@ bool qz_loader::plan(const qz_gguf & g, int card) {
         ts[t].shared = skip && skip(ts[t].name.c_str());
         ts[t].host = !ts[t].shared && host && host(ts[t].name.c_str());
         ts[t].bf16 = !ts[t].shared && ts[t].type == GGML_TYPE_F32 && bf16 && bf16(ts[t].name.c_str());
+        ts[t].mxfp4_raw = mx && mxfp4_raw;
         if (!ts[t].shared) (ts[t].host ? host_bytes : need_bytes) += ts[t].bytes();
     }
     return true;
@@ -347,6 +349,60 @@ struct weight_upload {
             if (len) acc ^= p[len - 1];
             (void) acc;
         };
+        if (sliced && (d.type == GGML_TYPE_BF16 || d.type == GGML_TYPE_F16)) {
+            const uint16_t * src16 = (const uint16_t *) src;
+            const auto & cols = d.slice.cols;
+            const bool contiguous = std::adjacent_find(cols.begin(), cols.end(),
+                    [](int32_t a, int32_t b) { return b != a + 1; }) == cols.end();
+            const int64_t col_off = cols.empty() ? 0 : (int64_t) cols.front();
+            const int64_t row_bytes = K * 2;
+            const int64_t batch = std::max<int64_t>(1, std::min<int64_t>(N, (int64_t)(CHUNK / (size_t) row_bytes)));
+            for (int64_t r = 0; r < N; r += batch) {
+                const int64_t nr = std::min(batch, N - r);
+                auto * dst = (uint8_t *) d.vals + r * row_bytes;
+                uint8_t * buf = d.host ? host_vals + r * row_bytes : take();
+                if (!buf) return false;
+                uint16_t * out16 = (uint16_t *) buf;
+                auto copy_range = [&](int64_t i0, int64_t i1) {
+                    for (int64_t i = i0; i < i1; i++) {
+                        const int64_t sr = d.slice.rows.empty() ? r + i : d.slice.rows[r + i];
+                        uint16_t * dst_row = out16 + i * K;
+                        if (sr == QZ_SLICE_ZERO) {
+                            memset(dst_row, 0, (size_t) row_bytes);
+                            continue;
+                        }
+                        const uint16_t * srow = src16 + sr * d.src_ne0;
+                        if (contiguous) {
+                            memcpy(dst_row, srow + col_off, (size_t) row_bytes);
+                        } else {
+                            for (int64_t k = 0; k < K; k++) dst_row[k] = srow[cols[k]];
+                        }
+                    }
+                };
+                if (pool.n > 1 && nr >= 64 && nr * K >= (int64_t)(256 * 1024)) {
+                    if (d.slice.rows.empty()) {
+                        touch_pages(src + r * d.src_ne0 * 2, (size_t)(nr * d.src_ne0 * 2));
+                    } else {
+                        for (int64_t i = 0; i < nr; i++) {
+                            const int64_t sr = d.slice.rows[r + i];
+                            if (sr != QZ_SLICE_ZERO) touch_pages(src + sr * d.src_ne0 * 2, (size_t)(d.src_ne0 * 2));
+                        }
+                    }
+                    pool.parallel([&](unsigned w, unsigned nw) {
+                        const int64_t i0 = (nr * (int64_t) w) / (int64_t) nw;
+                        const int64_t i1 = (nr * (int64_t)(w + 1)) / (int64_t) nw;
+                        if (i1 > i0) copy_range(i0, i1);
+                    });
+                } else {
+                    copy_range(0, nr);
+                }
+                if (d.slice.rows.empty()) file.discard_before(off + (r + nr) * (size_t) d.src_ne0 * 2, discard_page);
+                if (d.host) continue;
+                if (!submit(dst, buf, (size_t)(nr * row_bytes))) return false;
+                CHECK(hipEventRecord(ev[cur], st));
+            }
+            return true;
+        }
         const int64_t SS = scale_stride(d);
         if (!SS) {
             if (d.type == GGML_TYPE_F32 && d.bf16) {
@@ -433,15 +489,24 @@ struct weight_upload {
                     uint8_t * v = buf + i * VS;
                     uint8_t * e = scal + i * SS;
                     if (sr == QZ_SLICE_ZERO) {
-                        memset(v, mx ? qz_low2::pack[0] : 0, (size_t) VS);
+                        memset(v, (mx && !d.mxfp4_raw) ? qz_low2::pack[0] : 0, (size_t) VS);
                         memset(e, 0, (size_t) SS);
                         continue;
                     }
                     const uint8_t * srow = src + sr * src_raw;
                     if (mx) {
-                        for (int64_t b = 0; b < SS; ++b) {
-                            const int64_t sb = cols.empty() ? b : cols[b];
-                            qz_repack_mxfp4_block(srow + sb * 17, v + b * 16, e + b);
+                        if (d.mxfp4_raw) {
+                            for (int64_t b = 0; b < SS; ++b) {
+                                const int64_t sb = cols.empty() ? b : cols[b];
+                                const uint8_t * blk = srow + sb * 17;
+                                e[b] = blk[0];
+                                memcpy(v + b * 16, blk + 1, 16);
+                            }
+                        } else {
+                            for (int64_t b = 0; b < SS; ++b) {
+                                const int64_t sb = cols.empty() ? b : cols[b];
+                                qz_repack_mxfp4_block(srow + sb * 17, v + b * 16, e + b);
+                            }
                         }
                         continue;
                     }

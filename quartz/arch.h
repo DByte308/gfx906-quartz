@@ -121,6 +121,7 @@ qz_ctx * qz_qwen35_create(const char * path, const qz_create_opts & o);
 qz_ctx * qz_qwen4_create(const char * path, const qz_create_opts & o);
 qz_ctx * qz_inkling2_create(const char * path, const qz_create_opts & o);
 qz_ctx * qz_mistral5_create(const char * path, const qz_create_opts & o);
+qz_ctx * qz_nemochonk_create(const char * path, const qz_create_opts & o);
 
 struct qz_gguf;
 bool qz_qwen4_check_drafter(const qz_gguf & target, const char * drafter);
