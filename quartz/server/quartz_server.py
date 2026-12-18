@@ -413,28 +413,58 @@ class Engine:
         if tools:
             args["tools"] = tools
         if self.arch == "nemochonk":
-            # Mistral's Jinja template strictly requires: optional single leading 'system'
-            # (no 'developer' role), followed by alternating 'user' / plain-'assistant' turns.
+            # Mistral's Jinja template enforces ns.index parity over all 'user' and plain-'assistant'
+            # messages (skipping 'assistant' with tool_calls and 'tool' messages), plus non-empty
+            # plain-assistant content and at most one leading 'system' message.
+            def _to_text(c):
+                if c is None:
+                    return ""
+                if isinstance(c, str):
+                    return c
+                if isinstance(c, list):
+                    return "\n".join(p.get("text", "") for p in c if isinstance(p, dict) and p.get("type") == "text")
+                return str(c)
+            def _merge_content(a, b):
+                if isinstance(a, list) or isinstance(b, list):
+                    la = a if isinstance(a, list) else ([{"type": "text", "text": str(a)}] if a else [])
+                    lb = b if isinstance(b, list) else ([{"type": "text", "text": str(b)}] if b else [])
+                    return la + lb
+                sa, sb = str(a or ""), str(b or "")
+                return (sa + "\n\n" + sb) if (sa and sb) else (sa or sb)
             sys_parts, rest = [], []
+            expect_user = True
             for m in messages:
                 role = m.get("role", "")
                 if role in ("system", "developer"):
-                    c = m.get("content", "")
-                    if isinstance(c, list):
-                        c = "\n".join(p.get("text", "") for p in c if isinstance(p, dict) and p.get("type") == "text")
-                    if c:
-                        sys_parts.append(str(c))
+                    t = _to_text(m.get("content"))
+                    if t:
+                        sys_parts.append(t)
                     continue
                 m = dict(m)
                 has_tc = bool(m.get("tool_calls"))
-                if rest and role == rest[-1].get("role") and role in ("user", "assistant") and not has_tc and not rest[-1].get("tool_calls"):
-                    prev_c, cur_c = rest[-1].get("content", ""), m.get("content", "")
-                    if isinstance(prev_c, str) and isinstance(cur_c, str):
-                        rest[-1]["content"] = (prev_c + "\n\n" + cur_c) if (prev_c and cur_c) else (prev_c or cur_c)
-                        continue
-                rest.append(m)
-            if rest and rest[0].get("role") == "assistant" and not rest[0].get("tool_calls"):
-                rest.insert(0, {"role": "user", "content": ""})
+                if role == "user":
+                    if not expect_user:
+                        if rest and rest[-1].get("role") == "user":
+                            rest[-1]["content"] = _merge_content(rest[-1].get("content"), m.get("content"))
+                            continue
+                        rest.append({"role": "assistant", "content": " "})
+                    if m.get("content") is None:
+                        m["content"] = ""
+                    rest.append(m)
+                    expect_user = False
+                elif role == "assistant" and not has_tc:
+                    c = m.get("content")
+                    if c is None or c == "" or (isinstance(c, list) and len(c) == 0):
+                        m["content"] = " "
+                    if expect_user:
+                        if rest and rest[-1].get("role") == "assistant" and not rest[-1].get("tool_calls"):
+                            rest[-1]["content"] = _merge_content(rest[-1].get("content"), m.get("content"))
+                            continue
+                        rest.append({"role": "user", "content": " "})
+                    rest.append(m)
+                    expect_user = True
+                else:
+                    rest.append(m)
             norm = ([{"role": "system", "content": "\n\n".join(sys_parts)}] if sys_parts else []) + rest
             args["messages"] = norm
             args.setdefault("bos_token", "<s>")
