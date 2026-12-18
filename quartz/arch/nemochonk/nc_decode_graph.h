@@ -1679,8 +1679,229 @@ __global__ __launch_bounds__(256, 8) void k_nc_dec_moe_dn_mxfp4_v2(
     }
 }
 
-// 23. FUSED 4-wave split-T Attention decode: layernorm(idx_k) + kv_store + dense MQA attention + Q8 quant -> aq_att/as_att!
-//     4x parallel KV reads per head (<<<h_att_loc, 256>>>), eliminates 3 kernels/layer (12 graph nodes) and attn_out HBM round-trip!
+// 22b. Graph-compatible m=1 DSA Indexer Score (reads pos = *p0_d, grid-strides 1024 waves over 0..pos!)
+//      Grid: <<<256, 256>>>
+__global__ __launch_bounds__(256, 4) void k_nc_dec_dsa_score_m1(
+        const float * __restrict__ iq,   // [4][128]
+        const float * __restrict__ iw,   // [4] (scaled by 1/sqrt(512))
+        const __half * __restrict__ ikc, // [max_ctx][128]
+        float * __restrict__ scores,     // [max_ctx]
+        const int32_t * __restrict__ p0_d) {
+    const int pos = *p0_d;
+    const int tid = threadIdx.x, wave = tid >> 6, lane = tid & 63;
+    const int n_waves = (int) gridDim.x * 4;
+    const int w_id = (int) blockIdx.x * 4 + wave;
+    const float w0 = iw[0], w1 = iw[1], w2 = iw[2], w3 = iw[3];
+    const float q0a = iq[0 * 128 + lane], q0b = iq[0 * 128 + lane + 64];
+    const float q1a = iq[1 * 128 + lane], q1b = iq[1 * 128 + lane + 64];
+    const float q2a = iq[2 * 128 + lane], q2b = iq[2 * 128 + lane + 64];
+    const float q3a = iq[3 * 128 + lane], q3b = iq[3 * 128 + lane + 64];
+    for (int p = w_id; p <= pos; p += n_waves) {
+        const __half * kp = ikc + (size_t) p * 128;
+        const float k0 = __half2float(kp[lane]);
+        const float k1 = __half2float(kp[lane + 64]);
+        float tot = fmaxf(nc_wsum64(q0a * k0 + q0b * k1), 0.0f) * w0
+                  + fmaxf(nc_wsum64(q1a * k0 + q1b * k1), 0.0f) * w1
+                  + fmaxf(nc_wsum64(q2a * k0 + q2b * k1), 0.0f) * w2
+                  + fmaxf(nc_wsum64(q3a * k0 + q3b * k1), 0.0f) * w3;
+        if (lane == 0) scores[p] = tot;
+    }
+}
+
+// 22c. Graph-compatible m=1 DSA Top-K selector (2-level 12-bit histogram in 16 KB LDS: 3 passes vs 34!)
+//      Grid: <<<1, 512>>>
+__global__ __launch_bounds__(512, 2) void k_nc_dec_dsa_topk_m1(
+        const float * __restrict__ scores,
+        int32_t * __restrict__ sel_idx,
+        const int32_t * __restrict__ p0_d,
+        int top_k) {
+    __shared__ uint32_t hist[4096];
+    __shared__ uint32_t s_warp[8];
+    __shared__ uint32_t s_cut, s_cum, s_out;
+    const int n = *p0_d + 1;
+    const int tid = threadIdx.x, wave = tid >> 6, lane = tid & 63;
+    if (n <= top_k) {
+        for (int p = tid; p < top_k; p += 512) sel_idx[p] = (p < n) ? p : -1;
+        return;
+    }
+    auto fkey = [](float f) -> uint32_t {
+        uint32_t u = __float_as_uint(f);
+        return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
+    };
+    auto find_cut = [&](uint32_t need) {
+        const int base = tid * 8;
+        uint32_t s = hist[base] + hist[base + 1] + hist[base + 2] + hist[base + 3]
+                   + hist[base + 4] + hist[base + 5] + hist[base + 6] + hist[base + 7];
+        // Exclusive descending prefix sum within 64-lane wave (sum of lanes > lane)
+        uint32_t ws = s;
+        #pragma unroll
+        for (int off = 1; off < 64; off <<= 1) {
+            uint32_t up = __shfl_down(ws, off, 64);
+            if (lane + off < 64) ws += up;
+        }
+        if (lane == 0) s_warp[wave] = ws;
+        __syncthreads();
+        uint32_t above = ws - s;
+        for (int w = wave + 1; w < 8; ++w) above += s_warp[w];
+        #pragma unroll
+        for (int j = 7; j >= 0; --j) {
+            const uint32_t h = hist[base + j];
+            if (above < need && above + h >= need) {
+                s_cut = (uint32_t) (base + j);
+                s_cum = above;
+            }
+            above += h;
+        }
+        __syncthreads();
+    };
+
+    // Pass 1: 12-bit coarse histogram on bits [31:20]
+    for (int b = tid; b < 4096; b += 512) hist[b] = 0u;
+    __syncthreads();
+    for (int p = tid; p < n; p += 512) atomicAdd(&hist[fkey(scores[p]) >> 20], 1u);
+    __syncthreads();
+    find_cut((uint32_t) top_k);
+    const uint32_t cut1 = s_cut;
+    const uint32_t rem1 = (uint32_t) top_k - s_cum;
+
+    // Pass 2: emit b1 > cut1, and build 12-bit fine histogram on bits [19:8] for b1 == cut1
+    for (int b = tid; b < 4096; b += 512) hist[b] = 0u;
+    if (tid == 0) s_out = 0u;
+    __syncthreads();
+    for (int p = tid; p < n; p += 512) {
+        const uint32_t k = fkey(scores[p]);
+        const uint32_t b1 = k >> 20;
+        if (b1 > cut1) {
+            const uint32_t idx = atomicAdd(&s_out, 1u);
+            if (idx < (uint32_t) top_k) sel_idx[idx] = p;
+        } else if (b1 == cut1) {
+            atomicAdd(&hist[(k >> 8) & 0xFFFu], 1u);
+        }
+    }
+    __syncthreads();
+    if (rem1 == 0u || s_out >= (uint32_t) top_k) return;
+    find_cut(rem1);
+    const uint32_t cut2 = s_cut;
+
+    // Pass 3: emit b1 == cut1 && b2 > cut2, then fill remaining from b1 == cut1 && b2 == cut2
+    for (int p = tid; p < n; p += 512) {
+        const uint32_t k = fkey(scores[p]);
+        if ((k >> 20) == cut1 && ((k >> 8) & 0xFFFu) > cut2) {
+            const uint32_t idx = atomicAdd(&s_out, 1u);
+            if (idx < (uint32_t) top_k) sel_idx[idx] = p;
+        }
+    }
+    __syncthreads();
+    if (s_out >= (uint32_t) top_k) return;
+    for (int p = tid; p < n; p += 512) {
+        const uint32_t k = fkey(scores[p]);
+        if ((k >> 20) == cut1 && ((k >> 8) & 0xFFFu) == cut2) {
+            const uint32_t idx = atomicAdd(&s_out, 1u);
+            if (idx < (uint32_t) top_k) sel_idx[idx] = p;
+        }
+    }
+}
+
+// 22d. Split-K Sparse MQA Decode (S=16 splits/head -> 64 blocks saturating all 60 CUs!)
+//      Grid: <<<dim3(h_att_loc, 16), 256>>>, writes [h_att_loc][16][258] (gm, gl, acc[256]) into `part`
+__global__ __launch_bounds__(256, 4) void k_nc_dec_mqa_splitk_part(
+        const float * __restrict__ Q,
+        const __half * __restrict__ kc,
+        const __half * __restrict__ vc,
+        const int32_t * __restrict__ dsa_sel,
+        float * __restrict__ part,
+        const int32_t * __restrict__ p0_d,
+        int top_k) {
+    __shared__ float sm[4], sl[4], sa[4][4][64];
+    const int h = blockIdx.x, s = blockIdx.y;
+    const int tid = threadIdx.x, wave = tid >> 6, lane = tid & 63;
+    const int pos = *p0_d;
+    const int chunk = (top_k + 15) >> 4;
+    const int i0 = s * chunk;
+    const int i1 = (i0 + chunk < top_k) ? (i0 + chunk) : top_k;
+    const float * qh = Q + (size_t) h * 256;
+    const float q0 = qh[lane +   0] * 0.0625f, q1 = qh[lane +  64] * 0.0625f;
+    const float q2 = qh[lane + 128] * 0.0625f, q3 = qh[lane + 192] * 0.0625f;
+    float m_max = -1e30f, l_sum = 0.0f;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    for (int i = i0 + wave; i < i1; i += 4) {
+        const int t = dsa_sel[i];
+        if (t < 0 || t > pos) continue;
+        const __half * kt = kc + (size_t) t * 256;
+        const __half * vt = vc + (size_t) t * 256;
+        float dot = q0 * __half2float(kt[lane +   0]) + q1 * __half2float(kt[lane +  64])
+                  + q2 * __half2float(kt[lane + 128]) + q3 * __half2float(kt[lane + 192]);
+        dot = nc_wsum64(dot);
+        const float m_new = fmaxf(m_max, dot);
+        const float alpha = __expf(m_max - m_new);
+        const float w     = __expf(dot - m_new);
+        l_sum = l_sum * alpha + w;
+        a0 = a0 * alpha + w * __half2float(vt[lane +   0]);
+        a1 = a1 * alpha + w * __half2float(vt[lane +  64]);
+        a2 = a2 * alpha + w * __half2float(vt[lane + 128]);
+        a3 = a3 * alpha + w * __half2float(vt[lane + 192]);
+        m_max = m_new;
+    }
+    if (lane == 0) { sm[wave] = m_max; sl[wave] = l_sum; }
+    sa[wave][0][lane] = a0; sa[wave][1][lane] = a1; sa[wave][2][lane] = a2; sa[wave][3][lane] = a3;
+    __syncthreads();
+    if (wave == 0) {
+        const float gm = fmaxf(fmaxf(sm[0], sm[1]), fmaxf(sm[2], sm[3]));
+        const float w0 = (sl[0] > 0.0f) ? __expf(sm[0] - gm) : 0.0f;
+        const float w1 = (sl[1] > 0.0f) ? __expf(sm[1] - gm) : 0.0f;
+        const float w2 = (sl[2] > 0.0f) ? __expf(sm[2] - gm) : 0.0f;
+        const float w3 = (sl[3] > 0.0f) ? __expf(sm[3] - gm) : 0.0f;
+        const float gl = sl[0] * w0 + sl[1] * w1 + sl[2] * w2 + sl[3] * w3;
+        float * out = part + (size_t) (h * 16 + s) * 258;
+        if (lane == 0) { out[0] = gm; out[1] = gl; }
+        out[2 +   0 + lane] = sa[0][0][lane] * w0 + sa[1][0][lane] * w1 + sa[2][0][lane] * w2 + sa[3][0][lane] * w3;
+        out[2 +  64 + lane] = sa[0][1][lane] * w0 + sa[1][1][lane] * w1 + sa[2][1][lane] * w2 + sa[3][1][lane] * w3;
+        out[2 + 128 + lane] = sa[0][2][lane] * w0 + sa[1][2][lane] * w1 + sa[2][2][lane] * w2 + sa[3][2][lane] * w3;
+        out[2 + 192 + lane] = sa[0][3][lane] * w0 + sa[1][3][lane] * w1 + sa[2][3][lane] * w2 + sa[3][3][lane] * w3;
+    }
+}
+
+// 22e. Split-K Sparse MQA Reduce + Q8 quantize -> aq_att/as_att
+//      Grid: <<<h_att_loc, 256>>>
+__global__ __launch_bounds__(256, 4) void k_nc_dec_mqa_splitk_red_q8(
+        const float * __restrict__ part,
+        int8_t * __restrict__ aq_att,
+        float * __restrict__ as_att) {
+    __shared__ float s_w[16], s_inv_l;
+    const int h = blockIdx.x, tid = threadIdx.x, wave = tid >> 6, lane = tid & 63;
+    const float * ph = part + (size_t) h * 16 * 258;
+    if (tid == 0) {
+        float gm = -1e30f;
+        #pragma unroll
+        for (int s = 0; s < 16; ++s) {
+            const float m = ph[s * 258];
+            if (m > gm) gm = m;
+        }
+        float gl = 0.0f;
+        #pragma unroll
+        for (int s = 0; s < 16; ++s) {
+            const float l = ph[s * 258 + 1];
+            const float w = (l > 0.0f) ? __expf(ph[s * 258] - gm) : 0.0f;
+            s_w[s] = w;
+            gl += l * w;
+        }
+        s_inv_l = (gl > 0.0f) ? (1.0f / gl) : 0.0f;
+    }
+    __syncthreads();
+    const int off = wave * 64 + lane;
+    float acc = 0.0f;
+    #pragma unroll
+    for (int s = 0; s < 16; ++s) acc += ph[s * 258 + 2 + off] * s_w[s];
+    const float val = acc * s_inv_l;
+    const float am = nc_amax32(fabsf(val));
+    const float d = am / 127.0f, id = am > 0.0f ? (127.0f / am) : 0.0f;
+    int iv = __float2int_rn(val * id);
+    const int idx = h * 256 + off;
+    aq_att[idx] = (int8_t) (iv < -127 ? -127 : (iv > 127 ? 127 : iv));
+    if ((lane & 31) == 0) as_att[idx >> 5] = d;
+}
+
+// 23. FUSED 4-wave split-T Attention decode: layernorm(idx_k) + kv_store + dense/sparse QSA MQA attention + Q8 quant!
 __global__ __launch_bounds__(256, 2) void k_nc_dec_mqa_fused_q8(
         const float * __restrict__ Q,
         const float * __restrict__ K_cur,
@@ -1694,13 +1915,15 @@ __global__ __launch_bounds__(256, 2) void k_nc_dec_mqa_fused_q8(
         int8_t * __restrict__ aq_att,
         float * __restrict__ as_att,
         const int32_t * __restrict__ p0_d,
-        float ln_eps) {
+        float ln_eps,
+        const int32_t * __restrict__ dsa_sel = nullptr,
+        int top_k = 2048) {
     __shared__ float sm[4], sl[4], sa[4][4][64];
     const int h = blockIdx.x, tid = threadIdx.x, wave = tid >> 6, lane = tid & 63;
     const int pos = *p0_d;
     float k0 = 0.0f, k1 = 0.0f, k2 = 0.0f, k3 = 0.0f;
     float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
-    if (wave == 0) {
+    if (!dsa_sel && wave == 0) {
         k0 = K_cur[lane +   0]; k1 = K_cur[lane +  64]; k2 = K_cur[lane + 128]; k3 = K_cur[lane + 192];
         v0 = V_cur[lane +   0]; v1 = V_cur[lane +  64]; v2 = V_cur[lane + 128]; v3 = V_cur[lane + 192];
         if (h == 0) {
@@ -1726,31 +1949,52 @@ __global__ __launch_bounds__(256, 2) void k_nc_dec_mqa_fused_q8(
     const float q2 = qh[lane + 128] * 0.0625f, q3 = qh[lane + 192] * 0.0625f;
     float m_max = -1e30f, l_sum = 0.0f;
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-    for (int t = wave; t < pos; t += 4) {
-        const __half * kt = kc + (size_t) t * 256;
-        const __half * vt = vc + (size_t) t * 256;
-        float dot = q0 * __half2float(kt[lane +   0]) + q1 * __half2float(kt[lane +  64])
-                  + q2 * __half2float(kt[lane + 128]) + q3 * __half2float(kt[lane + 192]);
-        dot = nc_wsum64(dot);
-        const float m_new = fmaxf(m_max, dot);
-        const float alpha = __expf(m_max - m_new);
-        const float w     = __expf(dot - m_new);
-        l_sum = l_sum * alpha + w;
-        a0 = a0 * alpha + w * __half2float(vt[lane +   0]);
-        a1 = a1 * alpha + w * __half2float(vt[lane +  64]);
-        a2 = a2 * alpha + w * __half2float(vt[lane + 128]);
-        a3 = a3 * alpha + w * __half2float(vt[lane + 192]);
-        m_max = m_new;
-    }
-    if (wave == 0) {
-        float dot = nc_wsum64(q0 * k0 + q1 * k1 + q2 * k2 + q3 * k3);
-        const float m_new = fmaxf(m_max, dot);
-        const float alpha = __expf(m_max - m_new);
-        const float w     = __expf(dot - m_new);
-        l_sum = l_sum * alpha + w;
-        a0 = a0 * alpha + w * v0; a1 = a1 * alpha + w * v1;
-        a2 = a2 * alpha + w * v2; a3 = a3 * alpha + w * v3;
-        m_max = m_new;
+    if (dsa_sel) {
+        for (int i = wave; i < top_k; i += 4) {
+            const int t = dsa_sel[i];
+            if (t < 0 || t > pos) continue;
+            const __half * kt = kc + (size_t) t * 256;
+            const __half * vt = vc + (size_t) t * 256;
+            float dot = q0 * __half2float(kt[lane +   0]) + q1 * __half2float(kt[lane +  64])
+                      + q2 * __half2float(kt[lane + 128]) + q3 * __half2float(kt[lane + 192]);
+            dot = nc_wsum64(dot);
+            const float m_new = fmaxf(m_max, dot);
+            const float alpha = __expf(m_max - m_new);
+            const float w     = __expf(dot - m_new);
+            l_sum = l_sum * alpha + w;
+            a0 = a0 * alpha + w * __half2float(vt[lane +   0]);
+            a1 = a1 * alpha + w * __half2float(vt[lane +  64]);
+            a2 = a2 * alpha + w * __half2float(vt[lane + 128]);
+            a3 = a3 * alpha + w * __half2float(vt[lane + 192]);
+            m_max = m_new;
+        }
+    } else {
+        for (int t = wave; t < pos; t += 4) {
+            const __half * kt = kc + (size_t) t * 256;
+            const __half * vt = vc + (size_t) t * 256;
+            float dot = q0 * __half2float(kt[lane +   0]) + q1 * __half2float(kt[lane +  64])
+                      + q2 * __half2float(kt[lane + 128]) + q3 * __half2float(kt[lane + 192]);
+            dot = nc_wsum64(dot);
+            const float m_new = fmaxf(m_max, dot);
+            const float alpha = __expf(m_max - m_new);
+            const float w     = __expf(dot - m_new);
+            l_sum = l_sum * alpha + w;
+            a0 = a0 * alpha + w * __half2float(vt[lane +   0]);
+            a1 = a1 * alpha + w * __half2float(vt[lane +  64]);
+            a2 = a2 * alpha + w * __half2float(vt[lane + 128]);
+            a3 = a3 * alpha + w * __half2float(vt[lane + 192]);
+            m_max = m_new;
+        }
+        if (wave == 0) {
+            float dot = nc_wsum64(q0 * k0 + q1 * k1 + q2 * k2 + q3 * k3);
+            const float m_new = fmaxf(m_max, dot);
+            const float alpha = __expf(m_max - m_new);
+            const float w     = __expf(dot - m_new);
+            l_sum = l_sum * alpha + w;
+            a0 = a0 * alpha + w * v0; a1 = a1 * alpha + w * v1;
+            a2 = a2 * alpha + w * v2; a3 = a3 * alpha + w * v3;
+            m_max = m_new;
+        }
     }
     if (lane == 0) { sm[wave] = m_max; sl[wave] = l_sum; }
     sa[wave][0][lane] = a0; sa[wave][1][lane] = a1; sa[wave][2][lane] = a2; sa[wave][3][lane] = a3;
