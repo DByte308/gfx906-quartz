@@ -376,7 +376,7 @@ class NemoChonk(Dialect):
             except Exception:
                 args_str = raw_args
             out.append({
-                "id": "call_%d" % idx,
+                "id": "call_" + uuid.uuid4().hex[:24],
                 "type": "function",
                 "function": {"name": name, "arguments": args_str},
             })
