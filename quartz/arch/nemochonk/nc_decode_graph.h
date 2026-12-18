@@ -1996,12 +1996,14 @@ __global__ __launch_bounds__(256, 2) void k_nc_dec_mqa_fused_q8(
         k0 = K_cur[lane +   0]; k1 = K_cur[lane +  64]; k2 = K_cur[lane + 128]; k3 = K_cur[lane + 192];
         v0 = V_cur[lane +   0]; v1 = V_cur[lane +  64]; v2 = V_cur[lane + 128]; v3 = V_cur[lane + 192];
         if (h == 0) {
-            __half * kdst = kc + (size_t) pos * 256;
-            __half * vdst = vc + (size_t) pos * 256;
-            kdst[lane +   0] = __float2half_rn(k0); kdst[lane +  64] = __float2half_rn(k1);
-            kdst[lane + 128] = __float2half_rn(k2); kdst[lane + 192] = __float2half_rn(k3);
-            vdst[lane +   0] = __float2half_rn(v0); vdst[lane +  64] = __float2half_rn(v1);
-            vdst[lane + 128] = __float2half_rn(v2); vdst[lane + 192] = __float2half_rn(v3);
+            if (kc && vc) {
+                __half * kdst = kc + (size_t) pos * 256;
+                __half * vdst = vc + (size_t) pos * 256;
+                kdst[lane +   0] = __float2half_rn(k0); kdst[lane +  64] = __float2half_rn(k1);
+                kdst[lane + 128] = __float2half_rn(k2); kdst[lane + 192] = __float2half_rn(k3);
+                vdst[lane +   0] = __float2half_rn(v0); vdst[lane +  64] = __float2half_rn(v1);
+                vdst[lane + 128] = __float2half_rn(v2); vdst[lane + 192] = __float2half_rn(v3);
+            }
             if (kc_q8 && kc_qs && vc_q8 && vc_qs) {
                 float amk = fmaxf(fmaxf(fabsf(k0), fabsf(k1)), fmaxf(fabsf(k2), fabsf(k3)));
                 float amv = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
@@ -2070,19 +2072,32 @@ __global__ __launch_bounds__(256, 2) void k_nc_dec_mqa_fused_q8(
         }
     } else {
         for (int t = wave; t < pos; t += 4) {
-            const __half * kt = kc + (size_t) t * 256;
-            const __half * vt = vc + (size_t) t * 256;
-            float dot = q0 * __half2float(kt[lane +   0]) + q1 * __half2float(kt[lane +  64])
-                      + q2 * __half2float(kt[lane + 128]) + q3 * __half2float(kt[lane + 192]);
+            float dot, tv0, tv1, tv2, tv3;
+            if (kc) {
+                const __half * kt = kc + (size_t) t * 256;
+                const __half * vt = vc + (size_t) t * 256;
+                dot = q0 * __half2float(kt[lane +   0]) + q1 * __half2float(kt[lane +  64])
+                    + q2 * __half2float(kt[lane + 128]) + q3 * __half2float(kt[lane + 192]);
+                tv0 = __half2float(vt[lane +   0]); tv1 = __half2float(vt[lane +  64]);
+                tv2 = __half2float(vt[lane + 128]); tv3 = __half2float(vt[lane + 192]);
+            } else {
+                const int8_t * kt = kc_q8 + (size_t) t * 256;
+                const int8_t * vt = vc_q8 + (size_t) t * 256;
+                const float ks = kc_qs[t], vs = vc_qs[t];
+                dot = (q0 * (float) kt[lane +   0] + q1 * (float) kt[lane +  64]
+                     + q2 * (float) kt[lane + 128] + q3 * (float) kt[lane + 192]) * ks;
+                tv0 = (float) vt[lane +   0] * vs; tv1 = (float) vt[lane +  64] * vs;
+                tv2 = (float) vt[lane + 128] * vs; tv3 = (float) vt[lane + 192] * vs;
+            }
             dot = nc_wsum64(dot);
             const float m_new = fmaxf(m_max, dot);
             const float alpha = __expf(m_max - m_new);
             const float w     = __expf(dot - m_new);
             l_sum = l_sum * alpha + w;
-            a0 = a0 * alpha + w * __half2float(vt[lane +   0]);
-            a1 = a1 * alpha + w * __half2float(vt[lane +  64]);
-            a2 = a2 * alpha + w * __half2float(vt[lane + 128]);
-            a3 = a3 * alpha + w * __half2float(vt[lane + 192]);
+            a0 = a0 * alpha + w * tv0;
+            a1 = a1 * alpha + w * tv1;
+            a2 = a2 * alpha + w * tv2;
+            a3 = a3 * alpha + w * tv3;
             m_max = m_new;
         }
         if (wave == 0) {
