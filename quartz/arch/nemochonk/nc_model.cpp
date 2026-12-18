@@ -1,5 +1,6 @@
 // NemoChonk (Mistral 5 Nano 95B-A7B) C API entry point (qz_nemochonk_create).
 #include "arch.h"
+#include "core/prefix_cache.h"
 #include "nc_engine.h"
 
 #include <atomic>
@@ -8,13 +9,44 @@
 #include <cstring>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace {
 
 struct nc_ctx final : qz_ctx {
     nc::nc_engine engine;
+    qz_pcache prefix;
     std::string model_name;
     std::atomic<int> aborted{0};
+
+    void init_prefix() {
+        if (engine.C[0].recr_slab_bytes == 0) return;
+        qz_blob recr{};
+        recr.bytes = engine.C[0].recr_slab_bytes;
+        for (int c = 0; c < nc::nc_engine::TP; ++c) recr.live[c] = engine.C[c].recr_slab;
+        std::vector<qz_blob> blobs{recr};
+        if (engine.C[0].mtp_h) {
+            qz_blob mtph{};
+            mtph.bytes = (size_t) engine.hp.n_embd * sizeof(float);
+            for (int c = 0; c < nc::nc_engine::TP; ++c) mtph.live[c] = engine.C[c].mtp_h;
+            blobs.push_back(mtph);
+        }
+        hipStream_t streams[QZ_NC_MAX] = {};
+        for (int c = 0; c < nc::nc_engine::TP; ++c) streams[c] = engine.C[c].st;
+        prefix.init(blobs, 16, streams, nc::nc_engine::TP);
+    }
+
+    ~nc_ctx() override {
+        if (!prefix.slots.empty()) {
+            for (int c = 0; c < nc::nc_engine::TP; ++c) {
+                (void) hipSetDevice(qz_dev_of(c));
+                (void) hipStreamSynchronize(engine.C[c].st);
+                for (auto & sn : prefix.slots)
+                    for (void * p : sn.host[c])
+                        if (p) (void) hipHostFree(p);
+            }
+        }
+    }
 
     void info(qz_model_info * out) const override {
         snprintf(out->arch, sizeof(out->arch), "nemochonk");
@@ -24,6 +56,11 @@ struct nc_ctx final : qz_ctx {
         out->img_pad = -1;
         out->vision = 0;
         out->dspine = 0;
+    }
+
+    void kv_stats(int & resident_tokens, int & total_ctx_tokens) const override {
+        resident_tokens = (int) prefix.keys.size();
+        total_ctx_tokens = engine.capacity;
     }
 
     int max_ctx() const override { return engine.capacity; }
@@ -56,15 +93,45 @@ struct nc_ctx final : qz_ctx {
         };
 
         try {
-            engine.reset();
             const auto t0 = std::chrono::steady_clock::now();
+            std::vector<uint64_t> pkeys(n_prompt);
+            for (int i = 0; i < n_prompt; ++i) pkeys[i] = (uint32_t) prompt[i];
+
+            int p_start = 0;
+            if (!prefix.slots.empty()) {
+                int common = 0;
+                while (common < (int) prefix.keys.size() && common < n_prompt && prefix.keys[common] == pkeys[common])
+                    ++common;
+                qz_pcache::slot * best = nullptr;
+                for (auto & sn : prefix.slots) {
+                    if (sn.pos <= 0 || sn.pos > common || sn.pos >= n_prompt) continue;
+                    if (!best || sn.pos > best->pos) best = &sn;
+                }
+                if (best) {
+                    p_start = best->pos;
+                    prefix.forget_past(p_start);
+                    prefix.restore(*best);
+                    engine.pos_cur = p_start;
+                    st.n_cached = p_start;
+                } else {
+                    engine.reset();
+                    prefix.forget_all();
+                }
+            } else {
+                engine.reset();
+            }
+
             int next_tok = 0;
-            for (int p0 = 0; p0 < n_prompt; p0 += nc::nc_engine::M_MAX) {
-                if (aborted.load()) return finish(2);
+            for (int p0 = p_start; p0 < n_prompt; p0 += nc::nc_engine::M_MAX) {
+                if (aborted.load()) { prefix.drop(); return finish(2); }
                 const int m = std::min(nc::nc_engine::M_MAX, n_prompt - p0);
                 const bool last = (p0 + m == n_prompt);
                 next_tok = engine.forward_chunk(prompt + p0, m, p0, last);
                 ++st.prefill_cycles;
+            }
+            if (!prefix.slots.empty()) {
+                prefix.keys = pkeys;
+                prefix.take(n_prompt);
             }
             const auto t1 = std::chrono::steady_clock::now();
             st.prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -125,18 +192,21 @@ struct nc_ctx final : qz_ctx {
                         st.n_gen += n_emit;
                         if (cb && !cb(user, emit, n_emit)) why = 3;
                     }
-                    if (why == 0 && st.n_gen < max_new) {
-                        engine.mtp_commit(k_last, T, cur_pos, cur_pos + n_acc);
-                        cur_tok = pred[k_last];
-                        cur_pos += n_acc;
-                        if (mtp_auto) {
-                            if (n_acc == T) cur_mtp_k = std::min(3, cur_mtp_k + 1);
-                            else            cur_mtp_k = std::max(1, cur_mtp_k - 1);
-                        }
+                    // Always commit exact state at cur_pos + n_acc so decode-end prefix cache is consistent!
+                    engine.mtp_commit(k_last, T, cur_pos, cur_pos + n_acc);
+                    if (!prefix.slots.empty()) {
+                        for (int j = 0; j < n_acc; ++j) prefix.keys.push_back((uint32_t) draft[j]);
+                    }
+                    cur_tok = pred[k_last];
+                    cur_pos += n_acc;
+                    if (mtp_auto) {
+                        if (n_acc == T) cur_mtp_k = std::min(3, cur_mtp_k + 1);
+                        else            cur_mtp_k = std::max(1, cur_mtp_k - 1);
                     }
                 } else {
                     const int32_t tok = cur_tok;
                     cur_tok = engine.forward_chunk(&tok, 1, cur_pos, true);
+                    if (!prefix.slots.empty()) prefix.keys.push_back((uint32_t) tok);
                     ++cur_pos;
                     ++st.decode_cycles;
                     ++st.decode_tok;
@@ -145,10 +215,15 @@ struct nc_ctx final : qz_ctx {
                     if (cb && !cb(user, &cur_tok, 1)) { why = 3; break; }
                 }
             }
+            if (!prefix.slots.empty()) {
+                if (why == 2) prefix.drop();
+                else if (cur_pos > n_prompt) prefix.take(cur_pos);
+            }
             const auto t2 = std::chrono::steady_clock::now();
             st.decode_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();
             return finish(why);
         } catch (const nc::nc_error &) {
+            prefix.drop();
             return finish(-1);
         }
     }
@@ -164,6 +239,7 @@ qz_ctx * qz_nemochonk_create(const char * path, const qz_create_opts & o) {
     }
     try {
         if (!ctx->engine.init(path, o.max_ctx)) return nullptr;
+        ctx->init_prefix();
     } catch (const nc::nc_error &) {
         return nullptr;
     }
