@@ -370,6 +370,7 @@ public:
     std::vector<int> ref;         // per physical page: its holders (live table, VRAM entries)
     std::vector<int> freel;       // pages nobody holds, popped from the back
     std::atomic<int> nfree{0};    // freel.size() as an atomic mirror: the KV residency accessor
+    bool freel_mixed = false;     // a page went back since freel was last sorted
     std::vector<int> tab;         // the live table: logical page -> physical (-1: unmapped)
     bool dirty = false;           // tab changed since the last commit
     const std::vector<uint64_t> * live_keys = nullptr;   // the live sequence's keys
@@ -720,7 +721,11 @@ private:
 
     // ---- page pool internals ----
     void unref(int p) {
-        if (--ref[p] == 0) { freel.push_back(p); nfree.fetch_add(1, std::memory_order_relaxed); }
+        if (--ref[p] == 0) {
+            freel.push_back(p);
+            freel_mixed = true;
+            nfree.fetch_add(1, std::memory_order_relaxed);
+        }
     }
     // a free physical page with one reference, paging VRAM entries out to host (least
     // recently used first) until one frees; never `keep`. -1: none left.
@@ -735,6 +740,14 @@ private:
                 return -1;
             }
             page_out(*v, keep);
+        }
+        // Lowest page first. A run of allocations then takes ascending, mostly adjacent
+        // pages, which the archs' kv_copy moves in one copy per buffer and run. Popped
+        // as pushed, the pages a release gave back came out descending, every run was
+        // one page long, and a host load went page by page (~1 GB/s instead of ~15).
+        if (freel_mixed) {
+            std::sort(freel.begin(), freel.end(), std::greater<int>());
+            freel_mixed = false;
         }
         const int p = freel.back();
         freel.pop_back();
