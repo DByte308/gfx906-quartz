@@ -36,6 +36,7 @@ struct qz_bstream {
     int tpos = 0, tn = 0;             // its last round: rows tpos .. tpos + tn - 1
     bool end = false;
     bool done = false;                // its request completed (during an enter), the park still to come
+    bool requeued = false;            // its enter found no KV pages: back in the queue (no_pages)
     bool hand = false;                // the batch's last stream, leaving to decode alone: the arch may
                                       // keep its slot as the live state instead of parking it
     int stop = 0;                     // qz_stats::stop once end
@@ -83,6 +84,8 @@ template <class S> struct qz_batch_ops {
     std::function<bool(S & b, int j)> enter;
     std::function<void()> begin;                       // after the enters (optional)
     std::function<bool(S & b)> room;                   // its next round fits (pages, context); false: it leaves (stop 5) and continues solo
+    std::function<bool()> no_pages;                    // the last enter failed for want of KV pages (optional): the
+                                                       // request goes back to the queue and runs alone after the batch
     std::function<void(std::vector<S *> & L)> round;   // one round of the running streams, L[j] in slot j
     int min_round = 1;                                 // the fewest streams round() takes (a tick with fewer runs none)
     std::function<void(S & b)> leave;                  // commit, park, free its slot
@@ -175,7 +178,11 @@ void qz_batch_run(qz_ctx * c, qz_req * const * rs, int n, std::vector<S> & B, co
         if (r.abort) { b.stop = 2; r.st.stop = 2; continue; }
         const int j = (int) L.size();
         b.set = k;
-        if (!enter(b, j)) { b.set = -1; continue; }
+        if (!enter(b, j)) {
+            b.set = -1;
+            if (!r.abort && ops.no_pages && ops.no_pages()) { b.requeued = true; c->sched.batch_requeue(&r); }
+            continue;
+        }
         b.slot = j;
         L.push_back(&b);
     }
@@ -221,6 +228,7 @@ void qz_batch_run(qz_ctx * c, qz_req * const * rs, int n, std::vector<S> & B, co
             if (rp->abort || !enter(b, (int) L.size())) {
                 b.set = -1;
                 if (rp->abort) { rp->st.stop = 2; rp->rc = 0; }
+                else if (ops.no_pages && ops.no_pages()) { b.requeued = true; c->sched.batch_requeue(rp); continue; }
                 c->sched.batch_left(rp);
                 continue;
             }
@@ -266,8 +274,11 @@ void qz_batch_run(qz_ctx * c, qz_req * const * rs, int n, std::vector<S> & B, co
                 ops.tag ? ops.tag().c_str() : "");
         for (S & b : B) fprintf(stderr, " %d", b.rid);
         fprintf(stderr, ": enter %.1f ms, %d rounds (%d in enters), tokens", ms(t0, t1), rounds, ticks);
-        for (S & b : B) fprintf(stderr, " %d(%.2f/rnd, stop %d)", (int) b.gen.size(),
-                                b.rounds ? (double) b.rows / b.rounds : 0.0, b.stop);
+        for (S & b : B) {
+            if (b.requeued) { fprintf(stderr, " requeued"); continue; }
+            fprintf(stderr, " %d(%.2f/rnd, stop %d)", (int) b.gen.size(),
+                    b.rounds ? (double) b.rows / b.rounds : 0.0, b.stop);
+        }
         // rounds also run inside the enters (a joiner's prefill): the rate counts the
         // whole batch, the ms per round only the run's own rounds
         const double all_ms = ms(t0, t2) - lv_ms;

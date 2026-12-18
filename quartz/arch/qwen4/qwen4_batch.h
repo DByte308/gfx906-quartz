@@ -210,12 +210,16 @@ void q4_ctx::decode_batch(qz_req * const * rs, int n) {
     double pf_step = 0;   // QZ_SCHED_LOG: ms in batch_step, rounds
     int pf_n = 0;
 
+    int enter_oom = 0;   // the last enter ran out of KV pages (ops.no_pages)
+    ops.no_pages = [&] { return enter_oom != 0; };
     ops.enter = [&](q4_bstream & b, int j) {
         (void) j;
         qz_req & r = *b.r;
         batch_cap = b.set;
         qz_stats st = {};
+        const int oom0 = seq.out_of_pages;
         const int rc = qz_batch_generate(c, r, st);
+        enter_oom = seq.out_of_pages != oom0;
         b.n_cached = st.n_cached;
         batch_cap = -1;
         if (rc || !bs[b.set].on) {

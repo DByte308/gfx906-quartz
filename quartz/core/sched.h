@@ -24,6 +24,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstring>
 #include <deque>
 #include <functional>
 #include <map>
@@ -238,6 +239,31 @@ struct qz_sched {
             b->user = b->user0;
             b->bend = true;
             end_slice_locked(b, b->rc);
+            return;
+        }
+    }
+
+    // a member whose enter found no KV pages left (the batch's streams hold them): back to
+    // the head of the queue as it came, marked to decode alone (nb), so it runs after the
+    // batch, when the solo path can page the parked sequences out, instead of failing.
+    // At the head it also holds back the joiners behind it (FIFO). The engine thread.
+    void batch_requeue(qz_req * rp) {
+        std::lock_guard<std::mutex> lk(mu);
+        for (auto it = curb.begin(); it != curb.end(); ++it) {
+            if (it->get() != rp) continue;
+            const std::shared_ptr<qz_req> b = *it;
+            curb.erase(it);
+            b->cb = b->cb0;
+            b->user = b->user0;
+            memset(&b->st, 0, sizeof(qz_stats));
+            b->rc = 0;
+            b->nb = true;
+            b->state = qz_req::QUEUED;
+            queue.push_front(b);
+            if (slog) {
+                qz_stamp(stderr);
+                fprintf(stderr, "qz_sched: id %d found no KV pages in the batch, queued to run alone\n", b->id);
+            }
             return;
         }
     }

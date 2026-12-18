@@ -608,11 +608,15 @@ void q35_ctx::decode_batch(qz_req * const * rs, int n) {
     const int lim = c->max_ctx() - 1;
     qz_batch_ops<mvb_stream> ops;
     qz_mvb_park_hand(c);   // its slot may be taken below
+    int enter_oom = 0;   // the last enter ran out of KV pages (ops.no_pages)
+    ops.no_pages = [&] { return enter_oom != 0; };
     ops.enter = [&](mvb_stream & b, int j) {
         qz_req & r = *b.r;
         mvs_cap = j;
         qz_stats st = {};
+        const int oom0 = c->seq.out_of_pages;
         const int rc = qz_batch_generate(c, r, st);
+        enter_oom = c->seq.out_of_pages != oom0;
         b.n_cached = st.n_cached;
         mvs_cap = -1;
         if (rc || !c->mvs[j].on) {   // a prefill abort / yield / failure: its result as a solo slice's

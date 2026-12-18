@@ -145,11 +145,15 @@ void ink2_ctx::decode_batch(qz_req * const * rs, int n) {
     park_hand();   // its slot may be taken below
     qz_batch_ops<ink_bstream> ops;
     const size_t rb = (size_t) QZ_TOPK_NB * QZ_TOPK;
+    int enter_oom = 0;   // the last enter ran out of KV pages (ops.no_pages)
+    ops.no_pages = [&] { return enter_oom != 0; };
     ops.enter = [&](ink_bstream & b, int j) {
         qz_req & r = *b.r;
         ms_cap = b.set;
         qz_stats st = {};
+        const int oom0 = seq.out_of_pages;
         const int rc = qz_batch_generate(c, r, st);
+        enter_oom = seq.out_of_pages != oom0;
         b.n_cached = st.n_cached;
         ms_cap = -1;
         (void) j;

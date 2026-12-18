@@ -371,6 +371,7 @@ public:
     std::vector<int> freel;       // pages nobody holds, popped from the back
     std::atomic<int> nfree{0};    // freel.size() as an atomic mirror: the KV residency accessor
     bool freel_mixed = false;     // a page went back since freel was last sorted
+    int out_of_pages = 0;         // allocations that found no page (nothing left to page out)
     std::vector<int> tab;         // the live table: logical page -> physical (-1: unmapped)
     bool dirty = false;           // tab changed since the last commit
     const std::vector<uint64_t> * live_keys = nullptr;   // the live sequence's keys
@@ -737,6 +738,7 @@ private:
             if (!v) {
                 qz_stamp(stderr);
                 fprintf(stderr, "kv: out of VRAM pages\n");
+                out_of_pages++;
                 return -1;
             }
             page_out(*v, keep);
