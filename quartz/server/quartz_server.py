@@ -413,6 +413,30 @@ class Engine:
         if tools:
             args["tools"] = tools
         if self.arch == "nemochonk":
+            # Mistral's Jinja template strictly requires: optional single leading 'system'
+            # (no 'developer' role), followed by alternating 'user' / plain-'assistant' turns.
+            sys_parts, rest = [], []
+            for m in messages:
+                role = m.get("role", "")
+                if role in ("system", "developer"):
+                    c = m.get("content", "")
+                    if isinstance(c, list):
+                        c = "\n".join(p.get("text", "") for p in c if isinstance(p, dict) and p.get("type") == "text")
+                    if c:
+                        sys_parts.append(str(c))
+                    continue
+                m = dict(m)
+                has_tc = bool(m.get("tool_calls"))
+                if rest and role == rest[-1].get("role") and role in ("user", "assistant") and not has_tc and not rest[-1].get("tool_calls"):
+                    prev_c, cur_c = rest[-1].get("content", ""), m.get("content", "")
+                    if isinstance(prev_c, str) and isinstance(cur_c, str):
+                        rest[-1]["content"] = (prev_c + "\n\n" + cur_c) if (prev_c and cur_c) else (prev_c or cur_c)
+                        continue
+                rest.append(m)
+            if rest and rest[0].get("role") == "assistant" and not rest[0].get("tool_calls"):
+                rest.insert(0, {"role": "user", "content": ""})
+            norm = ([{"role": "system", "content": "\n\n".join(sys_parts)}] if sys_parts else []) + rest
+            args["messages"] = norm
             args.setdefault("bos_token", "<s>")
             args.setdefault("eos_token", "</s>")
         args.update(kwargs or {})
