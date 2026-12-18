@@ -365,21 +365,62 @@ class NemoChonk(Dialect):
     def stream(self, think_open, tools, reasoning, content, calls):
         class _Stream:
             def __init__(self):
-                self.think, self.buf = think_open, ""
+                self.think = think_open
+                self.buf = ""
+                self.started = think_open
+                self.lead_nl = False
+            def _flush_think(self, s):
+                if not s:
+                    return True
+                return reasoning(s)
+            def _flush_content(self, s):
+                if self.lead_nl:
+                    s = s.lstrip("\n")
+                    if s:
+                        self.lead_nl = False
+                return content(s) if s else True
             def feed(self, s):
-                if not self.think and "[THINK]" not in s and "[/THINK]" not in s:
-                    return content(s)
-                self.buf += s
-                if "[/THINK]" in self.buf:
-                    r, c = self.buf.split("[/THINK]", 1)
-                    self.think, self.buf = False, ""
-                    ok = reasoning(r.replace("[THINK]", "")) if r.replace("[THINK]", "") else True
-                    return content(c.lstrip("\n")) if (c.lstrip("\n") and ok) else ok
-                self.think = True
+                if not self.started:
+                    self.buf += s
+                    # Wait only until we know whether output starts with "[THINK]" (7 chars)
+                    t = self.buf.lstrip()
+                    if "[THINK]".startswith(t) and len(t) < 7:
+                        return True
+                    self.started = True
+                    if t.startswith("[THINK]"):
+                        self.think = True
+                        self.buf = t[7:]
+                    else:
+                        out = self.buf
+                        self.buf = ""
+                        return self._flush_content(out)
+                elif self.think:
+                    self.buf += s
+                else:
+                    return self._flush_content(s)
+                if self.think:
+                    idx = self.buf.find("[/THINK]")
+                    if idx >= 0:
+                        r = self.buf[:idx]
+                        c = self.buf[idx + 8:]
+                        self.think = False
+                        self.buf = ""
+                        self.lead_nl = True
+                        ok = self._flush_think(r)
+                        return self._flush_content(c) if ok else False
+                    # Tail-buffer 7 chars so a split "[/THINK]" tag is never emitted into reasoning
+                    if len(self.buf) > 7:
+                        out = self.buf[:-7]
+                        self.buf = self.buf[-7:]
+                        return self._flush_think(out)
+                    return True
                 return True
             def close(self, complete=True):
                 if self.buf:
-                    (reasoning if self.think else content)(self.buf.replace("[THINK]", ""))
+                    if self.think:
+                        self._flush_think(self.buf.replace("[THINK]", ""))
+                    else:
+                        self._flush_content(self.buf)
                     self.buf = ""
                 return []
         return _Stream()

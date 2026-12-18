@@ -1546,13 +1546,12 @@ __global__ void __launch_bounds__(128) k_nc_moe_up_tiled32_mxfp4_q8(
         int iv = __float2int_rn(v * id);
         iv = iv < -127 ? -127 : (iv > 127 ? 127 : iv);
         const int gpos = slot0 + s;
-        const size_t row_out = (size_t) grp_tok[gpos] * ne_used + grp_ek[gpos];
-        Aq_out[row_out * F + row0 + sub * 32 + lane] = (int8_t) iv;
-        if (lane == 0) As_out[row_out * (F >> 5) + blk_out] = d;
+        Aq_out[(size_t) gpos * F + row0 + sub * 32 + lane] = (int8_t) iv;
+        if (lane == 0) As_out[(size_t) gpos * (F >> 5) + blk_out] = d;
     }
 }
 
-// 2-wave (T=128) BN=32 2D Tiled sdot4 MXFP4 MoE DOWN -> slot-major output (2x fewer weight reads for m>=1024!)
+// 2-wave (T=128) BN=32 2D Tiled sdot4 MXFP4 MoE DOWN -> FP16 slot-major output (2x fewer weight reads for m>=1024!)
 __global__ void __launch_bounds__(128) k_nc_moe_down_tiled32_mxfp4(
         const int8_t * __restrict__ Aq_in, const float * __restrict__ As_in,
         const uint8_t * __restrict__ Wv, const uint8_t * __restrict__ Ws,
@@ -1561,7 +1560,7 @@ __global__ void __launch_bounds__(128) k_nc_moe_down_tiled32_mxfp4(
         const int32_t * __restrict__ grp_tok,
         const int32_t * __restrict__ grp_ek,
         const float * __restrict__ grp_wt,
-        float * __restrict__ slot_out,
+        __half * __restrict__ slot_out,
         int n_expert, int K, int N, int ne_used) {
     if ((int) blockIdx.y >= exp_off[n_expert + 1]) return;
     __shared__ union {
@@ -1587,8 +1586,7 @@ __global__ void __launch_bounds__(128) k_nc_moe_down_tiled32_mxfp4(
     const int x_slot = tid >> 1, x_kb = tid & 1;
     size_t x_row = 0;
     if (tid < 64) {
-        const int gpos = slot0 + min(x_slot, cnt - 1);
-        x_row = (size_t) grp_tok[gpos] * ne_used + grp_ek[gpos];
+        x_row = (size_t) (slot0 + min(x_slot, cnt - 1));
     }
 
     float acc[4][4];
@@ -1678,7 +1676,7 @@ __global__ void __launch_bounds__(128) k_nc_moe_down_tiled32_mxfp4(
     for (int s = wave; s < cnt; s += 2) {
         const int gpos = slot0 + s;
         const size_t row_out = (size_t) grp_tok[gpos] * ne_used + grp_ek[gpos];
-        slot_out[row_out * N + row0 + lane] = grp_wt[gpos] * sm.e[s][lane];
+        slot_out[row_out * N + row0 + lane] = __float2half_rn(grp_wt[gpos] * sm.e[s][lane]);
     }
 }
 
@@ -2019,10 +2017,14 @@ __global__ void __launch_bounds__(64) k_nc_gdp_scan_pf(
     for (int i = 0; i < 8; ++i) S[(r0 + i) * 64 + v_col] = sr[i];
 }
 
-// Fused 2D Parallel FP16 QKVGAB -> conv1d + SiLU + gates + g_buf unpack (eliminates 17-blk conv1d + unpack + gates!)
+__device__ __forceinline__ float nc_raw_to_f32(__half x) { return __half2float(x); }
+__device__ __forceinline__ float nc_raw_to_f32(float x)  { return x; }
+
+// Fused 2D Parallel FP16/FP32 QKVGAB -> conv1d + SiLU + gates + g_buf unpack (eliminates 17-blk conv1d + unpack + gates!)
 // Grid: dim3((C + ng + na + nb + 255) / 256, m), Block: 256
+template <typename RawT = __half>
 __global__ void __launch_bounds__(256) k_nc_gdp_conv1d_pf_f16(
-        const __half * __restrict__ src, int n_pack,
+        const RawT * __restrict__ src, int n_pack,
         const float * __restrict__ conv_w,
         const float * __restrict__ conv_hist,
         const float * __restrict__ dt_b,
@@ -2044,33 +2046,34 @@ __global__ void __launch_bounds__(256) k_nc_gdp_conv1d_pf_f16(
         const float w1 = conv_w[ch * 4 + 1];
         const float w2 = conv_w[ch * 4 + 2];
         const float w3 = conv_w[ch * 4 + 3];
-        const float x0 = (t >= 3) ? __half2float(src[(size_t) (t - 3) * n_pack + ch]) : conv_hist[t * C + ch];
-        const float x1 = (t >= 2) ? __half2float(src[(size_t) (t - 2) * n_pack + ch]) : conv_hist[(t + 1) * C + ch];
-        const float x2 = (t >= 1) ? __half2float(src[(size_t) (t - 1) * n_pack + ch]) : conv_hist[(t + 2) * C + ch];
-        const float x3 = __half2float(src[(size_t) t * n_pack + ch]);
+        const float x0 = (t >= 3) ? nc_raw_to_f32(src[(size_t) (t - 3) * n_pack + ch]) : conv_hist[t * C + ch];
+        const float x1 = (t >= 2) ? nc_raw_to_f32(src[(size_t) (t - 2) * n_pack + ch]) : conv_hist[(t + 1) * C + ch];
+        const float x2 = (t >= 1) ? nc_raw_to_f32(src[(size_t) (t - 1) * n_pack + ch]) : conv_hist[(t + 2) * C + ch];
+        const float x3 = nc_raw_to_f32(src[(size_t) t * n_pack + ch]);
         conv_out[(size_t) t * C + ch] = nc_silu(x0 * w0 + x1 * w1 + x2 * w2 + x3 * w3);
     } else if (ch < C + ng) {
-        g_out[(size_t) t * ng + (ch - C)] = __half2float(src[(size_t) t * n_pack + ch]);
+        g_out[(size_t) t * ng + (ch - C)] = nc_raw_to_f32(src[(size_t) t * n_pack + ch]);
     } else if (ch < C + ng + na) {
         const int h = ch - (C + ng);
-        float g = nc_softplus(__half2float(src[(size_t) t * n_pack + ch]) + dt_b[h]) * ssm_a[h];
+        float g = nc_softplus(nc_raw_to_f32(src[(size_t) t * n_pack + ch]) + dt_b[h]) * ssm_a[h];
         if (decay_min < 0.0f) g = fmaxf(decay_min, fminf(0.0f, g));
         ssm_g[(size_t) t * na + h] = g;
     } else if (ch < C + ng + na + nb) {
         const int u = ch - (C + ng + na);
-        ssm_b[(size_t) t * nb + u] = nc_sigmoid(__half2float(src[(size_t) t * n_pack + ch]));
+        ssm_b[(size_t) t * nb + u] = nc_sigmoid(nc_raw_to_f32(src[(size_t) t * n_pack + ch]));
     }
 }
 
-// Save last 3 rows of FP16 packed QKV into conv_hist[3][C] (assumes m >= 3)
+// Save last 3 rows of FP16/FP32 packed QKV into conv_hist[3][C] (assumes m >= 3)
+template <typename RawT = __half>
 __global__ void __launch_bounds__(256) k_nc_gdp_conv_commit_f16(
-        const __half * __restrict__ src, int n_pack,
+        const RawT * __restrict__ src, int n_pack,
         float * __restrict__ conv_hist, int C, int m) {
     const int ch = blockIdx.x * 256 + threadIdx.x;
     if (ch >= C) return;
-    conv_hist[0 * C + ch] = __half2float(src[(size_t) (m - 3) * n_pack + ch]);
-    conv_hist[1 * C + ch] = __half2float(src[(size_t) (m - 2) * n_pack + ch]);
-    conv_hist[2 * C + ch] = __half2float(src[(size_t) (m - 1) * n_pack + ch]);
+    conv_hist[0 * C + ch] = nc_raw_to_f32(src[(size_t) (m - 3) * n_pack + ch]);
+    conv_hist[1 * C + ch] = nc_raw_to_f32(src[(size_t) (m - 2) * n_pack + ch]);
+    conv_hist[2 * C + ch] = nc_raw_to_f32(src[(size_t) (m - 1) * n_pack + ch]);
 }
 
 // Unpack packed FP16 [m, n_pack] -> q, k, v, g, alpha, beta in ONE coalesced pass!
@@ -2278,36 +2281,34 @@ __global__ void __launch_bounds__(512) k_nc_gdp_wy_prep16(
     }
     __syncthreads();
 
-    // 3. Emit 100% COALESCED WQT[k=0..63][col=0..63] (cols 0..47 = W, 48..63 = Q) and Kt[i=0..47][k=0..63]!
+    // ZERO-DIVERGENCE WQT build: each wave handles 1 col across all 64 k!
     __half2 * Kt = wy_Kt + ch_id * NC_WY_L * 64;
     const float c_end = s_c[len - 1];
-    for (int idx = tid; idx < 64 * 64; idx += 512) {
-        const int k = idx >> 6, col = idx & 63; // adjacent threads write adjacent col -> 100% coalesced!
+    for (int col = wave; col < 64; col += 8) {
         if (col < 48) {
             if (col < L) {
                 float w0 = 0.0f, w1 = 0.0f;
                 for (int j = 0; j <= col; ++j) {
                     const float sc = s_T[col][j] * s_be[j];
-                    const float2 kj = __half22float2(s_Kh[j][k]);
+                    const float2 kj = __half22float2(s_Kh[j][lane]);
                     w0 = __builtin_fmaf(sc, kj.x, w0);
                     w1 = __builtin_fmaf(sc, kj.y, w1);
                 }
-                WQT[idx] = __floats2half2_rn(w0, w1);
+                WQT[lane * 64 + col] = __floats2half2_rn(w0, w1);
             } else {
-                WQT[idx] = __floats2half2_rn(0.0f, 0.0f);
+                WQT[lane * 64 + col] = __floats2half2_rn(0.0f, 0.0f);
             }
         } else {
-            WQT[idx] = s_Qh[col - 48][k];
+            WQT[lane * 64 + col] = s_Qh[col - 48][lane];
         }
     }
-    for (int idx = tid; idx < NC_WY_L * 64; idx += 512) {
-        const int i = idx >> 6, k = idx & 63; // adjacent threads write adjacent k -> 100% coalesced!
+    for (int i = wave; i < NC_WY_L; i += 8) {
         if (i < L) {
             const float dec_end = __expf(c_end - s_c[i / 3]);
-            const float2 kf = __half22float2(s_Kh[i][k]);
-            Kt[idx] = __floats2half2_rn(kf.x * dec_end, kf.y * dec_end);
+            const float2 kf = __half22float2(s_Kh[i][lane]);
+            Kt[i * 64 + lane] = __floats2half2_rn(kf.x * dec_end, kf.y * dec_end);
         } else {
-            Kt[idx] = __floats2half2_rn(0.0f, 0.0f);
+            Kt[i * 64 + lane] = __floats2half2_rn(0.0f, 0.0f);
         }
     }
     __syncthreads();
@@ -2321,16 +2322,16 @@ __global__ void __launch_bounds__(512) k_nc_gdp_wy_prep16(
     }
     __syncthreads();
     float * U_out = wy_U + ch_id * NC_WY_L * 64;
-    for (int idx = tid; idx < L * 64; idx += 512) {
-        const int i = idx >> 6, vc = idx & 63;
-        float acc = s_beta[i] * s_V[i * 64 + vc];
-        for (int j = 0; j < i; ++j) acc = __builtin_fmaf(s_T[i][j] * s_beta[j], s_V[j * 64 + vc], acc);
-        U_out[i * 64 + vc] = acc;
+    for (int i = wave; i < L; i += 8) {
+        float acc = s_beta[i] * s_V[i * 64 + lane];
+        for (int j = 0; j < i; ++j) acc = __builtin_fmaf(s_T[i][j] * s_beta[j], s_V[j * 64 + lane], acc);
+        U_out[i * 64 + lane] = acc;
     }
 }
 
-// 384-block (h_loc * 64, 1 V-col/block, 1 wave64/block, 960B LDS, ZERO shuffles, ZERO divergence!)
-__global__ void __launch_bounds__(64) k_nc_gdp_wy_scan16(
+// 8-wave (512-thread, h_loc * 8 blocks) LDS-shared wy_scan16: loads WQT (16KB) & Kt (12KB) ONCE for 8 V-cols!
+// Grid: <<<h_loc * 8, 512>>>
+__global__ void __launch_bounds__(512, 2) k_nc_gdp_wy_scan16(
         const __half2 * __restrict__ wy_WQT,
         const __half2 * __restrict__ wy_Kt,
         const float * __restrict__ wy_U,
@@ -2339,19 +2340,20 @@ __global__ void __launch_bounds__(64) k_nc_gdp_wy_scan16(
         float * __restrict__ state,
         float * __restrict__ out,
         int h_loc, int m) {
-    const int h = blockIdx.x >> 6;
-    const int v_col = blockIdx.x & 63;
-    const int lane = threadIdx.x;
+    const int h = blockIdx.x >> 3;
+    const int v_col = (blockIdx.x & 7) * 8 + (threadIdx.x >> 6);
+    const int tid = threadIdx.x, wave = tid >> 6, lane = tid & 63;
     if (h >= h_loc) return;
 
-    __shared__ float s_S[128];
-    __shared__ __half2 s_Sh[64];
-    __shared__ float s_Uh[NC_WY_L + 1];
+    __shared__ __half2 s_WQT[64][64];
+    __shared__ __half2 s_Kt[NC_WY_L][64];
+    __shared__ __half2 s_Sh[8][64];
+    __shared__ float   s_Uh[8][NC_WY_L + 1];
+    __shared__ float   s_M[NC_WY_C][NC_WY_L];
 
     float * S_g = state + (size_t) h * 128 * 64;
-    s_S[lane]      = S_g[lane * 64 + v_col];
-    s_S[lane + 64] = S_g[(lane + 64) * 64 + v_col];
-    __builtin_amdgcn_wave_barrier();
+    float s0 = S_g[(lane * 2 + 0) * 64 + v_col];
+    float s1 = S_g[(lane * 2 + 1) * 64 + v_col];
 
     const int n_chunks = (m + NC_WY_C - 1) / NC_WY_C;
     for (int ch = 0; ch < n_chunks; ++ch) {
@@ -2365,17 +2367,28 @@ __global__ void __launch_bounds__(64) k_nc_gdp_wy_scan16(
         const float * M     = wy_M   + ch_id * NC_WY_C * NC_WY_L;
         const float * ec    = wy_ec  + ch_id * (NC_WY_C + 1);
 
-        s_Sh[lane] = __floats2half2_rn(s_S[lane * 2], s_S[lane * 2 + 1]);
-        __builtin_amdgcn_wave_barrier();
+        const uint4 * wqt4 = (const uint4 *) WQT;
+        uint4 * swqt4 = (uint4 *) &s_WQT[0][0];
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) swqt4[tid + i * 512] = wqt4[tid + i * 512];
+
+        const uint2 * kt2 = (const uint2 *) Kt;
+        uint2 * skt2 = (uint2 *) &s_Kt[0][0];
+        #pragma unroll
+        for (int i = 0; i < 3; ++i) skt2[tid + i * 512] = kt2[tid + i * 512];
+
+        for (int i = tid; i < NC_WY_C * NC_WY_L; i += 512) ((float *) s_M)[i] = M[i];
+        s_Sh[wave][lane] = __floats2half2_rn(s0, s1);
+        __syncthreads();
 
         float acc = 0.0f;
         #pragma unroll 8
         for (int k = 0; k < 64; ++k) {
-            const __half2 wqh = WQT[k * 64 + lane];
+            const __half2 wqh = s_WQT[k][lane];
             acc = __builtin_amdgcn_fdot2(*reinterpret_cast<const _Float16_2 *>(&wqh),
-                                         *reinterpret_cast<const _Float16_2 *>(&s_Sh[k]), acc, false);
+                                         *reinterpret_cast<const _Float16_2 *>(&s_Sh[wave][k]), acc, false);
         }
-        if (lane < L) s_Uh[lane] = U[lane * 64 + v_col] - acc;
+        if (lane < L) s_Uh[wave][lane] = U[lane * 64 + v_col] - acc;
         __builtin_amdgcn_wave_barrier();
 
         if (lane >= 48) {
@@ -2383,25 +2396,25 @@ __global__ void __launch_bounds__(64) k_nc_gdp_wy_scan16(
             if (t < len) {
                 float res = acc * ec[t];
                 const int jmax = t * 3 + 2;
-                const float * Mt = M + t * NC_WY_L;
-                for (int j = 0; j <= jmax; ++j) res = __builtin_fmaf(Mt[j], s_Uh[j], res);
+                const float * Mt = &s_M[t][0];
+                for (int j = 0; j <= jmax; ++j) res = __builtin_fmaf(Mt[j], s_Uh[wave][j], res);
                 out[(size_t) (t0 + t) * (h_loc * 64) + h * 64 + v_col] = res;
             }
         }
 
         const float dec_end = ec[NC_WY_C];
-        float s0 = s_S[lane * 2] * dec_end, s1 = s_S[lane * 2 + 1] * dec_end;
+        s0 *= dec_end; s1 *= dec_end;
+        #pragma unroll 4
         for (int j = 0; j < L; ++j) {
-            const float2 kf = __half22float2(Kt[j * 64 + lane]);
-            const float u = s_Uh[j];
+            const float2 kf = __half22float2(s_Kt[j][lane]);
+            const float u = s_Uh[wave][j];
             s0 = __builtin_fmaf(kf.x, u, s0);
             s1 = __builtin_fmaf(kf.y, u, s1);
         }
-        s_S[lane * 2] = s0; s_S[lane * 2 + 1] = s1;
-        __builtin_amdgcn_wave_barrier();
+        __syncthreads();
     }
-    S_g[lane * 64 + v_col]        = s_S[lane];
-    S_g[(lane + 64) * 64 + v_col] = s_S[lane + 64];
+    S_g[(lane * 2 + 0) * 64 + v_col] = s0;
+    S_g[(lane * 2 + 1) * 64 + v_col] = s1;
 }
 
 // Output gate * SiLU(wg @ x) -> per-head RMSNorm(v=64) * ssm_norm
