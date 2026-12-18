@@ -2253,8 +2253,8 @@ def main():
         check.argtypes = [ctypes.c_char_p, ctypes.c_char_p]
         check.restype = ctypes.c_int
         sys.exit(0 if check(os.fsencode(args.model), os.fsencode(args.drafter)) == 0 else 1)
-    if args.tp != 2 and args.mmproj:
-        ap.error("--mmproj is two cards only (the vision encoders split in two)")
+    if args.tp not in (2, 4) and args.mmproj:
+        ap.error("--mmproj requires --tp 2 or --tp 4")
     os.environ["QZ_TP"] = str(args.tp)           # read by the engine's device selection
     if args.reasoning_effort == "template":
         args.reasoning_effort = None
