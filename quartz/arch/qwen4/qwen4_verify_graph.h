@@ -2545,13 +2545,17 @@ inline void (*q4_vg_mark)(int kind, hipStream_t st) = nullptr;
 // Two stages: the stage handoff of the megakernels (cy_pp_push_R, cy_pp_pull_R, one flag
 // a round), a block per row. Stage 0 ends its round with the push (and leaves its exchange
 // sequence past the round's, as the head's k_v8_argmax does on a pair); stage 1 starts with
-// the pull in place of k_v8_embed.
+// the pull in place of k_v8_embed. A row is R, then its DFlash2 tap 0 (cy_pp_push_R).
 template <int VT>
 __global__ void __launch_bounds__(512) k_v8_pp_push(const q4c_args * Ap, q4_v8_ws * ws) {
     const unsigned int pps = *(volatile unsigned int *) Ap[0].pp_seq + 1u;
-    float4 * dst = (float4 *) (Ap[0].pp_in_dst + ((size_t) (pps & 1u) * VT + blockIdx.x) * HCD);
+    float4 * dst = (float4 *) (Ap[0].pp_in_dst + ((size_t) (pps & 1u) * VT + blockIdx.x) * Q4_PP_ROW);
     const float4 * src = (const float4 *) Ap[blockIdx.x].R;
     for (int i = threadIdx.x; i < HCD / 4; i += 512) dst[i] = src[i];
+    if (Q4_SPLIT > DF_TAP_LAYERS[0] && Ap[0].df_taps) {
+        const float4 * tsrc = (const float4 *) (Ap[0].df_taps + (size_t) blockIdx.x * 5 * D);
+        for (int i = threadIdx.x; i < D / 4; i += 512) dst[HCD / 4 + i] = tsrc[i];
+    }
     __syncthreads();
     if (threadIdx.x == 0) {
         __threadfence_system();
@@ -2576,10 +2580,15 @@ __global__ void __launch_bounds__(512) k_v8_pp_pull(const q4c_args * Ap, q4_v8_w
     __syncthreads();
     __builtin_amdgcn_buffer_wbinvl1();
     const unsigned int pps = s_pps;
-    const qz_v4u * src = (const qz_v4u *) (Ap[0].pp_in_mine + ((size_t) (pps & 1u) * VT + blockIdx.x) * HCD);
+    const qz_v4u * src = (const qz_v4u *) (Ap[0].pp_in_mine + ((size_t) (pps & 1u) * VT + blockIdx.x) * Q4_PP_ROW);
     float4 * dst = (float4 *) Ap[blockIdx.x].R;
     for (int i = threadIdx.x; i < HCD / 4; i += 512)
         dst[i] = __builtin_bit_cast(float4, __builtin_nontemporal_load(src + i));
+    if (Q4_SPLIT > DF_TAP_LAYERS[0] && Ap[0].df_taps) {
+        float4 * tdst = (float4 *) (Ap[0].df_taps + (size_t) blockIdx.x * 5 * D);
+        for (int i = threadIdx.x; i < D / 4; i += 512)
+            tdst[i] = __builtin_bit_cast(float4, __builtin_nontemporal_load(src + HCD / 4 + i));
+    }
     __syncthreads();
     if (threadIdx.x == 0 && atomicAdd(&ws->pp_done, 1u) == (unsigned int) (VT - 1)) {
         ws->pp_done = 0u;

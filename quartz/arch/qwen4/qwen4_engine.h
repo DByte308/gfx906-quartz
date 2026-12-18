@@ -280,7 +280,7 @@ struct q4c_engine : qr_engine {
             A.stage = q4_stage(c);
             A.pp_seq = alloc<unsigned int>(1);
             if (A.stage == 1) {
-                A.pp_in_mine = mailbox<float>((size_t) 2 * (need_v ? verify_rows : 1) * HCD * sizeof(float), c, "qwen4 pp_in");
+                A.pp_in_mine = mailbox<float>((size_t) 2 * (need_v ? verify_rows : 1) * Q4_PP_ROW * sizeof(float), c, "qwen4 pp_in");
                 A.pp_flag_mine = mailbox<unsigned int>(64, c, "qwen4 pp_flag");
             }
 #endif
@@ -562,12 +562,22 @@ struct q4c_engine : qr_engine {
     }
 
     void bind_df_taps(float * t0, float * t1) {
-        float * pt[2] = {t0, t1};
-        for (int lc = 0; lc < 2; ++lc) {   // the head pair: the tap layers (20 .. 36) are stage 1's
-            const int c = Q4_HEAD0 + lc;
+        float * pt[QZ_NC] = {};
+        pt[Q4_HEAD0] = t0; pt[Q4_HEAD0 + 1] = t1;   // the head pair's: the drafter's
+#if QZ_NC == 4
+        // tap 0's layer (20) is stage 0's: its verify rows write it to a scratch [rows][5][D],
+        // and the stage handoff carries it to the head pair's taps (cy_pp_push_R)
+        if constexpr (Q4_SPLIT > DF_TAP_LAYERS[0])
+            for (int c = 0; c < Q4_HEAD0; ++c) {
+                on(c);
+                pt[c] = alloc<float>((size_t) verify_row_count() * 5 * D, false);
+            }
+#endif
+        for (int c = 0; c < QZ_NC; ++c) {
+            if (!pt[c]) continue;
             on(c);
-            Y[c].h.df_taps = pt[lc];
-            Y[c].rows[0].df_taps = pt[lc];
+            Y[c].h.df_taps = pt[c];
+            Y[c].rows[0].df_taps = pt[c];
             if (Y[c].verify)
                 QR_CHECK(hipMemcpy(Y[c].verify, Y[c].rows, sizeof(q4c_args), hipMemcpyHostToDevice));
         }
@@ -1141,10 +1151,11 @@ struct q4c_engine : qr_engine {
         launch<1>(batch, pos, dump.on || capture_mix ? 1 : 0);
         const int best = best_token();
         if (dump.dflash2_taps && dump.on) {
-            on(0);
-            const float * mixed = Y[0].h.dbg.mix;
-            for (int il : DF_TAP_LAYERS)
-                dump.addf(nm("dflash2_tap", il), 0, mixed + (size_t) il * 2 * D, {D});
+            for (int il : DF_TAP_LAYERS) {   // from a card that runs the layer
+                const int c = q4_owns_layer(0, il) ? 0 : Q4_HEAD0;
+                on(c);
+                dump.addf(nm("dflash2_tap", il), 0, Y[c].h.dbg.mix + (size_t) il * 2 * D, {D});
+            }
         }
         if (dump.full()) {
             on(0);
