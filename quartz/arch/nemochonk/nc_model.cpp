@@ -162,7 +162,7 @@ struct nc_ctx final : qz_ctx {
             while (why == 0 && st.n_gen < max_new) {
                 if (aborted.load()) { why = 2; break; }
                 const int rem = max_new - st.n_gen;
-                const int max_k_ctx = engine.hp.idx_top_k - cur_pos - 2;
+                const int max_k_ctx = engine.capacity - cur_pos - 2;
                 const int mtp_k = can_mtp ? std::min(cur_mtp_k, std::min(rem - 1, max_k_ctx)) : 0;
                 if (mtp_k >= 1) {
                     const int T = mtp_k + 1;
@@ -200,7 +200,8 @@ struct nc_ctx final : qz_ctx {
                     cur_tok = pred[k_last];
                     cur_pos += n_acc;
                     if (mtp_auto) {
-                        if (n_acc == T) cur_mtp_k = std::min(3, cur_mtp_k + 1);
+                        const int max_auto_k = (cur_pos >= 8192) ? 2 : 3;
+                        if (n_acc == T) cur_mtp_k = std::min(max_auto_k, cur_mtp_k + 1);
                         else            cur_mtp_k = std::max(1, cur_mtp_k - 1);
                     }
                 } else {
