@@ -2044,13 +2044,28 @@ def run_restart(rc, secs, deaths, limit, stopped=False):
     return True, min(RUN_BACKOFF * 2 ** (deaths - 1), RUN_BACKOFF_MAX), deaths
 
 
+def disk_reads(pid):
+    """The bytes a process fetched from storage (read_bytes in /proc/<pid>/io), None
+    when the kernel does not say."""
+    try:
+        with open("/proc/%d/io" % pid) as f:
+            for line in f:
+                if line.startswith("read_bytes:"):
+                    return int(line.split()[1])
+    except (OSError, ValueError):
+        pass
+    return None
+
+
 def supervise(args):
     """Run the server as a child and restart it when its start crashes or hangs, as
     HIP initialisation occasionally does. Errors the child reports itself, such as
     a refused model, are not retried, with one exception: a peer check that hangs leaves
     its kernel stuck on the cards, so in the default link mode the start is redone once
     with QZ_LINK=host. QZ_START_RETRIES (default 3) caps the attempts, QZ_START_TIMEOUT
-    (default 180 s) the wait for ready.
+    (default 180 s) the wait for ready without progress: while the child is still reading
+    the model from disk (its read_bytes in /proc/<pid>/io grow, mmap page faults included)
+    the wait starts over, so a slow cold load is not mistaken for a hung start.
 
     A child that dies after it was ready is started again, as run_restart() decides: the
     engine calls exit(1) on a device error, and the server cannot carry on. QZ_RUN_RESTARTS
@@ -2076,12 +2091,21 @@ def supervise(args):
         for sig in (signal.SIGINT, signal.SIGTERM):
             signal.signal(sig, on_signal)
         ready = timed_out = hang = False
+        deadline, io = time.time() + wait, disk_reads(child.pid)
         try:
-            if select.select([rd], [], [], wait)[0]:
-                said = os.read(rd, 1)               # EOF instead: the child died
-                ready, hang = said == b"1", said == READY_HANG
-            else:
-                timed_out = True
+            while True:
+                left = deadline - time.time()
+                if left <= 0:
+                    timed_out = True
+                    break
+                if select.select([rd], [], [], min(left, 5.0))[0]:
+                    said = os.read(rd, 1)           # EOF instead: the child died
+                    ready, hang = said == b"1", said == READY_HANG
+                    break
+                now = disk_reads(child.pid)         # still reading the model: not hung
+                if now is not None and io is not None and now > io:
+                    deadline = time.time() + wait
+                io = now
         except InterruptedError:
             pass
         os.close(rd)
@@ -2107,7 +2131,7 @@ def supervise(args):
                 sys.exit(rc)                        # asked to quit while waiting: no restart
             continue
         if timed_out:
-            log("start: no ready after %.0f s, killing it" % wait)
+            log("start: no ready and no disk reads for %.0f s, killing it (QZ_START_TIMEOUT sets the wait)" % wait)
             child.kill()
         rc = child.wait()
         if stop:
