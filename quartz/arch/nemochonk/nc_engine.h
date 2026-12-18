@@ -649,8 +649,8 @@ struct nc_engine {
                     l.idx_q_b      = get_w(K.L, p + "indexer.attn_q_b.weight", !l.is_mtp);
                     l.idx_k        = get_w(K.L, p + "indexer.attn_k.weight",   !l.is_mtp);
                     l.idx_proj     = get_w(K.L, p + "indexer.proj.weight",     !l.is_mtp);
-                    NC_CHECK(qz_dmalloc(&K.kc[il], (size_t) capacity * hp.head_dim * sizeof(__half), "nc kv"));
-                    NC_CHECK(qz_dmalloc(&K.vc[il], (size_t) capacity * hp.head_dim * sizeof(__half), "nc kv"));
+                    // Q8_0 KV cache only (drops duplicate FP16 K/V buffers: saves 5.5 GiB/card at 512k ctx!).
+                    // FP16 ikc (128-dim) is retained for 16 TFLOPS rocBLAS prefill DSA scoring.
                     NC_CHECK(qz_dmalloc(&K.ikc[il], (size_t) capacity * hp.idx_head_dim * sizeof(__half), "nc idx"));
                     NC_CHECK(qz_dmalloc(&K.ikc_q8[il], (size_t) capacity * hp.idx_head_dim * sizeof(int8_t), "nc idx q8"));
                     NC_CHECK(qz_dmalloc(&K.ikc_qs[il], (size_t) capacity * sizeof(float), "nc idx qs"));
@@ -718,7 +718,9 @@ struct nc_engine {
             NC_CHECK(qz_dmalloc(&K.idx_k,     (size_t) M_MAX * hp.idx_head_dim * sizeof(float), "nc scratch"));
             NC_CHECK(qz_dmalloc(&K.idx_w,     (size_t) M_MAX * hp.idx_n_head * sizeof(float), "nc scratch"));
             NC_CHECK(qz_dmalloc(&K.idx_tmp,   (size_t) M_MAX * D * sizeof(float), "nc scratch"));
-            NC_CHECK(qz_dmalloc(&K.dsa_scores,(size_t) 768 * capacity * sizeof(float), "nc scratch"));
+            const size_t dsa_cap = std::max<size_t>((size_t) 4 * capacity,
+                                                    std::min<size_t>((size_t) 768 * capacity, 134217728ULL));
+            NC_CHECK(qz_dmalloc(&K.dsa_scores, dsa_cap * sizeof(float), "nc scratch"));
             NC_CHECK(qz_dmalloc(&K.dsa_sel,   (size_t) M_MAX * hp.idx_top_k * sizeof(int32_t), "nc scratch"));
             NC_CHECK(qz_dmalloc(&K.router_lg, (size_t) M_MAX * hp.n_expert * sizeof(float), "nc scratch"));
             NC_CHECK(qz_dmalloc(&K.exp_ids,   (size_t) M_MAX * hp.n_expert_used * sizeof(int32_t), "nc scratch"));
@@ -1485,9 +1487,10 @@ struct nc_engine {
                             (const uint16_t *) l.idx_k.v, K.idx_k, l.idx_k.N,
                             (const uint16_t *) l.idx_proj.v, K.idx_w, l.idx_proj.N, idx_scale);
                         k_nc_layernorm<<<1, 256, 0, K.st>>>(K.idx_k, l.idx_k_norm, l.idx_k_norm_b, K.idx_k, hp.idx_head_dim, hp.ln_eps, 1);
-                        k_nc_kv_store<<<1, 256, 0, K.st>>>(K.k_buf, K.v_buf, K.idx_k, K.kc[il], K.vc[il], K.ikc[il], 0, K.meta_d + 1, hp.head_dim, hp.idx_head_dim, 1);
+                        k_nc_kv_store<<<1, 256, 0, K.st>>>(K.k_buf, K.v_buf, K.idx_k, K.kc[il], K.vc[il], K.ikc[il], 0, K.meta_d + 1, hp.head_dim, hp.idx_head_dim, 1, K.ikc_q8[il], K.ikc_qs[il], K.kc_q8[il], K.kc_qs[il], K.vc_q8[il], K.vc_qs[il]);
                         k_nc_mqa_attn<<<dim3(h_att_loc, 1), 64, 0, K.st>>>(
-                            K.q_buf, K.kc[il], K.vc[il], nullptr, K.attn_out, 0, K.meta_d + 1, h_att_loc, hp.idx_top_k, 1);
+                            K.q_buf, K.kc[il], K.vc[il], nullptr, K.attn_out, 0, K.meta_d + 1, h_att_loc, hp.idx_top_k, 1,
+                            K.kc_q8[il], K.kc_qs[il], K.vc_q8[il], K.vc_qs[il]);
                         k_nc_dec_gemv_f16_lds<false, false><<<(D + 15) / 16, 256, 0, K.st>>>(
                             K.attn_out, (const uint16_t *) l.wo.v, K.upd, l.wo.K, D);
                     }
@@ -2415,7 +2418,9 @@ struct nc_engine {
                             const int n_iq = len * hp.idx_n_head * hp.idx_head_dim;
                             k_nc_f32_to_f16<<<((n_iq >> 2) + 255) / 256, 256, 0, K.st>>>(K.idx_q, (__half *) K.a_bf16, n_iq);
                             const __half * iq_f16 = (const __half *) K.a_bf16;
-                            constexpr int B_Q = 256;
+                            const size_t dsa_cap = std::max<size_t>((size_t) 4 * capacity,
+                                                                    std::min<size_t>((size_t) 768 * capacity, 134217728ULL));
+                            const int B_Q = std::max(1, std::min(256, (int) (dsa_cap / (3ULL * (size_t) capacity))));
                             float * scores_strip = K.dsa_scores;
                             __half * dots_f16 = (__half *) (K.dsa_scores + (size_t) B_Q * capacity);
                             const float alpha = 1.0f, beta = 0.0f;
@@ -2445,15 +2450,13 @@ struct nc_engine {
                                 K.dsa_scores, K.dsa_sel, p0_mb, capacity, hp.idx_top_k, len);
                         }
                     }
-                    if (!need_sparse && h_att_loc == 4 && len >= 16) {
-                        k_nc_mqa_attn_pf4<<<(len + 3) / 4, 256, 0, K.st>>>(
-                            K.q_buf, K.kc[il], K.vc[il], K.attn_out, p0_mb, len);
-                    } else if (need_sparse && h_att_loc == 4) {
+                    if (h_att_loc == 4) {
                         k_nc_mqa_attn_sparse4<<<len, 256, 0, K.st>>>(
-                            K.q_buf, K.kc_q8[il], K.kc_qs[il], K.vc_q8[il], K.vc_qs[il], K.dsa_sel, K.attn_out, p0_mb, hp.idx_top_k, len);
+                            K.q_buf, K.kc_q8[il], K.kc_qs[il], K.vc_q8[il], K.vc_qs[il], need_sparse ? K.dsa_sel : nullptr, K.attn_out, p0_mb, hp.idx_top_k, len);
                     } else {
                         k_nc_mqa_attn<<<dim3(h_att_loc, len), 64, 0, K.st>>>(
-                            K.q_buf, K.kc[il], K.vc[il], need_sparse ? K.dsa_sel : nullptr, K.attn_out, p0_mb, nullptr, h_att_loc, hp.idx_top_k, len);
+                            K.q_buf, K.kc[il], K.vc[il], need_sparse ? K.dsa_sel : nullptr, K.attn_out, p0_mb, nullptr, h_att_loc, hp.idx_top_k, len,
+                            K.kc_q8[il], K.kc_qs[il], K.vc_q8[il], K.vc_qs[il]);
                     }
                     if (c == 0) P.mark(5);
                     if (len >= 128 && l.wo_qv && (l.wo.K % 128) == 0)

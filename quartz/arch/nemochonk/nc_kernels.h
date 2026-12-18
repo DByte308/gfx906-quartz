@@ -2501,8 +2501,8 @@ __global__ void k_nc_kv_store(const float * __restrict__ K,
     if (kc_q8 && kc_qs && vc_q8 && vc_qs && HD == 256 && blockDim.x == 256) {
         const float kv = K[(size_t) row * 256 + tid];
         const float vv = V[(size_t) row * 256 + tid];
-        kc[(size_t) p * 256 + tid] = __float2half_rn(kv);
-        vc[(size_t) p * 256 + tid] = __float2half_rn(vv);
+        if (kc) kc[(size_t) p * 256 + tid] = __float2half_rn(kv);
+        if (vc) vc[(size_t) p * 256 + tid] = __float2half_rn(vv);
         float amk = fabsf(kv), amv = fabsf(vv);
         #pragma unroll
         for (int off = 1; off < 64; off <<= 1) {
@@ -2841,11 +2841,15 @@ __global__ void __launch_bounds__(256, 3) k_nc_mqa_attn_sparse4(
 // MQA NoPE Attention: 1 block (64 threads, 4 elems/lane = 256 HD) per (query_row, local_head)
 __global__ void __launch_bounds__(64) k_nc_mqa_attn(
         const float * __restrict__ Q,       // [m][h_loc][256]
-        const __half * __restrict__ kc,     // [max_ctx][256]
-        const __half * __restrict__ vc,     // [max_ctx][256]
+        const __half * __restrict__ kc,     // [max_ctx][256] or nullptr (use Q8)
+        const __half * __restrict__ vc,     // [max_ctx][256] or nullptr (use Q8)
         const int32_t * __restrict__ sel,   // [m][top_k] or nullptr (dense)
         float * __restrict__ out,           // [m][h_loc][256]
-        int p0, const int32_t * __restrict__ p0_d, int h_loc, int top_k, int m) {
+        int p0, const int32_t * __restrict__ p0_d, int h_loc, int top_k, int m,
+        const int8_t * __restrict__ kc_q8 = nullptr,
+        const float * __restrict__ kc_qs = nullptr,
+        const int8_t * __restrict__ vc_q8 = nullptr,
+        const float * __restrict__ vc_qs = nullptr) {
     const int row = blockIdx.y;
     const int h = blockIdx.x;
     const int lane = threadIdx.x; // 0..63 -> handles 4 dims: lane, lane+64, lane+128, lane+192
@@ -2869,21 +2873,32 @@ __global__ void __launch_bounds__(64) k_nc_mqa_attn(
 
     for (int i = 0; i < n_it; ++i) {
         const int p = sparse ? srow[i] : i;
-        const __half * kp = kc + (size_t) p * 256;
-        const __half * vp = vc + (size_t) p * 256;
-        float dot = q0 * __half2float(kp[lane +   0])
-                  + q1 * __half2float(kp[lane +  64])
-                  + q2 * __half2float(kp[lane + 128])
-                  + q3 * __half2float(kp[lane + 192]);
+        float dot, v0, v1, v2, v3;
+        if (kc) {
+            const __half * kp = kc + (size_t) p * 256;
+            const __half * vp = vc + (size_t) p * 256;
+            dot = q0 * __half2float(kp[lane +   0]) + q1 * __half2float(kp[lane +  64])
+                + q2 * __half2float(kp[lane + 128]) + q3 * __half2float(kp[lane + 192]);
+            v0 = __half2float(vp[lane +   0]); v1 = __half2float(vp[lane +  64]);
+            v2 = __half2float(vp[lane + 128]); v3 = __half2float(vp[lane + 192]);
+        } else {
+            const int8_t * kp = kc_q8 + (size_t) p * 256;
+            const int8_t * vp = vc_q8 + (size_t) p * 256;
+            const float ks = kc_qs[p], vs = vc_qs[p];
+            dot = (q0 * (float) kp[lane +   0] + q1 * (float) kp[lane +  64]
+                 + q2 * (float) kp[lane + 128] + q3 * (float) kp[lane + 192]) * ks;
+            v0 = (float) vp[lane +   0] * vs; v1 = (float) vp[lane +  64] * vs;
+            v2 = (float) vp[lane + 128] * vs; v3 = (float) vp[lane + 192] * vs;
+        }
         dot = nc_wsum64(dot);
         const float nm = fmaxf(m_max, dot);
         const float alpha = expf(m_max - nm);
         const float beta = expf(dot - nm);
         l_sum = l_sum * alpha + beta;
-        a0 = a0 * alpha + beta * __half2float(vp[lane +   0]);
-        a1 = a1 * alpha + beta * __half2float(vp[lane +  64]);
-        a2 = a2 * alpha + beta * __half2float(vp[lane + 128]);
-        a3 = a3 * alpha + beta * __half2float(vp[lane + 192]);
+        a0 = a0 * alpha + beta * v0;
+        a1 = a1 * alpha + beta * v1;
+        a2 = a2 * alpha + beta * v2;
+        a3 = a3 * alpha + beta * v3;
         m_max = nm;
     }
     const float inv_l = l_sum > 0.0f ? (1.0f / l_sum) : 0.0f;
