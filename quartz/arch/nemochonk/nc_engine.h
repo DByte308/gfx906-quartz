@@ -1315,7 +1315,7 @@ struct nc_engine {
     }
 
     // Enqueue one full m=1 Single-Stream Zero-Spill Decode Step into C[0..TP-1].st (captured into HIP Graph).
-    void enqueue_dense_decode_step(bool use_q8_override = true, bool use_q8_rtr = true) {
+    void enqueue_dense_decode_step(bool use_q8_override = true, bool use_q8_rtr = true, bool sparse = false) {
         const int D = hp.n_embd;
         const size_t lat_q_off = (size_t) M_MAX * hp.moe_latent;
         const size_t lat_s_off = lat_q_off >> 5;
@@ -1382,9 +1382,28 @@ struct nc_engine {
                             l.wk_qv, l.wk_qs, K.k_buf, l.wk.N,
                             l.wv_qv, l.wv_qs, K.v_buf, l.wv.N,
                             l.ik_qv, l.ik_qs, K.idx_k, l.idx_k.N);
-                        k_nc_dec_mqa_fused_q8<<<h_att_loc, 256, 0, K.st>>>(
-                            K.q_buf, K.k_buf, K.v_buf, K.idx_k, l.idx_k_norm, l.idx_k_norm_b,
-                            K.kc[il], K.vc[il], K.ikc[il], K.aq_sh_mid, K.as_sh_mid, K.meta_d + 1, hp.ln_eps);
+                        if (sparse) {
+                            const float idx_scale = 1.0f / std::sqrt((float) (hp.idx_n_head * hp.idx_head_dim));
+                            k_nc_layernorm<<<1, 256, 0, K.st>>>(K.cur, l.idx_q_norm, l.idx_q_norm_b, K.idx_tmp, D, hp.ln_eps, 1);
+                            if (l.idx_q_b.type == GGML_TYPE_F16)
+                                k_nc_dec_gemv_f16_lds<false, false><<<(l.idx_q_b.N + 15) / 16, 256, 0, K.st>>>(
+                                    K.idx_tmp, (const uint16_t *) l.idx_q_b.v, K.idx_q, D, l.idx_q_b.N);
+                            else
+                                gemm(c, K.idx_tmp, l.idx_q_b, K.idx_q, 1);
+                            gemm(c, K.cur, l.idx_proj, K.idx_w, 1, idx_scale);
+                            k_nc_layernorm<<<1, 256, 0, K.st>>>(K.idx_k, l.idx_k_norm, l.idx_k_norm_b, K.idx_k, hp.idx_head_dim, hp.ln_eps, 1);
+                            k_nc_kv_store<<<1, 256, 0, K.st>>>(K.k_buf, K.v_buf, K.idx_k, K.kc[il], K.vc[il], K.ikc[il], 0, K.meta_d + 1, hp.head_dim, hp.idx_head_dim, 1);
+                            k_nc_dec_dsa_score_m1<<<256, 256, 0, K.st>>>(K.idx_q, K.idx_w, K.ikc[il], K.dsa_scores, K.meta_d + 1);
+                            k_nc_dec_dsa_topk_m1<<<1, 512, 0, K.st>>>(K.dsa_scores, K.dsa_sel, K.meta_d + 1, hp.idx_top_k);
+                            k_nc_dec_mqa_splitk_part<<<dim3(h_att_loc, 16), 256, 0, K.st>>>(
+                                K.q_buf, K.kc[il], K.vc[il], K.dsa_sel, K.attn_out, K.meta_d + 1, hp.idx_top_k);
+                            k_nc_dec_mqa_splitk_red_q8<<<h_att_loc, 256, 0, K.st>>>(
+                                K.attn_out, K.aq_sh_mid, K.as_sh_mid);
+                        } else {
+                            k_nc_dec_mqa_fused_q8<<<h_att_loc, 256, 0, K.st>>>(
+                                K.q_buf, K.k_buf, K.v_buf, K.idx_k, l.idx_k_norm, l.idx_k_norm_b,
+                                K.kc[il], K.vc[il], K.ikc[il], K.aq_sh_mid, K.as_sh_mid, K.meta_d + 1, hp.ln_eps);
+                        }
                         k_nc_dec_gemv_q8_rpb4<false><<<(D + 3) / 4, 256, 0, K.st>>>(
                             K.aq_sh_mid, K.as_sh_mid, l.wo_qv, l.wo_qs, K.upd, l.wo.K, D);
                     } else {
@@ -1406,7 +1425,8 @@ struct nc_engine {
                     }
                 }
             }
-            const bool write_f32 = (!use_q8 || !use_q8_rtr);
+            const bool next_is_att = (il + 1 < hp.n_layer && !C[0].ly[il + 1].is_recr);
+            const bool write_f32 = (!use_q8 || !use_q8_rtr) || (sparse && next_is_att);
             all_reduce_hc_write(il, false, ar_idx, use_q8, write_f32);
             if (!C[0].ly[il].has_ffn) continue;
             if (!C[0].ly[il].is_moe) {
@@ -1539,7 +1559,7 @@ struct nc_engine {
                 if (C[c].dec_exec) { (void) hipGraphExecDestroy(C[c].dec_exec); C[c].dec_exec = nullptr; }
                 NC_CHECK(hipStreamBeginCapture(C[c].st, hipStreamCaptureModeRelaxed));
             }
-            enqueue_dense_decode_step(mode != 1, mode == 0);
+            enqueue_dense_decode_step(mode != 1, mode == 0 || mode == 3, mode == 3);
             for (int c = 0; c < TP; ++c) {
                 on(c);
                 hipGraph_t g = nullptr;
@@ -2003,9 +2023,9 @@ struct nc_engine {
         if constexpr (TP == 4) {
             static const bool use_cycle = (getenv("QZ_USE_CYCLE") && atoi(getenv("QZ_USE_CYCLE")) != 0);
             static const bool no_graphs = (getenv("QZ_NO_GRAPHS") && atoi(getenv("QZ_NO_GRAPHS")) != 0);
-            if (!do_prof && qz_link == QZ_LINK_P2P && m == 1 && want_logits && p0 < hp.idx_top_k) {
-                if (use_cycle) return run_decode_cycle(toks[0], p0);
-                if (!no_graphs) return run_decode_graph(toks[0], p0, 0);
+            if (!do_prof && qz_link == QZ_LINK_P2P && m == 1 && want_logits) {
+                if (use_cycle && p0 < hp.idx_top_k) return run_decode_cycle(toks[0], p0);
+                if (!no_graphs) return run_decode_graph(toks[0], p0, p0 >= hp.idx_top_k ? 3 : 0);
             }
         }
         struct prof_t {
