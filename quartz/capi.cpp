@@ -16,6 +16,7 @@ static const qz_arch_entry qz_archs[] = {
     { "qwen35",        qz_qwen35_create },
     { "qwen4exp",      qz_qwen4_create },
     { "inkling2_loop", qz_inkling2_create },
+    { "nemochonk",     qz_nemochonk_create },
 };
 
 extern "C" {

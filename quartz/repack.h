@@ -18,3 +18,17 @@ static inline void qz_repack_row_q8(const uint8_t * raw_row, int K,
     for (int b = 0; b < nblk; b++)
         qz_repack_q8_block(raw_row + b * 34, vals + b * 8, scales + b);
 }
+
+// MXFP4 repack into coalesced planes: values as [N][K/2] packed E2M1 nibbles
+// (16 bytes / 4 uint32 per 32-element block) and scales as [N][K/32] uint8 E8M0.
+static inline void qz_repack_mxfp4_block(const uint8_t * block, uint32_t * vals, uint8_t * scale) {
+    *scale = block[0];
+    memcpy(vals, block + 1, 16);
+}
+
+static inline void qz_repack_row_mxfp4(const uint8_t * raw_row, int K,
+                                       uint32_t * vals, uint8_t * scales) {
+    const int nblk = K / 32;
+    for (int b = 0; b < nblk; b++)
+        qz_repack_mxfp4_block(raw_row + b * 17, vals + b * 4, scales + b);
+}

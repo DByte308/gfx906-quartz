@@ -41,6 +41,11 @@ struct tok_data {
 const char * const QWEN35_RE =
     "(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
 
+const char * const TEKKEN_RE =
+    "[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}\\p{M}])([^a-z]))*((?=[\\p{L}\\p{M}])([^A-Z]))+|[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}\\p{M}])([^a-z]))+((?=[\\p{L}\\p{M}])([^A-Z]))*| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+const char * const TEKKEN_NUM3_RE =
+    "[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}\\p{M}])([^a-z]))*((?=[\\p{L}\\p{M}])([^A-Z]))+|[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}\\p{M}])([^a-z]))+((?=[\\p{L}\\p{M}])([^A-Z]))*|\\p{N}{1,3}(?=(?:\\p{N}{3})*(?!\\p{N}))|\\p{N}{1,2}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+
 struct tok_pre {
     const char * name;                       // tokenizer.ggml.pre
     std::initializer_list<const char *> re;  // applied in order
@@ -48,9 +53,11 @@ struct tok_pre {
     bool gpt4o;                              // split by gpt4o_split, not the regex
 };
 const tok_pre TOK_PRES[] = {
-    { "qwen35",   { QWEN35_RE }, false, false },
-    { "qwen4",    { QWEN35_RE }, false, false },   // llama.cpp: LLAMA_VOCAB_PRE_TYPE_QWEN35
-    { "inkling2", {}, true, true },
+    { "qwen35",      { QWEN35_RE }, false, false },
+    { "qwen4",       { QWEN35_RE }, false, false },   // llama.cpp: LLAMA_VOCAB_PRE_TYPE_QWEN35
+    { "inkling2",    {}, true, true },
+    { "tekken",      { TEKKEN_RE, "\\p{N}" }, false, false },
+    { "tekken-num3", { TEKKEN_NUM3_RE }, false, false },
 };
 
 struct tok_vocab {
@@ -213,6 +220,7 @@ static bool vocab_load(tok_vocab & v, const gguf_context * g) {
             if (arch == "qwen35") pre = "qwen35";
             else if (arch == "qwen4exp") pre = "qwen4";
             else if (arch == "inkling2" || arch == "inkling2_loop") pre = "inkling2";
+            else if (arch == "nemochonk") pre = "tekken";
             if (pre.empty()) {
                 fprintf(stderr, "qz_tok: missing tokenizer.ggml.pre and no default for arch '%s'\n",
                         arch.c_str());

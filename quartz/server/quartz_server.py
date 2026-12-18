@@ -412,6 +412,9 @@ class Engine:
         args = {"messages": messages, "add_generation_prompt": True}
         if tools:
             args["tools"] = tools
+        if self.arch == "nemochonk":
+            args.setdefault("bos_token", "<s>")
+            args.setdefault("eos_token", "</s>")
         args.update(kwargs or {})
         return self.template.render(**args)
 
@@ -1600,12 +1603,15 @@ class Handler(BaseHTTPRequestHandler):
 
     _QWEN4_EFFORT = {"off": "off", "none": "off", "minimal": "low", "low": "low",
                      "medium": "high", "high": "high", "xhigh": "xhigh", "max": "xhigh"}
+    _NEMOCHONK_EFFORT = {"off": "low", "none": "low", "minimal": "low", "low": "low",
+                         "medium": "high", "high": "high", "xhigh": "max", "max": "max"}
 
     def _effort(self, v):
         """A reasoning_effort the loaded model takes, as the template wants it: one of the
         names above, or for Inkling a number in 0..0.99. Anything else is a 400 that lists
         what this model accepts."""
-        names = self._QWEN4_EFFORT if self.eng.arch == "qwen4exp" else self._EFFORTS
+        names = self._QWEN4_EFFORT if self.eng.arch == "qwen4exp" else (
+            self._NEMOCHONK_EFFORT if self.eng.arch == "nemochonk" else self._EFFORTS)
         if isinstance(v, str) and v.strip().lower() in names:
             return v.strip().lower()
         if self.eng.arch == "inkling2_loop" and not isinstance(v, bool) and isinstance(v, (int, float)) and 0 <= v <= 0.99:
@@ -1703,6 +1709,11 @@ class Handler(BaseHTTPRequestHandler):
                 kw["reasoning_effort"] = "off"
                 kw["enable_thinking"] = False
                 return kw, True
+            return kw, False
+        if self.eng.arch == "nemochonk":
+            eff = kw.get("reasoning_effort")
+            if eff is not None:
+                kw["reasoning_effort"] = self._NEMOCHONK_EFFORT[self._effort(eff)]
             return kw, False
         if off and self.eng.arch == "qwen35":
             kw.pop("reasoning_effort", None)

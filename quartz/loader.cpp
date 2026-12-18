@@ -41,10 +41,11 @@ bool qz_loader::plan(const qz_gguf & g, int card) {
         ts[t].src_ne1 = ts[t].ne1;
         ts[t].slice = {};
         if (card >= 0 && slice && slice(ts[t].name.c_str(), card, ts[t].ne1, ts[t].slice)) {
-            if (ts[t].type != GGML_TYPE_Q8_0 && ts[t].type != GGML_TYPE_F32) {
+            if (ts[t].type != GGML_TYPE_Q8_0 && ts[t].type != GGML_TYPE_MXFP4 &&
+                ts[t].type != GGML_TYPE_F32 && ts[t].type != GGML_TYPE_BF16 && ts[t].type != GGML_TYPE_F16) {
                 fprintf(stderr, "qz_loader: cannot slice %s (type)\n", ts[t].name.c_str()); return false;
             }
-            const int64_t cu = ts[t].type == GGML_TYPE_Q8_0 ? 32 : 1;
+            const int64_t cu = (ts[t].type == GGML_TYPE_Q8_0 || ts[t].type == GGML_TYPE_MXFP4) ? 32 : 1;
             if (!ts[t].slice.cols.empty()) ts[t].ne0 = (int64_t) ts[t].slice.cols.size() * cu;
             if (!ts[t].slice.rows.empty()) ts[t].ne1 = (int64_t) ts[t].slice.rows.size();
             for (int32_t r : ts[t].slice.rows) if ((r < 0 && r != QZ_SLICE_ZERO) || r >= ts[t].src_ne1) { fprintf(stderr, "qz_loader: bad row map %s\n", ts[t].name.c_str()); return false; }
@@ -205,6 +206,9 @@ bool pin_host_weight(qz_dev_tensor & t) {
     if (t.type == GGML_TYPE_Q8_0) {
         CHECK(qz_host_alloc(&t.vals, (size_t)(t.vstride * t.ne1), flags));
         CHECK(qz_host_alloc(&t.scal, (size_t)(t.ne0 * t.ne1 / 16), flags));
+    } else if (t.type == GGML_TYPE_MXFP4) {
+        CHECK(qz_host_alloc(&t.vals, (size_t)((t.ne0 / 2) * t.ne1), flags));
+        CHECK(qz_host_alloc(&t.scal, (size_t)((t.ne0 / 32) * t.ne1), flags));
     } else {
         CHECK(qz_host_alloc(&t.vals, (size_t) t.bytes(), flags));
     }
@@ -234,6 +238,9 @@ bool allocate_vram_weights(qz_loader & L, allocation_timing * timing) {
         if (t.type == GGML_TYPE_Q8_0) {
             CHECK(qz_dmalloc(&t.vals, (size_t)(t.vstride * t.ne1), role));
             CHECK(qz_dmalloc(&t.scal, (size_t)(t.ne0 * t.ne1 / 16), role));
+        } else if (t.type == GGML_TYPE_MXFP4) {
+            CHECK(qz_dmalloc(&t.vals, (size_t)((t.ne0 / 2) * t.ne1), role));
+            CHECK(qz_dmalloc(&t.scal, (size_t)((t.ne0 / 32) * t.ne1), role));
         } else {
             CHECK(qz_dmalloc(&t.vals, (size_t) t.bytes(), role));
         }
@@ -331,6 +338,120 @@ struct weight_upload {
             if (len) acc ^= p[len - 1];
             (void) acc;
         };
+        if (sliced && (d.type == GGML_TYPE_BF16 || d.type == GGML_TYPE_F16)) {
+            const uint16_t * src16 = (const uint16_t *) src;
+            const auto & cols = d.slice.cols;
+            const bool contiguous = std::adjacent_find(cols.begin(), cols.end(),
+                    [](int32_t a, int32_t b) { return b != a + 1; }) == cols.end();
+            const int64_t col_off = cols.empty() ? 0 : (int64_t) cols.front();
+            const int64_t row_bytes = K * 2;
+            const int64_t batch = std::max<int64_t>(1, std::min<int64_t>(N, (int64_t)(CHUNK / (size_t) row_bytes)));
+            for (int64_t r = 0; r < N; r += batch) {
+                const int64_t nr = std::min(batch, N - r);
+                auto * dst = (uint8_t *) d.vals + r * row_bytes;
+                uint8_t * buf = d.host ? dst : take();
+                if (!buf) return false;
+                uint16_t * out16 = (uint16_t *) buf;
+                auto copy_range = [&](int64_t i0, int64_t i1) {
+                    for (int64_t i = i0; i < i1; i++) {
+                        const int64_t sr = d.slice.rows.empty() ? r + i : d.slice.rows[r + i];
+                        if (sr == QZ_SLICE_ZERO) {
+                            memset(out16 + i * K, 0, (size_t) row_bytes);
+                            continue;
+                        }
+                        const uint16_t * srow = src16 + sr * d.src_ne0;
+                        if (contiguous) {
+                            memcpy(out16 + i * K, srow + col_off, (size_t) row_bytes);
+                        } else {
+                            for (int64_t k = 0; k < K; k++) out16[i * K + k] = srow[cols[k]];
+                        }
+                    }
+                };
+                if (pool.n > 1 && nr >= 64 && nr * row_bytes >= (int64_t)(256 * 1024)) {
+                    if (d.slice.rows.empty()) {
+                        touch_pages(src + r * d.src_ne0 * 2, (size_t)(nr * d.src_ne0 * 2));
+                    } else {
+                        for (int64_t i = 0; i < nr; i++) {
+                            const int64_t sr = d.slice.rows[r + i];
+                            if (sr != QZ_SLICE_ZERO) touch_pages(src + sr * d.src_ne0 * 2, (size_t)(d.src_ne0 * 2));
+                        }
+                    }
+                    pool.parallel([&](unsigned w, unsigned nw) {
+                        const int64_t i0 = (nr * (int64_t) w) / (int64_t) nw;
+                        const int64_t i1 = (nr * (int64_t)(w + 1)) / (int64_t) nw;
+                        if (i1 > i0) copy_range(i0, i1);
+                    });
+                } else {
+                    copy_range(0, nr);
+                }
+                if (d.slice.rows.empty()) file.discard_before(off + (size_t)(r + nr) * (size_t)(d.src_ne0 * 2), discard_page);
+                if (d.host) continue;
+                if (!submit(dst, buf, (size_t)(nr * row_bytes))) return false;
+                CHECK(hipEventRecord(ev[cur], st));
+            }
+            return true;
+        }
+        if (d.type == GGML_TYPE_MXFP4) {
+            const int64_t src_raw = (d.src_ne0 / 32) * 17;
+            const int64_t vrow = K / 2;
+            const int64_t srow_b = K / 32;
+            const int64_t batch = std::max<int64_t>(1, std::min<int64_t>(N, (int64_t)(CHUNK / (size_t)(vrow + srow_b))));
+            const auto & cols = d.slice.cols;
+            const bool contiguous = std::adjacent_find(cols.begin(), cols.end(),
+                    [](int32_t a, int32_t b) { return b != a + 1; }) == cols.end();
+            const size_t col_offset = cols.empty() ? 0 : (size_t) cols.front() * 17;
+            for (int64_t r = 0; r < N; r += batch) {
+                const int64_t nr = std::min(batch, N - r);
+                auto * dst_vals = (uint8_t *) d.vals + r * vrow;
+                auto * dst_scal = (uint8_t *) d.scal + r * srow_b;
+                uint8_t * buf = d.host ? dst_vals : take();
+                if (!buf) return false;
+                uint32_t * vals = (uint32_t *) buf;
+                uint8_t * scal = d.host ? dst_scal : (buf + nr * vrow);
+                auto repack_range = [&](int64_t i0, int64_t i1) {
+                    for (int64_t i = i0; i < i1; i++) {
+                        const int64_t sr = d.slice.rows.empty() ? r + i : d.slice.rows[r + i];
+                        if (sr == QZ_SLICE_ZERO) {
+                            memset(vals + i * (vrow / 4), 0, (size_t) vrow);
+                            memset(scal + i * srow_b, 0, (size_t) srow_b);
+                            continue;
+                        }
+                        const uint8_t * srow = src + sr * src_raw;
+                        uint32_t * row_vals = vals + i * (vrow / 4);
+                        uint8_t * row_scales = scal + i * srow_b;
+                        if (contiguous) {
+                            qz_repack_row_mxfp4(srow + col_offset, (int) K, row_vals, row_scales);
+                        } else {
+                            for (size_t b = 0; b < cols.size(); b++)
+                                qz_repack_mxfp4_block(srow + (size_t) cols[b] * 17, row_vals + b * 4, row_scales + b);
+                        }
+                    }
+                };
+                if (pool.n > 1 && nr >= 64 && nr * K >= (int64_t)(256 * 1024)) {
+                    if (d.slice.rows.empty()) {
+                        touch_pages(src + r * src_raw, (size_t)(nr * src_raw));
+                    } else {
+                        for (int64_t i = 0; i < nr; i++) {
+                            const int64_t sr = d.slice.rows[r + i];
+                            if (sr != QZ_SLICE_ZERO) touch_pages(src + sr * src_raw, (size_t) src_raw);
+                        }
+                    }
+                    pool.parallel([&](unsigned w, unsigned nw) {
+                        const int64_t i0 = (nr * (int64_t) w) / (int64_t) nw;
+                        const int64_t i1 = (nr * (int64_t)(w + 1)) / (int64_t) nw;
+                        if (i1 > i0) repack_range(i0, i1);
+                    });
+                } else {
+                    repack_range(0, nr);
+                }
+                if (d.slice.rows.empty()) file.discard_before(off + (r + nr) * src_raw, discard_page);
+                if (d.host) continue;
+                if (!submit(dst_vals, vals, (size_t)(nr * vrow)) ||
+                    !submit(dst_scal, scal, (size_t)(nr * srow_b))) return false;
+                CHECK(hipEventRecord(ev[cur], st));
+            }
+            return true;
+        }
         if (d.type != GGML_TYPE_Q8_0) {
             const size_t nb = (size_t) d.bytes();
             for (size_t o = 0; o < nb; o += CHUNK) {

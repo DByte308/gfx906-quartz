@@ -338,7 +338,54 @@ class _InklingStream:
         return self.calls
 
 
-DIALECTS = {"qwen35": Qwen, "qwen4exp": Qwen4, "inkling2_loop": Inkling}
+class NemoChonk(Dialect):
+    """Mistral 5 / NemoChonk dialect: optional [THINK]...[/THINK] reasoning blocks."""
+    template_tags = (
+        "<s>", "</s>", "[INST]", "[/INST]", "[THINK]", "[/THINK]",
+        "[MODEL_SETTINGS]", "[/MODEL_SETTINGS]", "[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]",
+        "[AVAILABLE_TOOLS]", "[/AVAILABLE_TOOLS]", "[TOOL_CALLS]", "[TOOL_RESULTS]",
+        "[/TOOL_RESULTS]", "[TOOL_CONTENT]", "[ARGS]", "[CALL_ID]",
+    )
+    _reason_tags = frozenset((b"[THINK]", b"[/THINK]"))
+
+    def think_open(self, rendered):
+        return rendered.rstrip().endswith("[THINK]")
+
+    def output_specials(self, think_open, tools):
+        return self._reason_tags
+
+    def parse(self, text, think_open, tools, complete=True):
+        if "[/THINK]" in text:
+            r, c = text.split("[/THINK]", 1)
+            return r.replace("[THINK]", "").strip(), c.lstrip("\n"), []
+        if think_open or text.lstrip().startswith("[THINK]"):
+            return text.replace("[THINK]", "").strip(), "", []
+        return None, text, []
+
+    def stream(self, think_open, tools, reasoning, content, calls):
+        class _Stream:
+            def __init__(self):
+                self.think, self.buf = think_open, ""
+            def feed(self, s):
+                if not self.think and "[THINK]" not in s and "[/THINK]" not in s:
+                    return content(s)
+                self.buf += s
+                if "[/THINK]" in self.buf:
+                    r, c = self.buf.split("[/THINK]", 1)
+                    self.think, self.buf = False, ""
+                    ok = reasoning(r.replace("[THINK]", "")) if r.replace("[THINK]", "") else True
+                    return content(c.lstrip("\n")) if (c.lstrip("\n") and ok) else ok
+                self.think = True
+                return True
+            def close(self, complete=True):
+                if self.buf:
+                    (reasoning if self.think else content)(self.buf.replace("[THINK]", ""))
+                    self.buf = ""
+                return []
+        return _Stream()
+
+
+DIALECTS = {"qwen35": Qwen, "qwen4exp": Qwen4, "inkling2_loop": Inkling, "nemochonk": NemoChonk}
 
 
 def for_arch(arch):
