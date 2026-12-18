@@ -212,6 +212,7 @@ struct q4_vws {
     float best_v[NT * V8_VOCAB_BLOCKS];
     int best_i[NT * V8_VOCAB_BLOCKS];
     unsigned int px_done[2 * NL];
+    unsigned int pp_done;   // two stages: the handoff's blocks done (the last one posts it)
     q4_v8_meta meta;
 };
 using q4_v8_ws = q4_vws<V8_T>;
@@ -2540,16 +2541,73 @@ __global__ void __launch_bounds__(VT * 64) k_v8_argmax(const q4c_args * Ap, cons
 inline void (*q4_vg_mark)(int kind, hipStream_t st) = nullptr;
 #define Q4VGM(k) do { if (q4_vg_mark) q4_vg_mark((k), st); } while (0)
 
-// Enqueue the entire 40-layer + lm_head T=VT (4 or 8) verifier onto stream `st` (capturable as a HIP graph).
+#if QZ_NC == 4
+// Two stages: the stage handoff of the megakernels (cy_pp_push_R, cy_pp_pull_R, one flag
+// a round), a block per row. Stage 0 ends its round with the push (and leaves its exchange
+// sequence past the round's, as the head's k_v8_argmax does on a pair); stage 1 starts with
+// the pull in place of k_v8_embed.
+template <int VT>
+__global__ void __launch_bounds__(512) k_v8_pp_push(const q4c_args * Ap, q4_v8_ws * ws) {
+    const unsigned int pps = *(volatile unsigned int *) Ap[0].pp_seq + 1u;
+    float4 * dst = (float4 *) (Ap[0].pp_in_dst + ((size_t) (pps & 1u) * VT + blockIdx.x) * HCD);
+    const float4 * src = (const float4 *) Ap[blockIdx.x].R;
+    for (int i = threadIdx.x; i < HCD / 4; i += 512) dst[i] = src[i];
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        __threadfence_system();
+        if (atomicAdd(&ws->pp_done, 1u) == (unsigned int) (VT - 1)) {
+            ws->pp_done = 0u;
+            __hip_atomic_store(Ap[0].pp_flag_dst, pps, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+            *(volatile unsigned int *) Ap[0].xseq = ws->xseq0 + (unsigned int) (2 * Q4_SPLIT);
+            *(volatile unsigned int *) Ap[0].pp_seq = pps;
+        }
+    }
+}
+
+template <int VT>
+__global__ void __launch_bounds__(512) k_v8_pp_pull(const q4c_args * Ap, q4_v8_ws * ws) {
+    __shared__ unsigned int s_pps;
+    if (threadIdx.x == 0) {
+        const unsigned int pps = *(volatile unsigned int *) Ap[0].pp_seq + 1u;
+        if (blockIdx.x == 0) ws->xseq0 = *(volatile unsigned int *) Ap[0].xseq;
+        cy_pp_wait_flag(Ap[0], pps);
+        s_pps = pps;
+    }
+    __syncthreads();
+    __builtin_amdgcn_buffer_wbinvl1();
+    const unsigned int pps = s_pps;
+    const qz_v4u * src = (const qz_v4u *) (Ap[0].pp_in_mine + ((size_t) (pps & 1u) * VT + blockIdx.x) * HCD);
+    float4 * dst = (float4 *) Ap[blockIdx.x].R;
+    for (int i = threadIdx.x; i < HCD / 4; i += 512)
+        dst[i] = __builtin_bit_cast(float4, __builtin_nontemporal_load(src + i));
+    __syncthreads();
+    if (threadIdx.x == 0 && atomicAdd(&ws->pp_done, 1u) == (unsigned int) (VT - 1)) {
+        ws->pp_done = 0u;
+        *(volatile unsigned int *) Ap[0].pp_seq = pps;
+    }
+}
+#endif
+
+// Enqueue the 40-layer + lm_head T=VT (4 or 8) verifier onto stream `st` (capturable as a HIP
+// graph); with two stages, the card's stage: layers 0 .. Q4_SPLIT - 1, or the rest and the head.
 template <int VT, bool SPARSE>
 static inline void q4_vg_enqueue(const q4c_args & Ah, const q4c_args * verify_d, q4_v8_ws * ws_d,
                                  int * out_best_d, int ncu, hipStream_t st) {
     static_assert(VT == 4 || VT == 8, "q4_vg_enqueue supports VT=4 or VT=8");
     const int ns = ncu < Q4_FL_NS ? ncu : Q4_FL_NS;
+    int sub_begin = 0, sub_end = 2 * NL;
+#if QZ_NC == 4
+    if (Ah.stage == 0) sub_end = 2 * Q4_SPLIT - 1;
+    else sub_begin = 2 * Q4_SPLIT;
+#endif
     Q4VGM(-1);
+#if QZ_NC == 4
+    if (sub_begin > 0) hipLaunchKernelGGL((k_v8_pp_pull<VT>), dim3(VT), dim3(512), 0, st, verify_d, ws_d);
+    else
+#endif
     hipLaunchKernelGGL(k_v8_embed, dim3(D / 256, VT), dim3(256), 0, st, verify_d, ws_d);
 
-    for (int sub_i = 0; sub_i <= 2 * NL; ++sub_i) {
+    for (int sub_i = sub_begin; sub_i <= sub_end; ++sub_i) {
         const bool is_head = (sub_i == 2 * NL);
         const int il = sub_i >> 1, slot = sub_i & 1;
 
@@ -2570,7 +2628,7 @@ static inline void q4_vg_enqueue(const q4c_args & Ah, const q4c_args * verify_d,
         const float * nw = is_head ? Ah.head_norm : L.hc_norm[slot];
         const qw & di = is_head ? Ah.head_down : L.hc_di[slot];
         const qw & up = is_head ? Ah.head_up   : L.hc_up[slot];
-        const bool pre_q = sub_i > 0 && sub_i != 2 * PLE_LAYER;
+        const bool pre_q = sub_i > sub_begin && sub_i != 2 * PLE_LAYER;
         if (!pre_q) hipLaunchKernelGGL(k_v8_prequant, dim3(VT), dim3(512), 0, st, verify_d, nw);
         if (di.N > 60 * HD_R) { fprintf(stderr, "q4 graph verifier: hc_di N %d > %d\n", (int) di.N, 60 * HD_R); abort(); }
         hipLaunchKernelGGL((k_v8_hc_di<VT>), dim3(60), dim3(512), 0, st, verify_d,
@@ -2646,12 +2704,18 @@ static inline void q4_vg_enqueue(const q4c_args & Ah, const q4c_args * verify_d,
         }
 
         const int next_sub = sub_i + 1;
-        const float * next_nw = (next_sub == 2 * PLE_LAYER) ? nullptr
+        const float * next_nw = (next_sub > sub_end || next_sub == 2 * PLE_LAYER) ? nullptr
                               : (next_sub == 2 * NL ? Ah.head_norm : Ah.L[next_sub >> 1].hc_norm[next_sub & 1]);
         hipLaunchKernelGGL((k_v8_exch_sum<VT>), dim3(VT * HC), dim3(512), 0, st, verify_d, ws_d, next_nw, sub_i);
         Q4VGM(12);
     }
 
+#if QZ_NC == 4
+    if (sub_end < 2 * NL) {   // stage 0: rows to stage 1
+        hipLaunchKernelGGL((k_v8_pp_push<VT>), dim3(VT), dim3(512), 0, st, verify_d, ws_d);
+        return;
+    }
+#endif
     hipLaunchKernelGGL((k_v8_vocab<VT>), dim3(V8_VOCAB_BLOCKS), dim3(512), 0, st, verify_d, ws_d);
     hipLaunchKernelGGL((k_v8_argmax<VT>), dim3(1), dim3(VT * 64), 0, st, verify_d, ws_d, out_best_d);
     Q4VGM(13);   // head

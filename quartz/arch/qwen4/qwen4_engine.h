@@ -72,13 +72,17 @@ struct q4c_engine : qr_engine {
 
     std::mutex v8_mu;
     std::condition_variable v8_cv;
-    std::thread v8_c1_thr;
-    bool v8_c1_stop = false;
-    bool v8_c1_work = false;
-    bool v8_c1_use_gr = false;
-    bool v8_c1_sp = false;
-    int v8_c1_T = V8_T;
-    hipError_t v8_c1_err = hipSuccess;
+    // the graph verifier's other cards: one thread each runs a round on its card (card 0's
+    // runs on the caller's thread)
+    std::thread v8_thr[QZ_NC - 1];
+    bool v8_stop = false;
+    uint64_t v8_gen = 0;       // the round handed to the threads
+    int v8_pending = 0;        // threads still running it
+    bool v8_w_use_gr = false;
+    bool v8_w_sp = false;
+    bool v8_w_best = false;
+    int v8_w_T = V8_T;
+    hipError_t v8_w_err[QZ_NC] = {};
 
     static inline void vg_enqueue(int T, bool sp, const q4c_card & Q) {
         if (T == 4) {
@@ -90,50 +94,59 @@ struct q4c_engine : qr_engine {
         }
     }
 
-    void v8_start_c1_worker() {
-        if (v8_c1_thr.joinable()) return;
-        v8_c1_thr = std::thread([this]() {
-            (void) hipSetDevice(1);
-            std::unique_lock<std::mutex> lk(v8_mu);
-            while (true) {
-                v8_cv.wait(lk, [this]() { return v8_c1_work || v8_c1_stop; });
-                if (v8_c1_stop) break;
-                const bool use_gr = v8_c1_use_gr;
-                const bool sp = v8_c1_sp;
-                const int T = v8_c1_T;
-                const int gi = (T == 4 ? 2 : 0) + (sp ? 1 : 0);
-                lk.unlock();
-                auto & Q = Y[1];
-                hipError_t err = hipSetDevice(1);
-                if (err == hipSuccess)
-                    err = hipMemcpyAsync(&Q.v8_ws->meta, Q.v8_meta_h, sizeof(q4_v8_meta), hipMemcpyHostToDevice, Q.v8_st);
-                if (err == hipSuccess) {
-                    if (use_gr) {
-                        err = hipGraphLaunch(Q.v8_graph[gi], Q.v8_st);
-                    } else {
-                        vg_enqueue(T, sp, Q);
-                        err = hipGetLastError();
-                    }
-                }
-                if (err == hipSuccess)
-                    err = hipStreamSynchronize(Q.v8_st);
-                lk.lock();
-                v8_c1_err = err;
-                v8_c1_work = false;
-                v8_cv.notify_one();
+    // one card's round: its meta, the graph (or the direct launches), the head card's picks
+    hipError_t v8_run_card(int c, bool use_gr, bool sp, int T, bool want_best) {
+        auto & Q = Y[c];
+        const int gi = (T == 4 ? 2 : 0) + (sp ? 1 : 0);
+        hipError_t err = hipSetDevice(qz_dev_of(c));
+        if (err == hipSuccess)
+            err = hipMemcpyAsync(&Q.v8_ws->meta, Q.v8_meta_h, sizeof(q4_v8_meta), hipMemcpyHostToDevice, Q.v8_st);
+        if (err == hipSuccess) {
+            if (use_gr) {
+                err = hipGraphLaunch(Q.v8_graph[gi], Q.v8_st);
+            } else {
+                vg_enqueue(T, sp, Q);
+                err = hipGetLastError();
             }
-        });
+        }
+        if (err == hipSuccess && want_best && c == Q4_HEAD0)
+            err = hipMemcpyAsync(Q.v8_best_h, Q.out_drafts, (size_t) T * sizeof(int), hipMemcpyDeviceToHost, Q.v8_st);
+        if (err == hipSuccess)
+            err = hipStreamSynchronize(Q.v8_st);
+        return err;
+    }
+
+    void v8_start_workers() {
+        for (int c = 1; c < QZ_NC; ++c) {
+            if (v8_thr[c - 1].joinable()) continue;
+            v8_thr[c - 1] = std::thread([this, c]() {
+                (void) hipSetDevice(qz_dev_of(c));
+                uint64_t seen = 0;
+                std::unique_lock<std::mutex> lk(v8_mu);
+                while (true) {
+                    v8_cv.wait(lk, [this, &seen]() { return v8_gen != seen || v8_stop; });
+                    if (v8_stop) break;
+                    seen = v8_gen;
+                    const bool use_gr = v8_w_use_gr, sp = v8_w_sp, best = v8_w_best;
+                    const int T = v8_w_T;
+                    lk.unlock();
+                    const hipError_t err = v8_run_card(c, use_gr, sp, T, best);
+                    lk.lock();
+                    v8_w_err[c] = err;
+                    if (--v8_pending == 0) v8_cv.notify_all();
+                }
+            });
+        }
     }
 
     ~q4c_engine() {
-        if (v8_c1_thr.joinable()) {
-            {
-                std::lock_guard<std::mutex> lk(v8_mu);
-                v8_c1_stop = true;
-            }
-            v8_cv.notify_all();
-            v8_c1_thr.join();
+        {
+            std::lock_guard<std::mutex> lk(v8_mu);
+            v8_stop = true;
         }
+        v8_cv.notify_all();
+        for (auto & t : v8_thr)
+            if (t.joinable()) t.join();
         for (int c = 0; c < QZ_NC; ++c) {
             if (Y[c].v8_graph[0] || Y[c].v8_graph[1] || Y[c].v8_graph[2] || Y[c].v8_graph[3] ||
                 Y[c].v8_st || Y[c].v8_meta_h || Y[c].v8_best_h) {
@@ -550,10 +563,11 @@ struct q4c_engine : qr_engine {
 
     void bind_df_taps(float * t0, float * t1) {
         float * pt[2] = {t0, t1};
-        for (int c = 0; c < 2; ++c) {
+        for (int lc = 0; lc < 2; ++lc) {   // the head pair: the tap layers (20 .. 36) are stage 1's
+            const int c = Q4_HEAD0 + lc;
             on(c);
-            Y[c].h.df_taps = pt[c];
-            Y[c].rows[0].df_taps = pt[c];
+            Y[c].h.df_taps = pt[lc];
+            Y[c].rows[0].df_taps = pt[lc];
             if (Y[c].verify)
                 QR_CHECK(hipMemcpy(Y[c].verify, Y[c].rows, sizeof(q4c_args), hipMemcpyHostToDevice));
         }
@@ -570,7 +584,9 @@ struct q4c_engine : qr_engine {
         }
         const bool sp = sparse_attention && (pos + T - 1) >= QSA_FIRST;
         static const bool no_graphs = qz_env_on("QZ_NO_GRAPHS");
-        if (Q4_PP == 1 && (T == V8_T || T == 4) && Y[0].v8_ws && Y[1].v8_ws) {
+        // the graph verifier: every card runs its layers (two stages: cards 0, 1 hand their
+        // rows' R to cards 2, 3, which run the head)
+        if ((T == V8_T || T == 4) && Y[0].v8_ws && Y[QZ_NC - 1].v8_ws) {
             const int gi = (T == 4 ? 2 : 0) + (sp ? 1 : 0);
             q4_v8_meta meta{};
             meta.pos0 = pos;
@@ -581,9 +597,11 @@ struct q4c_engine : qr_engine {
                 v8_use_graphs = !no_graphs && (qz_link == QZ_LINK_P2P);
                 v8_graph_init = true;
             }
-            if (v8_use_graphs && (!Y[0].v8_graph[gi] || !Y[1].v8_graph[gi])) {
+            bool all_gr = true;
+            for (int c = 0; c < QZ_NC; ++c) all_gr &= Y[c].v8_graph[gi] != nullptr;
+            if (v8_use_graphs && !all_gr) {
                 bool cap_ok = true;
-                for (int c = 0; c < 2 && cap_ok; ++c) {
+                for (int c = 0; c < QZ_NC && cap_ok; ++c) {
                     on(c);
                     auto & Q = Y[c];
                     if (Q.v8_graph[gi]) continue;
@@ -599,7 +617,7 @@ struct q4c_engine : qr_engine {
                     }
                 }
                 if (!cap_ok) {
-                    for (int c = 0; c < 2; ++c) {
+                    for (int c = 0; c < QZ_NC; ++c) {
                         if (Y[c].v8_graph[gi]) {
                             on(c);
                             (void) hipGraphExecDestroy(Y[c].v8_graph[gi]);
@@ -609,44 +627,34 @@ struct q4c_engine : qr_engine {
                     v8_use_graphs = false;
                 }
             }
-            const bool use_gr = v8_use_graphs && Y[0].v8_graph[gi] && Y[1].v8_graph[gi];
-            v8_start_c1_worker();
-            *Y[0].v8_meta_h = meta;
-            *Y[1].v8_meta_h = meta;
+            bool use_gr = v8_use_graphs;
+            for (int c = 0; c < QZ_NC; ++c) use_gr &= Y[c].v8_graph[gi] != nullptr;
+            v8_start_workers();
+            for (int c = 0; c < QZ_NC; ++c) *Y[c].v8_meta_h = meta;
             {
                 std::lock_guard<std::mutex> lk(v8_mu);
-                v8_c1_use_gr = use_gr;
-                v8_c1_sp = sp;
-                v8_c1_T = T;
-                v8_c1_err = hipSuccess;
-                v8_c1_work = true;
+                v8_w_use_gr = use_gr;
+                v8_w_sp = sp;
+                v8_w_best = best_out != nullptr;
+                v8_w_T = T;
+                for (auto & e : v8_w_err) e = hipSuccess;
+                v8_pending = QZ_NC - 1;
+                ++v8_gen;
             }
-            v8_cv.notify_one();
-            {
-                on(0);
-                auto & Q = Y[0];
-                QR_CHECK(hipMemcpyAsync(&Q.v8_ws->meta, Q.v8_meta_h, sizeof(q4_v8_meta), hipMemcpyHostToDevice, Q.v8_st));
-                if (use_gr) {
-                    QR_CHECK(hipGraphLaunch(Q.v8_graph[gi], Q.v8_st));
-                } else {
-                    vg_enqueue(T, sp, Q);
-                    QR_CHECK(hipGetLastError());
-                }
-                if (best_out)
-                    QR_CHECK(hipMemcpyAsync(Q.v8_best_h, Q.out_drafts, (size_t) T * sizeof(int), hipMemcpyDeviceToHost, Q.v8_st));
-                QR_CHECK(hipStreamSynchronize(Q.v8_st));
-            }
+            v8_cv.notify_all();
+            const hipError_t err0 = v8_run_card(0, use_gr, sp, T, best_out != nullptr);
             {
                 std::unique_lock<std::mutex> lk(v8_mu);
-                v8_cv.wait(lk, [this]() { return !v8_c1_work; });
-                QR_CHECK(v8_c1_err);
+                v8_cv.wait(lk, [this]() { return v8_pending == 0; });
             }
-            for (int c = 0; c < 2; ++c) {
+            QR_CHECK(err0);
+            for (int c = 1; c < QZ_NC; ++c) QR_CHECK(v8_w_err[c]);
+            for (int c = 0; c < QZ_NC; ++c) {
                 on(c);
                 qz_xerr_check(c, Y[c].h.xerr, (long long) pos);
             }
             if (best_out)
-                memcpy(best_out, Y[0].v8_best_h, (size_t) T * sizeof(int));
+                memcpy(best_out, Y[Q4_HEAD0].v8_best_h, (size_t) T * sizeof(int));
             return;
         }
         for (int c = 0; c < QZ_NC; c++) {

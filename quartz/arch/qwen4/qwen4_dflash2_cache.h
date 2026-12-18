@@ -51,7 +51,7 @@ struct q4_df_cache {
 
     ~q4_df_cache() {
         for (int c = 0; c < 2; ++c) {
-            if (hipSetDevice(qz_dev_of(c)) != hipSuccess) continue;
+            if (hipSetDevice(qz_dev_of(Q4_HEAD0 + c)) != hipSuccess) continue;
             (void) hipDeviceSynchronize();
             auto & b = cards[c];
             for (auto exec : b.fill_graph) if (exec) (void) hipGraphExecDestroy(exec);
@@ -119,7 +119,7 @@ struct q4_df_cache {
         for (int c = 0; c < 2; ++c) {
             auto & b = cards[c];
             set_policy(b.weights);
-            if (!b.weights.load(path, g, qz_dev_of(c), c)) return false;
+            if (!b.weights.load(path, g, qz_dev_of(Q4_HEAD0 + c), c)) return false;
             b.fc = b.weights.get("fc.weight");
             b.enc_norm = static_cast<const float *>(b.weights.get("enc.output_norm.weight")->vals);
             for (int il = 0; il < layers; ++il) {
@@ -235,7 +235,7 @@ struct q4_df_cache {
                 b.fill_graph_ok = false;
                 (void) hipGetLastError();
                 fprintf(stderr, "qwen4: DFlash2 cache fill graph failed on HIP %d: %s\n",
-                        qz_dev_of(c), hipGetErrorString(err));
+                        qz_dev_of(Q4_HEAD0 + c), hipGetErrorString(err));
                 QR_CHECK(enqueue(stream));
                 return fill_mode::direct;
             }

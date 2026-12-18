@@ -269,7 +269,7 @@ void q4_ctx::decode_batch(qz_req * const * rs, int n) {
     const bool allow24 = q4w_allow24();
     long third_group = 0;
     const bool mtp_batch = engine.batch_mtp;
-    const bool df_batch = !mtp_batch && wide_df && engine.df_cache && fast_draft && engine.Y[0].v8_ws && engine.Y[1].v8_ws;
+    const bool df_batch = Q4_PP == 1 && !mtp_batch && wide_df && engine.df_cache && fast_draft && engine.Y[0].v8_ws && engine.Y[1].v8_ws;
     double df_prop_ms = 0, df_fill_ms = 0;
     long df_fill_direct = 0, df_fill_capture = 0, df_fill_replay = 0;
     long df_props = 0, df_acc = 0, df_calls = 0, df_chk = 0, df_bad = 0, wide_rounds = 0;
@@ -644,7 +644,7 @@ void q4_ctx::decode_batch(qz_req * const * rs, int n) {
         if (df_batch) engine.wide_init();   // its taps buffer (w_taps) for the megakernel rounds too
         bool any_draft = false;
         for (int j = 0; j < S; ++j) any_draft |= nrow[j] >= 2;
-        const bool wide = (df_batch || mtp_batch) ? any_draft : (wide_min > 0 && S >= wide_min && engine.Y[0].v8_ws && engine.Y[1].v8_ws);
+        const bool wide = (df_batch || mtp_batch) ? any_draft : (Q4_PP == 1 && wide_min > 0 && S >= wide_min && engine.Y[0].v8_ws && engine.Y[1].v8_ws);
         if (wide) {
             engine.wide_round(S, slots, nrow, vtoks, poses, prev1, prev2, nrep, best_toks, df_batch, any_smp);
         } else {
@@ -1051,7 +1051,7 @@ void q4_ctx::mschk(int anchor, int pos) {
     for (int i = 0; i < 4; ++i) {
         const int T = Ts[i];
         if (!E.Y[H].rows[T - 1].R) continue;                       // rows not allocated
-        const bool v8 = Q4_PP == 1 && (T == V8_T || T == 4) && E.Y[0].v8_ws && E.Y[1].v8_ws;
+        const bool v8 = (T == V8_T || T == 4) && E.Y[0].v8_ws && E.Y[QZ_NC - 1].v8_ws;
         if (T == 8 && !v8) continue;
         restore();
         int best[Q4_TMAX] = {};
@@ -1152,7 +1152,7 @@ void q4_ctx::mschk(int anchor, int pos) {
                 tline += b;
             }
             // the same rows through the verify rounds (QZ_Q4_PF_WIDE's path)
-            if (E.use_verify && E.Y[0].v8_ws && E.Y[1].v8_ws)
+            if (Q4_PP == 1 && E.use_verify && E.Y[0].v8_ws && E.Y[1].v8_ws)
                 for (int m : {2, 4, 8, 16, 32, 48, 64}) {
                     snprintf(b, sizeof b, " V%d %.2f", m, timed([&] {
                         engine.chunk_verify(ct.data(), pos, m);
@@ -1529,7 +1529,7 @@ void q4_ctx::mschk(int anchor, int pos) {
     // the graph verifier's T8 round on that stream's tokens (rows past the stream's are
     // causal, so the first T match), and its second round at the same n_rep. Then the
     // replay round's time per shape and the first round's for shapes of 16+ rows (graph, median of 5).
-    if (mschk_mode == 7 && E.Y[0].v8_ws && E.Y[1].v8_ws && E.use_batch && pos + QW_G < E.capacity && n > 64) {
+    if (Q4_PP == 1 && mschk_mode == 7 && E.Y[0].v8_ws && E.Y[1].v8_ws && E.use_batch && pos + QW_G < E.capacity && n > 64) {
         const auto own_tail = [&](int j) {
             for (int lp = pos >> 6; lp <= (pos + QW_G - 1) >> 6 && lp < (int) bs[j].tab.size(); ++lp) {
                 const int p = bs[j].tab[lp];

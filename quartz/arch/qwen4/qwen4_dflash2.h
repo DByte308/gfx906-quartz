@@ -25,6 +25,10 @@
 
 namespace q40 {
 
+// the drafter's two cards: the head pair (Q4_HEAD0: cards 0, 1 on two cards, 2, 3 on four),
+// which hold its taps (layers 20 .. 36)
+constexpr int DFF_CARD0 = QZ_NC - 2;
+
 inline constexpr int DFF_T     = 8;          // anchor + 7 mask rows
 inline constexpr int DFF_P     = 7;          // proposal rows (1..7)
 inline constexpr int DFF_D     = 2048;       // hidden dim
@@ -2128,7 +2132,7 @@ struct q4_df_fast {
 
     ~q4_df_fast() {
         for (int c = 0; c < 2; ++c) {
-            if (hipSetDevice(qz_dev_of(c)) != hipSuccess) continue;
+            if (hipSetDevice(qz_dev_of(DFF_CARD0 + c)) != hipSuccess) continue;
             auto & b = C[c];
             for (auto & g : b.graph) if (g) (void)hipGraphExecDestroy(g);
             for (auto & e : ring_graphs) if (e.g[c]) (void)hipGraphExecDestroy(e.g[c]);
@@ -2238,10 +2242,10 @@ struct q4_df_fast {
         eps = g.f32("dflash.attention.layer_norm_rms_epsilon");
         mask = g.u32("tokenizer.ggml.mask_token_id");
         for (int c = 0; c < 2; ++c) {
-            if (hipSetDevice(qz_dev_of(c)) != hipSuccess) return false;
+            if (hipSetDevice(qz_dev_of(DFF_CARD0 + c)) != hipSuccess) return false;
             auto & b = C[c];
             set_policy(b.weights, c, load_kv);
-            if (!b.weights.load(path, g, qz_dev_of(c), c)) return false;
+            if (!b.weights.load(path, g, qz_dev_of(DFF_CARD0 + c), c)) return false;
             if (hipStreamCreateWithFlags(&b.st, hipStreamNonBlocking) != hipSuccess) return false;
             if (hipHostMalloc(&b.meta_h, sizeof(df_round_meta), hipHostMallocPortable) != hipSuccess) return false;
             if (hipHostMalloc(&b.xerr_h, sizeof(int), hipHostMallocPortable | hipHostMallocMapped) != hipSuccess) return false;
@@ -2281,14 +2285,14 @@ struct q4_df_fast {
                     !dalloc(&b.tk_v, (size_t)DFF_P * DFF_TOP, "df_fast topk") ||
                     !dalloc(&b.tk_i, (size_t)DFF_P * DFF_TOP, "df_fast topk"))
                     return false;
-                if (qz_xalloc((void **)&b.peer_tk_v, (size_t)DFF_P * DFF_TOP * sizeof(float), c, "df_fast xtkv") != hipSuccess ||
-                    qz_xalloc((void **)&b.peer_tk_i, (size_t)DFF_P * DFF_TOP * sizeof(int), c, "df_fast xtki") != hipSuccess)
+                if (qz_xalloc((void **)&b.peer_tk_v, (size_t)DFF_P * DFF_TOP * sizeof(float), DFF_CARD0 + c, "df_fast xtkv") != hipSuccess ||
+                    qz_xalloc((void **)&b.peer_tk_i, (size_t)DFF_P * DFF_TOP * sizeof(int), DFF_CARD0 + c, "df_fast xtki") != hipSuccess)
                     return false;
             }
             for (int p = 0; p < 2; ++p)
-                if (qz_xalloc((void **)&b.peer_part[p], (size_t)DFF_T * DFF_D * sizeof(float), c, "df_fast xpart") != hipSuccess)
+                if (qz_xalloc((void **)&b.peer_part[p], (size_t)DFF_T * DFF_D * sizeof(float), DFF_CARD0 + c, "df_fast xpart") != hipSuccess)
                     return false;
-            if (qz_xalloc((void **)&b.xflags, DFF_XSITES * sizeof(unsigned), c, "df_fast xflags") != hipSuccess)
+            if (qz_xalloc((void **)&b.xflags, DFF_XSITES * sizeof(unsigned), DFF_CARD0 + c, "df_fast xflags") != hipSuccess)
                 return false;
 
             // Bind tensor pointers
@@ -2571,7 +2575,7 @@ struct q4_df_fast {
         for (int c = 0; c < 2; ++c) {
             auto & b = C[c];
             if (b.bat_on) continue;
-            if (hipSetDevice(qz_dev_of(c)) != hipSuccess) return false;
+            if (hipSetDevice(qz_dev_of(DFF_CARD0 + c)) != hipSuccess) return false;
             bufs & B = b.bat;
             B.ns = DFF_NSB; B.fs = DFF_NSB;
             constexpr size_t N = DFF_NSB;
@@ -2581,7 +2585,7 @@ struct q4_df_fast {
                 return hipMemset(*p, 0, n * sizeof(**p)) == hipSuccess;
             };
             auto xal = [&](auto ** p, size_t n) -> bool {
-                if (qz_xalloc((void **) p, n * sizeof(**p), c, "df_fast batch x") != hipSuccess) return false;
+                if (qz_xalloc((void **) p, n * sizeof(**p), DFF_CARD0 + c, "df_fast batch x") != hipSuccess) return false;
                 b.bat_x.push_back((void *) *p);
                 return true;
             };
@@ -2627,7 +2631,7 @@ struct q4_df_fast {
         if (NS < 1 || NS > DFF_NSB || !bat_init()) return false;
         const unsigned tok = ++xtok;
         for (int c = 0; c < 2; ++c) {
-            if (hipSetDevice(qz_dev_of(c)) != hipSuccess) return false;
+            if (hipSetDevice(qz_dev_of(DFF_CARD0 + c)) != hipSuccess) return false;
             auto & b = C[c];
             for (int z = 0; z < NS; ++z) {
                 df_round_meta m{};
@@ -2655,12 +2659,12 @@ struct q4_df_fast {
         };
         static const bool prof = qz_env_on("QZ_DF_PROF");
         if (prof && !prof_ev[0]) {
-            (void) hipSetDevice(qz_dev_of(0));
+            (void) hipSetDevice(qz_dev_of(DFF_CARD0));
             for (auto & e : prof_ev) (void) hipEventCreate(&e);
         }
         if (prof) {
             for (int c = 1; c >= 0; --c) {
-                (void) hipSetDevice(qz_dev_of(c));
+                (void) hipSetDevice(qz_dev_of(DFF_CARD0 + c));
                 if (c == 0) (void) hipEventRecord(prof_ev[0], C[0].st);
                 prof_live = c == 0;
                 const hipError_t e = enq(c);
@@ -2668,7 +2672,7 @@ struct q4_df_fast {
                 if (c == 0) (void) hipEventRecord(prof_ev[3], C[0].st);
                 if (e != hipSuccess) return false;
             }
-            for (int c = 0; c < 2; ++c) { (void) hipSetDevice(qz_dev_of(c)); (void) hipStreamSynchronize(C[c].st); }
+            for (int c = 0; c < 2; ++c) { (void) hipSetDevice(qz_dev_of(DFF_CARD0 + c)); (void) hipStreamSynchronize(C[c].st); }
             float t[4] = {};
             for (int i = 0; i < 3; ++i) (void) hipEventElapsedTime(&t[i], prof_ev[i], prof_ev[i + 1]);
             if (prof_split_vocab) (void) hipEventElapsedTime(&t[3], prof_ev[4], prof_ev[2]);
@@ -2681,18 +2685,18 @@ struct q4_df_fast {
         if (use_graphs) {
             for (int c = 0; c < 2; ++c) {
                 if (C[c].bat_graph[NS]) continue;
-                (void) hipSetDevice(qz_dev_of(c));
+                (void) hipSetDevice(qz_dev_of(DFF_CARD0 + c));
                 if (qz_graph_capture(C[c].st, hipStreamCaptureModeThreadLocal, C[c].bat_graph[NS], [&] { return enq(c); }) != hipSuccess)
                     return false;
             }
         }
         for (int c = 0; c < 2; ++c) {
-            (void) hipSetDevice(qz_dev_of(c));
+            (void) hipSetDevice(qz_dev_of(DFF_CARD0 + c));
             const hipError_t e = use_graphs ? hipGraphLaunch(C[c].bat_graph[NS], C[c].st) : enq(c);
             if (e != hipSuccess) return false;
         }
         for (int c = 0; c < 2; ++c) {
-            (void) hipSetDevice(qz_dev_of(c));
+            (void) hipSetDevice(qz_dev_of(DFF_CARD0 + c));
             if (hipStreamSynchronize(C[c].st) != hipSuccess) return false;
         }
     done:
@@ -2732,7 +2736,7 @@ struct q4_df_fast {
             bool cap_ok = true;
             for (int c = 0; c < 2 && cap_ok; ++c) {
                 if (*gp[c]) continue;
-                hipError_t err = hipSetDevice(qz_dev_of(c));
+                hipError_t err = hipSetDevice(qz_dev_of(DFF_CARD0 + c));
                 if (err == hipSuccess)
                     err = qz_graph_capture(C[c].st, hipStreamCaptureModeThreadLocal, *gp[c], [&] {
                         return enqueue_card(c, nspl, emb_v[c], emb_s[c], out_v[c], out_s[c],
@@ -2747,7 +2751,7 @@ struct q4_df_fast {
             if (!cap_ok) {
                 for (int c = 0; c < 2; ++c) {
                     if (*gp[c]) {
-                        (void)hipSetDevice(qz_dev_of(c));
+                        (void)hipSetDevice(qz_dev_of(DFF_CARD0 + c));
                         (void)hipGraphExecDestroy(*gp[c]);
                         *gp[c] = nullptr;
                     }
@@ -2760,7 +2764,7 @@ struct q4_df_fast {
         int launched = 0;
         // Stage meta_d H2D on both cards first to minimize inter-card launch skew!
         for (int c = 0; c < 2; ++c) {
-            hipError_t err = hipSetDevice(qz_dev_of(c));
+            hipError_t err = hipSetDevice(qz_dev_of(DFF_CARD0 + c));
             auto & b = C[c];
             df_round_meta m{};
             m.anchor = anchor; m.abs_pos = abs_pos; m.lo = lo; m.n_scan = n_scan;
@@ -2779,7 +2783,7 @@ struct q4_df_fast {
         }
         if (launch_err == hipSuccess) {
             for (int c = 0; c < 2; ++c) {
-                hipError_t err = hipSetDevice(qz_dev_of(c));
+                hipError_t err = hipSetDevice(qz_dev_of(DFF_CARD0 + c));
                 auto & b = C[c];
                 if (err == hipSuccess) {
                     if (use_graphs && *gp[c]) {
@@ -2802,7 +2806,7 @@ struct q4_df_fast {
         // Always synchronize every launched card so buffers/flags are idle before returning.
         hipError_t sync_err = hipSuccess;
         for (int c = 0; c < launched; ++c) {
-            hipError_t e1 = hipSetDevice(qz_dev_of(c));
+            hipError_t e1 = hipSetDevice(qz_dev_of(DFF_CARD0 + c));
             hipError_t e2 = (e1 == hipSuccess) ? hipStreamSynchronize(C[c].st) : e1;
             if (e2 != hipSuccess && sync_err == hipSuccess) {
                 sync_err = e2;
