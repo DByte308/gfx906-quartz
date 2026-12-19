@@ -190,33 +190,23 @@ __global__ void dsa_select(const float * scores, int32_t * ids, int start, int s
     }
 }
 
-__device__ __forceinline__ void dsa_wave_hist_p0(unsigned * h_wave, unsigned bin) {
-    bool active = true;
-    while (__any(active)) {
-        const unsigned long long am = __ballot(active);
-        const int first = __ffsll(am) - 1;
-        const unsigned b = __shfl(bin, first, 64);
-        const bool match = active && (bin == b);
-        const unsigned long long mm = __ballot(match);
-        if ((threadIdx.x & 63) == first) h_wave[b] += __popcll(mm);
-        if (match) active = false;
-    }
-}
-
-// 512-thread 3-pass LDS-compacted radix select for long contexts (stride > 8192).
-// Pass 0 uses wave-coalesced non-atomic histograms to eliminate exponent-bin contention;
-// Pass 1 refines to 16 bits; Pass 2 compacts <= 2048 candidates into LDS and finishes
-// the remaining 16 bits + sorted merge without further HBM passes. Exact tie fallback.
-__global__ void __launch_bounds__(512, 1)
+// 512-thread 2-pass (12-bit + LDS-compacted) radix select for long contexts (stride > 8192).
+// Pass 0 uses a 12-bit (4096-bin) histogram with 128-bit raw_buffer_load_b128 (even for odd
+// strides); when the cutoff bucket fits in <= INDEX_K (typical), Pass 1 is skipped entirely
+// (2 HBM passes instead of 3). Pass 2 compacts 4 elements/thread per barrier into LDS.
+__global__ void __launch_bounds__(512, 2)
 dsa_select_wide(const float * __restrict__ scores, int32_t * __restrict__ ids, int start, int stride) {
     constexpr int NT = 512, NW = 8;
+    using u32x4 = unsigned int __attribute__((ext_vector_type(4)));
     const int tid = threadIdx.x, wave = tid >> 6, lane = tid & 63;
     const int n = start + blockIdx.x + 1;
-    scores += size_t(blockIdx.x) * stride;
+    const float * sptr = scores + size_t(blockIdx.x) * stride;
     ids += size_t(blockIdx.x) * INDEX_K;
+    const auto rS = m5_buf_rsrc(sptr, uint32_t(size_t(n) * 4u));
 
     __shared__ union {
-        unsigned hist[NW][256]; // 8192 B
+        unsigned hist12[4096];        // 16384 B
+        unsigned hist8[NW][256];      //  8192 B
         struct {
             int32_t hi_pos[INDEX_K];  // 8192 B
             uint32_t eq_key[INDEX_K]; // 8192 B
@@ -224,142 +214,211 @@ dsa_select_wide(const float * __restrict__ scores, int32_t * __restrict__ ids, i
             unsigned hist8[256];      // 1024 B
         } c;                          // 25600 B
     } sm;
-    __shared__ unsigned carry[4], chosen, remain, bucket_cnt;
+    __shared__ unsigned wsum[NW], chosen, remain, bucket_cnt;
     __shared__ int counts[2][NW];
 
-    unsigned * hw = sm.hist[wave];
     const int n4 = n & ~3;
     const unsigned long long below = (1ull << lane) - 1ull;
 
-    auto find_bucket = [&](unsigned rank_in) {
-        if (tid < 256) {
-            const unsigned digit = 255u - tid;
-            unsigned count = 0;
-            #pragma unroll
-            for (int w = 0; w < NW; ++w) count += sm.hist[w][digit];
-            unsigned sum = count;
-            for (int step = 1; step < 64; step *= 2) {
-                unsigned a = __shfl_up(sum, step, 64);
-                if (lane >= step) sum += a;
-            }
-            if (lane == 63) carry[wave] = sum;
-        }
-        __syncthreads();
-        if (tid < 256) {
-            const unsigned digit = 255u - tid;
-            unsigned count = 0;
-            #pragma unroll
-            for (int w = 0; w < NW; ++w) count += sm.hist[w][digit];
-            unsigned sum = count;
-            for (int step = 1; step < 64; step *= 2) {
-                unsigned a = __shfl_up(sum, step, 64);
-                if (lane >= step) sum += a;
-            }
-            for (int w = 0; w < wave; ++w) sum += carry[w];
-            if (sum >= rank_in && sum - count < rank_in) {
-                chosen = digit;
-                remain = rank_in - (sum - count);
-                bucket_cnt = count;
-            }
-        }
-        __syncthreads();
-    };
-
-    for (int i = tid; i < NW * 256; i += NT) sm.hist[i >> 8][i & 255] = 0;
+    // Pass 0: 12-bit histogram (bits 31..20)
+    #pragma unroll
+    for (int i = tid; i < 4096; i += NT) sm.hist12[i] = 0;
     __syncthreads();
+
     for (int p = tid * 4; p < n4; p += NT * 4) {
-        float4 v;
-        __builtin_memcpy(&v, scores + p, sizeof(v)); // stride may be odd
-        dsa_wave_hist_p0(hw, ref_index_key(v.x) >> 24);
-        dsa_wave_hist_p0(hw, ref_index_key(v.y) >> 24);
-        dsa_wave_hist_p0(hw, ref_index_key(v.z) >> 24);
-        dsa_wave_hist_p0(hw, ref_index_key(v.w) >> 24);
-    }
-    if (n4 + tid < n) atomicAdd(&hw[ref_index_key(scores[n4 + tid]) >> 24], 1u);
-    __syncthreads();
-
-    find_bucket(INDEX_K);
-    unsigned prefix = chosen << 24;
-    unsigned mask = 0xff000000u;
-    unsigned rank = remain;
-
-    for (int i = tid; i < NW * 256; i += NT) sm.hist[i >> 8][i & 255] = 0;
-    __syncthreads();
-    for (int p = tid * 4; p < n4; p += NT * 4) {
-        float4 v;
-        __builtin_memcpy(&v, scores + p, sizeof(v)); // stride may be odd
-        const unsigned k0 = ref_index_key(v.x), k1 = ref_index_key(v.y),
-                       k2 = ref_index_key(v.z), k3 = ref_index_key(v.w);
-        if ((k0 & mask) == prefix) atomicAdd(&hw[(k0 >> 16) & 255u], 1u);
-        if ((k1 & mask) == prefix) atomicAdd(&hw[(k1 >> 16) & 255u], 1u);
-        if ((k2 & mask) == prefix) atomicAdd(&hw[(k2 >> 16) & 255u], 1u);
-        if ((k3 & mask) == prefix) atomicAdd(&hw[(k3 >> 16) & 255u], 1u);
+        const u32x4 v = __builtin_amdgcn_raw_buffer_load_b128(rS, unsigned(p) * 4u, 0u, 0);
+        atomicAdd(&sm.hist12[ref_index_key(__uint_as_float(v[0])) >> 20], 1u);
+        atomicAdd(&sm.hist12[ref_index_key(__uint_as_float(v[1])) >> 20], 1u);
+        atomicAdd(&sm.hist12[ref_index_key(__uint_as_float(v[2])) >> 20], 1u);
+        atomicAdd(&sm.hist12[ref_index_key(__uint_as_float(v[3])) >> 20], 1u);
     }
     if (n4 + tid < n) {
-        const unsigned k = ref_index_key(scores[n4 + tid]);
-        if ((k & mask) == prefix) atomicAdd(&hw[(k >> 16) & 255u], 1u);
+        const unsigned v = __builtin_amdgcn_raw_buffer_load_b32(rS, unsigned(n4 + tid) * 4u, 0u, 0);
+        atomicAdd(&sm.hist12[ref_index_key(__uint_as_float(v)) >> 20], 1u);
     }
     __syncthreads();
 
-    find_bucket(rank);
-    prefix |= chosen << 16;
-    mask |= 0x00ff0000u;
-    rank = remain;
-    const unsigned bcnt = bucket_cnt;
+    // Descending scan over 4096 bins (8 bins per thread)
+    unsigned my_cnt[8], my_sum = 0;
+    const int base_d = 4095 - tid * 8;
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        my_cnt[r] = sm.hist12[base_d - r];
+        my_sum += my_cnt[r];
+    }
+    unsigned w_inc = my_sum;
+    for (int step = 1; step < 64; step *= 2) {
+        const unsigned a = __shfl_up(w_inc, step, 64);
+        if (lane >= step) w_inc += a;
+    }
+    if (lane == 63) wsum[wave] = w_inc;
+    __syncthreads();
+    unsigned prefix_before_wave = 0;
+    #pragma unroll
+    for (int w = 0; w < NW; ++w) if (w < wave) prefix_before_wave += wsum[w];
+    const unsigned total_inc = prefix_before_wave + w_inc;
+    const unsigned total_exc = total_inc - my_sum;
+    if (total_inc >= INDEX_K && total_exc < INDEX_K) {
+        unsigned cur = total_exc;
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            if (cur + my_cnt[r] >= INDEX_K && cur < INDEX_K) {
+                chosen = unsigned(base_d - r);
+                remain = INDEX_K - cur;
+                bucket_cnt = my_cnt[r];
+                break;
+            }
+            cur += my_cnt[r];
+        }
+    }
+    __syncthreads();
+
+    unsigned prefix = chosen << 20;
+    unsigned mask = 0xfff00000u;
+    unsigned rank = remain;
+    unsigned bcnt = bucket_cnt;
+    int top_shift = 20;
+
+    // Optional Pass 1 (bits 19..12) only if 12-bit bucket > INDEX_K
+    if (bcnt > INDEX_K) {
+        for (int i = tid; i < NW * 256; i += NT) sm.hist8[i >> 8][i & 255] = 0;
+        __syncthreads();
+        unsigned * hw = sm.hist8[wave];
+        for (int p = tid * 4; p < n4; p += NT * 4) {
+            const u32x4 v = __builtin_amdgcn_raw_buffer_load_b128(rS, unsigned(p) * 4u, 0u, 0);
+            const unsigned k0 = ref_index_key(__uint_as_float(v[0]));
+            const unsigned k1 = ref_index_key(__uint_as_float(v[1]));
+            const unsigned k2 = ref_index_key(__uint_as_float(v[2]));
+            const unsigned k3 = ref_index_key(__uint_as_float(v[3]));
+            if ((k0 & mask) == prefix) atomicAdd(&hw[(k0 >> 12) & 255u], 1u);
+            if ((k1 & mask) == prefix) atomicAdd(&hw[(k1 >> 12) & 255u], 1u);
+            if ((k2 & mask) == prefix) atomicAdd(&hw[(k2 >> 12) & 255u], 1u);
+            if ((k3 & mask) == prefix) atomicAdd(&hw[(k3 >> 12) & 255u], 1u);
+        }
+        if (n4 + tid < n) {
+            const unsigned v = __builtin_amdgcn_raw_buffer_load_b32(rS, unsigned(n4 + tid) * 4u, 0u, 0);
+            const unsigned k = ref_index_key(__uint_as_float(v));
+            if ((k & mask) == prefix) atomicAdd(&hw[(k >> 12) & 255u], 1u);
+        }
+        __syncthreads();
+
+        unsigned cnt = 0, s = 0;
+        const unsigned digit = 255u - tid;
+        if (tid < 256) {
+            #pragma unroll
+            for (int w = 0; w < NW; ++w) cnt += sm.hist8[w][digit];
+            s = cnt;
+            for (int step = 1; step < 64; step *= 2) {
+                const unsigned a = __shfl_up(s, step, 64);
+                if (lane >= step) s += a;
+            }
+            if (lane == 63) wsum[wave] = s;
+        }
+        __syncthreads();
+        if (tid < 256) {
+            for (int w = 0; w < wave; ++w) s += wsum[w];
+            if (s >= rank && s - cnt < rank) {
+                chosen = digit;
+                remain = rank - (s - cnt);
+                bucket_cnt = cnt;
+            }
+        }
+        __syncthreads();
+        prefix |= chosen << 12;
+        mask |= 0x000ff000u;
+        rank = remain;
+        bcnt = bucket_cnt;
+        top_shift = 12;
+    }
 
     if (bcnt <= INDEX_K) {
         const unsigned hi_target = INDEX_K - rank;
-        const unsigned top16 = prefix >> 16;
+        const unsigned top_val = prefix >> top_shift;
         int off0 = 0, off1 = 0;
-        for (int base = 0; base < n; base += NT) {
-            const int p = base + tid;
-            const unsigned key = p < n ? ref_index_key(scores[p]) : 0u;
-            const unsigned k16 = key >> 16;
-            const bool e0 = (p < n && k16 > top16);
-            const bool e1 = (p < n && k16 == top16);
-            const unsigned long long b0 = __ballot(e0), b1 = __ballot(e1);
-            if (!lane) { counts[0][wave] = __popcll(b0); counts[1][wave] = __popcll(b1); }
+
+        for (int base = 0; base < n; base += NT * 4) {
+            const int p0 = base + tid * 4;
+            unsigned k[4] = {0, 0, 0, 0};
+            if (p0 + 3 < n) {
+                const u32x4 v = __builtin_amdgcn_raw_buffer_load_b128(rS, unsigned(p0) * 4u, 0u, 0);
+                k[0] = ref_index_key(__uint_as_float(v[0]));
+                k[1] = ref_index_key(__uint_as_float(v[1]));
+                k[2] = ref_index_key(__uint_as_float(v[2]));
+                k[3] = ref_index_key(__uint_as_float(v[3]));
+            } else {
+                #pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    if (p0 + r < n) {
+                        const unsigned v = __builtin_amdgcn_raw_buffer_load_b32(rS, unsigned(p0 + r) * 4u, 0u, 0);
+                        k[r] = ref_index_key(__uint_as_float(v));
+                    }
+                }
+            }
+            bool e0[4], e1[4];
+            int c0 = 0, c1 = 0;
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                const bool valid = (p0 + r < n);
+                const unsigned kt = k[r] >> top_shift;
+                e0[r] = valid && (kt > top_val);
+                e1[r] = valid && (kt == top_val);
+                c0 += e0[r] ? 1 : 0;
+                c1 += e1[r] ? 1 : 0;
+            }
+            int s0 = c0, s1 = c1;
+            for (int step = 1; step < 64; step *= 2) {
+                const int a0 = __shfl_up(s0, step, 64), a1 = __shfl_up(s1, step, 64);
+                if (lane >= step) { s0 += a0; s1 += a1; }
+            }
+            if (lane == 63) { counts[0][wave] = s0; counts[1][wave] = s1; }
             __syncthreads();
-            int at0 = off0 + __popcll(b0 & below);
-            int at1 = off1 + __popcll(b1 & below);
+            int at0 = off0 + s0 - c0;
+            int at1 = off1 + s1 - c1;
             #pragma unroll
             for (int w = 0; w < NW; ++w) {
-                const int c0 = counts[0][w], c1 = counts[1][w];
-                if (w < wave) { at0 += c0; at1 += c1; }
-                off0 += c0; off1 += c1;
+                const int w0 = counts[0][w], w1 = counts[1][w];
+                if (w < wave) { at0 += w0; at1 += w1; }
+                off0 += w0; off1 += w1;
             }
-            if (e0) sm.c.hi_pos[at0] = p;
-            if (e1) { sm.c.eq_key[at1] = key; sm.c.eq_pos[at1] = p; }
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                if (e0[r]) sm.c.hi_pos[at0++] = p0 + r;
+                if (e1[r]) { sm.c.eq_key[at1] = k[r]; sm.c.eq_pos[at1] = p0 + r; ++at1; }
+            }
             __syncthreads();
         }
 
-        for (int pass = 0; pass < 2; ++pass) {
-            const int shift = 8 - pass * 8;
+        for (int shift = top_shift - 8; ; shift -= 8) {
+            const int sh = shift < 0 ? 0 : shift;
+            const unsigned bmask = shift < 0 ? ((1u << (shift + 8)) - 1u) : 255u;
             if (tid < 256) sm.c.hist8[tid] = 0;
             __syncthreads();
             for (unsigned i = tid; i < bcnt; i += NT) {
                 const unsigned key = sm.c.eq_key[i];
-                if ((key & mask) == prefix) atomicAdd(&sm.c.hist8[(key >> shift) & 255u], 1u);
+                if ((key & mask) == prefix) atomicAdd(&sm.c.hist8[(key >> sh) & bmask], 1u);
+            }
+            __syncthreads();
+            unsigned cnt = 0, s2 = 0;
+            const unsigned digit = 255u - tid;
+            if (tid < 256) {
+                cnt = sm.c.hist8[digit];
+                s2 = cnt;
+                for (int step = 1; step < 64; step *= 2) {
+                    const unsigned a = __shfl_up(s2, step, 64);
+                    if (lane >= step) s2 += a;
+                }
+                if (lane == 63) wsum[wave] = s2;
             }
             __syncthreads();
             if (tid < 256) {
-                const unsigned digit = 255u - tid;
-                const unsigned cnt = sm.c.hist8[digit];
-                unsigned s2 = cnt;
-                for (int step = 1; step < 64; step *= 2) { unsigned a = __shfl_up(s2, step, 64); if (lane >= step) s2 += a; }
-                if (lane == 63) carry[wave] = s2;
-            }
-            __syncthreads();
-            if (tid < 256) {
-                const unsigned digit = 255u - tid;
-                const unsigned cnt = sm.c.hist8[digit];
-                unsigned s2 = cnt;
-                for (int step = 1; step < 64; step *= 2) { unsigned a = __shfl_up(s2, step, 64); if (lane >= step) s2 += a; }
-                for (int w = 0; w < wave; ++w) s2 += carry[w];
+                for (int w = 0; w < wave; ++w) s2 += wsum[w];
                 if (s2 >= rank && s2 - cnt < rank) { chosen = digit; remain = rank - (s2 - cnt); }
             }
             __syncthreads();
-            prefix |= chosen << shift; mask |= 255u << shift; rank = remain;
+            prefix |= chosen << sh;
+            mask |= bmask << sh;
+            rank = remain;
+            if (sh == 0) break;
         }
 
         int eq0 = 0, eq1 = 0;
@@ -400,21 +459,37 @@ dsa_select_wide(const float * __restrict__ scores, int32_t * __restrict__ ids, i
         return;
     }
 
-    for (int shift = 8; shift >= 0; shift -= 8) {
-        for (int i = tid; i < NW * 256; i += NT) sm.hist[i >> 8][i & 255] = 0;
+    // Rare exact-tie fallback (remaining 12 bits: 11..8, 7..4, 3..0)
+    for (int shift = 8; shift >= 0; shift -= 4) {
+        const unsigned bmask = 15u;
+        for (int i = tid; i < NW * 256; i += NT) sm.hist8[i >> 8][i & 255] = 0;
         __syncthreads();
+        unsigned * hw = sm.hist8[wave];
         for (int p = tid; p < n; p += NT) {
-            const unsigned k = ref_index_key(scores[p]);
-            if ((k & mask) == prefix) atomicAdd(&hw[(k >> shift) & 255u], 1u);
+            const unsigned k = ref_index_key(sptr[p]);
+            if ((k & mask) == prefix) atomicAdd(&hw[(k >> shift) & bmask], 1u);
         }
         __syncthreads();
-        find_bucket(rank);
-        prefix |= chosen << shift; mask |= 255u << shift; rank = remain;
+        unsigned cnt = 0, s = 0;
+        const unsigned digit = 255u - tid;
+        if (tid < 256) {
+            for (int w = 0; w < NW; ++w) cnt += sm.hist8[w][digit];
+            s = cnt;
+            for (int step = 1; step < 64; step *= 2) { const unsigned a = __shfl_up(s, step, 64); if (lane >= step) s += a; }
+            if (lane == 63) wsum[wave] = s;
+        }
+        __syncthreads();
+        if (tid < 256) {
+            for (int w = 0; w < wave; ++w) s += wsum[w];
+            if (s >= rank && s - cnt < rank) { chosen = digit; remain = rank - (s - cnt); }
+        }
+        __syncthreads();
+        prefix |= chosen << shift; mask |= bmask << shift; rank = remain;
     }
     int offset[2] = {0, INDEX_K - int(rank)};
     for (int base = 0; base < n; base += NT) {
         const int p = base + tid;
-        const unsigned key = p < n ? ref_index_key(scores[p]) : 0u;
+        const unsigned key = p < n ? ref_index_key(sptr[p]) : 0u;
         const bool emit[2] = {p < n && key > prefix, p < n && key == prefix};
         unsigned long long ballot[2];
         for (int a = 0; a < 2; ++a) { ballot[a] = __ballot(emit[a]); if (!lane) counts[a][wave] = __popcll(ballot[a]); }
@@ -727,8 +802,9 @@ static void dsa_cache(engine_card & k, const ref_layer & l, int start, int m, fl
 
 // Each tile ends at its own visible prefix. No score for padding or a
 // future position is consumed, even at the dense-to-sparse transition.
-static int dsa_tile(int start, int left) {
+static int dsa_tile(int start, int left, bool batch_sparse = false) {
     if (start < INDEX_K) return std::min(left, INDEX_K-start);
+    if (batch_sparse) return std::min(left, std::min(DSA_ROWS, 120));
     const int limit = std::min(left, DSA_ROWS);
     return std::min(limit, std::max(1, DSA_FLOATS/(start+limit)));
 }
@@ -742,9 +818,22 @@ static void dsa_run(engine_card & k, ref_kv cache, int first, int start, int m, 
     const dim3 grid(LOCAL_Q, m);
     if (mode != dsa_mode::r1) {
         if (sparse) {
-            dsa_index_fast<32, 128><<<dim3((stride + 127) / 128, (m + 31) / 32), 256>>>(cache, b, start, m, k.dsa_scores);
-            if (stride > 8192) dsa_select_wide<<<m, 512>>>(k.dsa_scores, k.dsa_ids, start, stride);
-            else               dsa_select<<<m, 256>>>(k.dsa_scores, k.dsa_ids, start, stride);
+            // Sub-tile index+select into k.dsa_scores (bounded by DSA_FLOATS) in 32-aligned
+            // slices so dsa_index_fast avoids partial Y-blocks, then launch dsa_attn_sparse
+            // once over all m rows (up to 120 = 2 WG/CU across 60 CUs).
+            const int sub_cap = std::max(1, DSA_FLOATS / stride);
+            const int sub_m = (sub_cap < m && sub_cap >= 32) ? (sub_cap & ~31) : std::min(m, sub_cap);
+            for (int off = 0; off < m; off += sub_m) {
+                const int cur = std::min(sub_m, m - off);
+                const int cur_start = start + off;
+                const int cur_stride = cur_start + cur;
+                dsa_index_fast<32, 128><<<dim3((cur_stride + 127) / 128, (cur + 31) / 32), 256>>>(
+                    cache, b + off, cur_start, cur, k.dsa_scores);
+                if (cur_stride > 8192)
+                    dsa_select_wide<<<cur, 512>>>(k.dsa_scores, k.dsa_ids + size_t(off) * INDEX_K, cur_start, cur_stride);
+                else
+                    dsa_select<<<cur, 256>>>(k.dsa_scores, k.dsa_ids + size_t(off) * INDEX_K, cur_start, cur_stride);
+            }
             dsa_attn_sparse<<<m, 512>>>(cache, b, k.dsa_ids, capacity);
         } else {
             dsa_attn_dense<<<m, 512>>>(cache, b, start, m, capacity);

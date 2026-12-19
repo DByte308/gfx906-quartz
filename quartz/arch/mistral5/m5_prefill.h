@@ -407,9 +407,10 @@ struct prefill_chunk {
             k.on();
             dsa_cache(k, k.layers[i], start, m, e.hp.ln_eps, dsa);
         }
+        const bool batch_sparse = (dsa == dsa_mode::fast && !dsa_tap && !tap);
         for (int first = 0; first < m;) {
             if (aborted) throw cancelled{};
-            const int n = dsa_tile(start+first, m-first);
+            const int n = dsa_tile(start+first, m-first, batch_sparse);
             for (auto & k : e.card) {
                 k.on();
                 dsa_run(k, k.layers[i].cache, first, start+first, n, dsa, dsa_tap);
