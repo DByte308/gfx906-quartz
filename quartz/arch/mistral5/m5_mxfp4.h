@@ -163,9 +163,12 @@ __global__ void moe_expand(const activations * rows, const moe_plan plan, mx_pan
     if (lane < 24) panel.d[panel.at(row,lane)] = src.scales[lane];
 }
 
+// Eight lanes per Q8 block, one 256-thread workgroup per 1,024 values.
+static_assert(LOCAL_EXP % 1024 == 0);
+constexpr int ACT_GROUPS = LOCAL_EXP / 1024;
 __global__ void moe_act4(const activations * rows, const moe_plan plan, mx_panel panel) {
-    const int row = blockIdx.x/2, s = plan.slot[row];
-    const int g = blockIdx.x%2*32 + threadIdx.x/8, idx = panel.at(row,g);
+    const int row = blockIdx.x/ACT_GROUPS, s = plan.slot[row];
+    const int g = blockIdx.x%ACT_GROUPS*32 + threadIdx.x/8, idx = panel.at(row,g);
     moe_pack4<true>(rows[s/USED].expert + s%USED*LOCAL_EXP + g*32, (int8_t *)&panel.q[idx], panel.d+idx);
 }
 
@@ -1117,7 +1120,7 @@ inline void moe_grouped(engine_card & k, const ref_layer & l, int m) {
     moe_once<<<m, LATENT/4>>>(k.rows);
     moe_expand<<<(x.slots+3)/4, 256>>>(k.rows, k.plan, x);
     moe_launch<false,BM,64,UM,UN>(k, l.exp_up, x);
-    moe_act4<<<2*x.slots, 256>>>(k.rows, k.plan, x);
+    moe_act4<<<ACT_GROUPS*x.slots, 256>>>(k.rows, k.plan, x);
     moe_launch<true,BM,64,DM,DN>(k, l.exp_down, x);
     moe_weighted<<<m, 192>>>(k.rows, k.exchange);
 }

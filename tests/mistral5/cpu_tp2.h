@@ -203,29 +203,32 @@ inline tensor * expert_mm(ggml_context * ctx, tensor * w, tensor * x, tensor * i
 }
 
 // Up projections and vocabulary rows are independent, so compute them whole.
-struct tp2 {
+struct tensor_split {
     ggml_context * ctx;
     bool whole = false;
     int prefill = 0;
 
-    tensor * half(tensor * t, int rank) {
-        const int64_t n = t->ne[0] / 2;
+    tensor * slice(tensor * t, int rank) {
+        const int64_t n = t->ne[0] / order::splits;
         return ggml_view_3d(ctx, t, n, t->ne[1], t->ne[2], t->nb[1], t->nb[2],
                             rank * ggml_row_size(t->type, n));
     }
 
     tensor * partial(tensor * w, tensor * x, int rank) {
-        return project_mm(ctx, half(w, rank), half(x, rank), prefill);
+        return project_mm(ctx, slice(w, rank), slice(x, rank), prefill);
     }
 
-    tensor * reduce(tensor * first, tensor * second) {
+    template<class F> tensor * reduce(F local) {
         static_assert(order::cpu<order::cross_card>);
-        return ggml_add(ctx, first, second);
+        auto * pair = ggml_add(ctx, local(0), local(1));
+        if constexpr (order::splits == 4)
+            return ggml_add(ctx, pair, ggml_add(ctx, local(2), local(3)));
+        return pair;
     }
 
     tensor * project(tensor * w, tensor * x, bool attention = false) {
         if (whole && attention) return project_mm(ctx, w, x, prefill); // negative control
-        return reduce(partial(w, x, 0), partial(w, x, 1));
+        return reduce([&](int rank) { return partial(w, x, rank); });
     }
 
     // The specified routed reduction weights ten local down dots by FMA
@@ -249,12 +252,12 @@ struct tp2 {
 
     tensor * routed(tensor * w, tensor * x, tensor * ids, tensor * weights, int prefill) {
         auto local = [&](int rank) {
-            auto * down = expert_mm(ctx, half(w, rank), half(x, rank), ids, prefill);
+            auto * down = expert_mm(ctx, slice(w, rank), slice(x, rank), ids, prefill);
             tensor * args[] = {down, weights};
             return ggml_custom_4d(ctx, GGML_TYPE_F32, w->ne[1], down->ne[2], 1, 1, args, 2,
                                   weighted, GGML_N_TASKS_MAX, nullptr);
         };
-        return reduce(local(0), local(1));
+        return reduce(local);
     }
 
     tensor * combine(tensor * shared_down, tensor * shared, tensor * up, tensor * latent) {
@@ -262,7 +265,7 @@ struct tp2 {
         auto local = [&](int rank) {
             return ggml_add(ctx, partial(shared_down, shared, rank), partial(up, latent, rank));
         };
-        return reduce(local(0), local(1));
+        return reduce(local);
     }
 };
 
@@ -459,7 +462,7 @@ struct block_graph {
     int tokens, mqa_start = 0;
     context arena;
     ggml_context * ctx;
-    tp2 split;
+    tensor_split split;
 
     block_graph(const model & file, int layer, int tokens, size_t bytes, bool control = false)
         : file(file), block(layer < 0 ? "" : "blk." + to_string(layer) + "."), tokens(tokens),

@@ -149,9 +149,9 @@ struct buffers {
         w.put(group, plan.count, 4, "moe-counts", W::mmq);
         w.put(group, plan.jobs, slots/4+NE, "moe-jobs", W::mmq);
 
-        // Only update is a peer destination. Both producers signal available
-        // after all earlier local uses. Both consumers wait for delivered.
-        // The next local reuse follows finish_sum/ref_write on that stream.
+        // Large TP2 pushes target update. TP4 has one inbox per peer.
+        // Each hop waits for earlier readers before overwriting a slot,
+        // then signals delivery before the consumer reads it.
         w.put(at, exchange, out, "exchange", W::dense | W::moe | token, n, 1, width);
         // The row-at-a-time reference needs only one set of packs.
         w.put(at, exp_input, USED, "expert-q8", W::moe);

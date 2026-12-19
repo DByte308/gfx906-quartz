@@ -1,6 +1,6 @@
 // Dense prefill panels. Included inside namespace m5 after the R1 kernels.
 // Use the shared tiles and Qwen4's coalesced FP32 epilogue unmodified.
-// All projection destinations are local. The TP2 exchange pushes from here.
+// All projection destinations are local. The TP exchange pushes from here.
 #pragma once
 #include "kernels/dev.h"
 #include "kernels/pf_gemm_sm.h"
@@ -692,6 +692,38 @@ m5_gemm_128x64_multi(
                                (bx - s.b0) * 64, by * 128, nullptr, 0);
 }
 
+#if QZ_NC == 4
+// K=192 is not a multiple of the shared GEMM's 128-value pack tile.
+// One thread owns a weight row, reused across four prompt rows. Read
+// only the two live blocks of the last tile, even for a padded prompt.
+__global__ void latent_up_192(q8_matrix w, const int8_t * q, const float * scales,
+                              int m, int mp, float * dst, int ldc) {
+    static_assert(LOCAL_LATENT == 192 && order::latent_up_prefill == order::kind::block32_fma);
+    const int row = blockIdx.x*blockDim.x+threadIdx.x, first = blockIdx.y*4;
+    if (row >= w.rows) return;
+    float sum[4] = {};
+    #pragma unroll
+    for (int g = 0; g < LOCAL_LATENT/32; ++g) {
+        const int b = row*(LOCAL_LATENT/32)+g;
+        qz_v4u weights[2];
+        __builtin_memcpy(weights, w.values+b*32, 32);
+        const float scale = __half2float(w.scales[b]);
+        #pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            const int idx = (g/4*mp+first+t)*4 + g%4;
+            qz_v4u input[2];
+            __builtin_memcpy(input, q+idx*32, 32);
+            int dot = 0;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j)
+                dot = __builtin_amdgcn_sdot4(weights[j/4][j%4], input[j/4][j%4], dot, false);
+            sum[t] = fmaf(float(dot), scale*scales[idx], sum[t]);
+        }
+    }
+    for (int t = 0; t < 4 && first+t < m; ++t) dst[(first+t)*ldc+row] = sum[t];
+}
+#endif
+
 struct dense_panel {
     engine_card & k;
     int m, mp;
@@ -746,6 +778,11 @@ struct dense_panel {
         const int n = w.rows, cols = w.cols;
         const auto * weight = (const char *) w.values;
         const int nt = mp / PF_MT;
+#if QZ_NC == 4
+        if (cols == LOCAL_LATENT)
+            latent_up_192<<<dim3((n+127)/128,(m+3)/4),128>>>(w,q,scales,m,mp,dst,ldc);
+        else
+#endif
         if (m > 64 && n >= 64 && cols % 128 == 0) {
             m5_gemm_128x64<4, false><<<dim3((n + 63) / 64, nt), 256>>>(
                 q, scales, mp, weight, w.scales, cols, dst, ldc, m, n);

@@ -18,6 +18,7 @@
    three dense and six sparse rows in the tapped chunk.
    --gdp checks all 29 rows of every qa0 GDP block using the taps from
    QZ_M5_GDP_MODE=r1 QZ_M5_GDP_TAP=1 QZ_M5_TAP=dir r1_run model.gguf qa0.i32
+   Compile with -DQZ_NC=4 for taps from the four-way build.
    Default: the three short prompts. --qa0 replays qa0 rows 0 through 8.
    With --boundary, replay all nine
    boundary decisions, including the six sparse rows.
@@ -201,7 +202,7 @@ struct replay : block_graph {
 
     void chunk() {
         split.prefill = tokens;
-        // Full TP2 input at the start of the prompt. Build every row
+        // Full joined input at the start of the prompt. Build every row
         // independently of the GPU's projections, factors and state.
         auto * raw = input("gdp_in", D, 3, tokens);
         auto * streams = ggml_cont_2d(ctx, ggml_permute(ctx, raw, 1, 0, 2, 3), 3, D*tokens);

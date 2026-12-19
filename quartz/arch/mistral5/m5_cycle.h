@@ -1,7 +1,6 @@
-// Greedy TP2 decode and multi-row verification. Included in namespace m5 after prefill.
+// Greedy decode and multi-row verification. Included in namespace m5 after prefill.
 #pragma once
 #pragma clang fp contract(off)
-#include "kernels/xchg.h"
 
 constexpr int CYCLE_THREADS = 256, BARRIER_STRIDE = 2048;
 #include "m5_decode_gemv.h"
@@ -59,12 +58,20 @@ struct cycle_row {
     router_ties * ties;
 };
 
+struct cycle_links {
+    struct hop { pair_inbox * mine, * peer; } path[QZ_NC/2];
+
+    cycle_links(const pair_exchange & link, int c) {
+        for (int h = 1; h < QZ_NC; h *= 2) path[h-1] = {link.mine(c,h), link.peer(c,h)};
+    }
+};
+
 struct cycle_args {
     cycle_row row;
     const ref_layer * layers;
     q8_matrix embedding, head;
     const float * head_read, * head_norm;
-    pair_inbox * mine, * peer;
+    cycle_links links;
     cycle_control * control;
     int rank, id, pos;
     unsigned ticket;
@@ -73,9 +80,9 @@ struct cycle_args {
 };
 
 struct cycle_flags {
-    static constexpr int NC = 2;
+    static constexpr int NC = QZ_NC;
     int tp_card;
-    unsigned * xflag_mine, * xflag_px[1];
+    unsigned * xflag_mine, * xflag_px[NC-1];
     int * xerr;
 };
 
@@ -124,46 +131,55 @@ struct cycle_grid {
     // Each block waits only on its own local word before consuming.
     // As in prefill, i+2 cannot be sent before the peer has consumed i
     // and sent i+1. Tickets span prefill, R1 checks and token boundaries.
-    __device__ cycle_flags flags() const {
-        const int slot = ticket & 1;
-        // The next kernel may start on one card while the other is
-        // still consuming the draft. Keep draft payloads and flags apart.
-        auto & src = a.mine->slot[slot];
-        auto & dst = a.peer->slot[slot];
-        if constexpr (T == 2)
-            return {a.rank, src.verify_ready, {dst.verify_ready}, a.control[0].result.error};
-        return {a.rank, draft ? &src.draft_ready : &src.ready,
-                {draft ? &dst.draft_ready : &dst.ready}, a.control[0].result.error};
+    template<int Hop>
+    __device__ __forceinline__ void signal(int block) const {
+        const auto path = a.links.path[Hop-1];
+        auto flag = [&](pair_inbox * side) {
+            auto & s = side->slot[ticket&1];
+            if constexpr (T == 2) return &s.verify_ready[0];
+            return draft ? &s.draft_ready : &s.ready;
+        };
+        // Point directly to this peer's receiving slot. Each hop has its
+        // own payload and flags, so the same ticket can serve both.
+        cycle_flags f{a.rank, flag(path.mine), {}, a.control[0].result.error};
+        const int k = peer_k(a.rank, Hop);
+        f.xflag_px[k-1] = flag(path.peer);
+        if constexpr (QZ_NC == 2) qz_xflag_b(f, ticket, block);
+        else qz_xflag_k(f, ticket, k, block);
+        qz_xwait_slot(f, ticket, block);
     }
 
-    __device__ __forceinline__ void exchange(int n, const ref_hc * hc) {
-        static_assert(order::cpu<order::cross_card, order::hc_write> && D%4 == 0 && LATENT%4 == 0);
-        ++ticket;
+    template<int Hop>
+    __device__ __forceinline__ void exchange_hop(int n, const ref_hc * hc) {
+        static_assert(order::cpu<order::cross_card, order::hc_write>);
         static_assert(CYCLE_THREADS == 256 && D%256 == 0 && LATENT%256 == 0);
+        const auto path = a.links.path[Hop-1];
         const int width = T == 2 ? CYCLE_THREADS : n;
         const int start = blockIdx.x*width;
         if (start < n) {
             const int s = ticket&1;
-            const auto f = flags();
             static_assert(SMALL_SUM >= (T+1)*D);
             const int offset = draft ? SMALL_SUM-D : 0;
             #pragma unroll
             for (int t = 0; t < T; ++t)
-                for (int j = start+4*threadIdx.x; j < start+width; j += 4*blockDim.x)
-                    __builtin_memcpy(a.peer->slot[s].data+offset+t*D+j, p.x[t].part+j, sizeof(float4));
+                for (int j = start+4*threadIdx.x; j < start+width; j += 4*blockDim.x) {
+                    QZ_XCK(qz_xck_store(a.rank, peer_k(a.rank,Hop), Hop == 1 ? XS_PUSH : XS_HOP2));
+                    __builtin_memcpy(path.peer->slot[s].data+offset+t*D+j, p.x[t].part+j, sizeof(float4));
+                }
             __threadfence_system();
+            QZ_XCK(qz_xck_end(a.rank));
             __syncthreads();
-            if (!threadIdx.x) {
-                qz_xflag_b(f, ticket, blockIdx.x);
-                qz_xwait_b(f, ticket, blockIdx.x);
-            }
+            if (!threadIdx.x) signal<Hop>(blockIdx.x);
             __syncthreads();
             #pragma unroll 4
             for (int j = start+threadIdx.x; j < start+width; j += blockDim.x) {
                 #pragma unroll
                 for (int t = 0; t < T; ++t) {
-                    const float y = qz_xsum<1>(f, p.x[t].part[j], a.mine->slot[s].data+offset+t*D, j);
-                    if (!hc) p.x[t].update[j] = y;
+                    const float x = p.x[t].part[j];
+                    const float z = __builtin_nontemporal_load(path.mine->slot[s].data+offset+t*D+j);
+                    const float y = (a.rank & Hop) ? __fadd_rn(z,x) : __fadd_rn(x,z);
+                    if constexpr (Hop*2 < QZ_NC) p.x[t].part[j] = y;
+                    else if (!hc) p.x[t].update[j] = y;
                     else {
                         float old[HC];
                         for (int k = 0; k < HC; ++k) old[k] = p.b[t].streams[k*D+j];
@@ -176,7 +192,14 @@ struct cycle_grid {
                 }
             }
         }
+        // Finish all slices before switching peers or reusing the source.
         bar(phase::exchange);
+    }
+
+    __device__ __forceinline__ void exchange(int n, const ref_hc * hc) {
+        ++ticket;
+        exchange_hop<1>(n, hc);
+        if constexpr (QZ_NC == 4) exchange_hop<2>(n, hc);
     }
 
     // One wave owns one norm. Keep R1's ordered double sum of rounded
@@ -872,8 +895,8 @@ struct cycle_grid {
             }
         }
         bar(phase::route);
-        pack(b.latent+a.rank*(LATENT/2), LATENT/2, false, 1, phase::route);
-        project<LATENT/2>(l.latent_up, b.latent_part);
+        pack(b.latent+a.rank*(LOCAL_LATENT), LOCAL_LATENT, false, 1, phase::route);
+        project<LOCAL_LATENT>(l.latent_up, b.latent_part);
         bar(phase::route);
     }
 
@@ -933,6 +956,20 @@ struct cycle_grid {
         bar(phase::embed);
     }
 
+    template<int Hop>
+    __device__ __forceinline__ void head_hop(ref_choice (&best)[T]) {
+        const auto path = a.links.path[Hop-1];
+        QZ_XCK(qz_xck_store(a.rank, peer_k(a.rank,Hop), draft ? XS_HM_MTP : T == 2 ? XS_HM_VER : XS_HM_CYC));
+        if (draft) path.peer->draft_head = best[0];
+        else path.peer->head = best[0];
+        if constexpr (T == 2) path.peer->second_head = best[1];
+        signal<Hop>(0);
+        for (int t = 0; t < T; ++t) {
+            const auto other = t ? path.mine->second_head : (draft ? path.mine->draft_head : path.mine->head);
+            qz_xfold(best[t].score, best[t].id, other.score, other.id);
+        }
+    }
+
     __device__ __forceinline__ void head() {
         if (!draft) read(a.head_read, a.head_norm, p.b->xn, phase::head);
         if constexpr (T > 1) {
@@ -969,16 +1006,11 @@ struct cycle_grid {
                     best[t] = better(best[t], {__shfl_xor(best[t].score,d), __shfl_xor(best[t].id,d)});
             }
             if (!tid()) {
-                const auto f = flags();
-                if (draft) a.peer->draft_head = best[0];
-                else a.peer->head = best[0];
-                if constexpr (T == 2) a.peer->second_head = best[1];
-                qz_xflag(f, ticket);
-                qz_xwait(f, ticket);
+                head_hop<1>(best);
+                if constexpr (QZ_NC == 4) head_hop<2>(best);
                 for (int t = 0; t < T; ++t) {
                     auto & result = a.control[t].result;
-                    const auto other = t ? a.mine->second_head : (draft ? a.mine->draft_head : a.mine->head);
-                    result.winner = a.rank ? better(other, best[t]) : better(best[t], other);
+                    result.winner = best[t];
                     result.barriers = generation-a.pos*BARRIER_STRIDE;
                     result.ticket = ticket;
                 }
@@ -1010,19 +1042,19 @@ inline cycle_args cycle_arguments(ref_engine & e, int c, int id, int pos, bool t
     auto & k = e.card[c];
     return {{k.cycle_rows, k.exchange, k.scores, k.index_scores, k.logits, k.keep, k.index_ids, k.stripes, k.ties},
             k.device_layers, k.embedding, k.head, k.head_read, k.head_norm,
-            e.link.inbox[c], e.link.inbox[c^1], k.control, c, id, pos, e.link.ticket,
+            cycle_links(e.link, c), k.control, c, id, pos, e.link.ticket,
             e.hp.rms_eps, e.hp.ln_eps, e.hp.ssm_decay_min, e.hp.expert_scale, trace, sampled};
 }
 
-// No work is enqueued on either card until both grids have been sized.
+// No work is enqueued until all grids have been sized.
 // Never exceed the occupancy bound of the compiled kernel.
 inline int launch_cycle(ref_engine & e, int id, int pos, bool trace, sampling * draws = nullptr) {
     if (pos < 0 || pos >= e.capacity || pos >= (1<<20))
         throw std::runtime_error("decode context exceeded");
     for (auto & k : e.card) if (!k.cycle_blocks) {
         k.on();
-        int active, cu;
-        ref_check(hipDeviceGetAttribute(&cu, hipDeviceAttributeMultiprocessorCount, k.dev), "cycle CU count");
+        int active;
+        const int cu = qz_card_ncu(k.rank);
         ref_check(hipOccupancyMaxActiveBlocksPerMultiprocessor(&active, m5_cycle, CYCLE_THREADS, 0), "cycle residency");
         if (active < 1 || cu < 1) throw std::runtime_error("no resident Mistral5 decode grid");
         // One winning ID per wave in the idle indexer buffer.
@@ -1031,16 +1063,18 @@ inline int launch_cycle(ref_engine & e, int id, int pos, bool trace, sampling * 
         if (k.cycle_blocks > cycle_profile::max_grid) throw std::runtime_error("cycle profiling grid too large");
 #endif
     }
-    for (int c = 0; c < 2; ++c) {
+    e.resident_boundary(false);
+    for (int c = 0; c < QZ_NC; ++c) {
         auto & k = e.card[c];
         k.on();
         cycle_args args = cycle_arguments(e,c,id,pos,trace,draws != nullptr);
-        m5_cycle<<<k.cycle_blocks,CYCLE_THREADS>>>(args);
+        m5_cycle<<<k.cycle_blocks,CYCLE_THREADS,0,k.resident>>>(args);
         ref_check(hipGetLastError(), "m5_cycle");
         ++k.cycle_launches;
     }
-    cycle_result out[2];
-    for (int c = 0; c < 2; ++c) {
+    e.resident_boundary(true);
+    cycle_result out[QZ_NC];
+    for (int c = 0; c < QZ_NC; ++c) {
         auto & k = e.card[c];
         k.on();
         ref_check(hipMemcpy(out+c, &k.control->result, sizeof(cycle_result), hipMemcpyDeviceToHost), "cycle result");
@@ -1056,8 +1090,9 @@ inline int launch_cycle(ref_engine & e, int id, int pos, bool trace, sampling * 
         e.link.ticket = out[0].ticket;
         return draws->pick(e, pos+1);
     }
-    if (memcmp(&out[0].winner, &out[1].winner, sizeof(ref_choice)) || unsigned(out[0].winner.id) >= VOCAB)
-        throw std::runtime_error("unequal or invalid cycle winner");
+    for (int c = 1; c < QZ_NC; ++c)
+        if (memcmp(&out[0].winner, &out[c].winner, sizeof(ref_choice)) || unsigned(out[c].winner.id) >= VOCAB)
+            throw std::runtime_error("unequal or invalid cycle winner");
     e.link.ticket = out[0].ticket;
     return out[0].winner.id;
 }
@@ -1071,7 +1106,7 @@ struct cycle_check {
     struct snapshot {
         bytes state, history, ties, logits;
         struct kv { bytes key, value, index; } cache[NL];
-    } saved[2];
+    } saved[QZ_NC];
     std::vector<float> trace;
     int pos;
 
@@ -1106,8 +1141,8 @@ struct cycle_check {
 
     int run(ref_engine & e, int id, int position, int row, sampling * draws) {
         pos = position;
-        trace.resize(2*NL*HC*D);
-        for (int c = 0; c < 2; ++c) {
+        trace.resize(QZ_NC*NL*HC*D);
+        for (int c = 0; c < QZ_NC; ++c) {
             auto & k = e.card[c];
             auto & s = saved[c];
             k.on();
@@ -1116,7 +1151,7 @@ struct cycle_check {
             s.ties = read(k.ties, NL*sizeof(*k.ties));
         }
         const int expected = e.token(id, pos, row, 1, trace.data());
-        for (int c = 0; c < 2; ++c) {
+        for (int c = 0; c < QZ_NC; ++c) {
             auto & k = e.card[c];
             auto & s = saved[c];
             k.on();
@@ -1136,8 +1171,8 @@ struct cycle_check {
             ref_check(hipMemset(k.logits, 0xff, s.logits.size()), "MSCHK invalidate logits");
         }
         const int next = launch_cycle(e, id, pos, true, draws);
-        int gdp_slot[2] = {};
-        for (int i = 0; i <= NL; ++i) for (int c = 0; c < 2; ++c) {
+        int gdp_slot[QZ_NC] = {};
+        for (int i = 0; i <= NL; ++i) for (int c = 0; c < QZ_NC; ++c) {
             auto & k = e.card[c];
             const auto & s = saved[c];
             k.on();
@@ -1149,7 +1184,7 @@ struct cycle_check {
                 continue;
             }
             const auto & l = k.layers[i];
-            compare(i, c, "streams", k.cycle_rows[i+1].streams, trace.data()+(i*2+c)*HC*D, HC*D*sizeof(float));
+            compare(i, c, "streams", k.cycle_rows[i+1].streams, trace.data()+(i*QZ_NC+c)*HC*D, HC*D*sizeof(float));
             if (l.state) {
                 const int slot = gdp_slot[c]++;
                 compare(i, c, "state", l.state, s.state.data()+slot*sizeof(*k.state), sizeof(*k.state));

@@ -1,7 +1,6 @@
-// NemoChonk TP2 engine behind the Quartz C API.
+// NemoChonk TP engine behind the Quartz C API.
 #include "m5_prelude.h"
 
-#if QZ_NC == 2
 namespace m5 {
 #include "m5_hparams.h"
 #include "m5_tp.h"
@@ -68,6 +67,9 @@ struct context final : qz_ctx {
             else if (start != clock::time_point{})
                 st.prefill_ms = std::chrono::duration<double, std::milli>(now - start).count();
             st.stop = why;
+#ifdef QZ_XCHECK
+            qz_xck_poll(QZ_NC);
+#endif
             if (out) *out = st;
             return why == -1 ? -1 : 0;
         };
@@ -165,10 +167,8 @@ struct context final : qz_ctx {
 };
 #include "m5_session.h"
 } // namespace m5
-#endif
 
 qz_ctx * qz_mistral5_create(const char * path, const qz_create_opts & o) {
-#if QZ_NC == 2
     try {
         auto c = std::make_unique<m5::context>();
         c->chunk = qz_env_int("QZ_M5_TEST_CHUNK", m5::CHUNK);
@@ -185,8 +185,4 @@ qz_ctx * qz_mistral5_create(const char * path, const qz_create_opts & o) {
         fprintf(stderr, "mistral5: %s\n", ex.what());
         return nullptr;
     }
-#else
-    fprintf(stderr, "mistral5: requires the TP2 build\n");
-    return nullptr;
-#endif
 }

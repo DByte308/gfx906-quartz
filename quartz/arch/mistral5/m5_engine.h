@@ -1,9 +1,8 @@
-// Mistral5 TP2 engine storage, shared by qz_ctx and the standalone R1 probe.
+// Mistral5 TP engine storage, shared by qz_ctx and the standalone R1 probe.
 // Included inside namespace m5 after m5_hparams.h and m5_ref_kernels.h.
 #pragma once
 #include "kernels/dev.h"
 
-static_assert(QZ_NC == 2, "R1 currently implements TP2");
 constexpr int CHUNK = 2048, MQA_LAYERS = 8, GDP_LAYERS = NL - MQA_LAYERS;
 constexpr int NS = HEADS * STATE * V, NH = (CONV - 1) * CHANNELS;
 
@@ -92,7 +91,13 @@ struct alignas(16) activations {
 };
 static_assert(LOCAL_EXP >= LATENT && LOCAL_Q * HD * sizeof(float) >= (2 * HD + IDX_DIM) * sizeof(__half));
 
-struct exchange_row { float part[D], update[D]; };
+struct exchange_row {
+    float part[D], update[D];
+#if QZ_NC == 4
+    // Large prefill/R1 pushes, indexed by relative sender as in xchg.h.
+    float inbox[QZ_NC-1][D];
+#endif
+};
 struct head_result { ref_choice local, merged; };
 
 // A live index tile uses [queries][prefix through its last query].
@@ -180,7 +185,8 @@ struct weights {
 };
 
 struct engine_card : buffers {
-    int dev = -1;
+    int dev = -1, rank = -1;
+    hipStream_t resident = nullptr; // alternate CUs for co-resident virtual cards
     int cycle_blocks = 0, cycle_launches = 0;
     activations * b = nullptr;  // selected chunk row
     exchange_row * x = nullptr;
@@ -328,11 +334,12 @@ struct engine {
 
     ~engine() {
         // Also cover exceptions between publication and a peer's last read.
-        // Drain both devices before freeing either device or the shared embedding.
+        // Drain all devices before freeing any storage or the shared embedding.
         for (auto & k : card)
             if (k.dev >= 0 && hipSetDevice(k.dev) == hipSuccess) (void) hipDeviceSynchronize();
         for (auto & k : card)
             if (k.dev >= 0 && hipSetDevice(k.dev) == hipSuccess) {
+                if (k.resident) (void) hipStreamDestroy(k.resident);
                 k.visit(capacity, mtp, [](auto & ptr, size_t, const char *, bool) {
                     if (ptr) (void) qz_dfree(ptr);
                 });
@@ -350,8 +357,8 @@ struct engine {
         if (tok >= 0) for (int i = 0; i < VOCAB; ++i)
             if (!strcmp(gguf_get_arr_str(g.ctx, tok, i), "[INST]")) { message_start = i; break; }
         if (mtp && !hp.has_mtp) throw std::runtime_error("MTP requested without blk.40 weights");
-        if (qz_ncard != QZ_NC || qz_nphys != QZ_NC || !qz_peer_enable())
-            throw std::runtime_error("requires two physical cards and a working link");
+        if (qz_ncard != QZ_NC || !qz_peer_enable())
+            throw std::runtime_error("card count must match the TP build and links must work");
         card_plan plans[QZ_NC];
         for (int c = 0; c < QZ_NC; ++c) {
             hooks(w.cards[c], hp, c, mtp);
@@ -359,17 +366,20 @@ struct engine {
             plans[c].chunk = chunk;
             plans[c].mtp = mtp;
             if (qz_link == QZ_LINK_P2P)
-                plans[c].arena.direct += allocation_plan::charged(sizeof(pair_inbox));
+                plans[c].arena.direct += allocation_plan::charged(inbox_bytes);
         }
         capacity = preflight(plans, requested, hp.ctx_train, position_bytes(hp, mtp));
         if (!w.load(path, g)) throw std::runtime_error("cannot load weights");
-        fprintf(stderr, "mistral5: %s, TP2, context=%d, MTP storage=%s, greedy trunk only\n",
-                hp.name.c_str(), capacity, mtp ? "on" : "off");
+        fprintf(stderr, "mistral5: %s, TP%d, context=%d, MTP storage=%s\n",
+                hp.name.c_str(), QZ_NC, capacity, mtp ? "on" : "off");
         fprintf(stderr, "mistral5: weights loaded in %.3f s, pinned host=%" PRId64 " bytes\n",
                 w.cards[0].load_seconds, w.cards[0].host_bytes);
         qz_mem_scope scope("mistral5");
         for (int c = 0; c < QZ_NC; ++c) {
             card[c].dev = qz_dev_of(c);
+            card[c].rank = c;
+            card[c].on();
+            if (qz_virt > 1) M5_HIP(qz_card_stream(c, &card[c].resident));
             card[c].bind(hp, w.cards[c], capacity, chunk, mtp);
         }
         link.init(card, std::min(capacity, chunk));
@@ -378,7 +388,7 @@ struct engine {
             k.on();
             size_t avail, total;
             M5_HIP(hipMemGetInfo(&avail, &total));
-            fprintf(stderr, "mistral5: card %d free after create=%zu bytes\n", k.dev, avail);
+            fprintf(stderr, "mistral5: card %d free after create=%zu bytes\n", k.rank, avail);
         }
         qz_mem_report(stderr, QZ_NC);
     }
@@ -396,6 +406,17 @@ struct engine {
                 M5_HIP(hipMemset(k.history, 0, GDP_LAYERS * sizeof(*k.history)));
             }
             M5_HIP(hipMemset(k.ties, 0, (NL+mtp)*sizeof(router_ties)));
+        }
+    }
+
+    // Only persistent grids need concurrent virtual ranks. They start
+    // after default-stream prefill, restores and page map changes, and
+    // drain before the default stream consumes their logits or state.
+    void resident_boundary(bool done) {
+        if (qz_virt == 1) return;
+        for (auto & k : card) {
+            k.on();
+            M5_HIP(hipStreamSynchronize(done ? k.resident : nullptr));
         }
     }
 

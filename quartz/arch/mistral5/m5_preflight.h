@@ -107,6 +107,14 @@ static int preflight(const card_plan * plans, int requested, int limit, int64_t 
     // cycle alone uses 120 x 256 lanes with private storage on gfx906.
     // This headroom is free at create, not a tracked allocation.
     constexpr int64_t dispatch = 32LL << 20;
+    // Two virtual ranks draw from one hipMemGetInfo budget. Charge
+    // each its own arena, queues and dispatch reserve conservatively.
+    auto physical_need = [&](int c, int ctx) {
+        int64_t bytes = 0;
+        for (int r = 0; r < QZ_NC; ++r)
+            if (qz_card_same_gpu(c,r)) bytes += plans[r].need(ctx);
+        return bytes;
+    };
     int fit = limit;
     size_t avail[QZ_NC];
     for (int c = 0; c < QZ_NC; ++c) {
@@ -116,7 +124,7 @@ static int preflight(const card_plan * plans, int requested, int limit, int64_t 
         int lo = 0, hi = fit;
         while (lo < hi) {
             const int mid = lo + (hi - lo + 1) / 2;
-            if (plans[c].need(mid) + dispatch <= (int64_t) avail[c]) lo = mid;
+            if (physical_need(c, mid) + dispatch*qz_virt <= (int64_t) avail[c]) lo = mid;
             else hi = mid - 1;
         }
         fit = lo;
@@ -132,11 +140,15 @@ static int preflight(const card_plan * plans, int requested, int limit, int64_t 
     for (int c = 0; c < QZ_NC; ++c) {
         const auto & p = plans[c];
         const auto need = p.need(ctx);
+        buffers layout;
+        const auto workspace = layout.layout(ctx, p.chunk, p.mtp);
+        const auto gpu = physical_need(c, ctx);
         fprintf(stderr, "mistral5: card %d bytes: Q8_0=%" PRId64 " Low2=%" PRId64 " E8M0=%" PRId64
                 " F32=%" PRId64 " weights=%" PRId64 " host=%" PRId64 " cache=%" PRId64
-                " need=%" PRId64 " free=%zu after=%" PRId64 " dispatch=%" PRId64 "\n",
+                " workspace=%zu need=%" PRId64 " gpu=%" PRId64 " free=%zu after=%" PRId64
+                " dispatch=%" PRId64 " fit=%d\n",
                 c, p.q8, p.payload, p.e8m0, p.f32, p.weights, p.host, page_count(ctx) * PAGE * per_pos,
-                need, avail[c], int64_t(avail[c])-need, dispatch);
+                workspace, need, gpu, avail[c], int64_t(avail[c])-gpu, dispatch*qz_virt, fit);
     }
     return ctx;
 }

@@ -1,5 +1,5 @@
-// Session storage for the TP2 engine. Included inside namespace m5.
-// Streams are the cards' default streams, as in prefill and the cycle.
+// Session storage for the TP engine. Included inside namespace m5.
+// Streams are the cards' default streams, as in prefill and R1.
 #pragma once
 
 inline context::~context() {
@@ -85,7 +85,7 @@ inline void context::store_init() {
     };
     h.bind = [this](const std::vector<int> & tab) {
         // One authoritative map. Check the actual device copies, including
-        // -1 holes, before either card uses a new generation of the table.
+        // -1 holes, before any card uses a new generation of the table.
         std::vector<int> check(tab.size());
         for (auto & k : e.card) {
             k.bind_pages(tab);
@@ -196,8 +196,9 @@ inline int context::prompt_rows(const int32_t * prompt, int n, int max_new, qz_s
         e.reset(true);
         prefix.settle();
         carry = *static_cast<uint8_t *>(pre->host[0][wy_count]);
-        if (carry != *static_cast<uint8_t *>(pre->host[1][wy_count]) || (carry >= WY && carry != decode_claim))
-            throw std::runtime_error("invalid GDP carry");
+        for (int c = 1; c < QZ_NC; ++c)
+            if (carry != *static_cast<uint8_t *>(pre->host[c][wy_count]) || (carry >= WY && carry != decode_claim))
+                throw std::runtime_error("invalid GDP carry");
     };
     h.aborted = interrupted;
     h.sync = [&] { e.sync(); };

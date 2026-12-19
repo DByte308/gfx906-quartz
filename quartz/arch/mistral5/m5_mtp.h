@@ -73,7 +73,7 @@ __host__ __device__ inline int proposal(int draft, int target, int force) {
     return force ? (target + int(force < 0)) % VOCAB : draft;
 }
 
-// One resident grid, one barrier timeline and one set of TP2 tickets.
+// One resident grid, one barrier timeline and one set of exchange tickets.
 // Both target inputs must be known before the first projection. Pass
 // an explicit ID for sampled proposals and diagnostic overrides.
 template<int T>
@@ -121,8 +121,8 @@ struct mtp_round {
 };
 
 template<class Kernel> inline int resident_blocks(engine_card & k, Kernel kernel) {
-    int active, cu;
-    ref_check(hipDeviceGetAttribute(&cu, hipDeviceAttributeMultiprocessorCount, k.dev), "MTP CU count");
+    int active;
+    const int cu = qz_card_ncu(k.rank);
     ref_check(hipOccupancyMaxActiveBlocksPerMultiprocessor(&active, kernel, CYCLE_THREADS, 0), "MTP residency");
     if (active < 1 || cu < std::max(LOCAL_Q,D/CYCLE_THREADS)) throw std::runtime_error("no resident MTP grid");
     return std::min(cu*std::min(active,2), INDEX_K/(2*(CYCLE_THREADS/WAVE)));
@@ -136,31 +136,34 @@ inline mtp_round launch_mtp(ref_engine & e, int id, int pos, bool trace, int tes
         k.draft_blocks = resident_blocks(k, m5_draft);
         k.verify_blocks = resident_blocks(k, m5_verify<2>);
     }
+    e.resident_boundary(false);
     auto draft_on = [&](int c) {
         auto & k = e.card[c];
         k.on();
         auto a = cycle_arguments(e, c, id, pos, trace, draws != nullptr);
         a.control += VERIFY_ROWS;
         a.row.logits = k.draft_logits;
-        m5_draft<<<k.draft_blocks,CYCLE_THREADS>>>(a, k.nextn, k.mtp_hidden, k.draft_hidden);
+        m5_draft<<<k.draft_blocks,CYCLE_THREADS,0,k.resident>>>(a, k.nextn, k.mtp_hidden, k.draft_hidden);
         ref_check(hipGetLastError(), "MTP draft");
     };
     int proposed = test_id;
     if (draws) {
-        for (int c : {0,1}) draft_on(c);
+        for (int c = 0; c < QZ_NC; ++c) draft_on(c);
+        e.resident_boundary(true);
         proposed = draws->pick(e, pos+1, true);
     }
-    for (int c : {0,1}) {
+    for (int c = 0; c < QZ_NC; ++c) {
         auto & k = e.card[c];
         if (draws) k.on();
         else draft_on(c);
         auto a = cycle_arguments(e, c, id, pos, trace, draws != nullptr);
         a.ticket += DRAFT_SENDS;
-        m5_verify<2><<<k.verify_blocks,CYCLE_THREADS>>>(a, verify_buffers(k), proposed);
+        m5_verify<2><<<k.verify_blocks,CYCLE_THREADS,0,k.resident>>>(a, verify_buffers(k), proposed);
         ref_check(hipGetLastError(), "MTP verify");
     }
-    cycle_control result[2][VERIFY_ROWS+1];
-    for (int c : {0,1}) {
+    e.resident_boundary(true);
+    cycle_control result[QZ_NC][VERIFY_ROWS+1];
+    for (int c = 0; c < QZ_NC; ++c) {
         auto & k = e.card[c];
         k.on();
         ref_check(hipMemcpy(result[c], k.control, sizeof(result[c]), hipMemcpyDeviceToHost), "MTP result");
@@ -168,7 +171,7 @@ inline mtp_round launch_mtp(ref_engine & e, int id, int pos, bool trace, int tes
     for (int t : {VERIFY_ROWS, 0, 1}) {
         if (t == VERIFY_ROWS) e.link.ticket += DRAFT_SENDS;
         if (t == 0) e.link.ticket += TARGET_SENDS; // one ticket per pair of partials
-        for (int c : {0,1}) {
+        for (int c = 0; c < QZ_NC; ++c) {
             const auto & r = result[c][t].result;
             if (r.error[1] || r.ticket != e.link.ticket || r.barriers+VERIFY_ROWS >= BARRIER_STRIDE ||
                 (!draws && (unsigned(r.winner.id) >= VOCAB ||
@@ -178,7 +181,7 @@ inline mtp_round launch_mtp(ref_engine & e, int id, int pos, bool trace, int tes
         }
     }
 #ifdef QZ_M5_CYCLE_PROFILE
-    for (int c : {0,1}) {
+    for (int c = 0; c < QZ_NC; ++c) {
         auto & k = e.card[c];
         k.on();
         report_cycle(c, pos, k.draft_blocks, result[c][VERIFY_ROWS].result.barriers, true);

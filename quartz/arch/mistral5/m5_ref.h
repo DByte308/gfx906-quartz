@@ -1,4 +1,4 @@
-// Row-at-a-time TP2 forward. Included inside namespace m5 after m5_engine.h.
+// Row-at-a-time forward. Included inside namespace m5 after m5_engine.h.
 #pragma once
 
 inline void engine_card::read(const float * weights, const float * norm, float eps, float * dst) {
@@ -143,11 +143,11 @@ inline void engine_card::experts(int i, const hparams & hp) {
 }
 
 // After summing the routed latent, each card normalizes all 768 values
-// and contracts its own 384. Combine with the shared partial locally.
+// and contracts its own slice. Combine with the shared partial locally.
 inline void engine_card::finish_moe(int i, int rank, float eps) {
     const auto & l = layers[i];
     ref_decode_norm<<<1, WAVE>>>(x->update, b->latent, LATENT, eps, l.routed_norm);
-    quantize(b->latent + rank * (LATENT / 2), LATENT / 2);
+    quantize(b->latent + rank * (LOCAL_LATENT), LOCAL_LATENT);
     decode_project(l.latent_up, b->latent_part);
     dense(l, eps);
     ref_sum<order::shared_latent><<<1, WAVE>>>(x->part, b->latent_part, x->part, D);
@@ -198,32 +198,34 @@ struct ref_engine : engine {
                (prompt == "qa0" && row >= 0 && row < 9);
     }
 
-    template<class T>
-    void replicated(int row, int i, const char * name, const T * x0, const T * x1, int n) {
+    template<class Get>
+    void replicated(int row, int i, const char * name, Get get, int n) {
+        using T = std::decay_t<decltype(*get(card[0]))>;
         std::vector<T> a(n), b(n);
-        card[0].on();
-        M5_HIP(hipMemcpy(a.data(), x0, n * sizeof(T), hipMemcpyDeviceToHost));
-        card[1].on();
-        M5_HIP(hipMemcpy(b.data(), x1, n * sizeof(T), hipMemcpyDeviceToHost));
-        if (memcmp(a.data(), b.data(), n * sizeof(T)))
-            throw std::runtime_error(std::string(name) + "-" + std::to_string(i) + " differs across cards at row " + std::to_string(row));
+        for (int c = 0; c < QZ_NC; ++c) {
+            card[c].on();
+            M5_HIP(hipMemcpy((c ? b : a).data(), get(card[c]), n * sizeof(T), hipMemcpyDeviceToHost));
+            if (c && memcmp(a.data(), b.data(), n * sizeof(T)))
+                throw std::runtime_error(std::string(name) + "-" + std::to_string(i) +
+                                         " differs on rank " + std::to_string(c) + " at row " + std::to_string(row));
+        }
         if (traced(row) || qz_env_on("QZ_M5_DSA_TAP")) save(row, i, name, a);
     }
 
     // Both snapshots use exactly the same joined layout. Capture the old
     // history and state before the mixer overwrites them in place.
     void recurrent_taps(int row, int i, bool before, bool snapshot = false) {
-        std::vector<float> state(2 * NS), history(2 * NH), local(NH);
-        for (int c = 0; c < 2; ++c) {
+        std::vector<float> state(QZ_NC * NS), history(QZ_NC * NH), local(NH);
+        for (int c = 0; c < QZ_NC; ++c) {
             card[c].on();
             M5_HIP(hipMemcpy(state.data() + c * NS, snapshot ? card[c].gdp_snapshot : card[c].layers[i].state, NS * sizeof(float), hipMemcpyDeviceToHost));
             M5_HIP(hipMemcpy(local.data(), snapshot ? card[c].gdp_snapshot + NS : card[c].layers[i].history, NH * sizeof(float), hipMemcpyDeviceToHost));
-            // Time major, join the two halves of each Q, K0..2, V0..2 separately.
+            // Time major, join the shards of each Q, K0..2, V0..2 separately.
             for (int t = 0; t < CONV - 1; ++t) {
                 int offset = t * CHANNELS;
                 for (int p = 0; p < 1 + 2 * R; ++p) {
                     const int width = p <= R ? Q : VO;
-                    std::copy_n(local.data() + offset, width, history.data() + 2 * offset + c * width);
+                    std::copy_n(local.data() + offset, width, history.data() + QZ_NC * offset + c * width);
                     offset += width;
                 }
             }
@@ -233,45 +235,42 @@ struct ref_engine : engine {
     }
 
     void mixer_taps(int row, int i, int pos, int slot = 0, int stride = 0) {
-        replicated(row, i, "attn_norm", card[0].b->xn, card[1].b->xn, D);
+        replicated(row, i, "attn_norm", [](auto & k) { return k.b->xn; }, D);
         if (hp.layers[i].recurrent()) {
             recurrent_taps(row, i, false);
         } else {
             // Include the newly written row so replay can verify its projection
             // and FP16 rounding before using the prefix for attention.
-            const auto & a = card[0].layers[i].cache;
-            const auto & b = card[1].layers[i].cache;
-            auto gather = [&](const char * name, auto x, auto y, int width) {
+            auto gather = [&](const char * name, auto member, int width) {
                 std::vector<__half> data((pos+1)*width), other(data.size());
-                for (int c : {0,1}) {
+                for (int c = 0; c < QZ_NC; ++c) {
                     card[c].on();
+                    auto src = card[c].layers[i].cache.*member;
                     card[c].runs(pos+1, [&](int t, int p, int n) {
-                        M5_HIP(hipMemcpy((c ? other : data).data()+t*width, (c ? y : x)+p,
-                                         n*sizeof(*x), hipMemcpyDeviceToHost));
+                        M5_HIP(hipMemcpy((c ? other : data).data()+t*width, src+p,
+                                         n*sizeof(*src), hipMemcpyDeviceToHost));
                     });
+                    if (c && memcmp(data.data(), other.data(), data.size()*sizeof(__half)))
+                        throw std::runtime_error(std::string(name) + " differs across cards");
                 }
-                if (memcmp(data.data(), other.data(), data.size()*sizeof(__half)))
-                    throw std::runtime_error(std::string(name) + " differs across cards");
                 if (traced(row) || qz_env_on("QZ_M5_DSA_TAP")) save(row, i, name, data);
             };
-            gather("key", a.key, b.key, HD);
-            gather("value", a.value, b.value, HD);
-            gather("indexer_key", a.index, b.index, IDX_DIM);
+            gather("key", &ref_kv::key, HD);
+            gather("value", &ref_kv::value, HD);
+            gather("indexer_key", &ref_kv::index, IDX_DIM);
             if (pos + 1 > INDEX_K) {
                 auto scores = [&](engine_card & k) { return stride ? k.dsa_scores+slot*stride : k.index_scores; };
                 auto ids = [&](engine_card & k) { return stride ? k.dsa_ids+slot*INDEX_K : k.index_ids; };
-                replicated(row, i, "indexer_score", scores(card[0]), scores(card[1]), pos + 1);
-                replicated(row, i, "indexer_top_k", ids(card[0]), ids(card[1]), INDEX_K);
+                replicated(row, i, "indexer_score", scores, pos + 1);
+                replicated(row, i, "indexer_top_k", ids, INDEX_K);
             }
         }
     }
 
     void router_taps(int row, int i) {
-        auto * a = card[0].b;
-        auto * b = card[1].b;
-        replicated(row, i, "ffn_moe_topk", a->ids, b->ids, USED);
-        replicated(row, i, "ffn_moe_weights_norm", a->norm_weight, b->norm_weight, USED);
-        replicated(row, i, "ffn_moe_weights_scaled", a->scaled_weight, b->scaled_weight, USED);
+        replicated(row, i, "ffn_moe_topk", [](auto & k) { return k.b->ids; }, USED);
+        replicated(row, i, "ffn_moe_weights_norm", [](auto & k) { return k.b->norm_weight; }, USED);
+        replicated(row, i, "ffn_moe_weights_scaled", [](auto & k) { return k.b->scaled_weight; }, USED);
     }
 
     // All-row taps for the last chunk only. Save the joined head output
@@ -281,9 +280,9 @@ struct ref_engine : engine {
             for (auto & k : card) k.b = k.rows+t;
             mixer_taps(t, i, start+t, t-first, start+first+n);
             constexpr int width = LOCAL_Q * HD;
-            std::vector<float> data(2*width);
+            std::vector<float> data(QZ_NC*width);
             for (bool old : {false, true}) {
-                for (int c = 0; c < 2; ++c) {
+                for (int c = 0; c < QZ_NC; ++c) {
                     auto & k = card[c];
                     k.on();
                     const float * y = old ? k.b->two_pass : check ? k.b->online : k.b->heads;
@@ -298,7 +297,7 @@ struct ref_engine : engine {
         for (int t = 0; t < m; ++t) {
             for (auto & k : card) k.b = k.rows+t;
             if (output && hp.layers[i].n_ff_exp) router_taps(t, i);
-            replicated(t, i, output ? "l_out" : "l_in", card[0].b->streams, card[1].b->streams, HC*D);
+            replicated(t, i, output ? "l_out" : "l_in", [](auto & k) { return k.b->streams; }, HC*D);
         }
     }
 
@@ -325,26 +324,27 @@ struct ref_engine : engine {
     }
 
     int head(int row) {
-        for (int c = 0; c < 2; ++c) { card[c].on(); card[c].output(c, hp.rms_eps); }
+        for (int c = 0; c < QZ_NC; ++c) { card[c].on(); card[c].output(c, hp.rms_eps); }
         return merge_head(row);
     }
 
     int merge_head(int row) {
         link.winners();
-        ref_choice choices[2];
-        for (int c = 0; c < 2; ++c) {
+        ref_choice choices[QZ_NC];
+        for (int c = 0; c < QZ_NC; ++c) {
             auto & k = card[c];
             k.on();
             M5_HIP(hipMemcpy(&choices[c], &k.winner->merged, sizeof(ref_choice), hipMemcpyDeviceToHost));
             link.check(c);
         }
-        if (memcmp(choices, choices + 1, sizeof(ref_choice)) || choices[0].id >= VOCAB)
-            throw std::runtime_error("invalid or unequal merged argmax");
+        for (int c = 1; c < QZ_NC; ++c)
+            if (memcmp(choices, choices + c, sizeof(ref_choice)) || unsigned(choices[0].id) >= VOCAB)
+                throw std::runtime_error("invalid or unequal merged argmax");
         ++checked_argmax;
         if (!tap_dir.empty() && row >= 0) {
-            if (traced(row)) replicated(row, -1, "result_norm", card[0].b->xn, card[1].b->xn, D);
+            if (traced(row)) replicated(row, -1, "result_norm", [](auto & k) { return k.b->xn; }, D);
             std::vector<float> logits(VOCAB);
-            for (int c = 0; c < 2; ++c) {
+            for (int c = 0; c < QZ_NC; ++c) {
                 card[c].on();
                 M5_HIP(hipMemcpy(logits.data() + c * LOCAL_VOCAB, card[c].logits,
                                  LOCAL_VOCAB * sizeof(float), hipMemcpyDeviceToHost));
@@ -370,7 +370,7 @@ struct ref_engine : engine {
         const bool tap = !tap_dir.empty() && traced(row);
         for (int i = 0; i < NL; ++i) {
             if (tap) {
-                replicated(row, i, "l_in", card[0].b->streams, card[1].b->streams, HC * D);
+                replicated(row, i, "l_in", [](auto & k) { return k.b->streams; }, HC * D);
                 if (hp.layers[i].recurrent()) recurrent_taps(row, i, true);
             }
             for (auto & k : card) { k.on(); k.mixer(i, pos, hp); }
@@ -380,18 +380,18 @@ struct ref_engine : engine {
                 for (auto & k : card) { k.on(); k.experts(i, hp); }
                 reduce(LATENT);
                 if (tap) router_taps(row, i);
-                for (int c = 0; c < 2; ++c) { card[c].on(); card[c].finish_moe(i, c, hp.rms_eps); }
+                for (int c = 0; c < QZ_NC; ++c) { card[c].on(); card[c].finish_moe(i, c, hp.rms_eps); }
                 write(i, true);
             } else if (hp.layers[i].n_ff) {
                 for (auto & k : card) { k.on(); k.dense(k.layers[i], hp.rms_eps); }
                 write(i, true);
             }
-            if (trace) for (int c = 0; c < 2; ++c) {
+            if (trace) for (int c = 0; c < QZ_NC; ++c) {
                 card[c].on();
-                M5_HIP(hipMemcpy(trace+(i*2+c)*HC*D, card[c].b->streams, HC*D*sizeof(float), hipMemcpyDeviceToHost));
+                M5_HIP(hipMemcpy(trace+(i*QZ_NC+c)*HC*D, card[c].b->streams, HC*D*sizeof(float), hipMemcpyDeviceToHost));
             }
             if (!tap_dir.empty()) {
-                replicated(row, i, "l_out", card[0].b->streams, card[1].b->streams, HC * D);
+                replicated(row, i, "l_out", [](auto & k) { return k.b->streams; }, HC * D);
                 ++checked_streams;
             }
         }

@@ -2,6 +2,7 @@
 // GGML dependencies. A new order must have implementations on both sides:
 // the CPU-only cases below fail to compile until their dispatch is extended.
 #pragma once
+#include "../../core/nc.h"
 
 namespace m5::order {
 enum class kind { llama_cpu, block32_fma, wy_f32, serial_fma, online_f32, lane32, lane64 };
@@ -10,7 +11,11 @@ enum class kind { llama_cpu, block32_fma, wy_f32, serial_fma, online_f32, lane32
 // each signed byte dot exactly, multiply the two widened half scales,
 // then perform one FP32 FMA into a single accumulator per output.
 
+inline constexpr int splits = QZ_NC;
 inline constexpr kind dense          = kind::block32_fma;  // prefill Q8_0, including its last-row head
+// The TP4 latent-up slice has six Q8 blocks. Its 4-row tile stops
+// after block 5, with precisely the same single FMA chain as TP2.
+inline constexpr kind latent_up_prefill = splits == 4 ? kind::block32_fma : dense;
 // Prompt MXFP4 up and down: exact signed integer dot per 32 weights,
 // then FMA in increasing K-block order with E8M0/2 times the widened
 // Q8_0 scale. Every tile and expert load uses this same single chain.
@@ -20,7 +25,7 @@ inline constexpr kind expert_prefill = kind::block32_fma;
 // activation scale, with separate FP32 roundings. Lane b%64 adds
 // blocks b in order, then reduce XOR 32,16,8,4,2,1.
 // MXFP4 assigns whole blocks of 32 to lanes, including the TP2 down
-// slice of 64 blocks. In both cases visit K in increasing lane strides,
+// slice of 64 blocks (32 on TP4). In both cases visit K in increasing lane strides,
 // then add XOR partners width/2 ... 1. Unused lanes start at +0.
 inline constexpr kind dense_decode   = kind::lane64;
 inline constexpr kind expert_up      = kind::lane32;
@@ -70,7 +75,9 @@ inline constexpr kind attention_dot  = kind::llama_cpu;
 inline constexpr kind softmax_sum    = kind::llama_cpu;
 inline constexpr kind attention_value = kind::llama_cpu;
 inline constexpr kind shared_latent  = kind::llama_cpu;
-inline constexpr kind cross_card     = kind::llama_cpu;  // TP2 split, rank 0 + rank 1
+// FP32 in ascending rank pairs. TP4 adds (0+1) + (2+3) after the
+// pair exchange. Local trees are unchanged, with zero unused lanes.
+inline constexpr kind cross_card     = kind::llama_cpu;
 
 template<kind... Orders>
 inline constexpr bool cpu = ((Orders == kind::llama_cpu) && ...);

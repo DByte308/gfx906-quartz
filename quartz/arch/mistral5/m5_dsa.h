@@ -437,12 +437,12 @@ __device__ __forceinline__ float dsa_swizzle_sum16(float z) {
     return z;
 }
 
-// Shared-KV 8-head sparse MQA attention: 512 threads (8 waves = 8 local Q heads)
+// Shared-KV sparse MQA attention. Eight waves cooperate on K/V loads and
 // share double-buffered padded sK/sV (16.9 KB LDS, 64 VGPR -> 4 W/S = 16 waves/CU).
 // Prefetches next-round IDs in registers so KV buffer loads never stall mid-loop.
 __global__ void __launch_bounds__(512, 2)
 dsa_attn_sparse(ref_kv cache, activations * __restrict__ rows, const int32_t * __restrict__ ids, int kv_cap) {
-    static_assert(HD == 256 && WAVE == 64 && LOCAL_Q == 8 && INDEX_K % 8 == 0);
+    static_assert(HD == 256 && WAVE == 64 && (LOCAL_Q == 8 || LOCAL_Q == 4) && INDEX_K % 8 == 0);
     static_assert(order::mqa_prefill == order::kind::online_f32 && order::online_keys == 4);
     using u32x4 = unsigned int __attribute__((ext_vector_type(4)));
     constexpr int BK = 8, KSTR = HD + 16;
@@ -463,7 +463,9 @@ dsa_attn_sparse(ref_kv cache, activations * __restrict__ rows, const int32_t * _
         s_ids[0][lane] = cache.phys(__builtin_amdgcn_raw_buffer_load_b32(rIDs, unsigned(lane) * 4u, 0u, 0));
 
     float q[8][2];
-    const float * qptr = rows[t].query + h * HD;
+    // All eight waves participate in staging and barriers. At TP4 the
+    // upper four duplicate a valid query but never store a head.
+    const float * qptr = rows[t].query + (h % LOCAL_Q) * HD;
     #pragma unroll
     for (int r = 0; r < 8; ++r) {
         const float2 q2 = *(const float2 *)(qptr + r * 32 + l16 * 2);
@@ -549,15 +551,16 @@ dsa_attn_sparse(ref_kv cache, activations * __restrict__ rows, const int32_t * _
         }
     }
 
+    if (h >= LOCAL_Q) return;
     const float inv = 1.f / sum;
     *(float4 *)(rows[t].heads + h * HD + 4 * lane) =
         make_float4(out[0] * inv, out[1] * inv, out[2] * inv, out[3] * inv);
 }
 
-// Shared-KV 8-head dense causal MQA attention (reverse-order launch for CU balance).
+// Shared-KV dense causal MQA attention (reverse-order launch for CU balance).
 __global__ void __launch_bounds__(512, 2)
 dsa_attn_dense(ref_kv cache, activations * __restrict__ rows, int start, int m, int kv_cap) {
-    static_assert(HD == 256 && WAVE == 64 && LOCAL_Q == 8);
+    static_assert(HD == 256 && WAVE == 64 && (LOCAL_Q == 8 || LOCAL_Q == 4));
     static_assert(order::mqa_prefill == order::kind::online_f32 && order::online_keys == 4);
     using u32x4 = unsigned int __attribute__((ext_vector_type(4)));
     constexpr int BK = 8, KSTR = HD + 16;
@@ -571,7 +574,9 @@ dsa_attn_dense(ref_kv cache, activations * __restrict__ rows, int start, int m, 
     const int n = start + t + 1;
 
     float q[8][2];
-    const float * qptr = rows[t].query + h * HD;
+    // All eight waves participate in staging and barriers. At TP4 the
+    // upper four duplicate a valid query but never store a head.
+    const float * qptr = rows[t].query + (h % LOCAL_Q) * HD;
     #pragma unroll
     for (int r = 0; r < 8; ++r) {
         const float2 q2 = *(const float2 *)(qptr + r * 32 + l16 * 2);
@@ -659,6 +664,7 @@ dsa_attn_dense(ref_kv cache, activations * __restrict__ rows, int start, int m, 
         }
     }
 
+    if (h >= LOCAL_Q) return;
     const float inv = 1.f / sum;
     *(float4 *)(rows[t].heads + h * HD + 4 * lane) =
         make_float4(out[0] * inv, out[1] * inv, out[2] * inv, out[3] * inv);

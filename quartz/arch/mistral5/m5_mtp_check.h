@@ -7,7 +7,7 @@ struct mtp_check : cycle_check {
     struct frame {
         bytes state, history, ties, hidden, logits;
         verify_suffix::kv_row kv[NLA];
-    } before[2], after[2][2], draft[2];
+    } before[QZ_NC], after[2][QZ_NC], draft[QZ_NC];
     std::vector<float> streams[2];
 
     static void recurrent(engine_card & k, frame & f, bool load) {
@@ -43,8 +43,8 @@ struct mtp_check : cycle_check {
     }
 
     mtp_round check(ref_engine & e, int id, int start, int force, int tap, sampling * draws = nullptr) {
-        frame unused[2];
-        for (int c : {0,1}) {
+        frame unused[QZ_NC];
+        for (int c = 0; c < QZ_NC; ++c) {
             auto & k = e.card[c];
             k.on();
             recurrent(k, before[c], false);
@@ -73,7 +73,7 @@ struct mtp_check : cycle_check {
             f.hidden = read(k.b->xn, D*sizeof(float));
             f.logits = read(k.logits, LOCAL_VOCAB*sizeof(float));
         };
-        for (int c : {0,1}) {
+        for (int c = 0; c < QZ_NC; ++c) {
             auto & k = e.card[c];
             k.on();
             output(k, draft[c]);
@@ -81,10 +81,10 @@ struct mtp_check : cycle_check {
         }
         int target[2];
         for (int t : {0,1}) {
-            streams[t].resize(2*NL*HC*D);
+            streams[t].resize(QZ_NC*NL*HC*D);
             const int token = t ? proposal(prediction, target[0], force) : id;
             target[t] = e.token(token, start+t, -1, 1, streams[t].data());
-            for (int c : {0,1}) {
+            for (int c = 0; c < QZ_NC; ++c) {
                 auto & k = e.card[c];
                 auto & f = after[t][c];
                 k.on();
@@ -93,7 +93,7 @@ struct mtp_check : cycle_check {
                 for (int i = 0; i < NL; ++i) kv(k, start+t, i, f, false);
             }
         }
-        for (int c : {0,1}) {
+        for (int c = 0; c < QZ_NC; ++c) {
             auto & k = e.card[c];
             k.on();
             recurrent(k, before[c], true);
@@ -108,7 +108,7 @@ struct mtp_check : cycle_check {
         const auto result = launch_mtp(e, id, start, true, test_id, draws);
         if (prediction != result.draft || (!draws && (target[0] != result.first || target[1] != result.second)))
             throw std::runtime_error("MTP MSCHK winner mismatch");
-        for (int c : {0,1}) {
+        for (int c = 0; c < QZ_NC; ++c) {
             auto & k = e.card[c];
             k.on();
             auto match = [&](const char * label, const void * p, const bytes & b) {
@@ -128,7 +128,7 @@ struct mtp_check : cycle_check {
                 compare(NL,c,"ties",t ? k.suffix->ties : k.ties,f.ties.data(),NL*sizeof(router_ties));
                 for (int i = 0; i < NL; ++i) {
                     compare(i,c,"streams",k.verify_trace+(t*NL+i)*HC*D,
-                            streams[t].data()+(i*2+c)*HC*D,HC*D*sizeof(float));
+                            streams[t].data()+(i*QZ_NC+c)*HC*D,HC*D*sizeof(float));
                     if (!k.layers[i].cache.key) continue;
                     compare_kv(k,c,i,t ? unused[c] : f);
                     if (t) compare(i,c,"candidate KV",k.suffix->kv+i,f.kv+i,sizeof(f.kv[i]));

@@ -57,7 +57,7 @@ inline int ref_engine::nextn(int id, int pos, int tap) {
     const float eps = hp.rms_eps;
     if (tap >= 0) {
         save(tap, NL, "token_pos", std::vector<int>{id, pos});
-        replicated(tap, NL, "previous", card[0].mtp_hidden, card[1].mtp_hidden, D);
+        replicated(tap, NL, "previous", [](auto & k) { return k.mtp_hidden; }, D);
     }
     for (auto & k : card) {
         k.on();
@@ -86,12 +86,12 @@ inline int ref_engine::nextn(int id, int pos, int tap) {
     }
     reduce(LATENT);
     if (tap >= 0) router_taps(tap, NL);
-    for (int c : {0,1}) {
+    for (int c = 0; c < QZ_NC; ++c) {
         card[c].on();
         card[c].finish_moe(NL, c, eps);
     }
     reduce(D);
-    for (int c : {0,1}) {
+    for (int c = 0; c < QZ_NC; ++c) {
         auto & k = card[c];
         k.on();
         auto * b = k.b;

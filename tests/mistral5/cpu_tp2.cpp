@@ -1,10 +1,12 @@
-/* End-to-end TP2 oracle for the P0 CPU build of llama.cpp (574eca8).
+/* End-to-end TP2/TP4 oracle for the P0 CPU build of llama.cpp (574eca8).
    p0=$HOME/projects/mxfp4-mi50/build/nemo/model/p0
    g++ -O2 -std=c++17 -ffp-contract=off -rdynamic -I"$p0/llama/ggml/include" \
        -I"$p0/llama/ggml/src/ggml-cpu" tests/mistral5/cpu_tp2.cpp \
        -L"$p0/cpu/bin" -Wl,-rpath,"$p0/cpu/bin" -lggml-cpu -lggml-base -o build/cpu_tp2
    timeout -k 3s 275s build/cpu_tp2 model.gguf ~/quartz-ref/mistral5/r0 taps boundary
 
+   Add -DQZ_NC=4 and change the output to build/cpu_tp4 for four splits.
+   --greedy8 takes nine predictions (prompt and eight greedy steps).
    Use --chunk for WY, online MQA and ordered MXFP4 during prefill.
    Subsequent decisions use the sequential decode orders.
    --mtp uses the same qa0.greedy and checks eight QZ_M5_MTP_TAP
@@ -197,7 +199,7 @@ bool check_nextn(const model & file, const fs::path & root, const fs::path & tap
     for (int t = 0; t < 8; ++t)
         if (std::memcmp(ggml_get_data_f32(y)+t*VOCAB,load<float>(path(t,"logits"),VOCAB).data(),VOCAB*sizeof(float)))
             throw mismatch("NextN logits at round "+to_string(t));
-    std::puts("PASS CPU TP2 from IDs, eight NextN hidden and logit rows bit-exact");
+    std::printf("PASS CPU TP%d from IDs, eight NextN hidden and logit rows bit-exact\n", order::splits);
     return true;
 }
 
@@ -235,10 +237,11 @@ bool compare(const vector<float> & logits, const fs::path & taps, const prompt &
 
 int main(int argc, char ** argv) {
     const bool mtp = argc == 6 && !std::strcmp(argv[5], "--mtp");
-    const bool generated = mtp || (argc == 6 && !std::strcmp(argv[5], "--greedy"));
+    const bool short_run = argc == 6 && !std::strcmp(argv[5], "--greedy8");
+    const bool generated = mtp || short_run || (argc == 6 && !std::strcmp(argv[5], "--greedy"));
     const bool chunk = generated || (argc == 6 && !std::strcmp(argv[5], "--chunk"));
     if (argc != 5 && !chunk) {
-        std::fprintf(stderr, "usage: cpu_tp2 model.gguf id-dir tap-dir qa0|qa1|code|boundary [--chunk|--greedy|--mtp]\n");
+        std::fprintf(stderr, "usage: cpu_tp%d model.gguf id-dir tap-dir qa0|qa1|code|boundary [--chunk|--greedy|--greedy8|--mtp]\n", order::splits);
         return 2;
     }
     try {
@@ -247,17 +250,17 @@ int main(int argc, char ** argv) {
         auto p = lookup(argv[4]);
         vector<int32_t> greedy;
         if (generated) {
-            if (p.name != "qa0") throw std::runtime_error("--greedy and --mtp expect qa0");
-            p.rows = 33;
+            if (p.name != "qa0") throw std::runtime_error("greedy and MTP checks expect qa0");
+            p.rows = short_run ? 9 : 33;
             greedy = load<int32_t>(fs::path(argv[3]) / "qa0.greedy", p.rows);
         }
         model file(argv[1]);
         bool ok = mtp ? check_nextn(file, argv[2], argv[3], p, greedy)
                       : compare(infer(file, argv[2], p, chunk, greedy), argv[3], p, greedy);
-        std::printf("Elapsed %.3f s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
+        std::printf("CPU TP%d elapsed %.3f s\n", order::splits, std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
         return ok ? 0 : 1;
     } catch (const std::exception & e) {
-        std::fprintf(stderr, "cpu_tp2: %s\n", e.what());
+        std::fprintf(stderr, "cpu_tp%d: %s\n", order::splits, e.what());
         return 2;
     }
 }

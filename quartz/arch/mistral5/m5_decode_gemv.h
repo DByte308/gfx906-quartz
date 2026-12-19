@@ -1,15 +1,15 @@
 // Decode and multi-row verification contractions, included inside m5. One cooperative grid supplies
-// all 10 router ranks on both cards. Every store has a single owner.
+// all 10 router ranks on all cards. Every store has a single owner.
 #pragma once
 #pragma clang fp contract(off)
 
 struct alignas(16) cycle_input {
-    unsigned char q[LOCAL_FF];
-    float d[LOCAL_FF/32];
+    unsigned char q[PACK_COLS];
+    float d[PACK_COLS/32];
 };
 
 // The same field in consecutive activation rows, exchange rows or
-// contiguous vocabulary halves. Strides are in bytes.
+// contiguous vocabulary shards. Strides are in bytes.
 template<class F>
 __device__ __forceinline__ F * cycle_at(F * p, int t, size_t stride = sizeof(cycle_activations)) {
     return reinterpret_cast<F *>(reinterpret_cast<uintptr_t>(p) + t*stride);
@@ -19,7 +19,7 @@ __device__ __forceinline__ F * cycle_at(F * p, int t, size_t stride = sizeof(cyc
 // the scale tail for the shared kernel's final (masked) 1024-byte load.
 template<int K, int T>
 __device__ __forceinline__ void cycle_stage(cycle_input (&sm)[T], const cycle_activations * b) {
-    static_assert(K <= LOCAL_FF && K%32 == 0);
+    static_assert(K <= PACK_COLS && K%32 == 0);
     __syncthreads();
     #pragma unroll
     for (int t = 0; t < T; ++t) {

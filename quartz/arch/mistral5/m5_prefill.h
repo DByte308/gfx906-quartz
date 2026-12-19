@@ -84,7 +84,7 @@ finish_sum_3072(activations * __restrict__ rows, exchange_row * x, incoming in, 
             hc_vec update;
             if constexpr (!Shortcut) {
                 const hc_vec a = hc_load(part, off), b = hc_load(peer, off);
-                update = rank ? b + a : a + b;
+                update = (rank & (QZ_NC/2)) ? b + a : a + b;
             }
             const hc_vec s0 = hc_load(streams, off);
             const hc_vec s1 = hc_load(streams, off + D*4);
@@ -151,7 +151,7 @@ finish_latent(activations * rows, const exchange_row * x, incoming in, int rank,
             hc_vec a, b;
             __builtin_memcpy(&a, x[t].part + j*4, 16);
             __builtin_memcpy(&b, in.data + t*in.stride + j*4, 16);
-            v[i] = rank ? b + a : a + b;
+            v[i] = (rank & (QZ_NC/2)) ? b + a : a + b;
             squares[r][j] = v[i] * v[i];
         }
     }
@@ -182,7 +182,7 @@ struct prefill_chunk {
     int mid = -1;     // stage the prefix before this chunk row
     bool stage = false; // also compute the prediction past the live P-1 snapshot
     bool last, dsa_tap, tap, profile;
-    dense_panel panels[2];
+    std::vector<dense_panel> panels;
     const bool stages = qz_env_on("QZ_M5_PROFILE");
     double exchange_ms = 0, send_ms = 0;
     const bool profile_gdp = stages || qz_env_on("QZ_M5_GDP_PROFILE");
@@ -203,18 +203,20 @@ struct prefill_chunk {
         : e(engine), aborted(flag), start(pos), m(count), last(final),
           dsa_tap(last && !e.tap_dir.empty() && qz_env_on("QZ_M5_DSA_TAP")),
           tap(last && !e.tap_dir.empty() && !dsa_tap),
-          profile(qz_env_on("QZ_M5_GEMM_PROFILE")), panels{{e.card[0], m, check}, {e.card[1], m, check}} {
+          profile(qz_env_on("QZ_M5_GEMM_PROFILE")) {
+        panels.reserve(QZ_NC);
+        for (auto & k : e.card) panels.emplace_back(k, m, check);
         if (dsa_tap && dsa == dsa_mode::fast)
             throw std::runtime_error("DSA taps require check or r1 mode");
     }
 
-    // Opt-in timing barriers measure the wall share of both cards together,
+    // Opt-in timing barriers measure the wall share of all cards together,
     // including packing. No validation or timing waits on the normal path.
     template<class F>
     void dense(F f) {
         if (stages || profile) e.sync();
         const auto begin = stages || profile ? clock::now() : clock::time_point{};
-        for (int c = 0; c < 2; ++c) {
+        for (int c = 0; c < QZ_NC; ++c) {
             e.card[c].on();
             f(panels[c], c);
         }
@@ -227,13 +229,13 @@ struct prefill_chunk {
     void reduce(int i, bool ffn, int width) {
         if (stages) e.sync();
         const auto begin = stages ? clock::now() : clock::time_point{};
-        incoming in[2];
+        incoming in[QZ_NC];
         e.link.send(m, width, in);
         if (stages) {
             e.sync();
             send_ms += std::chrono::duration<double, std::milli>(clock::now()-begin).count();
         }
-        for (int c : {0,1}) {
+        for (int c = 0; c < QZ_NC; ++c) {
             auto & k = e.card[c];
             k.on();
             const auto & l = k.layers[i];
@@ -299,9 +301,9 @@ struct prefill_chunk {
         // head panels to locate the first Q8 rounding changes.
         const bool pair = mode == gdp_path::local && i == 0 && heads;
         if (!tap || start || (!pair && !qz_env_on("QZ_M5_GDP_TAP"))) return;
-        const int width = heads ? VO : HC*D, stride = heads ? 2*VO : width;
+        const int width = heads ? VO : HC*D, stride = heads ? QZ_NC*VO : width;
         std::vector<float> data(m*stride);
-        for (int c = 0; c < (heads ? 2 : 1); ++c) {
+        for (int c = 0; c < (heads ? QZ_NC : 1); ++c) {
             auto & k = e.card[c];
             k.on();
             ref_check(hipMemcpy2D(data.data()+c*width, stride*sizeof(float),
@@ -361,8 +363,8 @@ struct prefill_chunk {
                                          hipMemcpyDeviceToDevice), "save WY group");
         }
         if (mode == gdp_path::check || mode == gdp_path::local) {
-            std::vector<float> local(mode == gdp_path::local ? 2*NS : 0);
-            for (int c = 0; c < 2; ++c) {
+            std::vector<float> local(mode == gdp_path::local ? QZ_NC*NS : 0);
+            for (int c = 0; c < QZ_NC; ++c) {
                 auto & k = e.card[c];
                 k.on();
                 auto l = k.layers[i];
@@ -633,7 +635,7 @@ struct prefill_chunk {
             const auto & l = p.k.layers[i];
             auto * b = p.k.rows;
             if (moe) {
-                p.pack(b->latent + c * (LATENT/2), LATENT/2);
+                p.pack(b->latent + c * (LOCAL_LATENT), LOCAL_LATENT);
                 p.project(i, "latent_up", l.latent_up, b->latent_part);
             }
             p.pack(b->xn, D);
@@ -672,7 +674,7 @@ struct prefill_chunk {
             }
         });
         if (!last) return -1;
-        for (int c = 0; c < 2; ++c) {
+        for (int c = 0; c < QZ_NC; ++c) {
             auto & k = e.card[c];
             k.on();
             if (!panels[c].check) {
@@ -685,7 +687,7 @@ struct prefill_chunk {
         if (!draws) return e.merge_head(0);
         if (!e.tap_dir.empty()) e.merge_head(0); // retain the diagnostic logit tap
         const int id = draws->pick(e, start+m);
-        for (int c : {0,1}) { e.card[c].on(); e.link.check(c); }
+        for (int c = 0; c < QZ_NC; ++c) { e.card[c].on(); e.link.check(c); }
         return id;
     }
 
@@ -700,7 +702,7 @@ struct prefill_chunk {
         }
         for (int i = 0; i < NL; ++i) {
             if (aborted) throw cancelled{};
-            if (tap) e.replicated(0, i, "l_in", e.card[0].b->streams, e.card[1].b->streams, HC*D);
+            if (tap) e.replicated(0, i, "l_in", [](auto & k) { return k.b->streams; }, HC*D);
             const bool trace = dsa_tap && !e.hp.layers[i].recurrent();
             if (trace) e.mqa_stream_taps(i, m, false);
             if (e.hp.layers[i].recurrent()) gdp_tap(i, "gdp_in");
@@ -711,7 +713,7 @@ struct prefill_chunk {
             else if (l.n_ff) ffn(i, false, false);
             if (trace) e.mqa_stream_taps(i, m, true);
             if (l.recurrent()) gdp_tap(i, "gdp_out");
-            if (tap) e.replicated(0, i, "l_out", e.card[0].b->streams, e.card[1].b->streams, HC*D);
+            if (tap) e.replicated(0, i, "l_out", [](auto & k) { return k.b->streams; }, HC*D);
         }
         if (dsa == dsa_mode::check)
             fprintf(stderr, "mistral5: MQA %d blocks/card start=%d rows=%d sparse=%d heads, FP16 caches, scores and ordered IDs bit-exact vs R1\n",

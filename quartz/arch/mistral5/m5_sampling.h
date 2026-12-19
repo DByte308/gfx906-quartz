@@ -11,7 +11,7 @@ struct sampling {
         for (auto * s : {&target, &draft}) {
             s->set(&spec);
             s->keyed = keyed;
-            s->ncard = 2;
+            s->ncard = QZ_NC;
         }
         // As in qwen4, only the optional stateful sampler needs a
         // separate draft RNG. Keyed draws use spec.seed for both.
@@ -19,7 +19,7 @@ struct sampling {
     }
 
     // The indexer tile is dead after the head projection on this
-    // stream. Its next use follows the blocking readback on both cards.
+    // stream. Its next use follows the blocking readback on all cards.
     static float2 * candidates(engine_card & k) {
         static_assert(count*sizeof(float2) <= INDEX_K*sizeof(*k.index_ids));
         return reinterpret_cast<float2 *>(k.index_ids);
@@ -31,7 +31,7 @@ struct sampling {
         std::vector<std::pair<float,int>> all;
         all.reserve(VOCAB);
         std::vector<float> logits(LOCAL_VOCAB);
-        for (int c : {0,1}) {
+        for (int c = 0; c < QZ_NC; ++c) {
             auto & k = e.card[c];
             k.on();
             const float * src = proposal ? k.draft_logits : k.logits + row*LOCAL_VOCAB;
@@ -56,14 +56,14 @@ struct sampling {
     // the restored prefix. row selects a target logit plane, not a key.
     int pick(ref_engine & e, int pos, bool proposal = false, int row = 0) {
         auto & s = proposal ? draft : target;
-        for (int c : {0,1}) {
+        for (int c = 0; c < QZ_NC; ++c) {
             auto & k = e.card[c];
             k.on();
             const float * src = proposal ? k.draft_logits : k.logits + row*LOCAL_VOCAB;
             qz_topk_rows<<<QZ_TOPK_NB,256>>>(src, LOCAL_VOCAB, c*LOCAL_VOCAB, candidates(k));
             ref_check(hipGetLastError(), "sample top-k");
         }
-        for (int c : {0,1}) {
+        for (int c = 0; c < QZ_NC; ++c) {
             auto & k = e.card[c];
             k.on();
             s.tk[c].resize(count);

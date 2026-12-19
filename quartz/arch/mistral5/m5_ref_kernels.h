@@ -1,16 +1,23 @@
-// Mistral5 R1, one token and two cards. Included inside namespace m5 after
+// Mistral5 R1, one token, all cards. Included inside namespace m5 after
 // m5_hparams.h. Dot products and recurrent state are FP32. The RMS,
 // softmax and router sums follow the CPU's ggml_float accumulation. Only explicit
 // fmaf operations contract.
 #pragma once
 #pragma clang fp contract(off)
+// xchg includes the decode GEMV definitions. Keep their two multiplies
+// and addition separately rounded, as in the CPU replay.
+#include "kernels/xchg.h"
 
-constexpr int HEADS = GROUPS / 2, V = INNER / GROUPS;
+constexpr int HEADS = GROUPS / QZ_NC, V = INNER / GROUPS;
 constexpr int Q = HEADS * STATE, VO = HEADS * V;
 constexpr int QK = (1 + R) * Q, CHANNELS = QK + R * VO;
-constexpr int LOCAL_FF = FF / 2, WAVE = 64;
-constexpr int LOCAL_EXP = FF_EXP / 2, USED = 10, LOCAL_Q = HQ / 2;
-constexpr int INDEX_K = 2048, LOCAL_VOCAB = VOCAB / 2;
+constexpr int LOCAL_FF = FF / QZ_NC, WAVE = 64;
+constexpr int LOCAL_EXP = FF_EXP / QZ_NC, USED = 10, LOCAL_Q = HQ / QZ_NC;
+constexpr int INDEX_K = 2048, LOCAL_VOCAB = VOCAB / QZ_NC;
+
+constexpr int LOCAL_LATENT = LATENT / QZ_NC;
+// NextN packs the full embedding and previous hidden together even at TP4.
+constexpr int PACK_COLS = std::max(LOCAL_FF, 2*D);
 
 struct q8_matrix {
     const int8_t * values;
@@ -19,8 +26,8 @@ struct q8_matrix {
 };
 
 struct q8_input {
-    int8_t values[LOCAL_FF];
-    float scales[LOCAL_FF / 32];  // exact FP32 expansion of the rounded Q8_0 scale
+    int8_t values[PACK_COLS];
+    float scales[PACK_COLS / 32];  // exact FP32 expansion of the rounded Q8_0 scale
 };
 
 // One pinned Q8_0 row. Expand each half scale, multiply by its signed byte
@@ -680,7 +687,7 @@ __global__ void ref_expert_sum(const float * down, const float * scaled, float *
     }
 }
 
-// Each lane scans increasing IDs in its vocabulary half, stride 64.
+// Each lane scans increasing IDs in its vocabulary shard, stride 64.
 // Compare XOR partners 32..1, always taking the smaller global ID on ties.
 __global__ void ref_argmax(const float * logits, int base, ref_choice * winner) {
     ref_choice best{-INFINITY, VOCAB};
@@ -690,7 +697,9 @@ __global__ void ref_argmax(const float * logits, int base, ref_choice * winner) 
     if (!threadIdx.x) *winner = best;
 }
 
-// Each card compares rank 0 with rank 1 by score, then lower token ID.
+// Each hop compares by score, then lower token ID.
 __global__ void ref_merge(const ref_choice * first, const ref_choice * second, ref_choice * result) {
-    *result = better(*first, *second);
+    auto best = *first;
+    qz_xfold(best.score, best.id, second->score, second->id);
+    *result = best;
 }
