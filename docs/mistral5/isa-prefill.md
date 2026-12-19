@@ -1,7 +1,27 @@
-# Mistral5 prefill kernels: ISA iteration (Antigravity)
+# Mistral5 prefill kernels: ISA iteration, round 2 (Codex)
 
 Side track, parallel to the main step loop. Plan: `docs/mistral5-plan.md` (read the roles, git,
 test rules, correctness checks and the decision log first).
+
+## Round 2 (Codex, taking over from Antigravity)
+
+- Round 1 (Antigravity, branch `mistral5-isa`) is merged into `mistral5` as of step 06d: router,
+  Q8 GEMM + projection fusions, pack, MoE 4-bucket MMQ, DSA attention/indexer/select, GDP.
+  Cold prefill is now **1,935 / 1,818 / 1,575 tok/s** at 2,048 / 4,096 / 54,588.
+- This worktree is now on branch **`mistral5-isa2`**, cut from `mistral5` at `c031566` (end of
+  06d: paged K/V, workspace arena, in-chunk GDP checkpoints are in). Kernels must keep working
+  with those: DSA reads through the page table, the GDP scan writes the checkpoint stage copy,
+  new buffers are charged in the arena and the preflight.
+- Antigravity's unfinished work: commit `4bd16f7` on `mistral5-isa`, a `finish_sum_3072`
+  exchange kernel, **unverified**. Start there: the exchange (push + finish ≈ 196 ms per chunk)
+  is now among the largest stages. Re-profile first (`QZ_M5_PROFILE=1`) to get the current
+  stage table, then go by size.
+- Antigravity's harness is in `build/isa/` (benchmarks, `full_gate`, `audit.py`,
+  `check_gpu.sh`); reuse it, fix it if it doesn't match the merged code.
+- The other Codex session is building MTP (stage 7) in `/home/iacopo/projects/gfx906-quartz-mistral5`
+  on `mistral5` and runs whole-model tests on both cards: the GPU rule below applies to you
+  the same way. Never touch that worktree.
+- Wherever the brief below says `mistral5-isa`, read `mistral5-isa2`.
 
 ## Brief
 
@@ -70,4 +90,4 @@ with their measured or estimated gains.
 
 ## Report
 
-_(Antigravity appends here.)_
+_(Codex appends here.)_
