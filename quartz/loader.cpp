@@ -40,17 +40,22 @@ bool qz_loader::plan(const qz_gguf & g, int card) {
         ts[t].src_ne0 = ts[t].ne0;
         ts[t].src_ne1 = ts[t].ne1;
         ts[t].slice = {};
+        const bool mx = ts[t].type == GGML_TYPE_MXFP4;
+        if (mx && ts[t].ne0 % 32) {
+            fprintf(stderr, "qz_loader: incomplete MXFP4 block in %s\n", ts[t].name.c_str());
+            return false;
+        }
         if (card >= 0 && slice && slice(ts[t].name.c_str(), card, ts[t].ne1, ts[t].slice)) {
-            if (ts[t].type != GGML_TYPE_Q8_0 && ts[t].type != GGML_TYPE_F32) {
+            if (!mx && ts[t].type != GGML_TYPE_Q8_0 && ts[t].type != GGML_TYPE_F32) {
                 fprintf(stderr, "qz_loader: cannot slice %s (type)\n", ts[t].name.c_str()); return false;
             }
-            const int64_t cu = ts[t].type == GGML_TYPE_Q8_0 ? 32 : 1;
+            const int64_t cu = ts[t].type == GGML_TYPE_F32 ? 1 : 32;
             if (!ts[t].slice.cols.empty()) ts[t].ne0 = (int64_t) ts[t].slice.cols.size() * cu;
             if (!ts[t].slice.rows.empty()) ts[t].ne1 = (int64_t) ts[t].slice.rows.size();
             for (int32_t r : ts[t].slice.rows) if ((r < 0 && r != QZ_SLICE_ZERO) || r >= ts[t].src_ne1) { fprintf(stderr, "qz_loader: bad row map %s\n", ts[t].name.c_str()); return false; }
             for (int32_t cc : ts[t].slice.cols) if (cc < 0 || cc * cu >= ts[t].src_ne0) { fprintf(stderr, "qz_loader: bad col map %s\n", ts[t].name.c_str()); return false; }
         }
-        ts[t].vstride = ts[t].ne0;
+        ts[t].vstride = mx ? ts[t].ne0 / 2 : ts[t].ne0;
         ts[t].shared = skip && skip(ts[t].name.c_str());
         ts[t].host = !ts[t].shared && host && host(ts[t].name.c_str());
         if (!ts[t].shared) (ts[t].host ? host_bytes : need_bytes) += ts[t].bytes();
@@ -199,12 +204,19 @@ struct load_pool {
     }
 };
 
+// Bytes of scales per row in the two-plane formats, zero for raw tensors.
+int64_t scale_stride(const qz_dev_tensor & t) {
+    if (t.type == GGML_TYPE_Q8_0) return t.ne0 / 16;
+    if (t.type == GGML_TYPE_MXFP4) return t.ne0 / 32;
+    return 0;
+}
+
 bool pin_host_weight(qz_dev_tensor & t) {
     // Mapped and portable so every GPU can read the owner's copy.
     const unsigned flags = hipHostMallocPortable | hipHostMallocMapped;
-    if (t.type == GGML_TYPE_Q8_0) {
+    if (const int64_t ss = scale_stride(t)) {
         CHECK(qz_host_alloc(&t.vals, (size_t)(t.vstride * t.ne1), flags));
-        CHECK(qz_host_alloc(&t.scal, (size_t)(t.ne0 * t.ne1 / 16), flags));
+        CHECK(qz_host_alloc(&t.scal, (size_t)(ss * t.ne1), flags));
     } else {
         CHECK(qz_host_alloc(&t.vals, (size_t) t.bytes(), flags));
     }
@@ -231,9 +243,9 @@ bool allocate_vram_weights(qz_loader & L, allocation_timing * timing) {
         if (t.shared || t.host) continue;
         const char * role = t.name == "token_embd.weight" ? "embd" : t.name == "output.weight" ? "head" : "weights";
         const auto start = timing ? load_clock::now() : load_clock::time_point{};
-        if (t.type == GGML_TYPE_Q8_0) {
+        if (const int64_t ss = scale_stride(t)) {
             CHECK(qz_dmalloc(&t.vals, (size_t)(t.vstride * t.ne1), role));
-            CHECK(qz_dmalloc(&t.scal, (size_t)(t.ne0 * t.ne1 / 16), role));
+            CHECK(qz_dmalloc(&t.scal, (size_t)(ss * t.ne1), role));
         } else {
             CHECK(qz_dmalloc(&t.vals, (size_t) t.bytes(), role));
         }
@@ -334,7 +346,8 @@ struct weight_upload {
             if (len) acc ^= p[len - 1];
             (void) acc;
         };
-        if (d.type != GGML_TYPE_Q8_0) {
+        const int64_t SS = scale_stride(d);
+        if (!SS) {
             const size_t nb = (size_t) d.bytes();
             for (size_t o = 0; o < nb; o += CHUNK) {
                 const size_t n = std::min(CHUNK, nb - o);
@@ -363,35 +376,49 @@ struct weight_upload {
             }
             return true;
         }
-        // Q8_0: repack selected blocks directly into the pinned values and
-        // scales. A contiguous column slice is just a narrower source row.
-        const int64_t src_raw = (d.src_ne0 / 32) * 34;
-        const int64_t batch = std::max<int64_t>(1, std::min<int64_t>(N, (int64_t)(CHUNK / (size_t)(VS + K / 16))));
+        // Both formats slice columns in whole 32-weight blocks. Stage the
+        // two planes together, then submit each to its own compact destination.
+        const bool mx = d.type == GGML_TYPE_MXFP4;
+        const int64_t block_bytes = mx ? 17 : 34;
+        const int64_t src_raw = (d.src_ne0 / 32) * block_bytes;
+        if ((size_t)(VS + SS) > CHUNK && !d.host) {
+            fprintf(stderr, "quantized row too big %s\n", d.name.c_str());
+            return false;
+        }
+        const int64_t batch = std::max<int64_t>(1, std::min<int64_t>(N, (int64_t)(CHUNK / (size_t)(VS + SS))));
         const auto & cols = d.slice.cols;
         const bool contiguous = std::adjacent_find(cols.begin(), cols.end(),
                 [](int32_t a, int32_t b) { return b != a + 1; }) == cols.end();
-        const size_t col_offset = cols.empty() ? 0 : (size_t) cols.front() * 34;
+        const size_t col_offset = cols.empty() ? 0 : (size_t) cols.front() * block_bytes;
         for (int64_t r = 0; r < N; r += batch) {
             const int64_t nr = std::min(batch, N - r);
             auto * dst_vals = (uint8_t *) d.vals + r * VS;
-            auto * dst_scal = (uint8_t *) d.scal + r * K / 16;
+            auto * dst_scal = (uint8_t *) d.scal + r * SS;
             // Host tensors already have a CPU-writable pinned destination.
             uint8_t * buf = d.host ? host_vals + r * VS : take();
             if (!buf) return false;
-            uint32_t * vals = (uint32_t *) buf;
-            uint16_t * scal = (uint16_t *)(d.host ? host_scal + r * K / 16 : buf + nr * VS);
-            if (VS != K) memset(buf, 0, (size_t)(nr * VS));
+            uint8_t * scal = d.host ? host_scal + r * SS : buf + nr * VS;
+            if (!mx && VS != K) memset(buf, 0, (size_t)(nr * VS));
             auto repack_range = [&](int64_t i0, int64_t i1) {
                 for (int64_t i = i0; i < i1; i++) {
                     const int64_t sr = d.slice.rows.empty() ? r + i : d.slice.rows[r + i];
+                    uint8_t * v = buf + i * VS;
+                    uint8_t * e = scal + i * SS;
                     if (sr == QZ_SLICE_ZERO) {
-                        memset(vals + i * (VS / 4), 0, (size_t) K);
-                        memset(scal + i * (K / 32), 0, (size_t)(K / 16));
+                        memset(v, mx ? qz_low2::pack[0] : 0, (size_t) VS);
+                        memset(e, 0, (size_t) SS);
                         continue;
                     }
                     const uint8_t * srow = src + sr * src_raw;
-                    uint32_t * row_vals = vals + i * (VS / 4);
-                    uint16_t * row_scales = scal + i * (K / 32);
+                    if (mx) {
+                        for (int64_t b = 0; b < SS; ++b) {
+                            const int64_t sb = cols.empty() ? b : cols[b];
+                            qz_repack_mxfp4_block(srow + sb * 17, v + b * 16, e + b);
+                        }
+                        continue;
+                    }
+                    auto * row_vals = (uint32_t *) v;
+                    auto * row_scales = (uint16_t *) e;
                     if (contiguous) {
                         qz_repack_row_q8(srow + col_offset, (int) K, row_vals, row_scales);
                     } else {
@@ -420,8 +447,8 @@ struct weight_upload {
             }
             if (d.slice.rows.empty()) file.discard_before(off + (r + nr) * src_raw, discard_page);
             if (d.host) continue;
-            if (!submit(dst_vals, vals, (size_t)(nr * VS)) ||
-                !submit(dst_scal, scal, (size_t)(nr * K / 16))) return false;
+            if (!submit(dst_vals, buf, (size_t)(nr * VS)) ||
+                !submit(dst_scal, scal, (size_t)(nr * SS))) return false;
             CHECK(hipEventRecord(ev[cur], st));
         }
         return true;
