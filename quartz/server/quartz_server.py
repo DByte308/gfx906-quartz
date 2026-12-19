@@ -309,7 +309,13 @@ class Engine:
         buf = (ctypes.c_int32 * 64)()
         n = L.qz_tok_eog(self.tok, buf, 64)
         self.eog = list(buf[:n])
-        self.ctx = L.qz_create(model.encode(), max_ctx, 0, 1)   # Qwen MTP: adaptive rows, slack 1
+        # Keep the historical default when loading an older library.
+        if max_ctx is None and hasattr(L, "qz_create_default"):
+            L.qz_create_default.restype = ctypes.c_void_p
+            L.qz_create_default.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_int]
+            self.ctx = L.qz_create_default(model.encode(), 0, 1)
+        else:
+            self.ctx = L.qz_create(model.encode(), 262144 if max_ctx is None else max_ctx, 0, 1)
         if not self.ctx:
             raise RuntimeError("engine load failed")
         self.max_ctx = L.qz_max_ctx(self.ctx)
@@ -2159,7 +2165,7 @@ def main():
                     help="cards in tensor parallel: 2, or 4 with a `make tp4` library (every GPU pair needs P2P)")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8090)
-    ap.add_argument("--max-ctx", type=int, default=262144, help="context length, at least 1024")
+    ap.add_argument("--max-ctx", type=int, help="context length, at least 1024 (default depends on the model)")
     ap.add_argument("--temp", type=float, default=None,
                     help="default temperature (0 = greedy); Inkling: 0.6, anything else: 1.0")
     ap.add_argument("--top-k", type=int, default=20, help="default top-k (1..64 when sampling)")
@@ -2176,7 +2182,7 @@ def main():
                     help="default chat-template reasoning_effort when the request names none (none: thinking off, "
                          "the answer opens directly; template: the template's own)")
     args = ap.parse_args()
-    if args.max_ctx < 1024:
+    if args.max_ctx is not None and args.max_ctx < 1024:
         ap.error("--max-ctx must be at least 1024")
     Handler.key = api_key()                  # read before the model load: a key file that is unreadable fails here, not minutes later
     if Handler.key is None and args.host not in ("127.0.0.1", "localhost", "::1"):

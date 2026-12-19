@@ -31,6 +31,8 @@ typedef bool (*qz_emit_cb)(void * user, const int32_t * toks, int n);
 // slot_t: Qwen MTP rows per round, 3, 4 or 0 for adaptive; adapt_slack: the adaptive depth
 // slack (the server passes 0 and 1). Other models ignore both.
 qz_ctx * qz_create(const char * model, int max_ctx, int slot_t, int adapt_slack);
+// Use the registered context default, as when the server omits --max-ctx.
+qz_ctx * qz_create_default(const char * model, int slot_t, int adapt_slack);
 int      qz_max_ctx(const qz_ctx * c);
 // Qwen4 DFlash2 GGUF validation on the CPU. Returns 0 on success, -1 on error.
 int      qz_qwen4_drafter_preflight(const char * model, const char * drafter);
