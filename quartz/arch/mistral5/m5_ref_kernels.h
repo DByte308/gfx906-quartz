@@ -1,6 +1,7 @@
 // Mistral5 R1, one token and two cards. Included inside namespace m5 after
-// m5_hparams.h. All reductions and all intermediate state are FP32. Only
-// explicit fmaf operations contract. Each workgroup owns one row or head.
+// m5_hparams.h. Dot products and recurrent state are FP32. The RMS,
+// softmax and router sums follow the CPU's ggml_float accumulation. Only explicit
+// fmaf operations contract. Each workgroup owns one row or head.
 #pragma once
 #pragma clang fp contract(off)
 
@@ -8,6 +9,8 @@ constexpr int HEADS = GROUPS / 2, V = INNER / GROUPS;
 constexpr int Q = HEADS * STATE, VO = HEADS * V;
 constexpr int QK = (1 + R) * Q, CHANNELS = QK + R * VO;
 constexpr int LOCAL_FF = FF / 2, WAVE = 64;
+constexpr int LOCAL_EXP = FF_EXP / 2, USED = 10, LOCAL_Q = HQ / 2;
+constexpr int DENSE_CTX = 2048, LOCAL_VOCAB = VOCAB / 2;
 
 struct q8_matrix {
     const int8_t * values;
@@ -53,18 +56,21 @@ __global__ void ref_write(float * streams, const float * mix, const float * w, c
     }
 }
 
-// One wave per vector. Sum squared values at lane + 64*j, then XOR partners
-// 32,16,...,1. Multiply x by 1/sqrt(mean+eps), then by its learned weight.
+// One wave per vector. Square in FP32, then sum in element order in
+// ggml_float (double). Round the mean to FP32 before adding epsilon.
+// Multiply x by 1/sqrt(mean+eps), then by its learned weight.
 // For Q/K use llama.cpp's L2 form: RMS(eps/n), then multiply by 1/sqrt(n).
 __global__ void ref_norm(const float * x, float * y, int n, float eps, const float * weight) {
     const int base = blockIdx.x * n;
-    float ss = 0;
+    double ss = 0;
     for (int i = threadIdx.x; i < n; i += WAVE) {
         const float v = x[base + i];
-        ss += v * v;
+        const float sq = v * v;
+        #pragma unroll
+        for (int j = 0; j < WAVE; ++j) ss += __shfl(sq, j, WAVE);
     }
-    for (int step = WAVE / 2; step; step /= 2) ss += __shfl_xor(ss, step, WAVE);
-    const float scale = 1.f / sqrtf(ss / n + (weight ? eps : eps / n));
+    const float mean = float(ss / n);
+    const float scale = 1.f / sqrtf(mean + (weight ? eps : eps / n));
     for (int i = threadIdx.x; i < n; i += WAVE) {
         const int j = base + i;
         y[j] = (x[j] * scale) * (weight ? weight[j] : 1.f / sqrtf(float(n)));
@@ -76,7 +82,8 @@ __global__ void ref_norm(const float * x, float * y, int n, float eps, const flo
 // nearest even using the unrounded max, with zero multiplier for an all-zero block.
 __global__ void ref_quantize(const float * x, q8_input * a) {
     const int i = blockIdx.x * 32 + threadIdx.x;
-    const float v = x[i];
+    a += blockIdx.y;  // one independent activation row per selected expert on down
+    const float v = x[blockIdx.y * gridDim.x * 32 + i];
     float hi = fabsf(v);
     for (int step = 16; step; step /= 2) hi = fmaxf(hi, __shfl_xor(hi, step, 32));
     if (!threadIdx.x) a->scales[blockIdx.x] = __half2float(__float2half_rn(hi / 127.f));
@@ -115,16 +122,46 @@ __global__ void ref_conv(const float * x, const float * w, float * hist, float *
     hist[(CONV - 2) * CHANNELS + ch] = x[ch];
 }
 
-// Elementwise SiLU on a projection row, exp before add before division.
-__global__ void ref_silu(float * x) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    x[i] = x[i] / (1.f + expf(-x[i]));
+// Scalar form of ggml-cpu vec.h ggml_v_expf (AVX2). Round x/log(2)
+// with the FP32 bias trick, subtract the high and low parts of n*log(2),
+// evaluate the two polynomial pairs by FMA and scale back by 2^n.
+__device__ inline float ref_vec_exp(float x) {
+    const float z = fmaf(x, 0x1.715476p+0f, 0x1.8p23f);
+    const float n = z - 0x1.8p23f;
+    const float b = fmaf(-n, 0x1.7f7d1cp-20f, fmaf(-n, 0x1.62e4p-1f, x));
+    const float u = b * b;
+    const float high = fmaf(0x1.0e4020p-7f, b, 0x1.573e2ep-5f);
+    const float low = fmaf(0x1.555e66p-3f, b, 0x1.fffdb6p-2f);
+    const float j = fmaf(fmaf(high, u, low), u, 0x1.ffffecp-1f * b);
+    const uint32_t e = __float_as_uint(z) << 23;
+    if (fabsf(n) <= 126.f) {
+        const float k = __uint_as_float(e + 0x3f800000u);
+        return fmaf(j, k, k);
+    }
+    // Split the factor to avoid premature overflow or underflow.
+    const uint32_t g = n <= 0 ? 0x82000000u : 0;
+    const float s1 = __uint_as_float(g + 0x7f000000u);
+    const float s2 = __uint_as_float(e - g);
+    return fabsf(n) > 192.f ? s1 * s1 : fmaf(s2, j, s2) * s1;
 }
 
-// Beta, one row per update. Sigmoid is exp, add one, reciprocal.
+// Elementwise SiLU on a projection row, AVX exp before add before division.
+__global__ void ref_silu(float * x) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    x[i] = x[i] / (1.f + ref_vec_exp(-x[i]));
+}
+
+// ggml uses scalar libm expf for sigmoid and decay, unlike vector SiLU.
+// Round exp to FP32 before any subsequent operation. Widening inside exp
+// tracks the x86 libm result more closely than the gfx906 expf intrinsic.
+__device__ inline float ref_scalar_exp(float x) {
+    return float(exp(double(x)));
+}
+
+// Beta, one row per update. Sigmoid is scalar exp, add one, reciprocal.
 __global__ void ref_beta(float * b) {
     const int i = blockIdx.x * HEADS + threadIdx.x;
-    b[i] = 1.f / (1.f + expf(-b[i]));
+    b[i] = 1.f / (1.f + ref_scalar_exp(-b[i]));
 }
 
 // One decay per head. Add dt bias, softplus (identity above 20), multiply
@@ -132,9 +169,9 @@ __global__ void ref_beta(float * b) {
 __global__ void ref_decay(float * alpha, const float * dt, const float * a, float minimum) {
     const int h = threadIdx.x;
     const float t = alpha[h] + dt[h];
-    float g = (t > 20.f ? t : log1pf(expf(t))) * a[h];
+    float g = (t > 20.f ? t : log1pf(ref_scalar_exp(t))) * a[h];
     if (minimum < 0.f) g = fmaxf(minimum, fminf(g, 0.f));
-    alpha[h] = expf(g);
+    alpha[h] = ref_scalar_exp(g);
 }
 
 // State [head][key][value]. Each thread owns one value column. Multiply
@@ -181,15 +218,212 @@ __global__ void ref_gate(float * y, const float * gate) {
     y[i] *= gate[i];
 }
 
-// For each dense feature, divide by 16, tanh, multiply by 16, ReLU, square.
-__global__ void ref_dense_activation(float * x) {
-    for (int i = threadIdx.x; i < LOCAL_FF; i += blockDim.x) {
-        const float t = fmaxf(0.f, 16.f * tanhf(x[i] / 16.f));
+// Positive half of the reference CPU's tanhf, expressed via expm1f.
+// ReLU maps the nonpositive half to zero. Below one use expm1(-2x)
+// to avoid cancellation, above it subtract the small tail from one.
+__device__ inline float ref_relu_tanh(float x) {
+    if (x <= 0.f) return 0.f;
+    if (x < 1.f) {
+        const float t = expm1f(-2.f * x);
+        return -t / (t + 2.f);
+    }
+    return x >= 22.f ? 1.f : 1.f - 2.f / (expm1f(2.f * x) + 2.f);
+}
+
+// Per dense, shared or routed feature: divide by 16, apply positive
+// tanh, multiply by 16, then square. One independent row per block.
+__global__ void ref_dense_activation(float * x, int n) {
+    x += blockIdx.x * n;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        const float t = 16.f * ref_relu_tanh(x[i] / 16.f);
         x[i] = t * t;
     }
 }
 
-// Both cards form the same FP32 vector in card order, rank 0 plus rank 1.
-__global__ void ref_sum(const float * rank0, const float * rank1, float * y) {
-    for (int i = threadIdx.x; i < D; i += blockDim.x) y[i] = rank0[i] + rank1[i];
+// One FP32 addition per component: shared + latent-up locally, then
+// rank 0 + rank 1 on both cards for every TP reduction.
+__global__ void ref_sum(const float * a, const float * b, float * y, int n) {
+    for (int i = threadIdx.x; i < n; i += blockDim.x) y[i] = a[i] + b[i];
+}
+
+struct ref_kv {
+    __half key[DENSE_CTX][HD], value[DENSE_CTX][HD];
+};
+
+// The sole KV head is replicated. Round each unrotated component to FP16
+// (nearest even) before this position participates in attention.
+__global__ void ref_store_kv(ref_kv * cache, int pos, const float * k, const float * v) {
+    const int j = threadIdx.x;
+    cache->key[pos][j] = __float2half_rn(k[j]);
+    cache->value[pos][j] = __float2half_rn(v[j]);
+}
+
+// ggml_vec_dot_f16_f32 on AVX: four vectors of eight partials, each
+// accumulating every 32nd product. Combine adjacent vectors, then halves.
+__device__ inline float ref_half_dot_sum(float x) {
+    for (int step : {8, 16, 4, 2, 1}) x += __shfl_xor(x, step, 32);
+    return x;
+}
+
+// One block per query head and visible position. FMA FP32 Q with widened
+// FP16 K in increasing dimension, stride 32. Apply 1/sqrt(256) after reduction.
+__global__ void ref_scores(const ref_kv * cache, const float * q, float * scores) {
+    const int t = blockIdx.x, h = blockIdx.y;
+    float dot = 0;
+    for (int i = threadIdx.x; i < HD; i += 32)
+        dot = fmaf(__half2float(cache->key[t][i]), q[h * HD + i], dot);
+    dot = ref_half_dot_sum(dot);
+    if (!threadIdx.x) scores[h * DENSE_CTX + t] = dot * (1.f / 16.f);
+}
+
+// One block per head. Subtract the row maximum. Sum exponentials in groups
+// of eight (4,2,1), add group totals in time order as ggml_float, then
+// multiply by the FP32 reciprocal. Masked positions contribute zero.
+__global__ void ref_softmax(float * scores, int n) {
+    float * row = scores + blockIdx.x * DENSE_CTX;
+    float hi = -INFINITY;
+    for (int t = threadIdx.x; t < n; t += 8) hi = fmaxf(hi, row[t]);
+    for (int step = 4; step; step /= 2) hi = fmaxf(hi, __shfl_xor(hi, step, 8));
+    double sum = 0;
+    for (int i = 0; i < n; i += 8) {
+        const int t = i + threadIdx.x;
+        float a = t < n ? ref_vec_exp(row[t] - hi) : 0.f;
+        if (t < n) row[t] = a;
+        for (int step = 4; step; step /= 2) a += __shfl_xor(a, step, 8);
+        sum += a;
+    }
+    const float inv = float(1.0 / sum);
+    for (int t = threadIdx.x; t < n; t += 8) row[t] *= inv;
+}
+
+// One block per head and value dimension. FMA the widened FP16 values
+// with FP32 probabilities in increasing time, stride 32. Missing lanes
+// contribute zero, equivalent to ggml's masked KV padding.
+__global__ void ref_attend(const ref_kv * cache, const float * prob, int n, float * out) {
+    const int j = blockIdx.x, h = blockIdx.y;
+    float dot = 0;
+    for (int t = threadIdx.x; t < n; t += 32)
+        dot = fmaf(__half2float(cache->value[t][j]), prob[h * DENSE_CTX + t], dot);
+    dot = ref_half_dot_sum(dot);
+    if (!threadIdx.x) out[h * HD + j] = dot;
+}
+
+// One row per expert. FMA the FP32 router dot in 32 stride-32 partials,
+// then combine offsets 16,8,4,1,2, as in the CPU's ggml_vec_dot_f32.
+__global__ void ref_router(const float * w, const float * routed, float * logits) {
+    const int e = blockIdx.x;
+    float dot = 0;
+    for (int i = threadIdx.x; i < D; i += 32) dot = fmaf(w[e * D + i], routed[i], dot);
+    for (int step : {16, 8, 4, 1, 2}) dot += __shfl_xor(dot, step, 32);
+    if (!threadIdx.x) logits[e] = dot;
+}
+
+// FP32 sigmoid: negate, scalar exp, add one, reciprocal. Keep the
+// unbiased probability for the expert weights.
+__global__ void ref_sigmoid(float * logits) {
+    const int i = threadIdx.x;
+    logits[i] = 1.f / (1.f + ref_scalar_exp(-logits[i]));
+}
+
+struct ref_choice {
+    float score;
+    int32_t id;
+};
+
+__device__ inline ref_choice better(ref_choice a, ref_choice b) {
+    return b.score > a.score || (b.score == a.score && b.id < a.id) ? b : a;
+}
+
+// Select by descending sigmoid + bias. Scan the IDs in ascending order.
+// Track the runner-up at the cutoff too. ggml's argsort has no secondary
+// key, so flag any tie affecting these ranks rather than silently resolving it.
+__global__ void ref_select(const float * prob, const float * bias, int32_t * ids, int * tied, int layer) {
+    ref_choice top[USED + 1];
+    for (auto & item : top) item = {-INFINITY, NE};
+    for (int e = 0; e < NE; ++e) {
+        ref_choice candidate{prob[e] + bias[e], e};
+        for (int j = 0; j <= USED; ++j) {
+            if (candidate.score > top[j].score) {
+                const auto old = top[j];
+                top[j] = candidate;
+                candidate = old;
+            }
+        }
+    }
+    for (int j = 0; j < USED; ++j) {
+        if (top[j].score == top[j + 1].score) *tied = layer + 1;
+        ids[j] = top[j].id;
+    }
+}
+
+// Sum the ten original sigmoid probabilities in rank order in ggml_float.
+// Round to FP32, clamp to 2^-14, divide, then multiply by expert_weights_scale.
+__global__ void ref_weights(const float * prob, const int32_t * ids, float scale, float * norm, float * scaled) {
+    double sum = 0;
+    for (int j = 0; j < USED; ++j) sum += prob[ids[j]];
+    const int r = threadIdx.x;
+    norm[r] = prob[ids[r]] / fmaxf(float(sum), 0x1p-14f);
+    scaled[r] = norm[r] * scale;
+}
+
+struct mx_matrix {
+    const uint8_t * values, * exponents;
+    int rows, cols;  // per expert on this card
+};
+
+// ggml kvalues_fp4, indexed by the Low2 permutation in repack.h. Entries
+// are doubled E2M1 values, so use ggml_e8m0_to_fp32_half for the multiplier.
+__device__ constexpr int8_t ref_low2[16] = {-6,-8,-12,0,4,6,8,12,-1,1,2,3,0,-2,-3,-4};
+
+__device__ inline float ref_exponent(uint8_t e) {
+    return __uint_as_float(e < 2 ? 0x00200000u << e : (uint32_t(e) - 1) << 23);
+}
+
+// One block per selected expert and output row. In each 32-weight group,
+// lane j takes positions 4*j..4*j+3 (low nibble first half, high second).
+// Accumulate exact four-term dots by FP32 FMA into separate even/odd group
+// sums, add even + odd, then XOR-add 4,2,1 as in ggml_vec_dot_mxfp4_q8_0.
+__global__ void ref_expert(mx_matrix w, const int32_t * ids, const q8_input * inputs, bool down, float * out) {
+    const int r = blockIdx.y, row = blockIdx.x, lane = threadIdx.x;
+    const q8_input & a = inputs[down ? r : 0];
+    const int groups = w.cols / 32;
+    const int start = (ids[r] * w.rows + row) * groups;
+    float sums[2] = {};
+    for (int g = 0; g < groups; ++g) {
+        float dot = 0;
+        for (int j = lane * 4; j < lane * 4 + 4; ++j) {
+            const uint8_t pair = w.values[(start + g) * 16 + j % 16];
+            const int code = j < 16 ? pair & 15 : pair >> 4;
+            dot += float(ref_low2[code]) * float(a.values[g * 32 + j]);
+        }
+        const float scale = ref_exponent(w.exponents[start + g]) * a.scales[g];
+        sums[g & 1] = fmaf(dot, scale, sums[g & 1]);
+    }
+    float x = sums[0] + sums[1];
+    for (int step = 4; step; step /= 2) x += __shfl_xor(x, step, 8);
+    if (!lane) out[r * w.rows + row] = x;
+}
+
+// On each card, ten weighted FMAs in router rank order before the TP sum.
+__global__ void ref_expert_sum(const float * down, const float * scaled, float * partial) {
+    for (int i = threadIdx.x; i < LATENT; i += blockDim.x) {
+        float sum = 0;
+        for (int r = 0; r < USED; ++r) sum = fmaf(down[r * LATENT + i], scaled[r], sum);
+        partial[i] = sum;
+    }
+}
+
+// Each lane scans increasing IDs in its vocabulary half, stride 64.
+// Compare XOR partners 32..1, always taking the smaller global ID on ties.
+__global__ void ref_argmax(const float * logits, int base, ref_choice * winner) {
+    ref_choice best{-INFINITY, VOCAB};
+    for (int i = threadIdx.x; i < LOCAL_VOCAB; i += WAVE) best = better(best, {logits[i], base + i});
+    for (int step = WAVE / 2; step; step /= 2)
+        best = better(best, {__shfl_xor(best.score, step, WAVE), __shfl_xor(best.id, step, WAVE)});
+    if (!threadIdx.x) *winner = best;
+}
+
+// Each card compares rank 0 with rank 1 by score, then lower token ID.
+__global__ void ref_merge(const ref_choice * first, const ref_choice * second, ref_choice * result) {
+    *result = better(*first, *second);
 }

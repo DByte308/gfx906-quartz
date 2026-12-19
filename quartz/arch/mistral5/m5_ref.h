@@ -1,9 +1,9 @@
-// R1 prefix driver. Included inside namespace m5, after m5_ref_kernels.h.
+// R1 dense-context driver. Included inside namespace m5, after m5_ref_kernels.h.
 // Only scripts/mistral5_ref/r1_run.cpp instantiates this path.
 #pragma once
 
 static_assert(QZ_NC == 2, "R1 currently implements TP2");
-constexpr int REF_LAYERS = 3;
+constexpr int MQA_LAYERS = 8;
 
 inline void ref_check(hipError_t error, const char * call) {
     if (error != hipSuccess) throw std::runtime_error(std::string(call) + ": " + hipGetErrorString(error));
@@ -18,23 +18,37 @@ struct ref_layer {
     ref_hc attn, ffn;
     q8_matrix q, k, v, gate, alpha, beta, out, up, down;
     const float * conv, * dt, * a, * norm;
+    ref_kv * cache;
+    const float * shortcut, * pre_exp_norm, * router, * bias, * routed_norm;
+    q8_matrix latent_down, latent_up;
+    mx_matrix exp_up, exp_down;
 };
 
 struct ref_buffers {
-    float state[REF_LAYERS][HEADS * STATE * V];
-    float history[REF_LAYERS][(CONV - 1) * CHANNELS];
+    float state[NL][HEADS * STATE * V];
+    float history[NL][(CONV - 1) * CHANNELS];
     float streams[HC * D], read[D], xn[D], part[D], peer[D], update[D];
     float qkv[CHANNELS], mixed[CHANNELS], gate[VO], alpha[HEADS], beta[R * HEADS];
     float output[VO], ff[LOCAL_FF];
     q8_input input;
+    ref_kv kv[MQA_LAYERS];
+    float query[LOCAL_Q * HD], key[HD], value[HD], scores[LOCAL_Q * DENSE_CTX], heads[LOCAL_Q * HD];
+    float routed[D], prob[NE], norm_weight[USED], scaled_weight[USED];
+    int32_t ids[USED];
+    int tied_layer;
+    float latent[LATENT], latent_part[D], exp_up[USED * LOCAL_EXP], exp_down[USED * LATENT];
+    q8_input exp_input[USED];
+    float logits[LOCAL_VOCAB];
+    ref_choice local, remote, merged;
 };
 
 struct ref_card {
     int dev = -1;
     qz_loader loader;
     ref_buffers * b = nullptr;
-    q8_matrix embedding{};
-    ref_layer layers[REF_LAYERS]{};
+    q8_matrix embedding{}, head{};
+    const float * head_read = nullptr, * head_norm = nullptr;
+    ref_layer layers[NL]{};
 
     void on() const { M5_HIP(hipSetDevice(dev)); }
 
@@ -60,7 +74,7 @@ struct ref_card {
         auto tensor = [&](const char * suffix, ggml_type type) -> const qz_dev_tensor & {
             const std::string name = prefix + suffix;
             const auto * t = loader.get(name.c_str());
-            if (!t || !t->vals || t->type != type || (type == GGML_TYPE_Q8_0 && !t->scal))
+            if (!t || !t->vals || t->type != type || (type != GGML_TYPE_F32 && !t->scal))
                 throw std::runtime_error("missing or invalid weight " + name);
             return *t;
         };
@@ -69,27 +83,49 @@ struct ref_card {
             const auto & t = tensor(name, GGML_TYPE_Q8_0);
             return q8_matrix{(const int8_t *) t.vals, (const __half *) t.scal, (int) t.ne1, (int) t.ne0};
         };
+        auto mx = [&](const char * name) {
+            const auto & t = tensor(name, GGML_TYPE_MXFP4);
+            return mx_matrix{(const uint8_t *) t.vals, (const uint8_t *) t.scal, int(t.ne1 / NE), int(t.ne0)};
+        };
         embedding = q("token_embd.weight");
-        for (int i = 0; i < REF_LAYERS; ++i) {
+        head_read = f("hc_head_read.weight");
+        head_norm = f("output_norm.weight");
+        head = q("output.weight");
+        int slot = 0;
+        for (int i = 0; i < NL; ++i) {
             prefix = "blk." + std::to_string(i) + ".";
             auto & l = layers[i];
             l.attn = {f("hc_attn_read.weight"), f("attn_norm.weight"), f("hc_attn_mix.weight"), f("hc_attn_write.weight")};
             l.q = q("attn_q.weight"); l.k = q("attn_k.weight"); l.v = q("attn_v.weight");
-            l.gate = q("attn_gate.weight"); l.out = q("attn_output.weight");
-            l.alpha = q("ssm_alpha.weight"); l.beta = q("ssm_beta.weight");
-            l.conv = f("ssm_conv1d.weight"); l.dt = f("ssm_dt.bias");
-            l.a = f("ssm_a.weight"); l.norm = f("ssm_norm.weight");
-            if (hp.layers[i].n_ff) {
-                l.ffn = {f("hc_ffn_read.weight"), f("ffn_norm.weight"), f("hc_ffn_mix.weight"), f("hc_ffn_write.weight")};
+            l.out = q("attn_output.weight");
+            const auto & layout = hp.layers[i];
+            if (layout.recurrent()) {
+                l.gate = q("attn_gate.weight");
+                l.alpha = q("ssm_alpha.weight"); l.beta = q("ssm_beta.weight");
+                l.conv = f("ssm_conv1d.weight"); l.dt = f("ssm_dt.bias");
+                l.a = f("ssm_a.weight"); l.norm = f("ssm_norm.weight");
+            } else {
+                if (slot >= MQA_LAYERS) throw std::runtime_error("too many MQA layers");
+                l.cache = &b->kv[slot++];
+            }
+            if (!layout.n_ff && !layout.n_ff_exp) continue;
+            l.ffn = {f("hc_ffn_read.weight"), f("ffn_norm.weight"), f("hc_ffn_mix.weight"), f("hc_ffn_write.weight")};
+            if (layout.n_ff) {
                 l.up = q("ffn_up.weight"); l.down = q("ffn_down.weight");
+            } else {
+                l.shortcut = f("hc_moe_read.weight"); l.pre_exp_norm = f("ffn_pre_exp_norm.weight");
+                l.router = f("ffn_gate_inp.weight"); l.bias = f("exp_probs_b.bias");
+                l.latent_down = q("ffn_latent_down.weight"); l.latent_up = q("ffn_latent_up.weight");
+                l.exp_up = mx("ffn_up_exps.weight"); l.exp_down = mx("ffn_down_exps.weight");
+                l.routed_norm = f("ffn_routed_norm.weight");
+                l.up = q("ffn_up_shexp.weight"); l.down = q("ffn_down_shexp.weight");
             }
         }
     }
 
-    void read(const ref_hc & hc, float eps) {
-        ref_read<<<1, WAVE>>>(b->streams, hc.read, b->read);
-        ref_norm<<<1, WAVE>>>(b->read, b->xn, D, eps, hc.norm);
-        quantize(b->xn, D);
+    void read(const float * weights, const float * norm, float eps, float * dst) {
+        ref_read<<<1, WAVE>>>(b->streams, weights, b->read);
+        ref_norm<<<1, WAVE>>>(b->read, dst, D, eps, norm);
     }
 
     void quantize(const float * x, int n) {
@@ -100,9 +136,31 @@ struct ref_card {
         ref_matvec<<<w.rows, 8>>>(w, &b->input, y);
     }
 
-    void gdp(int i, const hparams & hp) {
+    void mixer(int i, int pos, const hparams & hp) {
         const ref_layer & l = layers[i];
-        read(l.attn, hp.rms_eps);
+        // Both reads use the incoming streams. Only the shared expert reads
+        // the streams after the mixer write.
+        if (l.shortcut) read(l.shortcut, l.pre_exp_norm, hp.rms_eps, b->routed);
+        read(l.attn.read, l.attn.norm, hp.rms_eps, b->xn);
+        quantize(b->xn, D);
+        if (l.cache) mqa(l, pos);
+        else gdp(l, i, hp);
+        project(l.out, b->part);
+    }
+
+    // build_mqa sends plain Q/K/V projections into attention. No RoPE.
+    void mqa(const ref_layer & l, int pos) {
+        project(l.q, b->query);
+        project(l.k, b->key);
+        project(l.v, b->value);
+        ref_store_kv<<<1, HD>>>(l.cache, pos, b->key, b->value);
+        ref_scores<<<dim3(pos + 1, LOCAL_Q), 32>>>(l.cache, b->query, b->scores);
+        ref_softmax<<<LOCAL_Q, 8>>>(b->scores, pos + 1);
+        ref_attend<<<dim3(HD, LOCAL_Q), 32>>>(l.cache, b->scores, pos + 1, b->heads);
+        quantize(b->heads, LOCAL_Q * HD);
+    }
+
+    void gdp(const ref_layer & l, int i, const hparams & hp) {
         project(l.q, b->qkv);
         project(l.k, b->qkv + Q);
         project(l.v, b->qkv + QK);
@@ -128,16 +186,50 @@ struct ref_card {
         ref_gate<<<HEADS, V>>>(b->output, b->gate);
         ref_norm<<<HEADS, WAVE>>>(b->output, b->output, V, hp.rms_eps, l.norm);
         quantize(b->output, VO);
-        project(l.out, b->part);
     }
 
-    void dense(int i, float eps) {
-        const ref_layer & l = layers[i];
-        read(l.ffn, eps);
+    // Dense FFN and shared expert differ only in intermediate width.
+    void dense(const ref_layer & l, float eps) {
+        read(l.ffn.read, l.ffn.norm, eps, b->xn);
+        quantize(b->xn, D);
         project(l.up, b->ff);
-        ref_dense_activation<<<1, WAVE>>>(b->ff);
-        quantize(b->ff, LOCAL_FF);
+        ref_dense_activation<<<1, WAVE>>>(b->ff, l.up.rows);
+        quantize(b->ff, l.up.rows);
         project(l.down, b->part);
+    }
+
+    void experts(int i, const hparams & hp) {
+        const auto & l = layers[i];
+        ref_router<<<NE, 32>>>(l.router, b->routed, b->prob);
+        ref_sigmoid<<<1, NE>>>(b->prob);
+        ref_select<<<1, 1>>>(b->prob, l.bias, b->ids, &b->tied_layer, i);
+        ref_weights<<<1, USED>>>(b->prob, b->ids, hp.expert_scale, b->norm_weight, b->scaled_weight);
+        quantize(b->routed, D);
+        project(l.latent_down, b->latent);
+        quantize(b->latent, LATENT);
+        ref_expert<<<dim3(LOCAL_EXP, USED), 8>>>(l.exp_up, b->ids, &b->input, false, b->exp_up);
+        ref_dense_activation<<<USED, WAVE>>>(b->exp_up, LOCAL_EXP);
+        ref_quantize<<<dim3(LOCAL_EXP / 32, USED), 32>>>(b->exp_up, b->exp_input);
+        ref_expert<<<dim3(LATENT, USED), 8>>>(l.exp_down, b->ids, b->exp_input, true, b->exp_down);
+        ref_expert_sum<<<1, WAVE>>>(b->exp_down, b->scaled_weight, b->part);
+    }
+
+    // After summing the routed latent, each card normalizes all 768 values
+    // and contracts its own 384. Combine with the shared partial locally.
+    void finish_moe(int i, int rank, float eps) {
+        const auto & l = layers[i];
+        ref_norm<<<1, WAVE>>>(b->update, b->latent, LATENT, eps, l.routed_norm);
+        quantize(b->latent + rank * (LATENT / 2), LATENT / 2);
+        project(l.latent_up, b->latent_part);
+        dense(l, eps);
+        ref_sum<<<1, WAVE>>>(b->part, b->latent_part, b->part, D);
+    }
+
+    void output(int rank, float eps) {
+        read(head_read, head_norm, eps, b->xn);
+        quantize(b->xn, D);
+        project(head, b->logits);
+        ref_argmax<<<1, WAVE>>>(b->logits, rank * LOCAL_VOCAB, &b->local);
     }
 };
 
@@ -146,7 +238,7 @@ struct ref_engine {
     ref_card card[2];
     std::filesystem::path tap_dir;
     std::string prompt;
-    int checked_streams = 0, written = 0;
+    int checked_streams = 0, checked_argmax = 0, written = 0;
 
     void load(const char * path) {
         qz_gguf g;
@@ -154,25 +246,25 @@ struct ref_engine {
             throw std::runtime_error("invalid Mistral5 GGUF");
         if (qz_dev_select() || qz_ncard != 2 || qz_nphys != 2 || !qz_peer_enable())
             throw std::runtime_error("R1 requires two MI50s");
-        // Use step 02's slice spec, but never transfer weights beyond this prefix.
-        auto prefix = [](const char * name) {
-            return !strncmp(name, "blk.0.", 6) || !strncmp(name, "blk.1.", 6) || !strncmp(name, "blk.2.", 6);
+        // The dense context requires neither the indexer nor the draft block.
+        auto unused = [](const char * name) {
+            return !strncmp(name, "blk.40.", 7) || strstr(name, ".indexer.") != nullptr;
         };
         std::vector<qz_load_target> targets;
         for (int c = 0; c < 2; ++c) {
             ref_card & k = card[c];
             k.dev = qz_dev_of(c);
             k.loader.host = [](const char * name) { return !strcmp(name, "token_embd.weight"); };
-            k.loader.skip = [c, prefix](const char * name) {
-                return !prefix(name) && (c || strcmp(name, "token_embd.weight"));
+            k.loader.skip = [c, unused](const char * name) {
+                return unused(name) || (c && !strcmp(name, "token_embd.weight"));
             };
-            k.loader.slice = [this, prefix](const char * name, int rank, int64_t, qz_slice & s) {
-                return prefix(name) && tp_spec(hp, name, rank, s);
+            k.loader.slice = [this, unused](const char * name, int rank, int64_t, qz_slice & s) {
+                return !unused(name) && tp_spec(hp, name, rank, s);
             };
             targets.push_back({&k.loader, k.dev, c});
         }
         if (!qz_load_weights(path, g, targets) || !qz_host_share(card[1].loader, card[0].loader, "token_embd.weight"))
-            throw std::runtime_error("cannot load prefix weights");
+            throw std::runtime_error("cannot load R1 weights");
         for (auto & k : card) k.bind(hp);
         sync();
     }
@@ -185,28 +277,37 @@ struct ref_engine {
         }
     }
 
-    void write(int layer, bool ffn) {
+    void reduce(int n) {
         sync();
         for (int c = 0; c < 2; ++c) {
             auto & dst = card[c];
             auto & src = card[1 - c];
             dst.on();
-            M5_HIP(hipMemcpyPeer(dst.b->peer, dst.dev, src.b->part, src.dev, D * sizeof(float)));
+            M5_HIP(hipMemcpyPeer(dst.b->peer, dst.dev, src.b->part, src.dev, n * sizeof(float)));
         }
         for (int c = 0; c < 2; ++c) {
             auto & k = card[c];
             k.on();
             auto * b = k.b;
+            ref_sum<<<1, WAVE>>>(c ? b->peer : b->part, c ? b->part : b->peer, b->update, n);
+        }
+    }
+
+    void write(int layer, bool ffn) {
+        reduce(D);
+        for (auto & k : card) {
+            k.on();
+            auto * b = k.b;
             const auto & hc = ffn ? k.layers[layer].ffn : k.layers[layer].attn;
-            ref_sum<<<1, WAVE>>>(c ? b->peer : b->part, c ? b->part : b->peer, b->update);
             ref_write<<<1, WAVE>>>(b->streams, hc.mix, hc.write, b->update);
         }
     }
 
-    void save(int row, int layer, const char * name, const std::vector<float> & values) {
-        const auto file = tap_dir / (prompt + "." + std::to_string(row) + "." + name + "-" + std::to_string(layer));
+    template<class T>
+    void save(int row, int layer, const char * name, const std::vector<T> & values) {
+        const auto file = tap_dir / (prompt + "." + std::to_string(row) + "." + name + (layer < 0 ? "" : "-" + std::to_string(layer)));
         std::ofstream out(file, std::ios::binary);
-        out.write((const char *) values.data(), values.size() * sizeof(float));
+        out.write((const char *) values.data(), values.size() * sizeof(T));
         out.close();
         if (!out) throw std::runtime_error("cannot write " + file.string());
         ++written;
@@ -214,19 +315,21 @@ struct ref_engine {
 
     static bool traced(int row) { return row == 0 || row == 1 || row == 4; }
 
-    void replicated(int row, int i, const char * name, const float * x0, const float * x1, int n) {
-        std::vector<float> a(n), b(n);
+    template<class T>
+    void replicated(int row, int i, const char * name, const T * x0, const T * x1, int n) {
+        std::vector<T> a(n), b(n);
         card[0].on();
-        M5_HIP(hipMemcpy(a.data(), x0, n * sizeof(float), hipMemcpyDeviceToHost));
+        M5_HIP(hipMemcpy(a.data(), x0, n * sizeof(T), hipMemcpyDeviceToHost));
         card[1].on();
-        M5_HIP(hipMemcpy(b.data(), x1, n * sizeof(float), hipMemcpyDeviceToHost));
-        if (memcmp(a.data(), b.data(), n * sizeof(float)))
+        M5_HIP(hipMemcpy(b.data(), x1, n * sizeof(T), hipMemcpyDeviceToHost));
+        if (memcmp(a.data(), b.data(), n * sizeof(T)))
             throw std::runtime_error(std::string(name) + "-" + std::to_string(i) + " differs across cards at row " + std::to_string(row));
         if (traced(row)) save(row, i, name, a);
     }
 
     void mixer_taps(int row, int i) {
         replicated(row, i, "attn_norm", card[0].b->xn, card[1].b->xn, D);
+        if (!hp.layers[i].recurrent()) return;
         constexpr int NS = HEADS * STATE * V, NH = (CONV - 1) * CHANNELS;
         std::vector<float> state(2 * NS), history(2 * NH), local(NH);
         for (int c = 0; c < 2; ++c) {
@@ -247,18 +350,68 @@ struct ref_engine {
         save(row, i, "conv_input", history);
     }
 
+    void router_taps(int row, int i) {
+        auto * a = card[0].b;
+        auto * b = card[1].b;
+        replicated(row, i, "ffn_moe_topk", a->ids, b->ids, USED);
+        replicated(row, i, "ffn_moe_weights_norm", a->norm_weight, b->norm_weight, USED);
+        replicated(row, i, "ffn_moe_weights_scaled", a->scaled_weight, b->scaled_weight, USED);
+    }
+
+    int head(int row) {
+        for (int c = 0; c < 2; ++c) { card[c].on(); card[c].output(c, hp.rms_eps); }
+        sync();
+        ref_choice choices[2];
+        for (int c = 0; c < 2; ++c) {
+            auto & k = card[c];
+            auto & src = card[1 - c];
+            k.on();
+            auto * b = k.b;
+            M5_HIP(hipMemcpyPeer(&b->remote, k.dev, &src.b->local, src.dev, sizeof(ref_choice)));
+            ref_merge<<<1, 1>>>(c ? &b->remote : &b->local, c ? &b->local : &b->remote, &b->merged);
+            M5_HIP(hipMemcpy(&choices[c], &b->merged, sizeof(ref_choice), hipMemcpyDeviceToHost));
+            int tied;
+            M5_HIP(hipMemcpy(&tied, &b->tied_layer, sizeof(tied), hipMemcpyDeviceToHost));
+            if (tied) throw std::runtime_error("router score tie at layer " + std::to_string(tied - 1));
+        }
+        if (memcmp(choices, choices + 1, sizeof(ref_choice)) || choices[0].id >= VOCAB)
+            throw std::runtime_error("invalid or unequal merged argmax");
+        ++checked_argmax;
+        if (!tap_dir.empty() && row >= 0) {
+            if (traced(row)) replicated(row, -1, "result_norm", card[0].b->xn, card[1].b->xn, D);
+            std::vector<float> logits(VOCAB);
+            for (int c = 0; c < 2; ++c) {
+                card[c].on();
+                M5_HIP(hipMemcpy(logits.data() + c * LOCAL_VOCAB, card[c].b->logits,
+                                 LOCAL_VOCAB * sizeof(float), hipMemcpyDeviceToHost));
+            }
+            if (std::max_element(logits.begin(), logits.end()) - logits.begin() != choices[0].id)
+                throw std::runtime_error("merged argmax differs from the joined logits");
+            save(row, -1, "logits", logits);
+        }
+        return choices[0].id;
+    }
+
     // Negative rows are prompt tokens before the first decision.
-    void token(int id, int row) {
+    int token(int id, int pos, int row) {
+        if (pos < 0 || pos >= DENSE_CTX) throw std::runtime_error("dense context exceeded");
         for (auto & k : card) {
             k.on();
             ref_embed<<<1, WAVE>>>(k.embedding, id, k.b->streams);
         }
-        for (int i = 0; i < REF_LAYERS; ++i) {
-            for (auto & k : card) { k.on(); k.gdp(i, hp); }
+        const bool tap = !tap_dir.empty() && traced(row);
+        for (int i = 0; i < NL; ++i) {
+            for (auto & k : card) { k.on(); k.mixer(i, pos, hp); }
             write(i, false);
-            if (!tap_dir.empty() && traced(row)) mixer_taps(row, i);
-            if (hp.layers[i].n_ff) {
-                for (auto & k : card) { k.on(); k.dense(i, hp.rms_eps); }
+            if (tap) mixer_taps(row, i);
+            if (hp.layers[i].n_ff_exp) {
+                for (auto & k : card) { k.on(); k.experts(i, hp); }
+                reduce(LATENT);
+                if (tap) router_taps(row, i);
+                for (int c = 0; c < 2; ++c) { card[c].on(); card[c].finish_moe(i, c, hp.rms_eps); }
+                write(i, true);
+            } else if (hp.layers[i].n_ff) {
+                for (auto & k : card) { k.on(); k.dense(k.layers[i], hp.rms_eps); }
                 write(i, true);
             }
             if (!tap_dir.empty()) {
@@ -266,6 +419,7 @@ struct ref_engine {
                 ++checked_streams;
             }
         }
+        return head(row);
     }
 };
 
