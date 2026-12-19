@@ -58,6 +58,7 @@ bool qz_loader::plan(const qz_gguf & g, int card) {
         ts[t].vstride = mx ? ts[t].ne0 / 2 : ts[t].ne0;
         ts[t].shared = skip && skip(ts[t].name.c_str());
         ts[t].host = !ts[t].shared && host && host(ts[t].name.c_str());
+        ts[t].bf16 = !ts[t].shared && ts[t].type == GGML_TYPE_F32 && bf16 && bf16(ts[t].name.c_str());
         if (!ts[t].shared) (ts[t].host ? host_bytes : need_bytes) += ts[t].bytes();
     }
     return true;
@@ -348,6 +349,33 @@ struct weight_upload {
         };
         const int64_t SS = scale_stride(d);
         if (!SS) {
+            if (d.type == GGML_TYPE_F32 && d.bf16) {
+                const size_t total = (size_t) d.ne0 * (size_t) d.ne1;
+                const size_t max_elems = CHUNK / sizeof(uint16_t);
+                for (size_t e0 = 0; e0 < total; e0 += max_elems) {
+                    const size_t ne = std::min(max_elems, total - e0);
+                    auto * dst = (uint8_t *) d.vals + e0 * sizeof(uint16_t);
+                    uint8_t * buf = d.host ? host_vals + e0 * sizeof(uint16_t) : take();
+                    if (!buf) return false;
+                    const auto * sp = (const uint32_t *) src + e0;
+                    auto * dp = (uint16_t *) buf;
+                    uint32_t bad = 0;
+                    for (size_t i = 0; i < ne; ++i) {
+                        const uint32_t v = sp[i];
+                        bad |= (v & 0xffffu);
+                        dp[i] = (uint16_t)(v >> 16);
+                    }
+                    if (bad) {
+                        fprintf(stderr, "qz_loader: %s has non-zero low 16 bits, cannot pack exact BF16\n", d.name.c_str());
+                        return false;
+                    }
+                    file.discard_before(off + (e0 + ne) * sizeof(uint32_t), discard_page);
+                    if (d.host) continue;
+                    if (!submit(dst, buf, ne * sizeof(uint16_t))) return false;
+                    CHECK(hipEventRecord(ev[cur], st));
+                }
+                return true;
+            }
             const size_t nb = (size_t) d.bytes();
             for (size_t o = 0; o < nb; o += CHUNK) {
                 const size_t n = std::min(CHUNK, nb - o);

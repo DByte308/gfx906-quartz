@@ -138,6 +138,7 @@ static void hooks(qz_loader & L, const hparams & h, int card, bool mtp) {
         return !skip_mtp(name) && tp_spec(h, name, c, s);
     };
     L.host = [](const char * name) { return !strcmp(name, EMBEDDING); };
+    L.bf16 = [](const char * name) { return strstr(name, "ffn_gate_inp.weight") != nullptr; };
     L.skip = [card, skip_mtp](const char * name) {
         return skip_mtp(name) || (card && !strcmp(name, EMBEDDING));
     };
@@ -246,15 +247,7 @@ struct engine_card : buffers {
         auto f = [&](const char * name) { return (const float *) tensor(name, GGML_TYPE_F32).vals; };
         auto bf16_router = [&](const char * name) -> const uint16_t * {
             const auto & t = tensor(name, GGML_TYPE_F32);
-            constexpr int n = NE * D;
-            auto * tmp = reinterpret_cast<uint16_t *>(rows);
-            auto * err = reinterpret_cast<uint32_t *>(tmp + n);
-            M5_HIP(hipMemsetAsync(err, 0, sizeof(uint32_t)));
-            pack_router_bf16<<<256, 256>>>((const uint32_t *) t.vals, tmp, n, err);
-            uint32_t host_err = 0;
-            M5_HIP(hipMemcpy(&host_err, err, sizeof(uint32_t), hipMemcpyDeviceToHost));
-            if (host_err) throw std::runtime_error("router weight " + prefix + name + " has non-zero low 16 bits");
-            M5_HIP(hipMemcpy(t.vals, tmp, size_t(n) * sizeof(uint16_t), hipMemcpyDeviceToDevice));
+            if (!t.bf16) throw std::runtime_error("router weight not BF16: " + prefix + name);
             return (const uint16_t *) t.vals;
         };
         auto q = [&](const char * name) {

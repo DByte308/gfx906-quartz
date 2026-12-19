@@ -33,12 +33,14 @@ struct qz_dev_tensor {
     int64_t vstride = 0;           // Q8_0 values row stride in bytes, 0 means ne0
     bool shared = false;           // not loaded; vals/scal point at another owner's copy
     bool host = false;             // in pinned host memory, read by every GPU over PCIe
+    bool bf16 = false;             // F32 tensor stored as exact uint16_t BF16 (zero low 16 bits)
     void * scal = nullptr;         // Q8_0 scale plane
     int64_t src_ne0 = 0, src_ne1 = 1;   // file dims, they differ from ne0/ne1 when sliced
     int64_t ne[GGML_MAX_DIMS] = {0, 1, 1, 1};   // file dims in ggml order, ne[0] fastest
     qz_slice slice;                // this card's TP2 slice, empty means whole tensor
     int64_t bytes() const {
         if (type == GGML_TYPE_Q8_0) return (vstride ? vstride : ne0) * ne1 + ne0 / 16 * ne1;
+        if (type == GGML_TYPE_F32 && bf16) return ne0 * ne1 * 2;
         const double bs = (double) ggml_type_size(type) / ggml_blck_size(type);
         return (int64_t)((double) ne0 * ne1 * bs);
     }
@@ -62,6 +64,8 @@ public:
     // host(name) places a tensor in pinned host memory instead of VRAM: for tensors read
     // a few rows at a time (the token embedding), so one copy serves every card
     std::function<bool(const char *)> host;
+    // bf16(name) packs an F32 tensor into exact uint16_t BF16 (high 16 bits, verified zero low 16 bits)
+    std::function<bool(const char *)> bf16;
 
     // card >= 0 loads only that card's slices, otherwise the whole model
     bool load(const char * path, const qz_gguf & g, int dev, int card = -1);
