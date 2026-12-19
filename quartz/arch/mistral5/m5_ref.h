@@ -158,15 +158,11 @@ struct ref_engine : engine {
     std::string prompt;
     int checked_streams = 0, checked_argmax = 0, written = 0;
 
-    // Both partials must be ready before either device reads its peer.
-    // Keep them live until both sums complete. Each GPU reads the other
-    // partial directly, with no intermediate peer-copy buffer to reuse.
+    // The one-row reference keeps its synchronization points but uses
+    // the same write-only transport, including on a host link.
     void reduce(int n) {
         sync();
-        for (auto & k : card) {
-            k.on();
-            ref_sum<<<1, WAVE>>>(card[0].x->part, card[1].x->part, k.x->update, n);
-        }
+        link.reduce(1, n, int(card[0].x-card[0].exchange));
         sync();
     }
 
@@ -264,15 +260,13 @@ struct ref_engine : engine {
     }
 
     int merge_head(int row) {
-        // Publish both winners together. Each blocking D2H read waits for
-        // its merge, so both peers are done before either local is reused.
-        sync();
+        link.winners();
         ref_choice choices[2];
         for (int c = 0; c < 2; ++c) {
             auto & k = card[c];
             k.on();
-            ref_merge<<<1, 1>>>(&card[0].winner->local, &card[1].winner->local, &k.winner->merged);
             M5_HIP(hipMemcpy(&choices[c], &k.winner->merged, sizeof(ref_choice), hipMemcpyDeviceToHost));
+            link.check(c);
         }
         if (memcmp(choices, choices + 1, sizeof(ref_choice)) || choices[0].id >= VOCAB)
             throw std::runtime_error("invalid or unequal merged argmax");

@@ -42,7 +42,7 @@ struct ref_layer {
 };
 
 // Chunk rows are distinct even in the row-at-a-time reference path.
-// Only the exchange rows and the local head winners are read by a peer.
+// Peers push to the receiver's update field or its dedicated inbox.
 struct activations {
     float streams[HC * D], read[D], xn[D];
     float qkv[CHANNELS], mixed[CHANNELS], gate[VO], alpha[HEADS], beta[R * HEADS];
@@ -275,11 +275,14 @@ struct engine_card : buffers {
     void output(int rank, float eps);
 };
 
+#include "m5_xchg.h"
+
 struct engine {
     hparams hp{};
     int capacity = 0;
     weights w;
     engine_card card[QZ_NC];
+    pair_exchange link;
 
     engine() = default;
     engine(const engine &) = delete;
@@ -299,12 +302,14 @@ struct engine {
         qz_gguf g;
         if (!g.open(path) || !parse(g, hp) || !check_tensors(g, hp))
             throw std::runtime_error("invalid Mistral5 GGUF");
-        if (qz_ncard != QZ_NC || qz_nphys != QZ_NC || qz_link != QZ_LINK_P2P || !qz_peer_enable())
-            throw std::runtime_error("requires two physical cards with peer access");
+        if (qz_ncard != QZ_NC || qz_nphys != QZ_NC || !qz_peer_enable())
+            throw std::runtime_error("requires two physical cards and a working link");
         card_plan plans[QZ_NC];
         for (int c = 0; c < QZ_NC; ++c) {
             hooks(w.cards[c], hp, c, false);
             if (!ledger(g, w.cards[c], c, plans[c])) throw std::runtime_error("cannot plan weights");
+            if (qz_link == QZ_LINK_P2P)
+                plans[c].arena.direct += allocation_plan::charged(sizeof(pair_inbox));
         }
         capacity = preflight(plans, requested, hp.ctx_train, position_bytes(hp, false));
         if (!w.load(path, g)) throw std::runtime_error("cannot load weights");
@@ -317,6 +322,7 @@ struct engine {
             card[c].dev = qz_dev_of(c);
             card[c].bind(hp, w.cards[c], capacity);
         }
+        link.init(card, capacity);
         sync();
         for (auto & k : card) {
             k.on();

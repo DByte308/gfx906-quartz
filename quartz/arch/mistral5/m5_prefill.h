@@ -65,14 +65,8 @@ struct prefill_chunk {
         }
     }
 
-    // Publish the whole generation after both producers finish. Every row
-    // stays live until both queues finish reading all their peer rows.
     void reduce(int width) {
-        e.sync();
-        rows([&](engine_card & k, int t) {
-            ref_sum<<<1, WAVE>>>(e.card[0].exchange[t].part, e.card[1].exchange[t].part, k.x->update, width);
-        });
-        e.sync();
+        e.link.reduce(m, width);
     }
 
     void write(int i, bool ffn) {
