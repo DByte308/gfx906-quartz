@@ -122,6 +122,20 @@ context. The indexer is replicated. Splitting the key range between the cards an
 top-2,048 candidates exactly halves the scoring. The merge must reproduce the radix select and
 its tie rule. Expected −3 to −4 ms per round at 54K, about +15%.
 
+**Within each card as well: split-KV decode and an L2-resident top-k.** Llaminar's NemoChonk
+PR ([Llaminar/llaminar#119](https://github.com/Llaminar/llaminar/pull/119), open, unreviewed,
+self-reported numbers) loses only about 3 ms per token going from 2K to 62K on 4× MI50
+(9.18 → 12.18 ms, no MTP). Our verify round loses about 8 ms by 54K. Its decode attention splits
+the KV range over 16 waves per head (flash-decoding style) and keeps the decode top-k in L2. It
+is the same silicon, so that gap is ours to close.
+- Split the index scoring and the 2,048-key attention over many workgroups per card, then
+  combine partials in a fixed order. The selected set and the attention sums stay exact if the
+  combine order is fixed and R1 follows it (an **order** change for the attention sums, free).
+- Keep the per-step score buffer and radix histogram L2-sized: at 54K the scores are 216 KB per
+  query row.
+- With the cross-card split, expected to take most of the 9.5 ms phase at 54K, so long-context
+  decode could gain +25–35%, not just +15%. Measure the phase before and after.
+
 ### D2. Router and latent path. Exact.
 3.8 ms of a 15.5 ms short round, more than the Low2 expert GEMVs themselves (1.8 ms).
 Reading the FP32 router (174 MiB per card) costs only about 0.2 ms of that. Profile this
@@ -229,6 +243,31 @@ head (D3).
 See point 1 above. It's a compile-level fix that is checkable in the ISA before any GPU run.
 Target: `m5_verify<2>` at ≤ 40 reloads and ≤ 100 B scratch, as in `q4_verify<2>`.
 
+### D7. Deeper MTP drafting (2–3 drafts per round). Output unchanged.
+We draft one token per round (`m5_verify<2>`); Qwen4 verifies up to 8 rows. Llaminar's PR reports
+235 vs 109 tok/s on 4× MI50 with 3 drafts. Treat that with care:
+- Its acceptance is exactly 92.2% in every cell (MI50 at 2K and 62K, a BF16 head, RTX 3090), which
+  points to one very predictable greedy prompt. Its RTX 32K row drops to 85.2%. It also reports
+  0 rollbacks next to 7.8% rejected drafts.
+- NemoChonk has one NextN block, so drafts 2 and 3 reuse it on its own output, and accuracy drops
+  with each step.
+
+What we'd need:
+- The real per-depth acceptance on Pi sessions first: run the NextN block recursively offline
+  (R1 or the CPU tool) and record acceptance at depth 1, 2 and 3. Go ahead only if the expected
+  tokens per round beat the cost of the wider verify.
+- `m5_verify<3>` / `<4>`, rollback of GDP state and conv history to any accepted prefix (the
+  Qwen4 verify already does this for its recurrent layers), and the 07a/08a checks at each
+  depth: MTP output = MTP off, bit for bit.
+- D6 first: `m5_verify<2>` already spills, and T = 3–4 will spill more.
+
+### D8. A spill and scratch check on every build. Tooling.
+Llaminar checks every kernel for 0 spill bytes and a code-size limit on each build. Ours had
+`m5_verify<2>` at 592 B scratch and 339 reloads without anyone noticing. Add a script that
+compiles the device code to assembly and records, per kernel, VGPRs, scratch bytes and spill
+counts. It fails when a listed kernel grows past its recorded baseline. It needs no GPU, takes
+about two minutes, and fits the end-of-step checks.
+
 ## From the Basalt comparison: not worth doing
 
 - **Keep MXFP4 Low2.** The expert data is byte-identical to Basalt's (checked by SHA-256 over
@@ -247,11 +286,11 @@ Target: `m5_verify<2>` at ≤ 40 reloads and ≤ 100 B scratch, as in `q4_verify
 
 ## Order of work
 
-1. Merge round 3 after the remaining checks: the boundary GEMM check, the forced-delay push race
-   test, and a round 3 report plus a plan log row.
-2. **P1 + D1:** the indexer split. Exact, the largest long-context gain, and one design for both.
-3. **D6:** the verify-round spills. Cheap to try and checkable in the ISA first.
-4. **D3:** the MTP draft vocabulary, after an acceptance measurement on real sessions.
+1. ~~Merge round 3~~ Done: merged into `main` in `e91b517` through `fd1724b`, all checks passed
+   (plan log row of 2026-12-19). Later Antigravity commits need the same checks.
+2. **P1 + D1:** the indexer split across cards, plus split-KV decode and L2-resident top-k within each card. The largest long-context gain.
+3. **D8, then D6:** the spill check, then the verify-round spills. Cheap, and checkable without a GPU.
+4. **D3 and D7:** measure per-depth acceptance on real sessions, then decide the draft vocabulary and the draft depth together.
 5. **P4:** the routing histogram, then the MoE tail buckets.
 6. **P5, D2, D5:** profiling passes. Fix what they show.
 7. **D4:** the BF16 router, mostly for memory.
