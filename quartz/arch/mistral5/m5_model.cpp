@@ -1,4 +1,4 @@
-// NemoChonk greedy TP2 engine behind the Quartz C API.
+// NemoChonk TP2 engine behind the Quartz C API.
 #include "m5_prelude.h"
 
 #if QZ_NC == 2
@@ -31,7 +31,11 @@ struct context final : qz_ctx {
     void store_init();
     void set_carry(int rows);
     void map_rows(bool & mapped, int a);
-    int prompt_rows(const int32_t * prompt, int n, int max_new, qz_stats & st);
+    int prompt_rows(const int32_t * prompt, int n, int max_new, qz_stats & st, sampling * draws);
+    bool keyed_sampling() const override {
+        static const bool keyed = qz_env_int("QZ_M5_KEYED", 1) != 0;
+        return keyed;
+    }
     bool supports_yield() const override { return seq.on; }
     void kv_stats(int & resident, int & total) const override {
         resident = seq.resident_rows();
@@ -74,7 +78,8 @@ struct context final : qz_ctx {
         if (!prompt || n_prompt < 1) return fail("no prompt");
         if (n_images < 0 || (n_images && !images)) return fail("invalid image arguments");
         if (max_new < 0) return fail("max_new is negative");
-        if (smp) return fail("the sampler chain is not supported");
+        qz_sampling spec;
+        if (smp && !qz_sampling_from_c(smp, spec)) return fail("the sampler chain is not supported");
         if (n_prompt > max_ctx() || max_new > max_ctx() - n_prompt) return fail("prompt and output exceed the context");
         if (n_stop < 0 || (n_stop && !stop)) return fail("invalid stop arguments");
         if (n_images) return fail("image input is not supported");
@@ -87,7 +92,9 @@ struct context final : qz_ctx {
             start = clock::now();
             if (seq.npg && page_count(n_prompt + max_new) > seq.npg)
                 return fail("prompt and output exceed the KV pool");
-            int32_t next = prompt_rows(prompt, n_prompt, max_new, st);
+            std::unique_ptr<sampling> draws;
+            if (smp) draws = std::make_unique<sampling>(spec, keyed_sampling());
+            int32_t next = prompt_rows(prompt, n_prompt, max_new, st, draws.get());
             decode = clock::now();
             st.prefill_ms = std::chrono::duration<double, std::milli>(decode - start).count();
             if (aborted) return finish(2);
@@ -101,7 +108,7 @@ struct context final : qz_ctx {
             proposals = accepted = 0;
             const bool taps = e.mtp && qz_env_str("QZ_M5_MTP_TAP");
             const bool check = taps || qz_env_on("QZ_M5_MSCHK");
-            const int force = qz_env_int("QZ_M5_TEST_DRAFT", 0);
+            const int force = smp ? 0 : qz_env_int("QZ_M5_TEST_DRAFT", 0);
             if (e.mtp) st.dspine = 1;
             int why = 0, pending = -1;
             std::vector<int32_t> tail;
@@ -125,14 +132,14 @@ struct context final : qz_ctx {
                     // Never grow or privatize a page just for speculation.
                     const int tap = taps && proposals < 8 ? proposals : -1;
                     const auto r = (check || force)
-                        ? std::make_unique<mtp_check>()->check(e, next, pos, force, tap)
-                        : launch_mtp(e, next, pos, false);
+                        ? std::make_unique<mtp_check>()->check(e, next, pos, force, tap, draws.get())
+                        : launch_mtp(e, next, pos, false, -1, draws.get());
                     ++proposals;
                     ++st.decode_cycles;
                     next = r.first;
                     if (r.accepted) pending = r.second;
                 } else {
-                    next = decode_one(e, next, pos, st.n_gen);
+                    next = decode_one(e, next, pos, st.n_gen, draws.get());
                     ++st.decode_cycles;
                 }
                 if (aborted) return finish(2);

@@ -1,6 +1,5 @@
-// One resident draft followed immediately on each stream by one resident
-// verifier. Like q4_verify, the verifier consumes its local draft ID on
-// device. No host wait or graph sits between the two launches.
+// The greedy verifier consumes its local draft ID on device without a
+// host wait. Sampled verification takes the host's coupled NextN pick.
 #pragma once
 #pragma clang fp contract(off)
 
@@ -75,11 +74,11 @@ __host__ __device__ inline int proposal(int draft, int target, int force) {
 }
 
 // One resident grid, one barrier timeline and one set of TP2 tickets.
-// Both target rows exist before the first projection. A forced test ID
-// must therefore come from the independent reference before launch.
+// Both target inputs must be known before the first projection. Pass
+// an explicit ID for sampled proposals and diagnostic overrides.
 template<int T>
 __global__ void __launch_bounds__(CYCLE_THREADS, 2)
-m5_verify(cycle_args a, verify_storage v, int test_id) {
+m5_verify(cycle_args a, verify_storage v, int proposed) {
     static_assert(T == 2);
 #ifdef QZ_M5_CYCLE_PROFILE
     if (!threadIdx.x && !blockIdx.x) cycle_times.begin = __builtin_amdgcn_s_memrealtime();
@@ -89,7 +88,7 @@ m5_verify(cycle_args a, verify_storage v, int test_id) {
     if (!threadIdx.x) row = a.row;
     __syncthreads();
     cycle_grid<T> g{a, row, sm, a.pos*BARRIER_STRIDE, a.ticket, false, v};
-    g.embed(a.id, test_id >= 0 ? test_id : a.control[VERIFY_ROWS].result.winner.id);
+    g.embed(a.id, proposed >= 0 ? proposed : a.control[VERIFY_ROWS].result.winner.id);
     for (int i = 0; i < NL; ++i) g.block(i);
     g.head();
 #ifdef QZ_M5_CYCLE_PROFILE
@@ -129,24 +128,35 @@ template<class Kernel> inline int resident_blocks(engine_card & k, Kernel kernel
     return std::min(cu*std::min(active,2), INDEX_K/(2*(CYCLE_THREADS/WAVE)));
 }
 
-inline mtp_round launch_mtp(ref_engine & e, int id, int pos, bool trace, int test_id = -1) {
+inline mtp_round launch_mtp(ref_engine & e, int id, int pos, bool trace, int test_id = -1,
+                            sampling * draws = nullptr) {
     if (!e.mtp || pos < 0 || pos+1 >= e.capacity) throw std::runtime_error("invalid MTP round");
     for (auto & k : e.card) if (!k.verify_blocks) {
         k.on();
         k.draft_blocks = resident_blocks(k, m5_draft);
         k.verify_blocks = resident_blocks(k, m5_verify<2>);
     }
-    for (int c : {0,1}) {
+    auto draft_on = [&](int c) {
         auto & k = e.card[c];
         k.on();
-        auto a = cycle_arguments(e, c, id, pos, trace);
-        auto draft = a;
-        draft.control += VERIFY_ROWS;
-        draft.row.logits = k.draft_logits;
-        m5_draft<<<k.draft_blocks,CYCLE_THREADS>>>(draft, k.nextn, k.mtp_hidden, k.draft_hidden);
+        auto a = cycle_arguments(e, c, id, pos, trace, draws != nullptr);
+        a.control += VERIFY_ROWS;
+        a.row.logits = k.draft_logits;
+        m5_draft<<<k.draft_blocks,CYCLE_THREADS>>>(a, k.nextn, k.mtp_hidden, k.draft_hidden);
         ref_check(hipGetLastError(), "MTP draft");
+    };
+    int proposed = test_id;
+    if (draws) {
+        for (int c : {0,1}) draft_on(c);
+        proposed = draws->pick(e, pos+1, true);
+    }
+    for (int c : {0,1}) {
+        auto & k = e.card[c];
+        if (draws) k.on();
+        else draft_on(c);
+        auto a = cycle_arguments(e, c, id, pos, trace, draws != nullptr);
         a.ticket += DRAFT_SENDS;
-        m5_verify<2><<<k.verify_blocks,CYCLE_THREADS>>>(a, verify_buffers(k), test_id);
+        m5_verify<2><<<k.verify_blocks,CYCLE_THREADS>>>(a, verify_buffers(k), proposed);
         ref_check(hipGetLastError(), "MTP verify");
     }
     cycle_control result[2][VERIFY_ROWS+1];
@@ -161,8 +171,8 @@ inline mtp_round launch_mtp(ref_engine & e, int id, int pos, bool trace, int tes
         for (int c : {0,1}) {
             const auto & r = result[c][t].result;
             if (r.error[1] || r.ticket != e.link.ticket || r.barriers+VERIFY_ROWS >= BARRIER_STRIDE ||
-                unsigned(r.winner.id) >= VOCAB ||
-                memcmp(&r.winner, &result[0][t].result.winner, sizeof(ref_choice)))
+                (!draws && (unsigned(r.winner.id) >= VOCAB ||
+                            memcmp(&r.winner, &result[0][t].result.winner, sizeof(ref_choice)))))
                 throw std::runtime_error("invalid MTP exchange or winner on card " + std::to_string(c) +
                                          " row " + std::to_string(t));
         }
@@ -175,6 +185,11 @@ inline mtp_round launch_mtp(ref_engine & e, int id, int pos, bool trace, int tes
         report_cycle(c, pos, k.verify_blocks, result[c][0].result.barriers);
     }
 #endif
+    if (draws) {
+        const auto decision = draws->accept(e, pos+1, proposed);
+        const int second = decision.accepted ? draws->pick(e, pos+2, false, 1) : -1;
+        return {proposed, decision.id, second, decision.accepted};
+    }
     auto * r = result[0];
     const int draft = r[VERIFY_ROWS].result.winner.id, first = r[0].result.winner.id;
     return {draft, first, r[1].result.winner.id, first == (test_id >= 0 ? test_id : draft)};
@@ -193,8 +208,8 @@ inline void advance_nextn(ref_engine & e, int id, int pos, bool promote) {
     }
 }
 
-inline int decode_one(ref_engine & e, int id, int pos, int row) {
-    int next = decode_token(e, id, pos, row);
+inline int decode_one(ref_engine & e, int id, int pos, int row, sampling * draws = nullptr) {
+    int next = decode_token(e, id, pos, row, draws);
     if (e.mtp) advance_nextn(e, id, pos, false);
     return next;
 }

@@ -144,8 +144,8 @@ inline void context::map_rows(bool & mapped, int a) {
         throw std::runtime_error("out of KV pages");
 }
 
-inline int context::prompt_rows(const int32_t * prompt, int n, int max_new, qz_stats & st) {
-    if (prefix.slots.empty()) return prefill(e, prompt, n, chunk, aborted, st);
+inline int context::prompt_rows(const int32_t * prompt, int n, int max_new, qz_stats & st, sampling * draws) {
+    if (prefix.slots.empty()) return prefill(e, prompt, n, chunk, aborted, st, draws);
     if (chunk < 1 || chunk > e.chunk_limit) throw std::runtime_error("chunk exceeds workspace");
     const std::vector<uint64_t> keys(prompt, prompt+n);
     if (!req_slice) res.y_prev = -1;
@@ -168,7 +168,7 @@ inline int context::prompt_rows(const int32_t * prompt, int n, int max_new, qz_s
         // Recompute it with the sequential cycle, including when a new
         // user message follows it. The next WY group starts after it.
         if (carry == decode_claim) {
-            next = decode_one(e, prompt[a], a, 0);
+            next = decode_one(e, prompt[a], a, 0, a+1 == n ? draws : nullptr);
             ++st.prefill_cycles;
             ++a;
             if (mid >= 0) --mid;
@@ -180,7 +180,7 @@ inline int context::prompt_rows(const int32_t * prompt, int n, int max_new, qz_s
             work.stage = stage;
             work.mid = mid;
             ++st.prefill_cycles;
-            next = work.run(prompt+a);
+            next = work.run(prompt+a, draws);
             const bool sequential = work.mode == prefill_chunk::gdp_path::sequential;
             if (mid >= 0) for (auto & k : e.card) {
                 k.on();

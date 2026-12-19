@@ -5,6 +5,7 @@
 #include "m5_dsa.h"
 #include "m5_mxfp4.h"
 #include "m5_nextn.h"
+#include "m5_sampling.h"
 
 // Input IDs occupy the start of the idle assignment plan until the
 // embedding kernel completes. Its table is immutable pinned host memory.
@@ -654,7 +655,7 @@ struct prefill_chunk {
         if (moe) moe_compare(moe_stage::output, !fast);
     }
 
-    int head() {
+    int head(sampling * draws) {
         if (!fused) read_norm(NL, false);
         // Only the last prompt position emits logits. Keep projecting
         // all rows in the opt-in 04b dense panel comparison.
@@ -678,12 +679,17 @@ struct prefill_chunk {
                 k.quantize(k.b->xn, D);
                 k.project(k.head, k.logits);
             }
-            ref_argmax<<<1, WAVE>>>(k.logits, c * LOCAL_VOCAB, &k.winner->local);
+            if (!draws || !e.tap_dir.empty())
+                ref_argmax<<<1, WAVE>>>(k.logits, c * LOCAL_VOCAB, &k.winner->local);
         }
-        return e.merge_head(0);
+        if (!draws) return e.merge_head(0);
+        if (!e.tap_dir.empty()) e.merge_head(0); // retain the diagnostic logit tap
+        const int id = draws->pick(e, start+m);
+        for (int c : {0,1}) { e.card[c].on(); e.link.check(c); }
+        return id;
     }
 
-    int run(const int32_t * prompt) {
+    int run(const int32_t * prompt, sampling * draws = nullptr) {
         const auto begin = clock::now();
         for (auto & k : e.card) {
             k.on();
@@ -718,7 +724,7 @@ struct prefill_chunk {
         if (profile_moe && !stages)
             fprintf(stderr, "mistral5: %d MoE layers rows=%d visible=%d routed core=%.3f ms full MoE=%.3f ms\n",
                     moe_layers, m, start+m, core_ms, moe_ms);
-        int next = head();
+        int next = head(draws);
         if (e.mtp) for (auto & k : e.card)
             seed_nextn(k, e.hp, prompt, start, m, stage, mid);
         if (stages) {
@@ -744,7 +750,7 @@ struct prefill_chunk {
 };
 
 static int prefill(ref_engine & e, const int32_t * prompt, int n, int chunk,
-                   const std::atomic<bool> & aborted, qz_stats & st) {
+                   const std::atomic<bool> & aborted, qz_stats & st, sampling * draws = nullptr) {
     if (chunk < 1 || chunk > e.chunk_limit) throw std::runtime_error("chunk exceeds workspace");
     e.reset();
     const bool check = qz_env_on("QZ_M5_GEMM_CHECK");
@@ -755,7 +761,7 @@ static int prefill(ref_engine & e, const int32_t * prompt, int n, int chunk,
             ++st.prefill_cycles;
             prefill_chunk work(e, aborted, start, m, start+m == n, check);
             work.skip = start%WY;
-            next = work.run(prompt + start);
+            next = work.run(prompt + start, draws);
         }
     } catch (const prefill_chunk::cancelled &) {
         e.sync();  // drain both readers before the next request can reset or reuse any slot

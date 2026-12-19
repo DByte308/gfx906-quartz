@@ -23,6 +23,8 @@
 #include "core/cards.h"
 #include "core/nc.h"
 #include "core/seq_rows.h"
+#include "core/sampler.h"
+#include "core/spec_accept.h"
 #include "loader.h"
 
 #include "m5_order.h"

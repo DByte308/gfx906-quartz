@@ -42,7 +42,7 @@ struct mtp_check : cycle_check {
         compare(i,c,"index",cache.index[at],f.kv[i].index,sizeof(cache.index[at]));
     }
 
-    mtp_round check(ref_engine & e, int id, int start, int force, int tap) {
+    mtp_round check(ref_engine & e, int id, int start, int force, int tap, sampling * draws = nullptr) {
         frame unused[2];
         for (int c : {0,1}) {
             auto & k = e.card[c];
@@ -60,7 +60,13 @@ struct mtp_check : cycle_check {
             std::filesystem::create_directories(e.tap_dir);
             e.prompt = "mtp";
         }
-        const int prediction = e.nextn(id, start, tap);
+        int prediction = e.nextn(id, start, tap);
+        if (draws) {
+            // R1 leaves its draft in the ordinary logit plane. Choose
+            // the second input independently without advancing the RNG.
+            auto oracle = draws->draft;
+            prediction = sampling::reference(e, oracle, start+1);
+        }
         e.tap_dir = dir;
         e.prompt = name;
         auto output = [](engine_card & k, frame & f) {
@@ -99,8 +105,8 @@ struct mtp_check : cycle_check {
             ref_check(hipMemset(k.draft_logits, 0xff, LOCAL_VOCAB*sizeof(float)), "poison draft");
         }
         const int test_id = force ? proposal(prediction, target[0], force) : -1;
-        const auto result = launch_mtp(e, id, start, true, test_id);
-        if (prediction != result.draft || target[0] != result.first || target[1] != result.second)
+        const auto result = launch_mtp(e, id, start, true, test_id, draws);
+        if (prediction != result.draft || (!draws && (target[0] != result.first || target[1] != result.second)))
             throw std::runtime_error("MTP MSCHK winner mismatch");
         for (int c : {0,1}) {
             auto & k = e.card[c];

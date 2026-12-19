@@ -69,7 +69,7 @@ struct cycle_args {
     int rank, id, pos;
     unsigned ticket;
     float rms, ln, minimum, expert_scale;
-    bool trace;
+    bool trace, sampled;
 };
 
 struct cycle_flags {
@@ -943,9 +943,19 @@ struct cycle_grid {
         // The ID tile is free. Retain one local winner per wave while
         // writing the full logit vector, then merge the wave winners.
         cycle_stage<D>(sm, p.b);
-        cycle_project<D>(sm, a.head, p.logits, LOCAL_VOCAB*sizeof(float), p.selected);
+        cycle_project<D>(sm, a.head, p.logits, LOCAL_VOCAB*sizeof(float), a.sampled ? nullptr : p.selected);
         bar(phase::head);
         ++ticket;
+        // A sampled head keeps the ticket reserved but sends no winner.
+        // The next kernel reads only its own rank's completed logits.
+        if (a.sampled) {
+            if (!tid()) for (int t = 0; t < T; ++t) {
+                auto & result = a.control[t].result;
+                result.barriers = generation-a.pos*BARRIER_STRIDE;
+                result.ticket = ticket;
+            }
+            return;
+        }
         if (tid() < WAVE) {
             ref_choice best[T];
             #pragma unroll
@@ -996,17 +1006,17 @@ __global__ void __launch_bounds__(CYCLE_THREADS, 2) m5_cycle(cycle_args a) {
 #endif
 }
 
-inline cycle_args cycle_arguments(ref_engine & e, int c, int id, int pos, bool trace) {
+inline cycle_args cycle_arguments(ref_engine & e, int c, int id, int pos, bool trace, bool sampled) {
     auto & k = e.card[c];
     return {{k.cycle_rows, k.exchange, k.scores, k.index_scores, k.logits, k.keep, k.index_ids, k.stripes, k.ties},
             k.device_layers, k.embedding, k.head, k.head_read, k.head_norm,
             e.link.inbox[c], e.link.inbox[c^1], k.control, c, id, pos, e.link.ticket,
-            e.hp.rms_eps, e.hp.ln_eps, e.hp.ssm_decay_min, e.hp.expert_scale, trace};
+            e.hp.rms_eps, e.hp.ln_eps, e.hp.ssm_decay_min, e.hp.expert_scale, trace, sampled};
 }
 
 // No work is enqueued on either card until both grids have been sized.
 // Never exceed the occupancy bound of the compiled kernel.
-inline int launch_cycle(ref_engine & e, int id, int pos, bool trace) {
+inline int launch_cycle(ref_engine & e, int id, int pos, bool trace, sampling * draws = nullptr) {
     if (pos < 0 || pos >= e.capacity || pos >= (1<<20))
         throw std::runtime_error("decode context exceeded");
     for (auto & k : e.card) if (!k.cycle_blocks) {
@@ -1024,7 +1034,7 @@ inline int launch_cycle(ref_engine & e, int id, int pos, bool trace) {
     for (int c = 0; c < 2; ++c) {
         auto & k = e.card[c];
         k.on();
-        cycle_args args = cycle_arguments(e,c,id,pos,trace);
+        cycle_args args = cycle_arguments(e,c,id,pos,trace,draws != nullptr);
         m5_cycle<<<k.cycle_blocks,CYCLE_THREADS>>>(args);
         ref_check(hipGetLastError(), "m5_cycle");
         ++k.cycle_launches;
@@ -1041,6 +1051,10 @@ inline int launch_cycle(ref_engine & e, int id, int pos, bool trace) {
 #ifdef QZ_M5_CYCLE_PROFILE
         report_cycle(c, pos, k.cycle_blocks, out[c].barriers);
 #endif
+    }
+    if (draws) {
+        e.link.ticket = out[0].ticket;
+        return draws->pick(e, pos+1);
     }
     if (memcmp(&out[0].winner, &out[1].winner, sizeof(ref_choice)) || unsigned(out[0].winner.id) >= VOCAB)
         throw std::runtime_error("unequal or invalid cycle winner");
@@ -1090,7 +1104,7 @@ struct cycle_check {
         }
     }
 
-    int run(ref_engine & e, int id, int position, int row) {
+    int run(ref_engine & e, int id, int position, int row, sampling * draws) {
         pos = position;
         trace.resize(2*NL*HC*D);
         for (int c = 0; c < 2; ++c) {
@@ -1121,7 +1135,7 @@ struct cycle_check {
             s.logits = read(k.logits, LOCAL_VOCAB*sizeof(float));
             ref_check(hipMemset(k.logits, 0xff, s.logits.size()), "MSCHK invalidate logits");
         }
-        const int next = launch_cycle(e, id, pos, true);
+        const int next = launch_cycle(e, id, pos, true, draws);
         int gdp_slot[2] = {};
         for (int i = 0; i <= NL; ++i) for (int c = 0; c < 2; ++c) {
             auto & k = e.card[c];
@@ -1152,13 +1166,13 @@ struct cycle_check {
             }
             compare(i, c, "ties", k.ties+i, s.ties.data()+i*sizeof(router_ties), sizeof(router_ties));
         }
-        if (next != expected) throw std::runtime_error("MSCHK greedy ID mismatch at pos " + std::to_string(pos));
+        if (!draws && next != expected) throw std::runtime_error("MSCHK greedy ID mismatch at pos " + std::to_string(pos));
         return next;
     }
 };
 
-inline int decode_token(ref_engine & e, int id, int pos, int row) {
+inline int decode_token(ref_engine & e, int id, int pos, int row, sampling * draws) {
     if (qz_env_on("QZ_M5_MSCHK") || !e.tap_dir.empty())
-        return cycle_check{}.run(e, id, pos, row);
-    return launch_cycle(e, id, pos, false);
+        return cycle_check{}.run(e, id, pos, row, draws);
+    return launch_cycle(e, id, pos, false, draws);
 }
