@@ -90,10 +90,13 @@ decode. No changes to the library are needed. With `model` pointing to the
 GGUF and `taps` to the R1 dump, run each prompt in a fresh process.
 
 ```bash
-for p in qa0 qa1 code boundary; do
-    timeout -k 3s 275s build/cpu_tp2 "$model" "$r0" "$taps" "$p" || break
-done
-python3 -B tests/mistral5/r0_compare.py --gate tp2 "$taps"
+(
+    set -e
+    for p in qa0 qa1 code boundary; do
+        timeout -k 3s 275s build/cpu_tp2 "$model" "$r0" "$taps" "$p"
+    done
+    python3 -B tests/mistral5/r0_compare.py --gate tp2 "$taps"
+)
 ```
 
 `cpu_tp2` starts at zero state, reads the IDs above, and compares the
@@ -104,9 +107,10 @@ median cosine ≥ 0.9998. It reports all argmax differences.
 
 ## How to interpret a comparison
 
-- In the default strict profile, all 62 target logit files are required. The median of their FP64-accumulated
-  cosines must be at least **0.99995**. Each argmax must match unless the gap
-  between the largest two **R0** logits is strictly less than **0.1**.
+- In the default strict profile, all 62 target logit files are required.
+  The median of their FP64-accumulated cosines must be at least **0.99995**.
+  Each argmax must match unless the gap between the largest two **R0** logits
+  is strictly less than **0.1**.
 - The summary shows coverage for diagnostics. Missing diagnostics are excluded
   from the scores. Each readout gets a cosine per layer and row with `--details`.
   The first unequal readout and first cosine below 0.99999 are separate results.
