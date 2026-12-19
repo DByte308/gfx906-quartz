@@ -2,8 +2,10 @@
    p0=$HOME/projects/mxfp4-mi50/build/nemo/model/p0
    g++ -O2 -std=c++17 -ffp-contract=off -I"$p0/llama/ggml/include" tests/mistral5/r1_replay.cpp \
        -L"$p0/cpu/bin" -Wl,-rpath,"$p0/cpu/bin" -lggml-cpu -lggml-base -o build/r1_replay
-   build/r1_replay model.gguf /path/to/QZ_M5_TAP [--whole-block0]
+   build/r1_replay model.gguf /path/to/QZ_M5_TAP [--boundary | --whole-block0]
 
+   Default: the three short prompts. With --boundary, replay all nine
+   boundary decisions, including the six sparse rows.
    With --whole-block0 the first attention output uses a single full-width
    dot. Expect a mismatch on qa0.0.l_out-0 (exit 1). Input errors exit 2.
 */
@@ -18,6 +20,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -34,6 +37,7 @@ using tensor = ggml_tensor;
 using context = std::unique_ptr<ggml_context, decltype(&ggml_free)>;
 constexpr int D = 3072, H = 24, K = 128, V = 64, R = 3, C = H * ((1 + R) * K + R * V);
 constexpr int HD = 256, HQ = 16, USED = 10;
+constexpr int IDX_DIM = 128, IDX_HEADS = 4, TOP_K = 2048;
 struct mismatch : std::runtime_error { using std::runtime_error::runtime_error; };
 
 // Use the original, unsliced GGUF. Nothing here includes Quartz or its loader.
@@ -210,25 +214,81 @@ struct replay {
         return ggml_mul(ctx, ggml_reshape_1d(ctx, norm, V*H), w("ssm_norm.weight"));
     }
 
+    // Replay the new cache row with ggml. Only the prefix comes from R1.
+    tensor * cache(const char * name, tensor * projected, int n) {
+        const int width = projected->ne[0];
+        auto * t = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, width, n);
+        ggml_set_zero(t);
+        load(path(name, layer), t->data, length*t->nb[1]);
+        auto * cur = ggml_cast(ctx, projected, GGML_TYPE_F16);
+        run(cur);
+        auto * last = static_cast<ggml_fp16_t *>(t->data) + (length - 1)*width;
+        compare(path(name, layer), cur, last);
+        std::memcpy(last, cur->data, ggml_nbytes(cur));
+        return t;
+    }
+
+    // Independent P0 select.hip oracle. Find the cutoff by partitioning
+    // signed-float keys, then emit winners and ties in position order.
+    tensor * select(const float * scores) {
+        auto key = [](float x) {
+            uint32_t u;
+            std::memcpy(&u, &x, sizeof(u));
+            return u >> 31 ? ~u : u ^ 0x80000000u;
+        };
+        vector<uint32_t> keys(length);
+        std::transform(scores, scores + length, keys.begin(), key);
+        auto kth = keys.begin() + TOP_K - 1;
+        std::nth_element(keys.begin(), kth, keys.end(), std::greater<uint32_t>());
+        auto * ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, TOP_K);
+        auto * out = static_cast<int32_t *>(ids->data);
+        int at = 0;
+        for (bool tie : {false, true}) {
+            for (int j = 0; j < length && at < TOP_K; ++j) {
+                const uint32_t value = key(scores[j]);
+                if (tie ? value == *kth : value > *kth) out[at++] = j;
+            }
+        }
+        if (at != TOP_K) throw std::runtime_error("incomplete index set");
+        return ids;
+    }
+
+    tensor * indexer(tensor * x, int n) {
+        auto * mask = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n);
+        for (int j = 0; j < n; ++j) ggml_get_data_f32(mask)[j] = j < length ? 0.f : -INFINITY;
+        auto norm = [&](tensor * t, const char * scale, const char * bias) {
+            return ggml_add(ctx, ggml_mul(ctx, ggml_norm(ctx, t, 1e-6f), w(scale)), w(bias));
+        };
+        auto * k = norm(mm("indexer.attn_k.weight", x), "indexer.k_norm.weight", "indexer.k_norm.bias");
+        auto * keys = cache("indexer_key", k, n);
+        if (length <= TOP_K) return mask;
+
+        auto * q = norm(x, "indexer.q_norm.weight", "indexer.q_norm.bias");
+        q = ggml_reshape_4d(ctx, mm("indexer.attn_q_b.weight", q), IDX_DIM, IDX_HEADS, 1, 1);
+        keys = ggml_reshape_4d(ctx, keys, IDX_DIM, 1, n, 1);
+        auto * weights = ggml_scale(ctx, mm("indexer.proj.weight", x), 1.f/std::sqrt(float(IDX_DIM * IDX_HEADS)));
+        auto * scores = ggml_lightning_indexer(ctx, q, keys, weights, ggml_cast(ctx, mask, GGML_TYPE_F16));
+        run(scores);
+        verify(path("indexer_score", layer), ggml_view_1d(ctx, scores, length, 0));
+        auto * ids = select(ggml_get_data_f32(scores));
+        verify(path("indexer_top_k", layer), ids);
+
+        // build_top_k_mask preserves the original positions and padding.
+        auto * sparse = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n);
+        std::fill_n(ggml_get_data_f32(sparse), n, -INFINITY);
+        for (int j = 0; j < TOP_K; ++j)
+            ggml_get_data_f32(sparse)[static_cast<int32_t *>(ids->data)[j]] = 0.f;
+        return sparse;
+    }
+
     tensor * mqa(tensor * x) {
         // Use the CPU cache's padded length so the fp16/fp32 dot and
         // vector softmax see the same zero/masked tail as in P0.
         const int n = (length + 255) / 256 * 256;
-        auto cache = [&](const char * name, const char * projection) {
-            auto * t = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, HD, n);
-            ggml_set_zero(t);
-            load(path(name, layer), t->data, length*t->nb[1]);
-            auto * cur = ggml_cast(ctx, mm(projection, x), GGML_TYPE_F16);
-            run(cur);
-            auto * last = static_cast<ggml_fp16_t *>(t->data) + (length - 1)*HD;
-            compare(path(name, layer), cur, last);
-            return t;
-        };
         auto * q = ggml_reshape_3d(ctx, mm("attn_q.weight", x), HD, 1, HQ);
-        auto * k = cache("key", "attn_k.weight");
-        auto * v = cache("value", "attn_v.weight");
-        auto * mask = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n);
-        for (int j = 0; j < n; ++j) ggml_get_data_f32(mask)[j] = j < length ? 0.f : -INFINITY;
+        auto * k = cache("key", mm("attn_k.weight", x), n);
+        auto * v = cache("value", mm("attn_v.weight", x), n);
+        auto * mask = indexer(x, n);
         auto * probs = ggml_soft_max_ext(ctx, ggml_mul_mat(ctx, k, q), mask, 1.f/std::sqrt(float(HD)), 0.f);
         auto * out = ggml_mul_mat(ctx, ggml_cont(ctx, ggml_transpose(ctx, v)), probs);
         return ggml_reshape_1d(ctx, out, HD*HQ);
@@ -277,6 +337,12 @@ struct replay {
         throw mismatch("bitwise mismatch");
     }
 
+    static void verify(const string & name, tensor * t) {
+        vector<unsigned char> expected(ggml_nbytes(t));
+        load(name, expected.data(), expected.size());
+        compare(name, t, expected.data());
+    }
+
     void run(tensor * result = nullptr) {
         auto * graph = ggml_new_graph_custom(ctx, 512, false);
         if (result) ggml_build_forward_expand(graph, result);
@@ -284,11 +350,7 @@ struct replay {
         if (ggml_graph_compute_with_ctx(ctx, graph, 1) != GGML_STATUS_SUCCESS)
             throw std::runtime_error("ggml CPU graph failed");
         if (result) return;
-        for (auto & [name, t] : checks) {
-            vector<unsigned char> expected(ggml_nbytes(t));
-            load(name, expected.data(), expected.size());
-            compare(name, t, expected.data());
-        }
+        for (auto & [name, t] : checks) verify(name, t);
     }
 
     void execute() {
@@ -322,8 +384,10 @@ struct replay {
 } // namespace
 
 int main(int argc, char ** argv) {
-    if (argc < 3 || argc > 4 || (argc == 4 && std::strcmp(argv[3], "--whole-block0"))) {
-        std::fprintf(stderr, "usage: r1_replay model.gguf tap-dir [--whole-block0]\n");
+    const bool control = argc == 4 && !std::strcmp(argv[3], "--whole-block0");
+    const bool boundary = argc == 4 && !std::strcmp(argv[3], "--boundary");
+    if (argc < 3 || argc > 4 || (argc == 4 && !control && !boundary)) {
+        std::fprintf(stderr, "usage: r1_replay model.gguf tap-dir [--boundary | --whole-block0]\n");
         return 2;
     }
     try {
@@ -331,13 +395,15 @@ int main(int argc, char ** argv) {
         ggml_cpu_init();
         model file(argv[1]);
         int blocks = 0, heads = 0;
-        for (string prompt : {"qa0", "qa1", "code"}) {
-            for (int row : {0, 1, 4}) {
+        for (string prompt : {"qa0", "qa1", "code", "boundary"}) {
+            if ((prompt == "boundary") != boundary) continue;
+            for (int row = 0; row < 9; ++row) {
+                if (!boundary && row != 0 && row != 1 && row != 4) continue;
                 string prefix = string(argv[2]) + "/" + prompt + "." + to_string(row) + ".";
-                int length = (prompt == "qa1" ? 28 : 29) + row;
+                int length = (boundary ? 2046 : prompt == "qa1" ? 28 : 29) + row;
                 for (int i = 0; i < 40; ++i) {
-                    replay(file, prefix, i, length, argc == 4).execute();
-                    if (argc == 4) {
+                    replay(file, prefix, i, length, control).execute();
+                    if (control) {
                         std::puts("Unexpected match with whole-width block 0 attention output");
                         return 0;
                     }
@@ -345,7 +411,8 @@ int main(int argc, char ** argv) {
                 }
                 replay(file, prefix, -1, length).execute();
                 ++heads;
-                std::printf("%s.%d  40 blocks and head bit-exact\n", prompt.c_str(), row);
+                std::printf("%s.%d  40 blocks and head bit-exact%s\n", prompt.c_str(), row,
+                            length > TOP_K ? ", including indexer scores and ordered IDs" : "");
             }
         }
         const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
