@@ -42,7 +42,7 @@ still describes it.
 
 | Measure | Lab result | Lab build |
 |---|---:|---|
-| Prefill 2,048 / 4,096 / 54,588 | 1,289 / 1,199 / 723 tok/s | P0 final (`p0-final.patch`) |
+| Prefill 2,048 / 4,096 / 54,588 | 1,289 / 1,199 / 723 tok/s (**ours: 1,432 / 1,331 / 1,134**, step 04f) | P0 final (`p0-final.patch`) |
 | Decode short code prompt, MTP off / 1 draft | 65.7 / 77.1 steps/s | P0 final |
 | Decode at 54K cached, MTP off / 1 draft | 37.0 / 48.5 steps/s | P0 final |
 | Weights per card | 24.58 GiB (+1.5 GiB pinned host embeddings) | native Q8_0 |
@@ -146,8 +146,8 @@ must check the last slot, and not inherit it.
 | `m5_dsa.h` | MQA + indexer, tiled scores, deterministic top-k | `qwen4_qsa.h` |
 | `m5_engine.h` | buffers, KV page pool, state blobs | `qwen4_engine.h` |
 | `m5_prefill.h` | chunked prefill | `qwen4_prefill.h` |
-| `m5_cycle.h` | decode (persistent kernel or graph: decided at stage 5) | `qwen4_cycle.h` |
-| `m5_verify.h` | MTP draft + multi-row verify, rollback | `qwen4_verify_graph.h` |
+| `m5_cycle.h` | decode: persistent megakernel per card | `qwen4_cycle.h` |
+| `m5_verify.h` | MTP draft + multi-row verify (persistent for 2–4 rows, HIP graph for wide rounds), rollback | `qwen4_cycle.h` verify, `qwen4_verify_graph.h` |
 | `m5_batch.h` | continuous batching (later) | `qwen4_batch.h` |
 | `m5_model.cpp` | `qz_ctx`: generate, prefix cache, seq store, scheduler hooks | `qwen4_model.cpp` |
 
@@ -205,8 +205,11 @@ Sub-stages, each gated bitwise against R1:
 - **Gate:** bitwise vs R1; ≥ 1,289 tok/s at 2,048; separate measure of an MoE batch > 2,048.
 
 ### 5. Decode
-- **Decision:** persistent kernel with grid barrier (qwen4) vs HIP graph (PR #48). Measure one
-  layer of each before committing.
+- **Structure as the other models:** one persistent megakernel per card per token, phases
+  separated by grid barriers (`qwen4_cycle.h`, `qwen35_cycle.hip`). HIP graphs only where a round
+  is many small launches on few rows: wide verify (stage 7, as qwen4's `v8_graph`/`w_graph`).
+  Prefill stays direct launches per chunk, as `qwen4_prefill.h`. The lab's graph-replay decode
+  (65.7 / 77.1 steps/s) is the bar the megakernel must reach.
 - Single-token MoE dispatch by router rank (SYNC: 107 µs/layer vs 142 µs individual).
 - GPU-side all-reduce, fused with residual + norm where the order allows. P0 on a short code
   prompt: host 50.4 → duplex P2P 63.0 → fused single-row 63.6 → graph replay **65.7 steps/s**.
@@ -246,7 +249,7 @@ Sub-stages, each gated bitwise against R1:
 
 ## Open decisions
 
-2. Decode engine: persistent kernel vs HIP graph (stage 5).
+2. ~~Decode engine~~ decided: persistent megakernel (as qwen4); graphs for wide verify only.
 3. ~~Embedding table location~~ decided: pinned host, one copy.
 4. MTP NextN input semantics (stage 7).
 
@@ -292,3 +295,5 @@ Sub-stages, each gated bitwise against R1:
 | 2026-12-19 | all | **GPU use:** `nemochonk-hold` is stopped for good. Tests use the MI50s when needed and leave them empty; nothing is restored. One test process per step loads the model once and runs all of that step's GPU gates | maintainer | — |
 | 2026-12-19 | 4d | **Step 04d passed**: MQA + indexer tiled, radix select, sparse online attention; fast = R1 on both cards, CPU replay 304 block rows exact, online vs two-pass ≥ 0.9999999999996 per block; score scratch 16 MiB/card; MQA + indexer 303 ms (4K visible) / 487 ms (32K) per 2,048-row chunk; prefill 17.1 tok/s (MoE still R1). Found: R1's router tie guard fires (layer 18 at 2,045 rows; layer 4 at 32K): routing has no defined tie-break — fixed first in 04e | step-04d report | `ab7c5be`, `46fc48b` (mistral5) |
 | 2026-12-19 | 4e | **Step 04e passed**: router ties → lower expert ID wins (llama.cpp's sort is unstable, so this is our rule); ordered Low2 MMQ MoE, GPU sort/pack, no host reads; fast = R1 = CPU (28 layers, 5,505,024 logits), chunk invariance kept; routed core 0.32 s per 2,048-row chunk. Prefill 50.5 tok/s: 40.6 s per chunk, of which ≈39 s is R1's row-by-row exchange and other row-wise code — 04f widened to remove all of it | step-04e report | `cbc1507`, `aaae0c0` (mistral5) |
+| 2026-12-19 | 5, 7 | Structure as the other models: decode = persistent megakernel per card; HIP graphs only for wide verify rounds; prefill = direct launches per chunk | maintainer question, Claude | — |
+| 2026-12-19 | 4f | **Step 04f passed — stage 4 done.** Whole-chunk prefill, write-only inbox exchange with event barriers, TP sums fused with the next HC read + RMS. Cold prefill **1,432.5 / 1,330.9 / 1,134.0 tok/s** at 2,048 / 4,096 / 54,588 (lab 1,289 / 1,199 / 723; IDs 4091 / 1476 / 1110, the last two equal to the lab's ordered runs). 716 taps = R1; 0/12 overwrites under forced delays; host link = P2P. Per 2,048-row chunk at 2K: dense 535 ms, MoE 365, GDP 203, MQA 118 (642 at 53K visible), exchange 196 | step-04f report | `6f50c71`, `28fa585`, `3370dde` (mistral5) |
