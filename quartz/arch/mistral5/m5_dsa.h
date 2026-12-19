@@ -999,11 +999,15 @@ __global__ void dsa_push_ids(const int32_t * __restrict__ src, int32_t * __restr
     __threadfence_system();
 }
 
+// Minimum prefix length where TP2-splitting prefill indexing beats the P2P ID swap.
+constexpr int P1_SPLIT_MIN = 8192;
+
 // Each tile ends at its own visible prefix. No score for padding or a
 // future position is consumed, even at the dense-to-sparse transition.
-static int dsa_tile(int start, int left, bool batch_sparse = false) {
+static int dsa_tile(int start, int left, bool batch_sparse = false, bool split_sparse = false) {
     if (start < INDEX_K) return std::min(left, INDEX_K-start);
-    if (batch_sparse) return left;
+    if (split_sparse && start >= P1_SPLIT_MIN) return left;
+    if (batch_sparse) return std::min(left, std::min(DSA_ROWS, 120));
     const int limit = std::min(left, DSA_ROWS);
     return std::min(limit, std::max(1, DSA_FLOATS/(start+limit)));
 }

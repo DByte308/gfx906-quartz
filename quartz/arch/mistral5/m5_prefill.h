@@ -524,11 +524,12 @@ struct prefill_chunk {
             dsa_cache(k, k.layers[i], start, m, e.hp.ln_eps, dsa);
         }
         const bool batch_sparse = (dsa == dsa_mode::fast && !dsa_tap && !tap);
+        const bool split_sparse = (QZ_NC == 2 && batch_sparse && qz_link != QZ_LINK_HOST);
         for (int first = 0; first < m;) {
             if (aborted) throw cancelled{};
-            const int n = dsa_tile(start+first, m-first, batch_sparse);
+            const int n = dsa_tile(start+first, m-first, batch_sparse, split_sparse);
             if constexpr (QZ_NC == 2) {
-                if (batch_sparse && start+first >= INDEX_K && n >= 2 && qz_link != QZ_LINK_HOST) {
+                if (split_sparse && start+first >= P1_SPLIT_MIN && n >= 2) {
                     const int n0 = n >= 64 ? ((n/2 + 31) & ~31) : (n/2), n1 = n - n0;
                     e.card[0].on();
                     dsa_index_slice(e.card[0], e.card[0].layers[i].cache, first, start+first, 0, n0);

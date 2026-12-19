@@ -261,14 +261,12 @@ router_gemm(const uint16_t * __restrict__ w, const float * __restrict__ x, float
 
     using u32x4 = unsigned int __attribute__((ext_vector_type(4)));
     using u32x2 = unsigned int __attribute__((ext_vector_type(2)));
-    auto unpack_bf16x4 = [](u32x2 v) -> u32x4 {
-        return u32x4{(v[0] & 0xffffu) << 16, v[0] & 0xffff0000u,
-                     (v[1] & 0xffffu) << 16, v[1] & 0xffff0000u};
-    };
-    u32x4 pv0, pv1;
+    u32x4 pv0{}, pv1{};
     if (load_w) {
-        pv0 = unpack_bf16x4(__builtin_amdgcn_raw_buffer_load_b64(rsrc, voff0, 0u, 0));
-        pv1 = unpack_bf16x4(__builtin_amdgcn_raw_buffer_load_b64(rsrc, voff1, 0u, 0));
+        const u32x2 w0 = __builtin_amdgcn_raw_buffer_load_b64(rsrc, voff0, 0u, 0);
+        const u32x2 w1 = __builtin_amdgcn_raw_buffer_load_b64(rsrc, voff1, 0u, 0);
+        pv0[0] = w0[0]; pv0[1] = w0[1];
+        pv1[0] = w1[0]; pv1[1] = w1[1];
     } else {
         pv0 = __builtin_amdgcn_raw_buffer_load_b128(rsrc, voff0, 0u, 0);
         pv1 = __builtin_amdgcn_raw_buffer_load_b128(rsrc, voff1, 0u, 0);
@@ -295,14 +293,22 @@ router_gemm(const uint16_t * __restrict__ w, const float * __restrict__ x, float
 
     #pragma unroll 1
     for (int k0 = 0; k0 < D; k0 += BK) {
+        if (load_w) {
+            pv0[3] = pv0[1] & 0xffff0000u; pv0[2] = (pv0[1] & 0xffffu) << 16;
+            pv0[1] = pv0[0] & 0xffff0000u; pv0[0] = (pv0[0] & 0xffffu) << 16;
+            pv1[3] = pv1[1] & 0xffff0000u; pv1[2] = (pv1[1] & 0xffffu) << 16;
+            pv1[1] = pv1[0] & 0xffff0000u; pv1[0] = (pv1[0] & 0xffffu) << 16;
+        }
         *(u32x4 *)&sBuf[load_w][lr][lc4] = pv0;
         *(u32x4 *)&sBuf[load_w][lr][lc4 + 64] = pv1;
         __syncthreads();
         if (k0 + BK < D) {
             if (load_w) {
                 const unsigned soff = unsigned(k0 + BK) * 2u;
-                pv0 = unpack_bf16x4(__builtin_amdgcn_raw_buffer_load_b64(rsrc, voff0, soff, 0));
-                pv1 = unpack_bf16x4(__builtin_amdgcn_raw_buffer_load_b64(rsrc, voff1, soff, 0));
+                const u32x2 w0 = __builtin_amdgcn_raw_buffer_load_b64(rsrc, voff0, soff, 0);
+                const u32x2 w1 = __builtin_amdgcn_raw_buffer_load_b64(rsrc, voff1, soff, 0);
+                pv0[0] = w0[0]; pv0[1] = w0[1];
+                pv1[0] = w1[0]; pv1[1] = w1[1];
             } else {
                 const unsigned soff = unsigned(k0 + BK) * 4u;
                 pv0 = __builtin_amdgcn_raw_buffer_load_b128(rsrc, voff0, soff, 0);
