@@ -43,8 +43,8 @@ still describes it.
 | Measure | Lab result | Lab build |
 |---|---:|---|
 | Prefill 2,048 / 4,096 / 54,588 | 1,289 / 1,199 / 723 tok/s (**ours: 1,432 / 1,331 / 1,134**, step 04f) | P0 final (`p0-final.patch`) |
-| Decode short code prompt, MTP off / 1 draft | 65.7 / 77.1 steps/s | P0 final |
-| Decode at 54K cached, MTP off / 1 draft | 37.0 / 48.5 steps/s | P0 final |
+| Decode short code prompt, MTP off / 1 draft | 65.7 / 77.1 steps/s (**ours MTP off: 79.9**, step 05b) | P0 final |
+| Decode at 54K cached, MTP off / 1 draft | 37.0 / 48.5 steps/s (**ours MTP off: 46.9**, step 05b) | P0 final |
 | Weights per card | 24.58 GiB (+1.5 GiB pinned host embeddings) | native Q8_0 |
 | Max positions, MTP off / on | 622,592 / 536,576 (499,712 recommended) | native / P0 final |
 | Routed layer, isolated | 187K layer tok/s at 32K | SYNC route bench |
@@ -299,3 +299,5 @@ Sub-stages, each gated bitwise against R1:
 | 2026-12-19 | 4f | **Step 04f passed — stage 4 done.** Whole-chunk prefill, write-only inbox exchange with event barriers, TP sums fused with the next HC read + RMS. Cold prefill **1,432.5 / 1,330.9 / 1,134.0 tok/s** at 2,048 / 4,096 / 54,588 (lab 1,289 / 1,199 / 723; IDs 4091 / 1476 / 1110, the last two equal to the lab's ordered runs). 716 taps = R1; 0/12 overwrites under forced delays; host link = P2P. Per 2,048-row chunk at 2K: dense 535 ms, MoE 365, GDP 203, MQA 118 (642 at 53K visible), exchange 196 | step-04f report | `6f50c71`, `28fa585`, `3370dde` (mistral5) |
 | 2026-12-19 | 5a | **Step 05a passed**: decode = one persistent megakernel per card per token (40 blocks + head), writes-only exchange, no graphs; `QZ_M5_MSCHK=1` 110/110 steps, 4,400 blocks = R1; exact through the 2,048 → 2,060 sparse switch; `cpu_tp2` 8,650,752 logits exact; block replay 80/80 + heads; 1 launch per card per token. Untuned 18.84 steps/s on the code prompt | step-05a report | `67a7562`, `972194f` (mistral5) |
 | 2026-12-19 | side | Antigravity (Gemini Neon XHigh) iterates on prefill kernel ISA in worktree `gfx906-quartz-agy`, branch `mistral5-isa`, bit-identical only; brief `docs/mistral5/isa-prefill.md` there. Shares the MI50s with Codex: timings only when the other agent is idle | maintainer | — |
+| 2026-12-19 | 5b | **Step 05b passed**: SYNC Low2 GEMV, MoE by router rank, P0 exchange in the megakernel; 4,400 blocks = R1, `cpu_tp2` 8,650,752 logits exact. Decode **79.87 steps/s** short code (lab 65.7), **46.86** after cold 54,588 prefill (lab 37.0). One step at 32 keys: 12.8 ms (MoE 4.0, GDP 2.5, dense 2.4, exchange 2.2, barriers 0.8, head 0.5, embedding 0.005); at 54K MQA + indexer grows to 9.0 ms. Some register spills remain | step-05b report | `72226c1` (mistral5) |
+| 2026-12-19 | B | Phase B targets met. Phase B check = step 05c (short, one process) before stage 6 | Claude (autonomous) | — |
