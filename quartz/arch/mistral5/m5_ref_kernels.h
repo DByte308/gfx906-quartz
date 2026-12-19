@@ -93,24 +93,37 @@ __global__ void ref_quantize(const float * x, q8_input * a) {
     a->values[i] = (int8_t) nearbyintf(v * (hi ? 127.f / hi : 0.f));
 }
 
-// One eight-lane block per output row. Lane j sums the four exact signed
-// products 4*j..4*j+3 in each Q8_0 block. Visit blocks from left to right,
-// FMA each sum times (weight scale * input scale), then XOR-add 4, 2, 1.
-template<order::kind O = order::dense>
-__global__ void ref_matvec(q8_matrix w, const q8_input * a, float * y) {
-    static_assert(order::cpu<O>);
-    const int row = blockIdx.x, lane = threadIdx.x, groups = w.cols / 32;
+// Eight lanes per output. Only integers cross lanes for block32_fma.
+// The check path uses the same matvec on each independently quantized
+// reference row and compares the raw bits before the next operation.
+template<order::kind O = order::dense, bool Check = false>
+__global__ void ref_matvec(q8_matrix w, const q8_input * a, float * y,
+                           int input_stride = 0, int ldc = 0, int * mismatch = nullptr) {
+    const int row = (blockIdx.x * blockDim.x + threadIdx.x) / 8, lane = threadIdx.x % 8;
+    if (row >= w.rows) return;
+    a = (const q8_input *) ((const char *) a + size_t(blockIdx.y) * input_stride);
+    y += size_t(blockIdx.y) * ldc;
     float acc = 0;
+    const int groups = w.cols / 32;
     for (int g = 0; g < groups; ++g) {
         const int b = row * groups + g;
-        float dot = 0;
+        int dot = 0;
         for (int k = 4 * lane; k < 4 * lane + 4; ++k)
-            dot += float(w.values[32 * b + k]) * float(a->values[32 * g + k]);
+            dot += int(w.values[32 * b + k]) * int(a->values[32 * g + k]);
+        if constexpr (O == order::kind::block32_fma) {
+            for (int step = 4; step; step /= 2) dot += __shfl_xor(dot, step, 8);
+        } else static_assert(order::cpu<O>);
         const float scale = __half2float(w.scales[b]) * a->scales[g];
-        acc = fmaf(dot, scale, acc);
+        acc = fmaf(float(dot), scale, acc);
     }
-    for (int step = 4; step; step /= 2) acc += __shfl_xor(acc, step, 8);
-    if (!lane) y[row] = acc;
+    if constexpr (order::cpu<O>)
+        for (int step = 4; step; step /= 2) acc += __shfl_xor(acc, step, 8);
+    if (!lane) {
+        if constexpr (Check) {
+            if (__float_as_uint(acc) != __float_as_uint(y[row]))
+                atomicMin(mismatch, int(blockIdx.y) * w.rows + row);
+        } else y[row] = acc;
+    }
 }
 
 // One row per projection/head. Add four rounded products oldest first, then

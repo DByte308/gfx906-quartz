@@ -4,9 +4,13 @@
 #pragma once
 
 namespace m5::order {
-enum class kind { llama_cpu };
+enum class kind { llama_cpu, block32_fma };
 
-inline constexpr kind dense          = kind::llama_cpu;  // Q8_0 GEMV and GEMM, including the head
+// pf_gemm and pf_gemm_sm visit K in ascending 32-element blocks. Sum
+// each signed byte dot exactly, multiply the two widened half scales,
+// then perform one FP32 FMA into a single accumulator per output.
+
+inline constexpr kind dense          = kind::block32_fma;  // Q8_0 GEMV and GEMM, including the head
 inline constexpr kind expert_up      = kind::llama_cpu;
 inline constexpr kind expert_down    = kind::llama_cpu;
 inline constexpr kind expert_sum     = kind::llama_cpu;  // weighted local latent

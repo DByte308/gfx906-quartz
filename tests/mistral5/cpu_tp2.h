@@ -69,8 +69,51 @@ struct model {
     ~model() { munmap(base, size); }
 };
 
-// All TP2 emulation lives here. GGML executes each half-width matmul
-// with its own CPU type traits (quantize_row_q8_0, Q8_0 or MXFP4 dot).
+// GGML still quantizes activations and executes MXFP4. For dense
+// projections, reproduce the GEMM directly on the original GGUF blocks.
+// Respect the parent row strides of split views on both operands.
+struct q8_block { ggml_fp16_t d; int8_t q[32]; };
+static_assert(sizeof(q8_block) == 34);
+
+inline void ordered_q8(tensor * dst, int ith, int nth, void *) {
+    auto * w = dst->src[0];
+    auto * x = dst->src[1];
+    const int k = w->ne[0], n = w->ne[1];
+    auto quantize = ggml_get_type_traits_cpu(GGML_TYPE_Q8_0)->from_float;
+    vector<q8_block> a(k / 32);
+    // Partition whole tokens when possible, otherwise share the output rows.
+    const bool share = dst->ne[1] < nth;
+    for (int t = share ? 0 : ith; t < dst->ne[1]; t += share ? 1 : nth) {
+        quantize((const float *) ((const char *) x->data + t * x->nb[1]), a.data(), k);
+        auto * y = ggml_get_data_f32(dst) + t*n;
+        for (int i = share ? ith : 0; i < n; i += share ? nth : 1) {
+            const auto * row = (const q8_block *) ((const char *) w->data + i * w->nb[1]);
+            float sum = 0;
+            for (int b = 0; b < k / 32; ++b) {
+                int dot = 0;
+                for (int j = 0; j < 32; ++j) dot += int(row[b].q[j]) * int(a[b].q[j]);
+                float scale = ggml_fp16_to_fp32(row[b].d) * ggml_fp16_to_fp32(a[b].d);
+                sum = std::fma(float(dot), scale, sum);
+            }
+            y[i] = sum;
+        }
+    }
+}
+
+template<order::kind O = order::dense>
+inline tensor * project_mm(ggml_context * ctx, tensor * w, tensor * x) {
+    if constexpr (order::cpu<O>) return ggml_mul_mat(ctx, w, x);
+    else {
+        static_assert(O == order::kind::block32_fma);
+        if (w->type != GGML_TYPE_Q8_0 || x->type != GGML_TYPE_F32 || w->ne[0] != x->ne[0] ||
+            w->ne[0] % 32 || !ggml_is_matrix(w) || !ggml_is_matrix(x))
+            throw std::runtime_error("invalid dense projection");
+        tensor * args[] = {w, x};
+        return ggml_custom_4d(ctx, GGML_TYPE_F32, w->ne[1], x->ne[1], 1, 1, args, 2,
+                              ordered_q8, GGML_N_TASKS_MAX, nullptr);
+    }
+}
+
 // Up projections and vocabulary rows are independent, so compute them whole.
 struct tp2 {
     ggml_context * ctx;
@@ -83,8 +126,7 @@ struct tp2 {
     }
 
     tensor * partial(tensor * w, tensor * x, int rank) {
-        static_assert(order::cpu<order::dense>);
-        return ggml_mul_mat(ctx, half(w, rank), half(x, rank));
+        return project_mm(ctx, half(w, rank), half(x, rank));
     }
 
     tensor * reduce(tensor * first, tensor * second) {
@@ -93,7 +135,7 @@ struct tp2 {
     }
 
     tensor * project(tensor * w, tensor * x, bool attention = false) {
-        if (whole && attention) return ggml_mul_mat(ctx, w, x); // negative control
+        if (whole && attention) return project_mm(ctx, w, x); // negative control
         return reduce(partial(w, x, 0), partial(w, x, 1));
     }
 
@@ -174,8 +216,7 @@ struct block_graph {
     }
     template<order::kind O = order::dense>
     tensor * mm(const char * name, tensor * x) {
-        static_assert(order::cpu<O>);
-        return ggml_mul_mat(ctx, w(name), x);
+        return project_mm<O>(ctx, w(name), x);
     }
 
     struct recurrent { tensor * heads, * history, * state; };

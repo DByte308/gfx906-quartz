@@ -11,7 +11,7 @@ inline void engine_card::quantize(const float * x, int n) {
 }
 
 inline void engine_card::project(q8_matrix w, float * y) {
-    ref_matvec<<<w.rows, 8>>>(w, &b->input, y);
+    ref_matvec<<<(w.rows + 31) / 32, 256>>>(w, &b->input, y);
 }
 
 inline void engine_card::mixer(int i, int pos, const hparams & hp) {
@@ -162,7 +162,8 @@ struct ref_engine : engine {
     }
 
     bool traced(int row) const {
-        return row == 0 || row == 1 || row == 4 || (prompt == "boundary" && row >= 0);
+        return row == 0 || row == 1 || row == 4 || (prompt == "boundary" && row >= 0) ||
+               (prompt == "qa0" && row >= 0 && row < 9);
     }
 
     template<class T>

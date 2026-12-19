@@ -2,9 +2,10 @@
    p0=$HOME/projects/mxfp4-mi50/build/nemo/model/p0
    g++ -O2 -std=c++17 -ffp-contract=off -I"$p0/llama/ggml/include" tests/mistral5/r1_replay.cpp \
        -L"$p0/cpu/bin" -Wl,-rpath,"$p0/cpu/bin" -lggml-cpu -lggml-base -o build/r1_replay
-   build/r1_replay model.gguf /path/to/QZ_M5_TAP [--boundary | --whole-block0]
+   build/r1_replay model.gguf /path/to/QZ_M5_TAP [--qa0 | --boundary | --whole-block0]
 
-   Default: the three short prompts. With --boundary, replay all nine
+   Default: the three short prompts. --qa0 replays qa0 rows 0 through 8.
+   With --boundary, replay all nine
    boundary decisions, including the six sparse rows.
    With --whole-block0 the first attention output uses a single full-width
    dot. Expect a mismatch on qa0.0.l_out-0 (exit 1). Input errors exit 2.
@@ -165,10 +166,11 @@ struct replay : block_graph {
 } // namespace
 
 int main(int argc, char ** argv) {
+    const bool qa0 = argc == 4 && !std::strcmp(argv[3], "--qa0");
     const bool control = argc == 4 && !std::strcmp(argv[3], "--whole-block0");
     const bool boundary = argc == 4 && !std::strcmp(argv[3], "--boundary");
-    if (argc < 3 || argc > 4 || (argc == 4 && !control && !boundary)) {
-        std::fprintf(stderr, "usage: r1_replay model.gguf tap-dir [--boundary | --whole-block0]\n");
+    if (argc < 3 || argc > 4 || (argc == 4 && !control && !boundary && !qa0)) {
+        std::fprintf(stderr, "usage: r1_replay model.gguf tap-dir [--qa0 | --boundary | --whole-block0]\n");
         return 2;
     }
     try {
@@ -177,9 +179,9 @@ int main(int argc, char ** argv) {
         model file(argv[1]);
         int blocks = 0, heads = 0;
         for (string prompt : {"qa0", "qa1", "code", "boundary"}) {
-            if ((prompt == "boundary") != boundary) continue;
+            if ((prompt == "boundary") != boundary || (qa0 && prompt != "qa0")) continue;
             for (int row = 0; row < 9; ++row) {
-                if (!boundary && row != 0 && row != 1 && row != 4) continue;
+                if (!boundary && !qa0 && row != 0 && row != 1 && row != 4) continue;
                 string prefix = string(argv[2]) + "/" + prompt + "." + to_string(row) + ".";
                 int length = (boundary ? 2046 : prompt == "qa1" ? 28 : 29) + row;
                 for (int i = 0; i < 40; ++i) {
