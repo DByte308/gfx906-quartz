@@ -347,16 +347,17 @@ struct engine {
             }
     }
 
-    void load(const char * path, int requested, int chunk = CHUNK, bool draft = false) {
+    void load(const char * path, int requested, int chunk, bool draft) {
         chunk_limit = chunk;
-        mtp = draft;
         qz_gguf g;
         if (!g.open(path) || !parse(g, hp) || !check_tensors(g, hp))
             throw std::runtime_error("invalid Mistral5 GGUF");
         const int64_t tok = g.key("tokenizer.ggml.tokens");
         if (tok >= 0) for (int i = 0; i < VOCAB; ++i)
             if (!strcmp(gguf_get_arr_str(g.ctx, tok, i), "[INST]")) { message_start = i; break; }
-        if (mtp && !hp.has_mtp) throw std::runtime_error("MTP requested without blk.40 weights");
+        // Use the effective mode for both weight placement and the context budget.
+        mtp = draft && hp.has_mtp;
+        if (!hp.has_mtp) fprintf(stderr, "mistral5: GGUF has no blk.40, running without MTP\n");
         if (qz_ncard != QZ_NC || !qz_peer_enable())
             throw std::runtime_error("card count must match the TP build and links must work");
         card_plan plans[QZ_NC];

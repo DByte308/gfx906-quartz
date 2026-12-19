@@ -63,7 +63,8 @@ int main(int argc, char ** argv) {
         using clock = std::chrono::steady_clock;
         const auto start = clock::now();
         if (qz_dev_select()) throw std::runtime_error("cannot select R1 devices");
-        engine.load(argv[1], int(tokens));
+        // This probe checks one target row per step, without NextN.
+        engine.load(argv[1], int(tokens), m5::CHUNK, false);
         engine.reset();
         const auto ready = clock::now();
         const bool check = qz_env_on("QZ_M5_MSCHK");
@@ -80,7 +81,7 @@ int main(int argc, char ** argv) {
             const int input = force.empty() ? ids[row - 1] : force[row - 1];
             const auto before = clock::now();
             const int pos = int(prompt.size() + row - 1);
-            ids[row] = check ? m5::decode_token(engine, input, pos, int(row)) : engine.token(input, pos, int(row));
+            ids[row] = check ? m5::decode_token(engine, input, pos, int(row), nullptr) : engine.token(input, pos, int(row));
             if (prompt.size() + row == 2050) {
                 const auto now = clock::now();
                 const double sec = std::chrono::duration<double>(now - before).count();

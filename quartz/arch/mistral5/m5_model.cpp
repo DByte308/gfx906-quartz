@@ -47,7 +47,8 @@ struct context final : qz_ctx {
         out->n_vocab = e.hp.n_vocab;
         out->max_ctx = max_ctx();
         out->img_pad = -1;
-        out->vision = out->dspine = out->img_cache = 0;
+        out->vision = out->img_cache = 0;
+        out->dspine = e.mtp;
     }
     void abort() override { aborted = true; }
     void clear_abort() override { aborted = false; }  // scheduler holds its lock
@@ -175,7 +176,8 @@ qz_ctx * qz_mistral5_create(const char * path, const qz_create_opts & o) {
             c->e.prompt = "generate";
             std::filesystem::create_directories(dir);
         }
-        c->e.load(path, o.max_ctx, c->chunk, qz_env_on("QZ_M5_MTP"));
+        const char * mtp = qz_env_str("QZ_M5_MTP");
+        c->e.load(path, o.max_ctx, c->chunk, !mtp || strcmp(mtp, "0") != 0);
         c->store_init();
         return c.release();
     } catch (const std::exception & ex) {

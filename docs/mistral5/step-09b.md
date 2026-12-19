@@ -200,7 +200,7 @@ the cards and allocate scratch or write files. Leave them off for timing.
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `QZ_M5_MTP` | off | Load block 40 and run NextN draft and paired target verification. |
+| `QZ_M5_MTP` | on with `blk.40` (09c) | Run NextN draft and paired target verification. Set `0` for plain decode. Default context is 499,712 with MTP and 640,000 without, capped by preflight. A missing block selects plain decode with one notice. |
 | `QZ_M5_KEYED` | 1 | Key sampling by seed and position. Zero selects stateful target and draft RNGs. |
 | `QZ_M5_PREFIX` | 1 | Enable prefix snapshots and the sequence store. Ordinary R1 file taps bypass this path. |
 | `QZ_M5_MSCHK` | off | Replay decode against R1, including both verify rows and draft with MTP. Check sampled top-k candidates and picks against full logits. |

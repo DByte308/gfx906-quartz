@@ -4,7 +4,7 @@
        -L"$p0/cpu/bin" -Wl,-rpath,"$p0/cpu/bin" -lggml-cpu -lggml-base -o build/r1_replay
    build/r1_replay model.gguf /path/to/QZ_M5_TAP [--mtp | --decode | --moe | --mqa | --gdp | --qa0 | --boundary | --whole-block0]
 
-   --mtp replays eight rounds from QZ_M5_MTP_TAP=dir with QZ_M5_MTP=1.
+   --mtp replays eight rounds from QZ_M5_MTP_TAP=dir with MTP enabled (the default with blk.40).
    --decode checks the first qa0 decode row and the first sparse
    boundary row. Use QZ_M5_MSCHK=1 QZ_M5_TAP=dir with r1_run on
    qa0.i32 --greedy 33 and boundary.i32 --greedy 15.

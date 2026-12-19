@@ -7,6 +7,20 @@ SHA-256 in `results/nemo/model/file.sha256`. The [manifest](r0_manifest.json) co
 and documentation belong in Git. Comparing saved files needs Python 3 and NumPy,
 with no model load or GPU.
 
+## MTP and context defaults
+
+The server and C API enable MTP when the GGUF contains the complete
+`blk.40` NextN block. The default context is 499,712 positions.
+Set `QZ_M5_MTP=0` for plain decode and a 640,000-position default.
+A GGUF without `blk.40` loads in plain mode with one notice. A partial
+block is invalid. Preflight caps both defaults to the available memory.
+`qz_model_info_get` reports the loaded mode in `dspine` (1 for MTP,
+0 for plain) and the selected limit in `max_ctx`.
+
+The standalone `r1_run` probe and the cold chunk and contract checks in
+`capi.c` explicitly use plain decode. For single-step target traces
+through the server or C API, set `QZ_M5_MTP=0`.
+
 ## Run from the Quartz worktree
 
 For a fresh local copy, use an empty destination. The source tree is read-only.
@@ -107,8 +121,9 @@ median cosine ≥ 0.9998. It reports all argmax differences.
 
 ## NextN replay
 
-For one cold greedy qa0 request, set `QZ_M5_MTP=1`, `QZ_M5_MSCHK=1` and
-`QZ_M5_MTP_TAP="$taps"`. Request 33 predictions and save the emitted IDs as
+Use the full GGUF with the default MTP mode. For one cold greedy qa0
+request, set `QZ_M5_MSCHK=1` and `QZ_M5_MTP_TAP="$taps"`.
+Request 33 predictions and save the emitted IDs as
 `$taps/qa0.greedy` (33 little-endian int32 values). Use a separate tap
 directory per request. The first eight rounds produce `mtp.0.*` through
 `mtp.7.*`. The two int32s in `token_pos-40` are the token being fed and
