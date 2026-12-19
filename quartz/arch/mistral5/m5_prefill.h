@@ -114,26 +114,45 @@ finish_sum_3072(activations * __restrict__ rows, exchange_row * x, incoming in, 
     }
 }
 
-__global__ void finish_latent(activations * rows, exchange_row * x, incoming in, int rank,
-                              const float * norm, float eps) {
+// Half a wave per latent row. All four rows fit in LDS at once.
+__global__ void __launch_bounds__(128, 3)
+finish_latent(activations * rows, const exchange_row * x, incoming in, int rank,
+              const float * norm, float eps, int m) {
     static_assert(order::cpu<order::cross_card, order::rms_sum>);
-    const int t = blockIdx.x;
-    float v[LATENT/WAVE];
-    double ss = 0;
-    #pragma unroll 1
-    for (int i = 0; i < LATENT/WAVE; ++i) {
-        const int j = i*WAVE + threadIdx.x;
-        const float a = in.sum(rank,t,j,x[t].part[j]);
-        v[i] = a;
-        const float sq = a*a;
+    constexpr int lanes = 32, n = LATENT / 4;
+    static_assert(n % lanes == 0);
+    __shared__ hc_vec squares[4][n+1];
+    __shared__ float scale[4];
+    const int tid = threadIdx.x, r = tid / lanes, lane = tid % lanes;
+    const int first = blockIdx.x * 4, t = first + r;
+    hc_vec v[n / lanes];
+    if (t < m) {
         #pragma unroll
-        for (int lane = 0; lane < WAVE; ++lane) ss += __shfl(sq, lane, WAVE);
+        for (int i = 0; i < n / lanes; ++i) {
+            const int j = i * lanes + lane;
+            hc_vec a, b;
+            __builtin_memcpy(&a, x[t].part + j*4, 16);
+            __builtin_memcpy(&b, in.data + t*in.stride + j*4, 16);
+            v[i] = rank ? b + a : a + b;
+            squares[r][j] = v[i] * v[i];
+        }
     }
-    const float scale = 1.f/sqrtf(float(ss/LATENT)+eps);
+    __syncthreads();
+    if (tid < 4 && first + tid < m) {
+        double sum = 0;
+        rms_add<n>(sum, squares[tid]);
+        scale[tid] = 1.f / sqrtf(float(sum / LATENT) + eps);
+    }
+    __syncthreads();
+    if (t >= m) return;
+    const float sc = scale[r];
     #pragma unroll
-    for (int i = 0; i < LATENT/WAVE; ++i) {
-        const int j = i*WAVE + threadIdx.x;
-        rows[t].latent[j] = (v[i]*scale)*norm[j];
+    for (int i = 0; i < n / lanes; ++i) {
+        const int j = (i * lanes + lane) * 4;
+        hc_vec w;
+        __builtin_memcpy(&w, norm + j, 16);
+        const hc_vec y = (v[i] * sc) * w;
+        __builtin_memcpy(rows[t].latent + j, &y, 16);
     }
 }
 
@@ -203,7 +222,7 @@ struct prefill_chunk {
             if (!fused) {
                 pair_add<<<m,256>>>(k.exchange, in[c], width, c);
             } else if (width == LATENT) {
-                finish_latent<<<m,WAVE>>>(k.rows, k.exchange, in[c], c, l.routed_norm, e.hp.rms_eps);
+                finish_latent<<<(m+3)/4,128>>>(k.rows, k.exchange, in[c], c, l.routed_norm, e.hp.rms_eps, m);
             } else {
                 // A mixer without an FFN feeds the next mixer directly.
                 // A shared or dense FFN reads this mixer's new streams.
