@@ -147,7 +147,11 @@ must check the last slot, and not inherit it.
 | `m5_engine.h` | buffers, KV page pool, state blobs | `qwen4_engine.h` |
 | `m5_prefill.h` | chunked prefill | `qwen4_prefill.h` |
 | `m5_cycle.h` | decode: persistent megakernel per card | `qwen4_cycle.h` |
-| `m5_verify.h` | MTP draft + multi-row verify (persistent for 2–4 rows, HIP graph for wide rounds), rollback | `qwen4_cycle.h` verify, `qwen4_verify_graph.h` |
+| `m5_nextn.h`, `m5_mtp.h`, `m5_mtp_check.h` | NextN draft, 2–4 row verify (persistent), rollback, its check mode (planned as one `m5_verify.h`) | `qwen4_cycle.h` MTP + `q4_verify`, `qwen4_verify_graph.h` |
+| `m5_decode_gemv.h` | decode GEMV/MMVQ (SYNC Low2, Q8) used by the megakernel | parts of `qwen4_cycle.h` |
+| `m5_xchg.h` | TP2 inboxes, writes only | parts of `qwen4_cycle.h` / `qwen4_prefill.h` |
+| `m5_workspace.h` | the shared workspace arena (step 06a) | — (in `qwen4_engine.h`) |
+| `m5_session.h` | seq_store / prefix cache hooks and blobs (step 06b) | — (in `qwen4_model.cpp`, `qwen4_prelude.h`) |
 | `m5_batch.h` | continuous batching (later) | `qwen4_batch.h` |
 | `m5_model.cpp` | `qz_ctx`: generate, prefix cache, seq store, scheduler hooks | `qwen4_model.cpp` |
 
