@@ -361,23 +361,33 @@ struct prefill_chunk {
             auto * b = p.k.rows;
             p.pack(b->xn, D);
             if (gdp) {
-                p.project(i, "q", l.q, b->qkv);
-                p.project(i, "k", l.k, b->qkv + Q);
-                p.project(i, "v", l.v, b->qkv + QK);
-                p.project(i, "alpha", l.alpha, b->alpha);
-                p.project(i, "beta", l.beta, b->beta);
-                p.project(i, "gate", l.gate, b->gate);
+                const dense_panel::multi_spec specs[6] = {
+                    {"q", l.q, b->qkv, LD},
+                    {"k", l.k, b->qkv + Q, LD},
+                    {"v", l.v, b->qkv + QK, LD},
+                    {"gate", l.gate, b->gate, LD},
+                    {"beta", l.beta, b->beta, LD},
+                    {"alpha", l.alpha, b->alpha, LD},
+                };
+                p.project_multi(i, specs, 6);
             } else {
-                p.project(i, "q", l.q, b->query);
-                p.project(i, "k", l.k, b->key);
-                p.project(i, "v", l.v, b->value);
-                p.project(i, "index_k", l.index_k, b->index_key);
+                const dense_panel::multi_spec specs[4] = {
+                    {"q", l.q, b->query, LD},
+                    {"k", l.k, b->key, LD},
+                    {"v", l.v, b->value, LD},
+                    {"index_k", l.index_k, b->index_key, LD},
+                };
+                p.project_multi(i, specs, 4);
                 if (index) {
-                    ref_layer_norm<<<m, WAVE>>>(b->xn, b->read, D, e.hp.ln_eps, l.q_norm, l.q_bias, LD);
-                    p.pack(b->read, D);
+                    if (!p.check) {
+                        p.pack_layer_norm(b->xn, e.hp.ln_eps, l.q_norm, l.q_bias);
+                    } else {
+                        ref_layer_norm<<<m, WAVE>>>(b->xn, b->read, D, e.hp.ln_eps, l.q_norm, l.q_bias, LD);
+                        p.pack(b->read, D);
+                    }
                     p.project(i, "index_q", l.index_q, b->index_query);
-                    ref_f32_project<order::index_proj><<<dim3(IDX_HEADS, m), 32>>>(
-                        l.index_proj, b->xn, b->index_weight, 1.f/sqrtf(float(IDX_DIM * IDX_HEADS)), LD);
+                    index_weight_gemm<<<(m + 15) / 16, 256>>>(
+                        l.index_proj, b->xn, b->index_weight, 1.f/sqrtf(float(IDX_DIM * IDX_HEADS)), m);
                     if (p.check) {
                         int * mismatch = p.record(i, "index_weight", IDX_HEADS);
                         ref_f32_project<order::index_proj><<<dim3(IDX_HEADS, m), 32>>>(
@@ -519,13 +529,18 @@ struct prefill_chunk {
             }
             p.pack(b->xn, D);
             p.project(i, "ffn_up", l.up, b->ff);
-            ref_dense_activation<<<dim3(1,m), 256>>>(b->ff, l.up.rows, LD);
+            if (p.check) ref_dense_activation<<<dim3(1,m), 256>>>(b->ff, l.up.rows, LD);
         });
         dense([&](dense_panel & p, int) {
             const auto & l = p.k.layers[i];
-            p.pack(p.k.rows->ff, l.down.cols);
-            p.project(i, "ffn_down", l.down, p.k.exchange->part, XLD);
-            if (moe) moe_join<<<m, 256>>>(p.k.rows, p.k.exchange);
+            if (!p.check) p.pack_act(p.k.rows->ff, l.down.cols);
+            else p.pack(p.k.rows->ff, l.down.cols);
+            if (moe && !p.check && m > 64 && l.down.cols % 128 == 0) {
+                p.project_add(i, "ffn_down", l.down, p.k.exchange->part, XLD, p.k.rows->latent_part, LD);
+            } else {
+                p.project(i, "ffn_down", l.down, p.k.exchange->part, XLD);
+                if (moe) moe_join<<<m, 256>>>(p.k.rows, p.k.exchange);
+            }
         });
         write(i, true);
         if (moe) moe_compare(moe_stage::output, !fast);

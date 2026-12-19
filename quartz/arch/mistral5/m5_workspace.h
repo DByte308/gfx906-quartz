@@ -3,6 +3,8 @@
 
 constexpr int GEMM_TILE = 128;
 constexpr size_t mx_bytes = USED * LOCAL_EXP / 32 * (32 + sizeof(float));
+constexpr int MOE_SMALL = 256;
+constexpr size_t mx_up_bytes = USED * LATENT / 32 * (32 + sizeof(float));
 constexpr int VERIFY_ROWS = 4; // storage only, up to three drafts plus the target
 
 // One physical charge in qz_mem. The logical ledger uses offsets, since
@@ -132,10 +134,12 @@ struct buffers {
         // Prompt IDs use the slot array only through the embedding launch.
         size_t group = at;
         const int slots = n*USED;
-        w.put(group, mx, n*mx_bytes, "mx-panel", W::mmq);
+        // The four-bucket Up epilogue writes Down inputs while it is
+        // still reading the Up panel. Small chunks reuse one panel.
+        w.put(group, mx, n*(mx_bytes + (n > MOE_SMALL ? mx_up_bytes : 0)), "mx-panel", W::mmq);
         w.put(group, plan.offsets, (slots+255)/256, "moe-offsets", W::mmq);
         w.put(group, plan.slot, slots, "moe-slots", W::mmq);
-        w.put(group, plan.count, 1, "moe-count", W::mmq);
+        w.put(group, plan.count, 4, "moe-counts", W::mmq);
         w.put(group, plan.jobs, slots/4+NE, "moe-jobs", W::mmq);
 
         // Only update is a peer destination. Both producers signal available

@@ -55,6 +55,12 @@ int main() {
             const int n = std::min(ctx, chunk);
             const int tile = n <= 8 ? 8 : n <= 16 ? 16 : n <= 32 ? 32 : 128;
             const int stores = (n + tile-1)/tile*tile;
+            // Four-bucket MMQ reads Up and writes Down concurrently.
+            // Its job ranges use the minimum occupancy of each bucket.
+            const int slots = n*USED;
+            const size_t panels = size_t(slots) * (LOCAL_EXP + (n > 256 ? LATENT : 0)) / 32 * 36;
+            const int jobs = n <= 256 ? (slots + 3*NE)/4 :
+                slots/49 + std::min(NE, slots/33) + std::min(NE, slots/17) + std::min(NE, slots);
             const int tile_rows = std::min(n, DSA_ROWS);
             auto end = [](auto * p, size_t count) {
                 return reinterpret_cast<unsigned char *>(p) + count*sizeof(*p);
@@ -62,6 +68,9 @@ int main() {
             if (end(b.rows, stores) > end(b.tails, 0) ||
                 end(b.exchange, stores) > end(b.exp_input, 0) ||
                 end(b.cycle_rows, NL+1) > end(b.logits, 0) ||
+                end(b.mx, panels) > end(b.plan.offsets, 0) ||
+                end(b.plan.count, 4) > end(b.plan.jobs, 0) ||
+                end(b.plan.jobs, jobs) > end(b.snapshots, 0) ||
                 end(b.packed, (n+127)/128*128) > end(b.snapshots, 0) ||
                 // The prediction may overlap only the diagnostic replay
                 // and future verification, never a live prefill panel.
