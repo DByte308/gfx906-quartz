@@ -220,15 +220,15 @@ index_weight_gemm(const float * __restrict__ w, const float * __restrict__ x,
 }
 
 // 32x32 FP32 router tile, 1024 threads (16 waves = 32 sub-waves of 32 lanes,
-// 4x8 output microtile per sub-wave). Raw buffer loads stage 32x64 X and W
-// chunks into 16 KB LDS; each dot preserves R1's stride-32 FMA chains and
-// ref_f32_dot_sum's 16,8,4,1,2 shuffle tree.
+// 4x8 output microtile per sub-wave). Raw buffer loads stage 32x128 X and W
+// chunks into 32 KB LDS (2x fewer barriers, 2x MLP, 63 VGPR -> 4 W/S); each
+// dot preserves R1's stride-32 FMA chains and ref_f32_dot_sum's 16,8,4,1,2 tree.
 __global__ void __launch_bounds__(1024, 1)
 router_gemm(const float * __restrict__ w, const float * __restrict__ x, float * __restrict__ y, int m) {
     static_assert(order::cpu<order::router_dot>);
-    static_assert(NE % 32 == 0 && D % 64 == 0);
-    constexpr int BK = 64, GG = 4;
-    __shared__ float sBuf[2][32][BK]; // 0 = X, 1 = W
+    static_assert(NE % 32 == 0 && D % 128 == 0);
+    constexpr int BK = 128, GG = 4;
+    __shared__ float sBuf[2][32][BK]; // 0 = X, 1 = W (32 KB -> 1 WG/CU = 16 waves/CU)
 
     const int tid = threadIdx.x;
     __builtin_assume((unsigned)tid < 1024);
@@ -254,11 +254,14 @@ router_gemm(const float * __restrict__ w, const float * __restrict__ x, float * 
     const uint32_t nbytes = load_w ? uint32_t(32 * D * 4)
                                    : uint32_t(min(32, max(0, m - m0)) * LD * 4);
     const auto rsrc = m5_buf_rsrc(base, nbytes);
-    const unsigned voff = load_w ? (unsigned(lr * D + lc4) * 4u)
-                                 : (x_ok ? (unsigned(lr * LD + lc4) * 4u) : 0xffffffffu);
+    const unsigned voff0 = load_w ? (unsigned(lr * D + lc4) * 4u)
+                                  : (x_ok ? (unsigned(lr * LD + lc4) * 4u) : 0xffffffffu);
+    const unsigned voff1 = load_w ? (unsigned(lr * D + lc4 + 64) * 4u)
+                                  : (x_ok ? (unsigned(lr * LD + lc4 + 64) * 4u) : 0xffffffffu);
 
     using u32x4 = unsigned int __attribute__((ext_vector_type(4)));
-    u32x4 pv = __builtin_amdgcn_raw_buffer_load_b128(rsrc, voff, 0u, 0);
+    u32x4 pv0 = __builtin_amdgcn_raw_buffer_load_b128(rsrc, voff0, 0u, 0);
+    u32x4 pv1 = __builtin_amdgcn_raw_buffer_load_b128(rsrc, voff1, 0u, 0);
 
     float sum[4][8] = {};
     auto compute = [&]() {
@@ -281,10 +284,14 @@ router_gemm(const float * __restrict__ w, const float * __restrict__ x, float * 
 
     #pragma unroll 1
     for (int k0 = 0; k0 < D; k0 += BK) {
-        *(u32x4 *)&sBuf[load_w][lr][lc4] = pv;
+        *(u32x4 *)&sBuf[load_w][lr][lc4] = pv0;
+        *(u32x4 *)&sBuf[load_w][lr][lc4 + 64] = pv1;
         __syncthreads();
-        if (k0 + BK < D)
-            pv = __builtin_amdgcn_raw_buffer_load_b128(rsrc, voff, unsigned(k0 + BK) * 4u, 0);
+        if (k0 + BK < D) {
+            const unsigned soff = unsigned(k0 + BK) * 4u;
+            pv0 = __builtin_amdgcn_raw_buffer_load_b128(rsrc, voff0, soff, 0);
+            pv1 = __builtin_amdgcn_raw_buffer_load_b128(rsrc, voff1, soff, 0);
+        }
         compute();
         __syncthreads();
     }
