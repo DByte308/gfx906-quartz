@@ -1246,7 +1246,8 @@ def escape_specials(x, tags=()):
         if tags:
             x = x.replace(_TAG_ESC, _TAG_ESC * 2)
             for tag in tags:
-                x = x.replace(tag, _TAG_ESC + tag[1:])
+                # Break the spelling without losing the opening '<' or '['.
+                x = x.replace(tag, tag[0] + _TAG_ESC + tag[1:])
         return x
     if isinstance(x, list):
         return [escape_specials(v, tags) for v in x]
@@ -1257,12 +1258,13 @@ def escape_specials(x, tags=()):
 
 def unescape_specials(text, tags=()):
     text = text.replace(_ESC, "<|")
-    return _TAG_ESC_RE.sub(lambda m: _TAG_ESC if m[1] else "<", text) if tags else text
+    return _TAG_ESC_RE.sub(lambda m: _TAG_ESC if m[1] else "", text) if tags else text
 
 
-def normalize_messages(messages):
+def normalize_messages(messages, *, keep_arguments=False):
     """Turn OpenAI chat messages into what the GGUF template expects: content None
-    becomes "", and tool-call arguments become objects instead of JSON strings."""
+    becomes "". Mistral v15 lines 96-102 preserve JSON argument strings verbatim.
+    Other templates expect objects."""
     out = []
     for m in messages or []:
         m = dict(m)
@@ -1270,7 +1272,7 @@ def normalize_messages(messages):
             m["content"] = ""
         if m.get("role") == "developer":
             m["role"] = "system"
-        if m.get("tool_calls"):
+        if m.get("tool_calls") and not keep_arguments:
             calls = []
             for tc in m["tool_calls"]:
                 tc = dict(tc)
