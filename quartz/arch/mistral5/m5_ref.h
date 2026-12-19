@@ -27,7 +27,7 @@ struct ref_layer {
 struct ref_buffers {
     float state[NL][HEADS * STATE * V];
     float history[NL][(CONV - 1) * CHANNELS];
-    float streams[HC * D], read[D], xn[D], part[D], peer[D], update[D];
+    float streams[HC * D], read[D], xn[D], part[D], update[D];
     float qkv[CHANNELS], mixed[CHANNELS], gate[VO], alpha[HEADS], beta[R * HEADS];
     float output[VO], ff[LOCAL_FF];
     q8_input input;
@@ -39,7 +39,7 @@ struct ref_buffers {
     float latent[LATENT], latent_part[D], exp_up[USED * LOCAL_EXP], exp_down[USED * LATENT];
     q8_input exp_input[USED];
     float logits[LOCAL_VOCAB];
-    ref_choice local, remote, merged;
+    ref_choice local, merged;
 };
 
 struct ref_card {
@@ -244,8 +244,8 @@ struct ref_engine {
         qz_gguf g;
         if (!g.open(path) || !parse(g, hp) || !check_tensors(g, hp))
             throw std::runtime_error("invalid Mistral5 GGUF");
-        if (qz_dev_select() || qz_ncard != 2 || qz_nphys != 2 || !qz_peer_enable())
-            throw std::runtime_error("R1 requires two MI50s");
+        if (qz_dev_select() || qz_ncard != 2 || qz_nphys != 2 || qz_link != QZ_LINK_P2P || !qz_peer_enable())
+            throw std::runtime_error("R1 requires two MI50s with peer access");
         // The dense context requires neither the indexer nor the draft block.
         auto unused = [](const char * name) {
             return !strncmp(name, "blk.40.", 7) || strstr(name, ".indexer.") != nullptr;
@@ -277,20 +277,16 @@ struct ref_engine {
         }
     }
 
+    // Both partials must be ready before either device reads its peer.
+    // Keep them live until both sums complete. Each GPU reads the other
+    // partial directly, with no intermediate peer-copy buffer to reuse.
     void reduce(int n) {
         sync();
-        for (int c = 0; c < 2; ++c) {
-            auto & dst = card[c];
-            auto & src = card[1 - c];
-            dst.on();
-            M5_HIP(hipMemcpyPeer(dst.b->peer, dst.dev, src.b->part, src.dev, n * sizeof(float)));
-        }
-        for (int c = 0; c < 2; ++c) {
-            auto & k = card[c];
+        for (auto & k : card) {
             k.on();
-            auto * b = k.b;
-            ref_sum<<<1, WAVE>>>(c ? b->peer : b->part, c ? b->part : b->peer, b->update, n);
+            ref_sum<<<1, WAVE>>>(card[0].b->part, card[1].b->part, k.b->update, n);
         }
+        sync();
     }
 
     void write(int layer, bool ffn) {
@@ -378,11 +374,9 @@ struct ref_engine {
         ref_choice choices[2];
         for (int c = 0; c < 2; ++c) {
             auto & k = card[c];
-            auto & src = card[1 - c];
             k.on();
             auto * b = k.b;
-            M5_HIP(hipMemcpyPeer(&b->remote, k.dev, &src.b->local, src.dev, sizeof(ref_choice)));
-            ref_merge<<<1, 1>>>(c ? &b->remote : &b->local, c ? &b->local : &b->remote, &b->merged);
+            ref_merge<<<1, 1>>>(&card[0].b->local, &card[1].b->local, &b->merged);
             M5_HIP(hipMemcpy(&choices[c], &b->merged, sizeof(ref_choice), hipMemcpyDeviceToHost));
             int tied;
             M5_HIP(hipMemcpy(&tied, &b->tied_layer, sizeof(tied), hipMemcpyDeviceToHost));
