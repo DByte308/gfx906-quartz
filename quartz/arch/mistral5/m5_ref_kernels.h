@@ -151,11 +151,63 @@ __global__ void ref_silu(float * x) {
     x[i] = x[i] / (1.f + ref_vec_exp(-x[i]));
 }
 
-// ggml uses scalar libm expf for sigmoid and decay, unlike vector SiLU.
-// Round exp to FP32 before any subsequent operation. Widening inside exp
-// tracks the x86 libm result more closely than the gfx906 expf intrinsic.
+// The P0 x86 CPU uses glibc 2.39 scalar expf for sigmoid and decay.
+// Its base-2 reduction rounds 32*x/log(2) to an integer. Evaluate the
+// cubic residual with double FMA, scale by 2^(k/32), then round to FP32.
+// Table entries are 2^(j/32) rounded to double, j = 0..31.
+__device__ constexpr double ref_pow2[32] = {
+    0x1.0000000000000p+0, 0x1.059b0d3158574p+0, 0x1.0b5586cf9890fp+0, 0x1.11301d0125b51p+0,
+    0x1.172b83c7d517bp+0, 0x1.1d4873168b9aap+0, 0x1.2387a6e756238p+0, 0x1.29e9df51fdee1p+0,
+    0x1.306fe0a31b715p+0, 0x1.371a7373aa9cbp+0, 0x1.3dea64c123422p+0, 0x1.44e086061892dp+0,
+    0x1.4bfdad5362a27p+0, 0x1.5342b569d4f82p+0, 0x1.5ab07dd485429p+0, 0x1.6247eb03a5585p+0,
+    0x1.6a09e667f3bcdp+0, 0x1.71f75e8ec5f74p+0, 0x1.7a11473eb0187p+0, 0x1.82589994cce13p+0,
+    0x1.8ace5422aa0dbp+0, 0x1.93737b0cdc5e5p+0, 0x1.9c49182a3f090p+0, 0x1.a5503b23e255dp+0,
+    0x1.ae89f995ad3adp+0, 0x1.b7f76f2fb5e47p+0, 0x1.c199bdd85529cp+0, 0x1.cb720dcef9069p+0,
+    0x1.d5818dcfba487p+0, 0x1.dfc97337b9b5fp+0, 0x1.ea4afa2a490dap+0, 0x1.f50765b6e4540p+0,
+};
+
 __device__ inline float ref_scalar_exp(float x) {
-    return float(exp(double(x)));
+    if (x > 0x1.62e42ep+6f) return INFINITY;
+    if (x < -0x1.9fe368p+6f) return 0.f;
+    constexpr double inv = 0x1.71547652b82fep+5;
+    const double k = fma(double(x), inv, 0x1.8p52) - 0x1.8p52;
+    const double r = fma(double(x), inv, -k);
+    const double a = fma(0x1.c6af84b912394p-20, r, 0x1.ebfce50fac4f3p-13);
+    const double b = fma(0x1.62e42ff0c52d6p-6, r, 1.);
+    return float(fma(a, r*r, b) * ldexp(ref_pow2[int(k) & 31], int(k) >> 5));
+}
+
+// The FP32 log(2) split used for log1pf and expm1f on the P0 host.
+constexpr float LN2_HI = 0x1.62e300p-1f, LN2_LO = 0x1.2fefa2p-17f;
+
+// Scalar log1pf for softplus only (0 <= x <= exp(20)). Keep the
+// addition error of 1+x, reduce to 1+f near one, and evaluate the
+// odd log series in f/(2+f). Each operation here rounds separately.
+__device__ inline float ref_log1p(float x) {
+    if (x < 0x1p-29f) return x - .5f * (x*x);
+    float f = x, correction = 0;
+    int k = 0;
+    if (x > 0x1.a827acp-2f) {
+        const float u = 1.f + x;
+        const uint32_t bits = __float_as_uint(u);
+        k = int(bits >> 23) - 127;
+        correction = (k > 0 ? 1.f - (u - x) : x - (u - 1.f)) / u;
+        const uint32_t frac = bits & 0x7fffffu;
+        const bool halve = frac > 0x3504f6u;
+        k += halve;
+        f = __uint_as_float(frac | (halve ? 0x3f000000u : 0x3f800000u)) - 1.f;
+        if (f == 0) return k * LN2_HI + (k * LN2_LO + correction);
+    }
+    const float s = f / (2.f + f), z = s*s, h = .5f*f*f;
+    float p = 0x1.2f112ep-3f;
+    p = p*z + 0x1.39a09ep-3f;
+    p = p*z + 0x1.74664ap-3f;
+    p = p*z + 0x1.c71c52p-3f;
+    p = p*z + 0x1.24924ap-2f;
+    p = p*z + 0x1.99999ap-2f;
+    p = p*z + 0x1.555556p-1f;
+    const float tail = s * (h + z*p);
+    return k == 0 ? f - (h - tail) : k*LN2_HI - ((h - (tail + (k*LN2_LO + correction))) - f);
 }
 
 // Beta, one row per update. Sigmoid is scalar exp, add one, reciprocal.
@@ -169,7 +221,7 @@ __global__ void ref_beta(float * b) {
 __global__ void ref_decay(float * alpha, const float * dt, const float * a, float minimum) {
     const int h = threadIdx.x;
     const float t = alpha[h] + dt[h];
-    float g = (t > 20.f ? t : log1pf(ref_scalar_exp(t))) * a[h];
+    float g = (t > 20.f ? t : ref_log1p(ref_scalar_exp(t))) * a[h];
     if (minimum < 0.f) g = fmaxf(minimum, fminf(g, 0.f));
     alpha[h] = ref_scalar_exp(g);
 }
@@ -218,16 +270,42 @@ __global__ void ref_gate(float * y, const float * gate) {
     y[i] *= gate[i];
 }
 
+// CPU expm1f order restricted to the two arguments used by positive
+// tanhf: (-2,0] and [2,44). Reduce by log(2), retain the subtraction
+// error and reconstruct 2^k*exp(r)-1 without losing the small residual.
+__device__ inline float ref_expm1(float x) {
+    if (fabsf(x) < 0x1p-25f) return x;
+    const int k = fabsf(x) <= 0x1.62e430p-2f ? 0 :
+                  int(x * 0x1.715476p+0f + copysignf(.5f, x));
+    const float hi = x - k*LN2_HI, lo = k*LN2_LO;
+    const float r = hi - lo, c = (hi - r) - lo;
+    const float h = .5f*r, z = h*r;
+    float p = -0x1.afdb76p-23f;
+    p = p*z + 0x1.0cfca8p-18f;
+    p = p*z - 0x1.4ce19ap-14f;
+    p = p*z + 0x1.a01a02p-10f;
+    p = p*z - 0x1.111112p-5f;
+    p = p*z + 1.f;
+    const float q = 3.f - h*p;
+    const float e = z * ((p - q) / (6.f - r*q));
+    if (!k) return r - (r*e - z);
+    const float err = (r * (e - c) - c) - z;
+    if (k == -1) return .5f * (r - err) - .5f;
+    if (k < -1 || k > 56) return ldexpf(1.f - (err - r), k) - 1.f;
+    const float inv = ldexpf(1.f, -k);
+    return ldexpf(k <= 22 ? (1.f - inv) - (err - r) : 1.f + (r - (err + inv)), k);
+}
+
 // Positive half of the reference CPU's tanhf, expressed via expm1f.
 // ReLU maps the nonpositive half to zero. Below one use expm1(-2x)
 // to avoid cancellation, above it subtract the small tail from one.
 __device__ inline float ref_relu_tanh(float x) {
     if (x <= 0.f) return 0.f;
     if (x < 1.f) {
-        const float t = expm1f(-2.f * x);
+        const float t = ref_expm1(-2.f * x);
         return -t / (t + 2.f);
     }
-    return x >= 22.f ? 1.f : 1.f - 2.f / (expm1f(2.f * x) + 2.f);
+    return x >= 22.f ? 1.f : 1.f - 2.f / (ref_expm1(2.f * x) + 2.f);
 }
 
 // Per dense, shared or routed feature: divide by 16, apply positive
