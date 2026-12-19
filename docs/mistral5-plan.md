@@ -97,6 +97,12 @@ Correctness ladder, used by every gate:
   - **Block replay, exact:** each block, fed R1's own inputs, is recomputed with llama.cpp's CPU
     primitives in llama.cpp's graph order, with only the TP2 split contractions emulated (two
     halves summed card 0 + card 1). The output must be bit-identical to R1's.
+  - **Order follows speed:** the summation order of each contraction is chosen by its fast
+    kernel (the fastest on gfx906: SYNC's lane trees for decode, ordered MMQ for prefill). R1 then
+    adopts that order for that operation, and the replay emulates it. R1 copies llama.cpp's CPU
+    order only until a fast kernel replaces it. Where batch-size invariance matters, the
+    order must not depend on the row count (ordered MMQ); each such choice is logged with its
+    cost.
   - **End to end, close:** same argmax as R0 except where the R0 top-2 gap < 0.1, and median
     logit cosine ≥ 0.9998. A TP2 engine cannot reach the earlier 0.99995: the split sums change
     rounding at block 0 (≈1e−6), and 40 layers and router flips amplify it (step 03b: 0.99985,
@@ -255,3 +261,4 @@ Sub-stages, each gated bitwise against R1:
 | 2026-12-19 | 4.1 | Note for the int8-vs-FP16 prefill decision: the reference (llama.cpp CPU) multiplies Q8_0 weights with Q8-quantized activations, so int8 `pf_gemm` matches its arithmetic class | step-03a | — |
 | 2026-12-19 | 3b | Step 03b: kernels bit-exact vs llama.cpp CPU, logits 0.99985 (53/53 argmax) — drift from TP2 split sums, not a bug. **R1 gate = per-block replay bit-exact (TP2 split emulated) + argmax except near-ties + median cosine ≥ 0.9998** (replaces 0.99995) | maintainer | `5c58c1d` (mistral5) |
 | 2026-12-19 | 3b2 | **Step 03b2 passed**: block replay 360/360 blocks + 9/9 heads bit-identical (13 s); deliberate split error caught (2,291 values at block 0); `--gate tp2` 53/53, median 0.9998826. Replay found and fixed scalar rounding in R1's sigmoid, decay and tanh | step-03b2 report | `0174905`, `cd331b9` (mistral5) |
+| 2026-12-19 | B | No speed sacrificed for exactness: fast kernels choose their order, R1 and the replay follow it | maintainer question, Claude | — |
