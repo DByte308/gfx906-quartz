@@ -9,6 +9,17 @@ The reductions in a prefill pass run GPU to GPU, with no host waits: 40 mixers, 
 and 28 routed expert reductions per trunk pass. Where the order allows, the reduction is fused
 with the residual add and the next norm. With this, prefill reaches the lab's numbers.
 
+### Start from a profile
+After 04e a 2,048-row chunk takes 40.6 s (50 tok/s). Only about 1.3 s of that is the fast
+kernels: MoE core 0.32 s, MQA + indexer about 0.3 s, GDP 0.18 s, plus the dense GEMMs. The rest
+is R1 code still running **one row at a time**: each exchange row is launched separately and
+waits on both cards (100 reductions per pass), plus whatever else is row-wise (hyper-connection
+read/write/mix, norms, residual adds, head).
+1. Profile one 2,048-row chunk by stage (one run, ≤ 5 min) and list every remaining row-wise
+   operation with its time.
+2. Move **all** of them to whole-chunk kernels, the exchange first. Nothing in prefill may loop
+   over rows on the host.
+
 ### Work in
 The `mistral5` worktree: `m5_xchg.h` (new, or the shared `quartz/kernels/xchg.h` if it fits
 unchanged), `m5_prefill.h`, and `m5_order.h` if a fusion moves a rounding point.
