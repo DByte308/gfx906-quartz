@@ -241,3 +241,4 @@ Sub-stages, each gated bitwise against R1:
 | 2026-12-19 | 2 | MXFP4 loader: payload + E8M0 planes, compact stride, Low2 remap, `0x33` padding (shared change first) | SYNC | — |
 | 2026-12-19 | 2 | `blk.40` loaded only with `QZ_M5_MTP=1` until stage 7 | Claude (autonomous) | — |
 | 2026-12-19 | all | GPU tests stop `nemochonk-hold` and restore it after (`mxfp4-mi50/build/nemo/model/restore.sh`) | lab practice | — |
+| 2026-12-19 | 1 | **Step 01 passed**: 1,075 tensors checked, layer map = `blocks.csv`, 8/8 refusals, 556 device functions of other archs identical, tokenizer 28,359/28,359 IDs in 0.09 s (regex kept). Watch: llama.cpp does whole-piece lookup before BPE for `tekken-num3`, which we don't; no difference seen yet | step-01 report | `39c5a41` (mistral5) |
