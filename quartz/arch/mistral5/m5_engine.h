@@ -69,6 +69,7 @@ struct moe_plan {
     static constexpr int slots = CHUNK*USED;
     int offsets[(slots+255)/256][NE], slot[slots];
     int count;
+    int counts[4];
     moe_job jobs[slots/4+NE];
 };
 
