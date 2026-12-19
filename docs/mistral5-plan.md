@@ -30,7 +30,7 @@ pass criterion), what is out of scope, and what to report back.
 - File: sh0wie `NemoChonk-Nano-95B-A7B-Preview-Q8_0-MXFP4-MTP`, `general.architecture = nemochonk`.
 - 40 trunk blocks + MTP at `blk.40`. Mixers: **32 GDP** (recurrent), **8 MQA** at
   3, 7, 12, 17, 22, 27, 32, 36. FFN: **28 MoE** (512 experts, top 10, plus shared expert),
-  dense at 0, 1, 38, none at 2, 6, 11, 16, 21, 26, 31, 35 (`mxfp4-mi50/results/nemo/model/blocks.csv`).
+  dense at 0, 1, 38, 39, none at 2, 6, 11, 16, 21, 26, 31, 35 (`mxfp4-mi50/results/nemo/model/blocks.csv`).
 - MQA: 16 Q heads, 1 KV head, head dim 256. Indexer: 4 heads × 128, top 2,048, dense below 2,048.
 - Dense weights Q8_0, experts MXFP4 (E8M0 61..126), no vision tensors.
 - Cache per position per card at TP2, FP16, with MTP: 9 KiB K/V + 2.25 KiB index = 11.25 KiB.
@@ -236,3 +236,4 @@ Sub-stages, each gated bitwise against R1:
 | 2026-12-19 | 0 | Strict tolerance: median logit cosine ≥ 0.99995; argmax equal except R0 top-2 gap < 0.1 | maintainer | — |
 | 2026-12-19 | 1 | Tokenizer: PR #48 regex row, kept only if IDs equal llama.cpp and 32K text < 1 s; else iterative splitter | maintainer | — |
 | 2026-12-19 | 1 | Strict tensor check, refuse unknown tensors; `blk.40` optional (MTP off without it) | maintainer | — |
+| 2026-12-19 | 0 | **Step 00 passed**: R0 set (3,616 files) + `r0_compare.py`; self 62/62, lab fails as expected at `attn_norm-0`; 4 s total | step-00 report | `6f1dd74` (mistral5) |
