@@ -2,6 +2,7 @@
 // P0 llama.cpp 574eca8. No Quartz loaders, weights or kernels.
 #pragma once
 
+#include "../../quartz/arch/mistral5/m5_order.h"
 #include <ggml.h>
 #include <ggml-cpu.h>
 #include <gguf.h>
@@ -23,6 +24,7 @@
 #include <unistd.h>
 
 namespace cpu_tp2 {
+namespace order = m5::order;
 using std::string;
 using std::to_string;
 using std::vector;
@@ -33,7 +35,7 @@ constexpr int HD = 256, HQ = 16, USED = 10;
 constexpr int IDX_DIM = 128, IDX_HEADS = 4, TOP_K = 2048;
 struct mismatch : std::runtime_error { using std::runtime_error::runtime_error; };
 
-// Use the original, unsliced GGUF. Nothing here includes Quartz or its loader.
+// Use the original, unsliced GGUF. Only the arithmetic policy is shared with R1.
 struct model {
     context weights{nullptr, ggml_free};
     void * base;
@@ -81,17 +83,24 @@ struct tp2 {
     }
 
     tensor * partial(tensor * w, tensor * x, int rank) {
+        static_assert(order::cpu<order::dense>);
         return ggml_mul_mat(ctx, half(w, rank), half(x, rank));
+    }
+
+    tensor * reduce(tensor * first, tensor * second) {
+        static_assert(order::cpu<order::cross_card>);
+        return ggml_add(ctx, first, second);
     }
 
     tensor * project(tensor * w, tensor * x, bool attention = false) {
         if (whole && attention) return ggml_mul_mat(ctx, w, x); // negative control
-        return ggml_add(ctx, partial(w, x, 0), partial(w, x, 1));
+        return reduce(partial(w, x, 0), partial(w, x, 1));
     }
 
     // The specified routed reduction weights ten local down dots by FMA
     // in router order before adding the cards.
     static void weighted(tensor * dst, int ith, int nth, void *) {
+        static_assert(order::cpu<order::expert_sum>);
         auto * down = ggml_get_data_f32(dst->src[0]);
         auto * weights = ggml_get_data_f32(dst->src[1]);
         auto * sum = ggml_get_data_f32(dst);
@@ -108,20 +117,22 @@ struct tp2 {
     }
 
     tensor * routed(tensor * w, tensor * x, tensor * ids, tensor * weights) {
+        static_assert(order::cpu<order::expert_down>);
         auto local = [&](int rank) {
             auto * down = ggml_mul_mat_id(ctx, half(w, rank), half(x, rank), ids);
             tensor * args[] = {down, weights};
             return ggml_custom_4d(ctx, GGML_TYPE_F32, w->ne[1], down->ne[2], 1, 1, args, 2,
                                   weighted, GGML_N_TASKS_MAX, nullptr);
         };
-        return ggml_add(ctx, local(0), local(1));
+        return reduce(local(0), local(1));
     }
 
     tensor * combine(tensor * shared_down, tensor * shared, tensor * up, tensor * latent) {
+        static_assert(order::cpu<order::shared_latent>);
         auto local = [&](int rank) {
             return ggml_add(ctx, partial(shared_down, shared, rank), partial(up, latent, rank));
         };
-        return ggml_add(ctx, local(0), local(1));
+        return reduce(local(0), local(1));
     }
 };
 
@@ -151,19 +162,26 @@ struct block_graph {
 
     // Use CPU ops for the actual arithmetic, including the small HC matmuls.
     tensor * read(tensor * streams, const char * weights, const char * norm) {
+        static_assert(order::cpu<order::hc_read, order::rms_sum>);
         auto * x = ggml_reshape_2d(ctx, ggml_mul_mat(ctx, w(weights), streams), D, tokens);
         return ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-5f), w(norm));
     }
     tensor * write(tensor * streams, const char * mix, const char * weights, tensor * update) {
+        static_assert(order::cpu<order::hc_write>);
         auto * x = ggml_mul_mat(ctx, w(mix), streams);
         auto * y = ggml_mul_mat(ctx, ggml_reshape_2d(ctx, w(weights), 1, 3), ggml_reshape_2d(ctx, update, 1, D*tokens));
         return ggml_add(ctx, x, y);
     }
-    tensor * mm(const char * name, tensor * x) { return ggml_mul_mat(ctx, w(name), x); }
+    template<order::kind O = order::dense>
+    tensor * mm(const char * name, tensor * x) {
+        static_assert(order::cpu<O>);
+        return ggml_mul_mat(ctx, w(name), x);
+    }
 
     struct recurrent { tensor * heads, * history, * state; };
 
     recurrent gdp(tensor * x, tensor * history, tensor * state) {
+        static_assert(order::cpu<order::conv, order::state_dot>);
         auto * qkv = ggml_concat(ctx, mm("attn_q.weight", x), mm("attn_k.weight", x), 0);
         qkv = ggml_concat(ctx, qkv, mm("attn_v.weight", x), 0);
         auto * raw = ggml_concat(ctx, history, qkv, 1);
@@ -230,20 +248,23 @@ struct block_graph {
     }
 
     tensor * index_norm(tensor * x, const char * scale, const char * bias) {
+        static_assert(order::cpu<order::layer_norm>);
         return ggml_add(ctx, ggml_mul(ctx, ggml_norm(ctx, x, 1e-6f), w(scale)), w(bias));
     }
     tensor * index_key(tensor * x) {
         return index_norm(mm("indexer.attn_k.weight", x), "indexer.k_norm.weight", "indexer.k_norm.bias");
     }
     tensor * index_scores(tensor * x, tensor * keys, tensor * mask) {
+        static_assert(order::cpu<order::index_dot, order::index_sum>);
         auto * q = index_norm(x, "indexer.q_norm.weight", "indexer.q_norm.bias");
         q = ggml_reshape_4d(ctx, mm("indexer.attn_q_b.weight", q), IDX_DIM, IDX_HEADS, x->ne[1], 1);
         keys = ggml_reshape_4d(ctx, keys, IDX_DIM, 1, keys->ne[1], 1);
-        auto * weights = ggml_scale(ctx, mm("indexer.proj.weight", x), 1.f/std::sqrt(float(IDX_DIM * IDX_HEADS)));
+        auto * weights = ggml_scale(ctx, mm<order::index_proj>("indexer.proj.weight", x), 1.f/std::sqrt(float(IDX_DIM * IDX_HEADS)));
         return ggml_lightning_indexer(ctx, q, keys, weights, ggml_cast(ctx, mask, GGML_TYPE_F16));
     }
 
     tensor * attention(tensor * x, tensor * k, tensor * v, tensor * mask) {
+        static_assert(order::cpu<order::attention_dot, order::softmax_sum, order::attention_value>);
         auto * q = ggml_reshape_3d(ctx, mm("attn_q.weight", x), HD, HQ, tokens);
         q = ggml_cont(ctx, ggml_permute(ctx, q, 0, 2, 1, 3));
         auto * probs = ggml_soft_max_ext(ctx, ggml_mul_mat(ctx, k, q), mask, 1.f/std::sqrt(float(HD)), 0.f);
@@ -259,7 +280,8 @@ struct block_graph {
     struct experts { tensor * update, * ids, * norm, * scaled; };
 
     experts moe(tensor * x, tensor * routed) {
-        auto * logits = mm("ffn_gate_inp.weight", routed);
+        static_assert(order::cpu<order::router_sum, order::expert_up>);
+        auto * logits = mm<order::router_dot>("ffn_gate_inp.weight", routed);
         auto * latent = mm("ffn_latent_down.weight", routed);
         latent = ggml_reshape_3d(ctx, latent, latent->ne[0], 1, tokens);
         auto * p = ggml_sigmoid(ctx, logits);

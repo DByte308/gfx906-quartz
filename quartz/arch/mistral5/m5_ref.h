@@ -172,7 +172,7 @@ struct ref_card {
             ref_layer_norm<<<1, WAVE>>>(b->xn, b->read, D, eps, l.q_norm, l.q_bias);
             quantize(b->read, D);
             project(l.index_q, b->index_query);
-            ref_f32_project<<<IDX_HEADS, 32>>>(l.index_proj, b->xn, b->index_weight, 1.f / sqrtf(float(IDX_DIM * IDX_HEADS)));
+            ref_f32_project<order::index_proj><<<IDX_HEADS, 32>>>(l.index_proj, b->xn, b->index_weight, 1.f / sqrtf(float(IDX_DIM * IDX_HEADS)));
             ref_index_scores<<<pos + 1, 32>>>(l.cache, b->index_query, b->index_weight, b->index_scores);
             ref_index_select<<<1, 1>>>(b->index_scores, pos + 1, b->index_ids, b->keep);
             mask = b->keep;
@@ -223,17 +223,17 @@ struct ref_card {
 
     void experts(int i, const hparams & hp) {
         const auto & l = layers[i];
-        ref_f32_project<<<NE, 32>>>(l.router, b->routed, b->prob, 1.f);
+        ref_f32_project<order::router_dot><<<NE, 32>>>(l.router, b->routed, b->prob, 1.f);
         ref_sigmoid<<<1, NE>>>(b->prob);
         ref_select<<<1, 1>>>(b->prob, l.bias, b->ids, &b->tied_layer, i);
         ref_weights<<<1, USED>>>(b->prob, b->ids, hp.expert_scale, b->norm_weight, b->scaled_weight);
         quantize(b->routed, D);
         project(l.latent_down, b->latent);
         quantize(b->latent, LATENT);
-        ref_expert<<<dim3(LOCAL_EXP, USED), 8>>>(l.exp_up, b->ids, &b->input, false, b->exp_up);
+        ref_expert<false><<<dim3(LOCAL_EXP, USED), 8>>>(l.exp_up, b->ids, &b->input, b->exp_up);
         ref_dense_activation<<<USED, WAVE>>>(b->exp_up, LOCAL_EXP);
         ref_quantize<<<dim3(LOCAL_EXP / 32, USED), 32>>>(b->exp_up, b->exp_input);
-        ref_expert<<<dim3(LATENT, USED), 8>>>(l.exp_down, b->ids, b->exp_input, true, b->exp_down);
+        ref_expert<true><<<dim3(LATENT, USED), 8>>>(l.exp_down, b->ids, b->exp_input, b->exp_down);
         ref_expert_sum<<<1, WAVE>>>(b->exp_down, b->scaled_weight, b->part);
     }
 
@@ -245,7 +245,7 @@ struct ref_card {
         quantize(b->latent + rank * (LATENT / 2), LATENT / 2);
         project(l.latent_up, b->latent_part);
         dense(l, eps);
-        ref_sum<<<1, WAVE>>>(b->part, b->latent_part, b->part, D);
+        ref_sum<order::shared_latent><<<1, WAVE>>>(b->part, b->latent_part, b->part, D);
     }
 
     void output(int rank, float eps) {

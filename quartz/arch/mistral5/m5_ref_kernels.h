@@ -35,6 +35,7 @@ __global__ void ref_embed(q8_matrix table, int id, float * streams) {
 
 // FMA each component in stream order 0, 1, 2 (ggml-cpu three-term dot).
 __global__ void ref_read(const float * streams, const float * w, float * x) {
+    static_assert(order::cpu<order::hc_read>);
     for (int i = threadIdx.x; i < D; i += blockDim.x) {
         float a = 0;
         for (int s = 0; s < HC; ++s) a = fmaf(w[s], streams[s * D + i], a);
@@ -45,6 +46,7 @@ __global__ void ref_read(const float * streams, const float * w, float * x) {
 // For each destination, FMA the old streams in order 0, 1, 2. Add the
 // separately rounded update product last. No destination sees a new stream.
 __global__ void ref_write(float * streams, const float * mix, const float * w, const float * update) {
+    static_assert(order::cpu<order::hc_write>);
     for (int i = threadIdx.x; i < D; i += blockDim.x) {
         float next[HC];
         for (int s = 0; s < HC; ++s) {
@@ -61,6 +63,7 @@ __global__ void ref_write(float * streams, const float * mix, const float * w, c
 // Multiply x by 1/sqrt(mean+eps), then by its learned weight.
 // For Q/K use llama.cpp's L2 form: RMS(eps/n), then multiply by 1/sqrt(n).
 __global__ void ref_norm(const float * x, float * y, int n, float eps, const float * weight) {
+    static_assert(order::cpu<order::rms_sum>);
     const int base = blockIdx.x * n;
     double ss = 0;
     for (int i = threadIdx.x; i < n; i += WAVE) {
@@ -93,7 +96,9 @@ __global__ void ref_quantize(const float * x, q8_input * a) {
 // One eight-lane block per output row. Lane j sums the four exact signed
 // products 4*j..4*j+3 in each Q8_0 block. Visit blocks from left to right,
 // FMA each sum times (weight scale * input scale), then XOR-add 4, 2, 1.
+template<order::kind O = order::dense>
 __global__ void ref_matvec(q8_matrix w, const q8_input * a, float * y) {
+    static_assert(order::cpu<O>);
     const int row = blockIdx.x, lane = threadIdx.x, groups = w.cols / 32;
     float acc = 0;
     for (int g = 0; g < groups; ++g) {
@@ -111,6 +116,7 @@ __global__ void ref_matvec(q8_matrix w, const q8_input * a, float * y) {
 // One row per projection/head. Add four rounded products oldest first, then
 // shift raw projections into history [time][channel], never convolved values.
 __global__ void ref_conv(const float * x, const float * w, float * hist, float * y) {
+    static_assert(order::cpu<order::conv>);
     const int row = blockIdx.x;
     const int start_v = (1 + R) * HEADS;
     if (row >= start_v && threadIdx.x >= V) return;
@@ -236,6 +242,7 @@ __global__ void ref_decay_state(float * state, const float * decay) {
 // The R0 CPU's 128-term FP32 dot (ggml_vec_dot_f32, AVX). Each partial
 // visits j, j+32, j+64, j+96 by FMA, then combine offsets 16, 8, 4, 1, 2.
 __device__ inline float ref_state_dot(const float * col, const float * x) {
+    static_assert(order::cpu<order::state_dot>);
     float sums[32] = {};
     for (int i = 0; i < STATE; i += 32)
         for (int j = 0; j < 32; ++j)
@@ -320,7 +327,9 @@ __global__ void ref_dense_activation(float * x, int n) {
 
 // One FP32 addition per component: shared + latent-up locally, then
 // rank 0 + rank 1 on both cards for every TP reduction.
+template<order::kind O = order::cross_card>
 __global__ void ref_sum(const float * a, const float * b, float * y, int n) {
+    static_assert(order::cpu<O>);
     for (int i = threadIdx.x; i < n; i += blockDim.x) y[i] = a[i] + b[i];
 }
 
@@ -343,6 +352,7 @@ __global__ void ref_store_kv(ref_kv * cache, int pos, const float * k, const flo
 // then apply the scale, learned gain and bias as three separate operations.
 __global__ void ref_layer_norm(const float * x, float * y, int n, float eps,
                                const float * weight, const float * bias) {
+    static_assert(order::cpu<order::layer_norm>);
     double sum = 0;
     for (int i = threadIdx.x; i < n; i += WAVE) {
         const float v = x[i];
@@ -369,7 +379,9 @@ __device__ inline float ref_f32_dot_sum(float dot) {
 }
 
 // One row per expert or indexer head. Scale after the full dot.
+template<order::kind O>
 __global__ void ref_f32_project(const float * w, const float * x, float * y, float scale) {
+    static_assert(order::cpu<O>);
     const int row = blockIdx.x;
     float dot = 0;
     for (int i = threadIdx.x; i < D; i += 32) dot = fmaf(w[row * D + i], x[i], dot);
@@ -381,6 +393,7 @@ __global__ void ref_f32_project(const float * w, const float * x, float * y, flo
 // ReLU, multiply by the prescaled weight, then add in ascending head
 // order without contraction. All visible positions have a zero mask.
 __global__ void ref_index_scores(const ref_kv * cache, const float * q, const float * w, float * scores) {
+    static_assert(order::cpu<order::index_dot, order::index_sum>);
     const int t = blockIdx.x;
     float score = 0;
     for (int h = 0; h < IDX_HEADS; ++h) {
@@ -439,6 +452,7 @@ __device__ inline float ref_half_dot_sum(float x) {
 // One block per query head and visible position. FMA FP32 Q with widened
 // FP16 K in increasing dimension, stride 32. Apply 1/sqrt(256) after reduction.
 __global__ void ref_scores(const ref_kv * cache, const float * q, const uint8_t * keep, float * scores) {
+    static_assert(order::cpu<order::attention_dot>);
     const int t = blockIdx.x, h = blockIdx.y;
     float dot = 0;
     for (int i = threadIdx.x; i < HD; i += 32)
@@ -451,6 +465,7 @@ __global__ void ref_scores(const ref_kv * cache, const float * q, const uint8_t 
 // of eight (4,2,1), add group totals in time order as ggml_float, then
 // multiply by the FP32 reciprocal. Masked positions contribute zero.
 __global__ void ref_softmax(float * scores, int n) {
+    static_assert(order::cpu<order::softmax_sum>);
     float * row = scores + blockIdx.x * REF_CTX;
     float hi = -INFINITY;
     for (int t = threadIdx.x; t < n; t += 8) hi = fmaxf(hi, row[t]);
@@ -471,6 +486,7 @@ __global__ void ref_softmax(float * scores, int n) {
 // with FP32 probabilities in increasing time, stride 32. Missing lanes
 // contribute zero, equivalent to ggml's masked KV padding.
 __global__ void ref_attend(const ref_kv * cache, const float * prob, int n, float * out) {
+    static_assert(order::cpu<order::attention_value>);
     const int j = blockIdx.x, h = blockIdx.y;
     float dot = 0;
     for (int t = threadIdx.x; t < n; t += 32)
@@ -520,6 +536,7 @@ __global__ void ref_select(const float * prob, const float * bias, int32_t * ids
 // Sum the ten original sigmoid probabilities in rank order in ggml_float.
 // Round to FP32, clamp to 2^-14, divide, then multiply by expert_weights_scale.
 __global__ void ref_weights(const float * prob, const int32_t * ids, float scale, float * norm, float * scaled) {
+    static_assert(order::cpu<order::router_sum>);
     double sum = 0;
     for (int j = 0; j < USED; ++j) sum += prob[ids[j]];
     const int r = threadIdx.x;
@@ -544,9 +561,11 @@ __device__ inline float ref_exponent(uint8_t e) {
 // lane j takes positions 4*j..4*j+3 (low nibble first half, high second).
 // Accumulate exact four-term dots by FP32 FMA into separate even/odd group
 // sums, add even + odd, then XOR-add 4,2,1 as in ggml_vec_dot_mxfp4_q8_0.
-__global__ void ref_expert(mx_matrix w, const int32_t * ids, const q8_input * inputs, bool down, float * out) {
+template<bool Down, order::kind O = Down ? order::expert_down : order::expert_up>
+__global__ void ref_expert(mx_matrix w, const int32_t * ids, const q8_input * inputs, float * out) {
+    static_assert(order::cpu<O>);
     const int r = blockIdx.y, row = blockIdx.x, lane = threadIdx.x;
-    const q8_input & a = inputs[down ? r : 0];
+    const q8_input & a = inputs[Down ? r : 0];
     const int groups = w.cols / 32;
     const int start = (ids[r] * w.rows + row) * groups;
     float sums[2] = {};
@@ -567,6 +586,7 @@ __global__ void ref_expert(mx_matrix w, const int32_t * ids, const q8_input * in
 
 // On each card, ten weighted FMAs in router rank order before the TP sum.
 __global__ void ref_expert_sum(const float * down, const float * scaled, float * partial) {
+    static_assert(order::cpu<order::expert_sum>);
     for (int i = threadIdx.x; i < LATENT; i += blockDim.x) {
         float sum = 0;
         for (int r = 0; r < USED; ++r) sum = fmaf(down[r * LATENT + i], scaled[r], sum);
