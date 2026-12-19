@@ -125,7 +125,10 @@ static int preflight(const card_plan * plans, int requested, int limit, int64_t 
     if (requested > fit)
         throw std::runtime_error("requested context " + std::to_string(requested) +
                                  " is too large, --max-ctx " + std::to_string(fit) + " fits");
-    const int ctx = requested > 0 ? requested : fit;
+    // Leave room for other uses by default. An explicit context can
+    // still use the full fit of the more constrained card.
+    const int preferred = plans[0].mtp ? 499712 : 640000;
+    const int ctx = requested > 0 ? requested : std::min(preferred, fit);
     for (int c = 0; c < QZ_NC; ++c) {
         const auto & p = plans[c];
         const auto need = p.need(ctx);
