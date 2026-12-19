@@ -56,6 +56,7 @@ $(CONFIG):
 # may reorder those accesses, and q4_verify<3, sparse> computed wrong rows in some layouts
 # (deterministic, layout dependent: QZ_Q4_MSCHK T3 differed from T2).
 $(BIN)/obj/quartz/arch/qwen4/%.o: override CXXFLAGS += -fno-strict-aliasing
+$(BIN)/obj/quartz/arch/mistral5/%.o: override CXXFLAGS += -fno-strict-aliasing
 
 $(BIN)/obj/%.o: %.cpp $(CONFIG) Makefile
 	@mkdir -p $(@D)
