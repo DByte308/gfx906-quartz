@@ -1,0 +1,231 @@
+# Mistral5 (NemoChonk Nano 95B A7B): build plan
+
+Status: **plan, nothing implemented.** Built on `main` from scratch, one stage at a time.
+Each stage ends with a decision written here, a gate that passes, and a commit.
+
+Sources:
+- **PR #48** (`refs/pr/48`, `576d6fd`): the guide to the model and to TP4. We read it; we do not
+  copy it wholesale.
+- **`mxfp4-mi50/SYNC.md`**: the kernels and memory results we build with (Low2 MXFP4, MMVQ/MMQ
+  dispatch by expert load, native Q8_0 dense, TP2 memory layout, TP2 MTP).
+- **`qwen4`** (`quartz/arch/qwen4/`): the structure to follow (files, `qz_ctx` hooks, page pool,
+  prefix cache, batching).
+
+## Roles
+
+- **Codex** (the mxfp4-mi50 session) implements each step and produces the llama.cpp reference
+  (SYNC P0).
+- **Claude** writes a scoped brief for each step, after it has asked the maintainer about every
+  open choice. Claude keeps this plan, the decision log and the model docs up to date.
+- **Maintainer** takes each decision. No step starts before its brief has been agreed.
+
+Briefs live in `docs/mistral5/step-NN.md`, one per step. Codex works in a separate git worktree
+on branch `mistral5` off `main` and appends its report (results, numbers, commit) to the step's
+file. Each step's brief states: the goal, the files it may touch, what it reuses (PR #48 lines, lab
+patch, SYNC kernel), the decisions already made, the gate (the test, the reference and the
+pass criterion), what is out of scope, and what to report back.
+
+## The model, as the GGUF has it
+
+- File: sh0wie `NemoChonk-Nano-95B-A7B-Preview-Q8_0-MXFP4-MTP`, `general.architecture = nemochonk`.
+- 40 trunk blocks + MTP at `blk.40`. Mixers: **32 GDP** (recurrent), **8 MQA** at
+  3, 7, 12, 17, 22, 27, 32, 36. FFN: **28 MoE** (512 experts, top 10, plus shared expert),
+  dense at 0, 1, 38, none at 2, 6, 11, 16, 21, 26, 31, 35 (`mxfp4-mi50/results/nemo/model/blocks.csv`).
+- MQA: 16 Q heads, 1 KV head, head dim 256. Indexer: 4 heads × 128, top 2,048, dense below 2,048.
+- Dense weights Q8_0, experts MXFP4 (E8M0 61..126), no vision tensors.
+- Cache per position per card at TP2, FP16, with MTP: 9 KiB K/V + 2.25 KiB index = 11.25 KiB.
+
+The older `mistral5` fixture (44 blocks, first MoE at 5) is obsolete; `nemochonk-kv-split.md`
+still describes it.
+
+## Targets to beat (lab, TP2, 110 W per MI50)
+
+| Measure | Lab result | Lab build |
+|---|---:|---|
+| Prefill 2,048 / 4,096 / 54,588 | 1,289 / 1,199 / 723 tok/s | P0 final (`p0-final.patch`) |
+| Decode short code prompt, MTP off / 1 draft | 65.7 / 77.1 steps/s | P0 final |
+| Decode at 54K cached, MTP off / 1 draft | 37.0 / 48.5 steps/s | P0 final |
+| Weights per card | 24.58 GiB (+1.5 GiB pinned host embeddings) | native Q8_0 |
+| Max positions, MTP off / on | 622,592 / 536,576 (499,712 recommended) | native / P0 final |
+| Routed layer, isolated | 187K layer tok/s at 32K | SYNC route bench |
+
+## Phases
+
+General checks run only at the end of a phase (see the test rules).
+
+| Phase | Stages | Done when |
+|---|---|---|
+| A: correct model | 0–3 | R1 agrees with R0 on the fixed prompt set |
+| B: fast prefill and decode | 4–5 | fast paths bitwise = R1, at or above the lab targets |
+| C: memory and MTP | 6–7 | prefix cache, sequence store, capacity, MTP all pass |
+| D: server and TP4 | 8–9 | chat/tool round trip; TP4 differs from TP2 only at near-ties |
+
+## How every stage runs
+
+1. **Read** the PR #48 piece, the lab patch and the SYNC numbers for that stage.
+2. **Decide** with options and a short measurement; write the decision in the log below.
+3. **Implement** in `quartz/arch/mistral5/` only. Shared-code changes go first, in their own
+   commit/PR, with every other arch bit-identical (`docs/prs.md`).
+4. **Gate:** short, decisive tests (rules below). Correctness before speed. A failing gate is
+   fixed before the next stage.
+5. **Record** numbers and the commit here.
+
+## Test rules
+
+- **5 minutes at most per test, in the worst case**, including build-free startup and model load.
+  A test that could run longer is cut down before it runs.
+- **Scoped to the step.** A test checks what the step changed and nothing else: the kernel, the
+  layer or the path it touched, on the smallest input that exercises it (one layer, one chunk,
+  the boundary rows). It names the question it answers and gives a pass/fail or one number.
+- **No general checks inside a step.** Full-model sweeps, all-prompt A/Bs, capacity limits and
+  audits across every depth run **only at the end of a phase**, and are themselves short: the
+  same 5-minute cap, a small fixed prompt set.
+- Rare bugs are amplified until they fail every time, not chased with long repeated runs.
+- Each brief states its test, its expected duration and its pass criterion.
+
+Correctness ladder, used by every gate:
+- **R0 llama.cpp** (CPU, `574eca8`, from SYNC P0): layer readouts, router IDs, logits on fixed
+  token IDs. Numerical agreement, first divergence only at near-ties.
+- **R1 our reference path** (`m5_ref.h`, like `qwen4_ref.h`): slow, simple, same arithmetic order
+  as the fast path. Fast kernels must match it **bitwise**. R1 itself must agree with R0: same
+  argmax except at near-ties, with a cosine floor on the logits.
+- **R2 lab ordered library** (`native-ordered`, `mtp`): performance targets only. Not a bitwise
+  reference, because our embeddings follow llama.cpp (Q8_0 → FP32) and the lab's use BF16.
+
+P0 baseline (lab vs llama.cpp, `mxfp4-mi50/results/nemo/model/p0/`): 60 of 62 argmax IDs agree
+(misses at the 2,046/2,047 boundary), median logit cosine 0.999840, worst 0.914986. The first
+drift is the BF16 embedding staging; FP32 dequantization reproduces llama.cpp to 4.6e−7.
+
+Known open issue from the lab: the synthetic last-slot test has a historical discrepancy that
+is still unexplained (`mxfp4-mi50/results/nemo/model/p0/README.md`). Stage 6's capacity gate
+must check the last slot, and not inherit it.
+
+## Files (following qwen4)
+
+| File | Role | qwen4 counterpart |
+|---|---|---|
+| `m5_prelude.h` | system and shared includes at global scope | `qwen4_prelude.h` |
+| `m5_hparams.h` | metadata + full tensor shape/type check, refuse unknown tensors | `qwen4_hparams.h` |
+| `m5_tp.h` | TP slice specs for `QZ_NC` = 2 and 4 | `qwen4_tp.h` |
+| `m5_preflight.h` | per-card need from GGUF + context, largest `--max-ctx` that fits | `qwen4_preflight.h` |
+| `m5_mxfp4.h` | Low2 MXFP4 layout, MMVQ and ordered MMQ, dispatch by expert load | — (SYNC kernels) |
+| `m5_gemm.h` | native Q8_0 dense GEMV + prefill GEMM | `qwen4_gemm.h` |
+| `m5_ref.h`, `m5_ref_kernels.h` | R1 reference forward | `qwen4_ref*.h` |
+| `m5_gdp.h` | GDP recurrent chunk scan and step | GDN parts of prefill/cycle |
+| `m5_dsa.h` | MQA + indexer, tiled scores, deterministic top-k | `qwen4_qsa.h` |
+| `m5_engine.h` | buffers, KV page pool, state blobs | `qwen4_engine.h` |
+| `m5_prefill.h` | chunked prefill | `qwen4_prefill.h` |
+| `m5_cycle.h` | decode (persistent kernel or graph: decided at stage 5) | `qwen4_cycle.h` |
+| `m5_verify.h` | MTP draft + multi-row verify, rollback | `qwen4_verify_graph.h` |
+| `m5_batch.h` | continuous batching (later) | `qwen4_batch.h` |
+| `m5_model.cpp` | `qz_ctx`: generate, prefix cache, seq store, scheduler hooks | `qwen4_model.cpp` |
+
+## Stages
+
+### 0. Ground truth and harness
+- Collect from SYNC P0: llama.cpp reference dumps for a fixed prompt set (short QA, 2,048, 4,096,
+  crossing 2,048 for sparse, one long prompt).
+- Activation **settled**: llama.cpp computes `relu(16·tanh(x/16))²` (`build_relu_clamp`,
+  `relu_clamp = 16`), the same as PR #48's `(16·tanh(relu(x)/16))²`. The fixture was wrong.
+- Test script skeleton under `tests/` (greedy IDs + logit hash + readouts), runs in ~1 min.
+- **Gate:** reference files exist and are reproducible.
+
+### 1. Skeleton and loading metadata
+- Directory, namespace, registration (`arch.h`, `capi.cpp`), `m5_hparams.h` with a shape check over
+  every tensor (Inkling style), tokenizer `pre` row if new (checked against llama.cpp ids).
+- `info()`, `max_ctx()`, `generate()` returning a clear "not implemented" through the contract.
+- **Gate:** loads the GGUF header, refuses a wrong file; all other archs build unchanged.
+
+### 2. Weights, TP2 slicing, memory ledger
+- Dense Q8_0 kept **native** (no FP16 expansion), sliced on 32-column block boundaries.
+- Experts MXFP4 in **Low2** (one copy for MMVQ and MMQ, `0x33` padding), each expert split across
+  cards (TP), as SYNC recommends for now.
+- Embeddings stay packed as Q8_0; the looked-up row is dequantized to FP32 (as llama.cpp).
+  Still open: keep the table in pinned host memory or in VRAM.
+- Preflight from the GGUF; ledger printed by `mem.h`.
+- **Gate:** every sliced tensor round-trips byte for byte to the GGUF; ledger within 1% of
+  `tp2_memory.py`; ≤ 24.6 GiB weights per card.
+
+### 3. Reference forward (R1)
+- One token at a time and one chunk, simple kernels, fixed order: GDP, MQA + indexer, MoE, head.
+- **Gate:** per-layer readouts and logits agree with llama.cpp (R0); greedy continuation matches
+  except at near-ties. This is the correctness anchor for everything after.
+
+### 4. Prefill
+Sub-stages, each gated bitwise against R1:
+1. Dense GEMM: native Q8_0. **Decision:** int8 `pf_gemm` (fast, changes arithmetic vs R0) or FP16
+   staging + rocBLAS (lab, matches reference).
+2. GDP chunk scan (2,048 rows).
+3. MQA + indexer: score tiles sized to the visible prefix (no `M_MAX × capacity` scratch),
+   **deterministic top-k** as the only path: P0's radix select (four byte histograms on the
+   signed-float key, strict winners then ties, both by ascending position; 115 → 34 µs at 4,096
+   keys, byte-exact vs a CPU order statistic, `mxfp4-mi50/nemo/p0/select.hip`).
+4. MoE: GPU sort, quantize latent once, dispatch MMVQ/MMQ by per-expert load (thresholds retuned
+   for TP2 shapes), ordered MMQ for batch invariance, fused activation + down packing.
+5. TP exchange on the GPU, no host waits. P0: duplex FP32 P2P with two alternating inboxes for
+   small sums and event barriers for large copies took 2,048-row prefill from 1,142 to
+   1,293 tok/s, with identical logits and state.
+- **Gate:** bitwise vs R1; ≥ 1,289 tok/s at 2,048; separate measure of an MoE batch > 2,048.
+
+### 5. Decode
+- **Decision:** persistent kernel with grid barrier (qwen4) vs HIP graph (PR #48). Measure one
+  layer of each before committing.
+- Single-token MoE dispatch by router rank (SYNC: 107 µs/layer vs 142 µs individual).
+- GPU-side all-reduce, fused with residual + norm where the order allows. P0 on a short code
+  prompt: host 50.4 → duplex P2P 63.0 → fused single-row 63.6 → graph replay **65.7 steps/s**.
+- **Gate:** greedy IDs = R1 over 64+ steps incl. crossing 2,048; ≥ 65 steps/s short mix.
+
+### 6. Memory: KV pages, prefix cache, sequence store
+- K/V and index keys in the `seq_store` page pool (64-row pages), as qwen4.
+- Prefix cache blobs: GDP recurrent state + conv history (+ MTP hidden).
+- Workspace reuse (one shared allocation for serial stages, as the lab did).
+- MTP cache allocated only when MTP is loaded.
+- **Gate:** repeated prompt restores with identical logits and cached-row counts; capacity
+  ≥ 622K positions MTP off; parked conversation resumes bit-identical.
+
+### 7. MTP (blk.40)
+- 1 draft per round as default (lab winner), 2–4 verify rows sharing dequantized weights,
+  exact rollback of recurrent state and conv history.
+- **Open:** the NextN input. llama.cpp RMS-normalizes the final hidden (`hnorm`) and starts from
+  a zero state; the lab shifts KV positions and reads the raw HC output. Teacher-forced proposal
+  agreement: 43/58 llama.cpp vs 40/58 lab. Decide at this stage.
+- **Gate:** output IDs identical to MTP off; ≥ 77 steps/s short mix (P0 graph + depth 1);
+  capacity ≥ 536K.
+
+### 8. Server
+- Dialect: `[THINK]`, `[TOOL_CALLS]`, role normalisation (from PR #48, reviewed piece by piece).
+- **Gate:** chat, reasoning and tool-call round trip through `quartz_server.py`.
+
+### 9. TP4
+- `m5_tp.h` for `QZ_NC=4`, using PR #48 as the guide; two-hop sums (`docs/architecture.md`).
+- **Gate:** `make tp4` builds; greedy differs from TP2 only at near-ties.
+
+### 10. After a working model (each its own decision)
+- Continuous batching on the step loop (batching plan, qwen4 first).
+- KV split across cards by page (`nemochonk-kv-split.md` step 3), Q8_0 cache as opt-in.
+- Expert placement: TP vs EP vs hybrid (SYNC P1).
+- Vision: Pixtral encoder on the RX 6800 XT (SYNC P1), needs an mmproj file.
+- MTP depth scheduler (SYNC P2).
+
+## Open decisions
+
+1. Prefill dense arithmetic: int8 `pf_gemm` vs FP16 staging (stage 4.1).
+2. Decode engine: persistent kernel vs HIP graph (stage 5).
+3. Embedding table in pinned host memory or VRAM (stage 2).
+4. MTP NextN input semantics (stage 7).
+
+## Decision log
+
+| Date | Stage | Decision | Evidence | Commit |
+|---|---|---|---|---|
+| 2026-12-19 | all | Codex implements, Claude writes briefs and docs; briefs in `docs/mistral5/step-NN.md` | maintainer | — |
+| 2026-12-19 | 1 | `quartz/arch/mistral5/`, namespace `m5`, registered for `general.architecture = nemochonk` | maintainer | — |
+| 2026-12-19 | all | Work in a separate worktree on branch `mistral5` off `main` | maintainer | — |
+| 2026-12-19 | 0 | Briefs wait for the SYNC P0 llama.cpp reference | maintainer | — |
+| 2026-12-19 | 0 | Activation is `relu(16·tanh(x/16))²` | llama.cpp `build_relu_clamp` | — |
+| 2026-12-19 | 2 | Embeddings packed Q8_0, row dequantized to FP32 | P0: matches llama.cpp to 4.6e−7 | — |
+| 2026-12-19 | all | Gates: fast = R1 bitwise, R1 ≈ R0 (argmax except near-ties, cosine floor); lab = perf targets | maintainer | — |
+| 2026-12-19 | all | Four phases A–D; general checks only at phase end | maintainer | — |
+| 2026-12-19 | all | Tests ≤ 5 min worst case, scoped to the step | maintainer | — |
+| 2026-12-19 | 0 | R0 prompt set = P0's (qa0, qa1, code, boundary 2,046–2,050) | maintainer | — |
+| 2026-12-19 | 0 | Strict tolerance: median logit cosine ≥ 0.99995; argmax equal except R0 top-2 gap < 0.1 | maintainer | — |
