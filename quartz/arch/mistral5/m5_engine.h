@@ -42,9 +42,9 @@ struct ref_layer {
     mx_matrix exp_up, exp_down;
 };
 
-// Chunk rows are distinct even in the row-at-a-time reference path.
-// Peers push to the receiver's update field or its dedicated inbox.
-struct activations {
+// Keep the 05b resident kernel's offsets and inline expert packs. The
+// whole row and its optional block traces overlay idle prefill storage.
+struct cycle_activations {
     float streams[HC * D], read[D], xn[D];
     float qkv[CHANNELS], mixed[CHANNELS], gate[VO], alpha[HEADS], beta[R * HEADS];
     float output[VO], ff[LOCAL_FF];
@@ -57,20 +57,49 @@ struct activations {
     q8_input exp_input[USED];
 };
 
+// Streams, normalized inputs and the shortcut survive the mixer. Each
+// prefill or R1 stage consumes its panel before the next producer runs
+// on that stream. Keep diagnostic copies with their sources. The up
+// result dies at act4/pack.
+struct alignas(16) activations {
+    float streams[HC * D], xn[D], routed[D];
+    q8_input input;
+    alignas(16) float latent[LATENT], latent_part[D];
+    float norm_weight[USED], scaled_weight[USED];
+    int32_t ids[USED];
+    union alignas(16) {
+        struct {
+            float qkv[CHANNELS], mixed[CHANNELS], gate[VO], alpha[HEADS], beta[R * HEADS];
+            float output[VO], saved_gdp[VO];
+        };
+        struct {
+            // HC reads finish before projection. Only MQA still needs
+            // this vector during the mixer, for the indexer norms.
+            float read[D], query[LOCAL_Q * HD], key[HD], value[HD], heads[LOCAL_Q * HD];
+            float index_key[IDX_DIM], index_query[IDX_HEADS * IDX_DIM], index_weight[IDX_HEADS];
+            float two_pass[LOCAL_Q * HD], online[LOCAL_Q * HD];
+        };
+        float prob[NE]; // route consumes before the expert projections
+        float expert[USED * LOCAL_EXP];
+        float ff[LOCAL_FF];
+    };
+};
+static_assert(LOCAL_EXP >= LATENT && LOCAL_Q * HD * sizeof(float) >= (2 * HD + IDX_DIM) * sizeof(__half));
+
 struct exchange_row { float part[D], update[D]; };
 struct head_result { ref_choice local, merged; };
 
 // A live index tile uses [queries][prefix through its last query].
-// Bound the ledger even for very long contexts by shrinking the row count.
 constexpr int DSA_ROWS = 128, DSA_FLOATS = DSA_ROWS * 32768;
-// One local plan for each card. A job owns at most one tile of sorted
-// assignments for one expert. Four is the minimum supported tile height.
 struct moe_job { int expert, first, count; };
 struct moe_plan {
-    static constexpr int slots = CHUNK*USED;
-    int offsets[(slots+255)/256][NE], slot[slots];
-    int count;
-    moe_job jobs[slots/4+NE];
+    int (*offsets)[NE], * slot, * count;
+    moe_job * jobs;
+};
+struct moe_snapshot {
+    float streams[HC*D], projection[LATENT], partial[LATENT], reduced[LATENT], latent[LATENT], update[D];
+    int ids[USED];
+    float norm[USED], scaled[USED];
 };
 
 // Reuse the grid barrier across tokens. A new request clears the
@@ -86,66 +115,7 @@ struct cycle_control {
     cycle_result result;
 };
 
-struct buffers {
-    ref_layer * device_layers = nullptr;
-    cycle_control * control = nullptr;
-    activations * rows = nullptr;
-    q8_input * packed = nullptr;
-    int * gemm_checks = nullptr;
-    static constexpr int max_checks = 512;
-    exchange_row * exchange = nullptr;
-    gdp_input (*gdp_rows)[HEADS] = nullptr;
-    wy_tile<WY> (*wy)[HEADS] = nullptr;
-    gdp_tail * tails = nullptr;
-    float * gdp_snapshot = nullptr;
-    float (*state)[NS] = nullptr, (*history)[NH] = nullptr;
-    __half (*keys)[HD] = nullptr, (*values)[HD] = nullptr, (*index_keys)[IDX_DIM] = nullptr;
-    float * scores = nullptr, * index_scores = nullptr, * logits = nullptr;
-    float * dsa_scores = nullptr;
-    int32_t * dsa_ids = nullptr;
-    uint8_t * keep = nullptr;
-    int32_t * index_ids = nullptr;
-    router_ties * ties = nullptr;
-    moe_plan * plan = nullptr;
-    head_result * winner = nullptr;
-
-    // One list drives arena planning, allocation and cleanup, including
-    // partially initialized cards. Decode keeps its own one-row scratch.
-    template<class F>
-    void visit(int ctx, F f) {
-        // The dense matvec/GEMM panels include the final padded tile.
-        const size_t n = (std::min(ctx, CHUNK) + 127) / 128 * 128;
-        const size_t positions = size_t(ctx) * MQA_LAYERS;
-        f(device_layers, NL, "cycle-layers");
-        f(control, 1, "cycle-control");
-        f(rows, n, "chunk-activations");
-        f(packed, n, "gemm-q8");
-        f(gemm_checks, max_checks, "gemm-checks");
-        f(exchange, n, "exchange");
-        f(gdp_rows, n + WY-1, "gdp-input");
-        f(wy, (n + 2*(WY-1)) / WY, "gdp-wy");
-        f(tails, GDP_LAYERS, "gdp-tail");
-        f(gdp_snapshot, NS + NH, "gdp-snapshot");
-        f(state, GDP_LAYERS, "gdp-state");
-        f(history, GDP_LAYERS, "conv-history");
-        f(keys, positions, "keys-f16");
-        f(values, positions, "values-f16");
-        f(index_keys, positions, "index-keys-f16");
-        f(scores, LOCAL_Q * ctx, "attention-scores");
-        f(index_scores, ctx, "index-scores");
-        f(keep, ctx, "index-mask");
-        f(index_ids, INDEX_K, "index-top-k");
-        if (ctx > INDEX_K) {
-            f(dsa_scores, std::min<int64_t>(int64_t(DSA_ROWS)*ctx, std::max(ctx, DSA_FLOATS)), "dsa-score-tile");
-            f(dsa_ids, DSA_ROWS * INDEX_K, "dsa-id-tile");
-        }
-        f(ties, NL, "router-ties");
-        f(plan, 1, "moe-plan");
-        f(logits, LOCAL_VOCAB, "logits");
-        f(winner, 1, "head-exchange");
-    }
-};
-
+#include "m5_workspace.h"
 #include "m5_preflight.h"
 
 constexpr const char * EMBEDDING = "token_embd.weight";
@@ -210,15 +180,22 @@ struct engine_card : buffers {
     exchange_row * x = nullptr;
     q8_matrix embedding{}, head{};
     const float * head_read = nullptr, * head_norm = nullptr;
-    ref_layer layers[NL]{};
+    ref_layer layers[NLA]{};
 
     void on() const { M5_HIP(hipSetDevice(dev)); }
 
-    void bind(const hparams & hp, const qz_loader & loader, int ctx) {
+    void bind(const hparams & hp, const qz_loader & loader, int ctx, int chunk, bool mtp) {
         on();
-        visit(ctx, [](auto & ptr, size_t count, const char * role) {
-            M5_HIP(qz_dmalloc(&ptr, count * sizeof(*ptr), role));
+        visit(ctx, mtp, [&](auto & ptr, size_t count, const char * role, bool pooled) {
+            const size_t bytes = count * sizeof(*ptr);
+            if (pooled) {
+                // The draft index fits in the last guarded weight chunk
+                // even above the usual direct-allocation cutoff.
+                M5_HIP(qz_arena_alloc((void **)&ptr, bytes, dev));
+                qz_mem_add(ptr, bytes, role);
+            } else M5_HIP(qz_dmalloc(&ptr, bytes, role));
         });
+        allocate_workspace(ctx, chunk, mtp, dev);
         std::string prefix;
         auto tensor = [&](const char * suffix, ggml_type type) -> const qz_dev_tensor & {
             const std::string name = prefix + suffix;
@@ -241,10 +218,11 @@ struct engine_card : buffers {
         head_norm = f("output_norm.weight");
         head = q("output.weight");
         int slot = 0, gdp_slot = 0;
-        for (int i = 0; i < NL; ++i) {
+        for (int i = 0; i < NL + mtp; ++i) {
             prefix = "blk." + std::to_string(i) + ".";
             auto & l = layers[i];
-            l.attn = {f("hc_attn_read.weight"), f("attn_norm.weight"), f("hc_attn_mix.weight"), f("hc_attn_write.weight")};
+            if (i == NL) l.attn.norm = f("attn_norm.weight");
+            else l.attn = {f("hc_attn_read.weight"), f("attn_norm.weight"), f("hc_attn_mix.weight"), f("hc_attn_write.weight")};
             l.q = q("attn_q.weight"); l.k = q("attn_k.weight"); l.v = q("attn_v.weight");
             l.out = q("attn_output.weight");
             const auto & layout = hp.layers[i];
@@ -258,20 +236,22 @@ struct engine_card : buffers {
                 l.conv = f("ssm_conv1d.weight"); l.dt = f("ssm_dt.bias");
                 l.a = f("ssm_a.weight"); l.norm = f("ssm_norm.weight");
             } else {
-                if (slot >= MQA_LAYERS) throw std::runtime_error("too many MQA layers");
+                if (slot >= MQA_LAYERS + mtp) throw std::runtime_error("too many MQA layers");
                 const size_t offset = size_t(slot++) * ctx;
-                l.cache = {keys + offset, values + offset, index_keys + offset};
+                l.cache = {keys + offset, values + offset, i == NL ? draft_index : index_keys + offset};
                 l.index_k = q("indexer.attn_k.weight"); l.index_q = q("indexer.attn_q_b.weight");
                 l.k_norm = f("indexer.k_norm.weight"); l.k_bias = f("indexer.k_norm.bias");
                 l.q_norm = f("indexer.q_norm.weight"); l.q_bias = f("indexer.q_norm.bias");
                 l.index_proj = f("indexer.proj.weight");
             }
             if (!layout.n_ff && !layout.n_ff_exp) continue;
-            l.ffn = {f("hc_ffn_read.weight"), f("ffn_norm.weight"), f("hc_ffn_mix.weight"), f("hc_ffn_write.weight")};
+            if (i == NL) l.ffn.norm = f("ffn_norm.weight");
+            else l.ffn = {f("hc_ffn_read.weight"), f("ffn_norm.weight"), f("hc_ffn_mix.weight"), f("hc_ffn_write.weight")};
             if (layout.n_ff) {
                 l.up = q("ffn_up.weight"); l.down = q("ffn_down.weight");
             } else {
-                l.shortcut = f("hc_moe_read.weight"); l.pre_exp_norm = f("ffn_pre_exp_norm.weight");
+                if (i != NL) l.shortcut = f("hc_moe_read.weight");
+                l.pre_exp_norm = f("ffn_pre_exp_norm.weight");
                 l.router = f("ffn_gate_inp.weight"); l.bias = f("exp_probs_b.bias");
                 l.latent_down = q("ffn_latent_down.weight"); l.latent_up = q("ffn_latent_up.weight");
                 l.exp_up = mx("ffn_up_exps.weight"); l.exp_down = mx("ffn_down_exps.weight");
@@ -279,7 +259,7 @@ struct engine_card : buffers {
                 l.up = q("ffn_up_shexp.weight"); l.down = q("ffn_down_shexp.weight");
             }
         }
-        M5_HIP(hipMemcpy(device_layers, layers, sizeof(layers), hipMemcpyHostToDevice));
+        M5_HIP(hipMemcpy(device_layers, layers, (NL + mtp)*sizeof(ref_layer), hipMemcpyHostToDevice));
     }
 
     // Per-card R1 operations (m5_ref.h).
@@ -300,7 +280,8 @@ struct engine_card : buffers {
 
 struct engine {
     hparams hp{};
-    int capacity = 0;
+    int capacity = 0, chunk_limit = CHUNK;
+    bool mtp = false;
     weights w;
     engine_card card[QZ_NC];
     pair_exchange link;
@@ -315,35 +296,44 @@ struct engine {
         for (auto & k : card)
             if (k.dev >= 0 && hipSetDevice(k.dev) == hipSuccess) (void) hipDeviceSynchronize();
         for (auto & k : card)
-            if (k.dev >= 0 && hipSetDevice(k.dev) == hipSuccess)
-                k.visit(capacity, [](auto & ptr, size_t, const char *) { if (ptr) (void) qz_dfree(ptr); });
+            if (k.dev >= 0 && hipSetDevice(k.dev) == hipSuccess) {
+                k.visit(capacity, mtp, [](auto & ptr, size_t, const char *, bool) {
+                    if (ptr) (void) qz_dfree(ptr);
+                });
+                if (k.arena) (void) qz_dfree(k.arena);
+            }
     }
 
-    void load(const char * path, int requested) {
+    void load(const char * path, int requested, int chunk = CHUNK, bool draft = false) {
+        chunk_limit = chunk;
+        mtp = draft;
         qz_gguf g;
         if (!g.open(path) || !parse(g, hp) || !check_tensors(g, hp))
             throw std::runtime_error("invalid Mistral5 GGUF");
+        if (mtp && !hp.has_mtp) throw std::runtime_error("MTP requested without blk.40 weights");
         if (qz_ncard != QZ_NC || qz_nphys != QZ_NC || !qz_peer_enable())
             throw std::runtime_error("requires two physical cards and a working link");
         card_plan plans[QZ_NC];
         for (int c = 0; c < QZ_NC; ++c) {
-            hooks(w.cards[c], hp, c, false);
+            hooks(w.cards[c], hp, c, mtp);
             if (!ledger(g, w.cards[c], c, plans[c])) throw std::runtime_error("cannot plan weights");
+            plans[c].chunk = chunk;
+            plans[c].mtp = mtp;
             if (qz_link == QZ_LINK_P2P)
                 plans[c].arena.direct += allocation_plan::charged(sizeof(pair_inbox));
         }
-        capacity = preflight(plans, requested, hp.ctx_train, position_bytes(hp, false));
+        capacity = preflight(plans, requested, hp.ctx_train, position_bytes(hp, mtp));
         if (!w.load(path, g)) throw std::runtime_error("cannot load weights");
-        fprintf(stderr, "mistral5: %s, TP2, context=%d, greedy only, no prefix cache, batching, MTP or vision\n",
-                hp.name.c_str(), capacity);
+        fprintf(stderr, "mistral5: %s, TP2, context=%d, MTP storage=%s, greedy trunk only\n",
+                hp.name.c_str(), capacity, mtp ? "on" : "off");
         fprintf(stderr, "mistral5: weights loaded in %.3f s, pinned host=%" PRId64 " bytes\n",
                 w.cards[0].load_seconds, w.cards[0].host_bytes);
         qz_mem_scope scope("mistral5");
         for (int c = 0; c < QZ_NC; ++c) {
             card[c].dev = qz_dev_of(c);
-            card[c].bind(hp, w.cards[c], capacity);
+            card[c].bind(hp, w.cards[c], capacity, chunk, mtp);
         }
-        link.init(card, capacity);
+        link.init(card, std::min(capacity, chunk));
         sync();
         for (auto & k : card) {
             k.on();

@@ -59,7 +59,7 @@ __device__ __forceinline__ void cycle_project(const cycle_input & sm, q8_matrix 
 // Each tile stays on one router rank. Keep the activation block in
 // registers while streaming S rows at a time from the Low2 planes.
 template<bool Down, int S>
-__device__ __forceinline__ void cycle_expert(mx_matrix w, activations & b) {
+__device__ __forceinline__ void cycle_expert(mx_matrix w, cycle_activations & b) {
     constexpr int N = Down ? LATENT : LOCAL_EXP;
     constexpr int G = (Down ? LOCAL_EXP : LATENT)/32;
     constexpr int width = order::lanes(Down ? order::expert_down : order::expert_up);

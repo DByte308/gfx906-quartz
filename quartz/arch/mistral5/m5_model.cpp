@@ -92,7 +92,6 @@ struct context final : qz_ctx {
 qz_ctx * qz_mistral5_create(const char * path, const qz_create_opts & o) {
 #if QZ_NC == 2
     try {
-        if (qz_env_on("QZ_M5_MTP")) throw std::runtime_error("MTP is not supported");
         auto c = std::make_unique<m5::context>();
         c->chunk = qz_env_int("QZ_M5_TEST_CHUNK", m5::CHUNK);
         if (c->chunk < 1 || c->chunk > m5::CHUNK) throw std::runtime_error("invalid QZ_M5_TEST_CHUNK");
@@ -101,7 +100,7 @@ qz_ctx * qz_mistral5_create(const char * path, const qz_create_opts & o) {
             c->e.prompt = "generate";
             std::filesystem::create_directories(dir);
         }
-        c->e.load(path, o.max_ctx);
+        c->e.load(path, o.max_ctx, c->chunk, qz_env_on("QZ_M5_MTP"));
         return c.release();
     } catch (const std::exception & ex) {
         fprintf(stderr, "mistral5: %s\n", ex.what());

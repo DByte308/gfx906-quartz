@@ -119,18 +119,18 @@ inline void ref_route_row(activations * b, const ref_layer & l, const hparams & 
 }
 
 template<bool Prefill = false>
-inline void ref_experts_row(activations * b, const ref_layer & l, exchange_row * x) {
+inline void ref_experts_row(activations * b, const ref_layer & l, exchange_row * x, q8_input * exp_input) {
     constexpr auto up = Prefill ? order::expert_prefill : order::expert_up;
     constexpr auto down = Prefill ? order::expert_prefill : order::expert_down;
     constexpr int group = Prefill ? 32 : 1;
     constexpr int up_threads = Prefill ? 8*group : order::lanes(up);
     constexpr int down_threads = Prefill ? 8*group : order::lanes(down);
     ref_quantize<<<LATENT / 32, 32>>>(b->latent, &b->input);
-    ref_expert<false, up><<<dim3(LOCAL_EXP/group, USED), up_threads>>>(l.exp_up, b->ids, &b->input, b->exp_up);
-    ref_dense_activation<<<USED, WAVE>>>(b->exp_up, LOCAL_EXP);
-    ref_quantize<<<dim3(LOCAL_EXP / 32, USED), 32>>>(b->exp_up, b->exp_input);
-    ref_expert<true, down><<<dim3(LATENT/group, USED), down_threads>>>(l.exp_down, b->ids, b->exp_input, b->exp_down);
-    ref_expert_sum<<<1, WAVE>>>(b->exp_down, b->scaled_weight, x->part);
+    ref_expert<false, up><<<dim3(LOCAL_EXP/group, USED), up_threads>>>(l.exp_up, b->ids, &b->input, b->expert);
+    ref_dense_activation<<<USED, WAVE>>>(b->expert, LOCAL_EXP);
+    ref_quantize<<<dim3(LOCAL_EXP / 32, USED), 32>>>(b->expert, exp_input);
+    ref_expert<true, down><<<dim3(LATENT/group, USED), down_threads>>>(l.exp_down, b->ids, exp_input, b->expert);
+    ref_expert_sum<<<1, WAVE>>>(b->expert, b->scaled_weight, x->part);
 }
 
 inline void engine_card::experts(int i, const hparams & hp) {
@@ -139,7 +139,7 @@ inline void engine_card::experts(int i, const hparams & hp) {
     ref_route_row(b, l, hp, ties+i);
     quantize(b->routed, D);
     decode_project(l.latent_down, b->latent);
-    ref_experts_row(b, l, x);
+    ref_experts_row(b, l, x, exp_input);
 }
 
 // After summing the routed latent, each card normalizes all 768 values
@@ -273,7 +273,7 @@ struct ref_engine : engine {
                 for (int c = 0; c < 2; ++c) {
                     auto & k = card[c];
                     k.on();
-                    const float * y = old ? k.b->exp_up : check ? k.b->ff : k.b->heads;
+                    const float * y = old ? k.b->two_pass : check ? k.b->online : k.b->heads;
                     ref_check(hipMemcpy(data.data()+c*width, y, width*sizeof(float), hipMemcpyDeviceToHost), "MQA heads");
                 }
                 save(t, i, old ? "two_pass" : "mqa_heads", data);
@@ -300,7 +300,7 @@ struct ref_engine : engine {
             k.on();
             // Count ties once, on the fast pass during a comparison.
             ref_route_row(k.rows+t, k.layers[i], hp, check ? nullptr : k.ties+i);
-            ref_experts_row<true>(k.rows+t, k.layers[i], k.exchange+t);
+            ref_experts_row<true>(k.rows+t, k.layers[i], k.exchange+t, k.exp_input);
         }
     }
 
@@ -338,7 +338,7 @@ struct ref_engine : engine {
 
     // Negative rows are prompt tokens before the first decision.
     int token(int id, int pos, int row, int slot = 0, float * trace = nullptr) {
-        if (pos < 0 || pos >= capacity || slot < 0 || slot >= std::min(capacity, CHUNK)) throw std::runtime_error("R1 context exceeded");
+        if (pos < 0 || pos >= capacity || slot < 0 || slot >= std::max(2, std::min(capacity, chunk_limit))) throw std::runtime_error("R1 context exceeded");
         for (auto & k : card) {
             k.on();
             k.b = k.rows + slot;

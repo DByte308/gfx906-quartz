@@ -173,9 +173,7 @@ struct exchange {
             on(c);
             auto & k = pair.card[c];
             k.dev = dev[c];
-            HIP(qz_dmalloc(&k.rows, m*sizeof(activations), "test-rows"));
-            HIP(qz_dmalloc(&k.exchange, m*sizeof(exchange_row), "test-exchange"));
-            HIP(qz_dmalloc(&k.gemm_checks, 4*sizeof(int), "test-errors"));
+            k.allocate_workspace(m, m, false, -1);
             HIP(hipMemset(k.gemm_checks, 0, 4*sizeof(int)));
             auto * p = b[c];
             prepare<<<1,WAVE>>>(p,c);

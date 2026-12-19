@@ -403,10 +403,10 @@ struct prefill_chunk {
         if (experts != moe_mode::check) return;
         for (auto & k : e.card) {
             k.on();
-            int * error = (int *)k.gdp_snapshot;
+            int * error = k.moe_errors;
             if (stage == moe_stage::input)
                 ref_check(hipMemsetAsync(error, 0x7f, 10*sizeof(int)), "reset MoE checks");
-            moe_check<<<m, 256>>>((moe_snapshot *)k.wy, k.rows, k.exchange, stage, save, error);
+            moe_check<<<m, 256>>>(k.snapshots, k.rows, k.exchange, stage, save, error);
         }
     }
 
@@ -416,7 +416,7 @@ struct prefill_chunk {
         for (auto & k : e.card) {
             k.on();
             int errors[10];
-            ref_check(hipMemcpy(errors, k.gdp_snapshot, sizeof(errors), hipMemcpyDeviceToHost), "MoE checks");
+            ref_check(hipMemcpy(errors, k.moe_errors, sizeof(errors), hipMemcpyDeviceToHost), "MoE checks");
             for (int j = 0; j < 10; ++j) if (errors[j] != 0x7f7f7f7f)
                 throw std::runtime_error(std::string("MoE mismatch ") + names[j] + " card " + std::to_string(k.dev)
                     + " layer " + std::to_string(i) + " row " + std::to_string(start+errors[j]));
@@ -531,8 +531,8 @@ struct prefill_chunk {
             p.pack(k.rows->xn, D);
             for (int off = 0; off < LOCAL_VOCAB; off += tile) {
                 q8_matrix w{k.head.values + off*D, k.head.scales + off*(D/32), tile, D};
-                p.project(NL, "head", w, k.rows->exp_up, LD, off);
-                if (last) ref_check(hipMemcpyAsync(k.logits + off, k.b->exp_up, tile*sizeof(float),
+                p.project(NL, "head", w, k.rows->expert, LD, off);
+                if (last) ref_check(hipMemcpyAsync(k.logits + off, k.b->expert, tile*sizeof(float),
                                                   hipMemcpyDeviceToDevice), "last head row");
             }
         });
@@ -555,8 +555,8 @@ struct prefill_chunk {
             k.on();
             k.b = k.rows + m-1;
             k.x = k.exchange + m-1;
-            ref_check(hipMemcpyAsync(k.plan->slot, prompt, m*sizeof(int), hipMemcpyHostToDevice), "prompt IDs");
-            prefill_embed<<<m,256>>>(k.embedding, k.plan->slot, k.rows);
+            ref_check(hipMemcpyAsync(k.plan.slot, prompt, m*sizeof(int), hipMemcpyHostToDevice), "prompt IDs");
+            prefill_embed<<<m,256>>>(k.embedding, k.plan.slot, k.rows);
         }
         for (int i = 0; i < NL; ++i) {
             if (aborted) throw cancelled{};
@@ -609,6 +609,7 @@ struct prefill_chunk {
 
 static int prefill(ref_engine & e, const int32_t * prompt, int n, int chunk,
                    const std::atomic<bool> & aborted, qz_stats & st) {
+    if (chunk < 1 || chunk > e.chunk_limit) throw std::runtime_error("chunk exceeds workspace");
     e.reset();
     const bool check = qz_env_on("QZ_M5_GEMM_CHECK");
     int next = -1;

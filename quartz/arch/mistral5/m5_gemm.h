@@ -6,6 +6,7 @@
 #include "kernels/pf_gemm_sm.h"
 #include "../qwen4/qwen4_gemm.h"
 
+static_assert(PF_MT == GEMM_TILE);
 static_assert(order::dense == order::kind::block32_fma);
 static_assert(sizeof(activations) % 16 == 0 && sizeof(exchange_row) % 16 == 0);
 constexpr int LD = sizeof(activations) / sizeof(float);
@@ -82,9 +83,17 @@ struct dense_panel {
     }
 
     int * record(int layer, const char * name, int cols, int offset = 0) {
+        compared += int64_t(m) * cols;
+        // MoE check projects the same panels twice. Both passes use
+        // atomicMin on the same row/channel coordinate, so one sticky
+        // mismatch slot per distinct panel covers both without a reset.
+        for (size_t i = checks.size(); i && checks[i-1].layer == layer; --i) {
+            const auto & p = checks[i-1];
+            if (p.offset == offset && p.cols == cols && !strcmp(p.name, name))
+                return k.gemm_checks + (i-1);
+        }
         if (checks.size() >= buffers::max_checks) throw std::runtime_error("too many GEMM checks");
         checks.push_back({layer, name, cols, offset});
-        compared += int64_t(m) * cols;
         return k.gemm_checks + checks.size() - 1;
     }
 

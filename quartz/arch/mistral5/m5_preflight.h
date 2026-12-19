@@ -12,7 +12,7 @@ static int64_t position_bytes(const hparams & h, bool mtp) {
 }
 
 // Replay the loader's big-first plane allocations into mem.h's first-fit arena.
-// Keep the last chunk's slack and guards out of the space offered for context.
+// Only first-fit allocations (including the draft index) can use pool slack.
 struct allocation_plan {
     std::vector<size_t> free;
     int64_t direct = 0;
@@ -22,8 +22,8 @@ struct allocation_plan {
         constexpr size_t granule = 2u << 20;
         return (size + granule - 1) / granule * granule;
     }
-    void plane(size_t bytes) {
-        if (bytes >= QZ_ARENA_BIG) {
+    void plane(size_t bytes, bool pooled = false) {
+        if (!pooled && bytes >= QZ_ARENA_BIG) {
             direct += charged(bytes);
             return;
         }
@@ -44,12 +44,16 @@ struct card_plan {
     int64_t q8 = 0, payload = 0, e8m0 = 0, f32 = 0, host = 0;
     int64_t weights = 0;
     allocation_plan arena;
+    int chunk = CHUNK;
+    bool mtp = false;
 
     int64_t need(int ctx) const {
         auto plan = arena;
         buffers layout;
-        layout.visit(ctx, [&](auto & p, size_t count, const char *) { plan.plane(count * sizeof(*p)); });
-        return plan.bytes();
+        layout.visit(ctx, mtp, [&](auto & p, size_t count, const char *, bool pooled) {
+            plan.plane(count * sizeof(*p), pooled);
+        });
+        return plan.bytes() + allocation_plan::charged(layout.layout(ctx, chunk, mtp));
     }
 };
 
@@ -87,17 +91,22 @@ static bool ledger(const qz_gguf & g, qz_loader & L, int card, card_plan & p) {
             default: return false;  // check_tensors has already reported unexpected types
         }
     }
-    // The first HIP upload stream costs 146 MiB per MI50 at startup (step 02).
-    // A probe stream would itself consume another queue during the real load.
-    constexpr int64_t upload_queue = 146LL << 20;
+    // Measured untracked HIP startup on each MI50. The upload queue
+    // costs 146 MiB (02), full engine creation another 2 MiB (05c, 06a).
+    // Opening a probe stream would itself consume another queue.
+    constexpr int64_t startup = 148LL << 20;
     plan_weights(L, p.arena);
-    p.arena.direct += upload_queue;
+    p.arena.direct += startup;
     return p.weights == p.q8 + p.payload + p.e8m0 + p.f32;
 }
 
 // Use the same typed allocation list for preflight and device placement.
 // This includes the visible-prefix scratch and the arena space left by the weights.
 static int preflight(const card_plan * plans, int requested, int limit, int64_t per_pos) {
+    // Keep HIP dispatch scratch available after creation. The resident
+    // cycle alone uses 120 x 256 lanes with private storage on gfx906.
+    // This headroom is free at create, not a tracked allocation.
+    constexpr int64_t dispatch = 32LL << 20;
     int fit = limit;
     size_t avail[QZ_NC];
     for (int c = 0; c < QZ_NC; ++c) {
@@ -107,7 +116,7 @@ static int preflight(const card_plan * plans, int requested, int limit, int64_t 
         int lo = 0, hi = fit;
         while (lo < hi) {
             const int mid = lo + (hi - lo + 1) / 2;
-            if (plans[c].need(mid) <= (int64_t) avail[c]) lo = mid;
+            if (plans[c].need(mid) + dispatch <= (int64_t) avail[c]) lo = mid;
             else hi = mid - 1;
         }
         fit = lo;
@@ -119,10 +128,12 @@ static int preflight(const card_plan * plans, int requested, int limit, int64_t 
     const int ctx = requested > 0 ? requested : fit;
     for (int c = 0; c < QZ_NC; ++c) {
         const auto & p = plans[c];
+        const auto need = p.need(ctx);
         fprintf(stderr, "mistral5: card %d bytes: Q8_0=%" PRId64 " Low2=%" PRId64 " E8M0=%" PRId64
                 " F32=%" PRId64 " weights=%" PRId64 " host=%" PRId64 " cache=%" PRId64
-                " need=%" PRId64 " free=%zu\n", c, p.q8, p.payload, p.e8m0, p.f32, p.weights, p.host,
-                ctx * per_pos, p.need(ctx), avail[c]);
+                " need=%" PRId64 " free=%zu after=%" PRId64 " dispatch=%" PRId64 "\n",
+                c, p.q8, p.payload, p.e8m0, p.f32, p.weights, p.host, ctx * per_pos,
+                need, avail[c], int64_t(avail[c])-need, dispatch);
     }
     return ctx;
 }

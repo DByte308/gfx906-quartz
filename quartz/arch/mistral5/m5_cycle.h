@@ -50,7 +50,7 @@ inline void report_cycle(int rank, int pos, int blocks, int n) {
 
 // A block hoists the row pointers into LDS once, before the layer loop.
 struct cycle_row {
-    activations * b;
+    cycle_activations * b;
     exchange_row * x;
     float * scores, * index_scores, * logits;
     uint8_t * keep;
@@ -400,7 +400,6 @@ struct cycle_grid {
     // reduction lanes its own list, ordered by time. One wave builds
     // each list in parallel with the score dots. No masked V fetches.
     __device__ __forceinline__ void stripes() const {
-        static_assert(DSA_ROWS*INDEX_K >= 32*(INDEX_K+1));
         const int col = tid()/WAVE, lane = tid()%WAVE;
         if (col >= 32) return;
         int n = 0;
@@ -617,7 +616,7 @@ struct cycle_grid {
             }
             exchange(D, &l.ffn);
         }
-        // The arena reserves at least 128 rows. The next HC read has
+        // The arena reserves NL+1 cycle rows. The next HC read has
         // a barrier before any stream can change, even at the head.
         if (a.trace)
             for (int j = tid(); j < HC*D; j += size()) p.b[i+1].streams[j] = b.streams[j];
@@ -699,7 +698,7 @@ inline int launch_cycle(ref_engine & e, int id, int pos, bool trace) {
     for (int c = 0; c < 2; ++c) {
         auto & k = e.card[c];
         k.on();
-        cycle_args args{{k.rows, k.exchange, k.scores, k.index_scores, k.logits, k.keep, k.index_ids, k.dsa_ids, k.ties},
+        cycle_args args{{k.cycle_rows, k.exchange, k.scores, k.index_scores, k.logits, k.keep, k.index_ids, k.stripes, k.ties},
                         k.device_layers, k.embedding, k.head, k.head_read, k.head_norm,
                         e.link.inbox[c], e.link.inbox[c^1], k.control, c, id, pos, e.link.ticket,
                         e.hp.rms_eps, e.hp.ln_eps, e.hp.ssm_decay_min, e.hp.expert_scale, trace};
@@ -809,7 +808,7 @@ struct cycle_check {
                 continue;
             }
             const auto & l = k.layers[i];
-            compare(i, c, "streams", k.rows[i+1].streams, trace.data()+(i*2+c)*HC*D, HC*D*sizeof(float));
+            compare(i, c, "streams", k.cycle_rows[i+1].streams, trace.data()+(i*2+c)*HC*D, HC*D*sizeof(float));
             if (l.state) {
                 const int slot = gdp_slot[c]++;
                 compare(i, c, "state", l.state, s.state.data()+slot*sizeof(*k.state), sizeof(*k.state));

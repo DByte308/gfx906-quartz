@@ -172,11 +172,11 @@ __global__ void dsa_attention(ref_kv cache, activations * rows, const int32_t * 
     for (int d = 0; d < 4; ++d) rows[t].heads[h*HD+4*lane+d] = out[d] * (1.f/sum);
 }
 
-// Validation only. R1's one-row store writes a separate copy in unused
-// expert workspace. Compare before the online and two-pass diagnostics.
+// Validation only. Compare R1's cached row before the two-pass
+// diagnostic writes its attention output into the same space.
 __global__ void dsa_cache_check(ref_kv cache, int start, const activations * rows, int * error) {
     const int t = blockIdx.x, j = threadIdx.x;
-    const auto * copy = (const __half *) rows[t].exp_up;
+    const auto * copy = (const __half *) rows[t].two_pass;
     if (__half_as_ushort(cache.key[start+t][j]) != __half_as_ushort(copy[j]) ||
         __half_as_ushort(cache.value[start+t][j]) != __half_as_ushort(copy[HD+j]) ||
         (j < IDX_DIM && __half_as_ushort(cache.index[start+t][j]) != __half_as_ushort(copy[2*HD+j])))
@@ -192,7 +192,7 @@ __global__ void dsa_compare(const float * scores, const int32_t * ids, const flo
 
 __global__ void dsa_heads_check(const activations * rows, int * error) {
     const int j = blockIdx.x*HD + threadIdx.x, t = blockIdx.y;
-    if (__float_as_uint(rows[t].heads[j]) != __float_as_uint(rows[t].ff[j])) atomicMin(error+3, t);
+    if (__float_as_uint(rows[t].heads[j]) != __float_as_uint(rows[t].online[j])) atomicMin(error+3, t);
 }
 
 enum class dsa_mode { fast, r1, check };
@@ -214,7 +214,7 @@ static void dsa_cache(engine_card & k, const ref_layer & l, int start, int m, fl
     for (int t = 0; t < m; ++t) {
         auto & b = rows[t];
         ref_layer_norm<<<1, WAVE>>>(b.index_key, b.read, IDX_DIM, eps, l.k_norm, l.k_bias);
-        auto * tmp = (__half *) b.exp_up;
+        auto * tmp = (__half *) b.two_pass;
         const ref_kv copy{(__half (*)[HD]) tmp, (__half (*)[HD]) (tmp+HD), (__half (*)[IDX_DIM]) (tmp+2*HD)};
         const bool check = mode == dsa_mode::check;
         ref_store_kv<<<1, HD>>>(check ? copy : l.cache, check ? 0 : start+t, b.key, b.value, b.read);
@@ -264,9 +264,8 @@ static void dsa_run(engine_card & k, ref_kv cache, int first, int start, int m, 
         if (pair) {
             ref_scores<<<dim3(n, LOCAL_Q), 32>>>(cache, b[t].query, sparse ? k.keep : nullptr, k.scores, n);
             ref_softmax<<<LOCAL_Q, 8>>>(k.scores, n);
-            ref_attend<<<dim3(HD, LOCAL_Q), 32>>>(cache, k.scores, n, b[t].exp_up);
+            ref_attend<<<dim3(HD, LOCAL_Q), 32>>>(cache, k.scores, n, b[t].two_pass);
         }
     }
-    static_assert(LOCAL_FF >= LOCAL_Q*HD);
-    ref_online<<<grid, 128>>>(cache, b, sparse ? k.dsa_ids : nullptr, start, check ? b->ff : b->heads);
+    ref_online<<<grid, 128>>>(cache, b, sparse ? k.dsa_ids : nullptr, start, check ? b->online : b->heads);
 }

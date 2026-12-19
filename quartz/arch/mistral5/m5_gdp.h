@@ -209,20 +209,20 @@ inline void fast_gdp(engine_card & k, const ref_layer & l, const hparams & hp, i
     if (m) gdp_finish<<<dim3(HEADS, m), V>>>(k.rows, l.norm, hp.rms_eps);
 }
 
-// Validation uses otherwise idle FFN rows. The reference has its own
-// state/history and consumes the same unmodified projections as the scan.
+// Preserve only the scan output across replay. The reference has its
+// own state/history and consumes the same unmodified projections.
 __global__ void gdp_copy_outputs(activations * rows, bool restore) {
     const int i = blockIdx.x*V + threadIdx.x;
     auto & row = rows[blockIdx.y];
-    if (restore) row.output[i] = row.ff[i];
-    else row.ff[i] = row.output[i];
+    if (restore) row.output[i] = row.saved_gdp[i];
+    else row.saved_gdp[i] = row.output[i];
 }
 
 __global__ void gdp_compare(activations * rows, int m, const float * state, const float * history,
                             const float * reference, int * error) {
     const int i = blockIdx.x*blockDim.x + threadIdx.x;
     if (i >= m*VO + NS + NH) return;
-    const float x = i < m*VO ? rows[i/VO].ff[i%VO] : i < m*VO+NS ? state[i-m*VO] : history[i-m*VO-NS];
+    const float x = i < m*VO ? rows[i/VO].saved_gdp[i%VO] : i < m*VO+NS ? state[i-m*VO] : history[i-m*VO-NS];
     const float y = i < m*VO ? rows[i/VO].output[i%VO] : reference[i-m*VO];
     if (__float_as_uint(x) != __float_as_uint(y)) atomicMin(error, i);
 }

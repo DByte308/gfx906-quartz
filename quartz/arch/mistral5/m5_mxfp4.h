@@ -50,26 +50,26 @@ __global__ void moe_route(activations * rows, const float * bias, float scale, r
 // Partitioned stable counting sort (SYNC route_ag), extended to all
 // 512 split experts on each card. A partition is 256 consecutive slots
 // in [token][router rank] order. Counts are the only atomic increments.
-__global__ void moe_hist(const activations * rows, int n, moe_plan * plan) {
+__global__ void moe_hist(const activations * rows, int n, moe_plan plan) {
     __shared__ int count[NE];
     const int j = threadIdx.x, s = blockIdx.x*256+j;
     count[j] = count[j+256] = 0;
     __syncthreads();
     if (s < n) atomicAdd(count + rows[s/USED].ids[s%USED], 1);
     __syncthreads();
-    plan->offsets[blockIdx.x][j] = count[j];
-    plan->offsets[blockIdx.x][j+256] = count[j+256];
+    plan.offsets[blockIdx.x][j] = count[j];
+    plan.offsets[blockIdx.x][j+256] = count[j+256];
 }
 
 // Two parallel prefix sums yield the compact activation rows and the
 // MMQ task ranges. The CPU never reads the expert loads or job count.
 template<int BM>
-__global__ void moe_scan(moe_plan * plan, int parts) {
+__global__ void moe_scan(moe_plan plan, int parts) {
     static_assert(BM >= 4 && NE == 512);
     __shared__ int2 waves[8];
     const int e = threadIdx.x, lane = e%64, wave = e/64;
     int count = 0;
-    for (int p = 0; p < parts; ++p) count += plan->offsets[p][e];
+    for (int p = 0; p < parts; ++p) count += plan.offsets[p][e];
     const int jobs = (count+BM-1)/BM;
     int row = count, job = jobs;
     for (int d = 1; d < WAVE; d *= 2) {
@@ -79,18 +79,18 @@ __global__ void moe_scan(moe_plan * plan, int parts) {
     if (lane == 63) waves[wave] = make_int2(row, job);
     __syncthreads();
     for (int w = 0; w < wave; ++w) { row += waves[w].x; job += waves[w].y; }
-    if (e == NE-1) plan->count = job;
+    if (e == NE-1) *plan.count = job;
     row -= count;
     for (int j = 0; j < jobs; ++j)
-        plan->jobs[job-jobs+j] = {e, row+j*BM, min(BM, count-j*BM)};
+        plan.jobs[job-jobs+j] = {e, row+j*BM, min(BM, count-j*BM)};
     for (int p = 0; p < parts; ++p) {
-        const int c = plan->offsets[p][e];
-        plan->offsets[p][e] = row;
+        const int c = plan.offsets[p][e];
+        plan.offsets[p][e] = row;
         row += c;
     }
 }
 
-__global__ void moe_scatter(const activations * rows, int n, moe_plan * plan) {
+__global__ void moe_scatter(const activations * rows, int n, moe_plan plan) {
     __shared__ unsigned long long masks[4][NE];
     const int j = threadIdx.x, wave = j/64, s = blockIdx.x*256+j;
     for (int w = 0; w < 4; ++w) masks[w][j] = masks[w][j+256] = 0;
@@ -100,25 +100,24 @@ __global__ void moe_scatter(const activations * rows, int n, moe_plan * plan) {
     if (s < n) atomicOr(&masks[wave][e], bit);
     __syncthreads();
     if (s >= n) return;
-    int at = plan->offsets[blockIdx.x][e] + __popcll(masks[wave][e] & (bit-1));
+    int at = plan.offsets[blockIdx.x][e] + __popcll(masks[wave][e] & (bit-1));
     for (int w = 0; w < wave; ++w) at += __popcll(masks[w][e]);
-    plan->slot[at] = s;
+    plan.slot[at] = s;
 }
 
 using mx_vec = unsigned __attribute__((ext_vector_type(4)));
 struct mx_pair { mx_vec lo, hi; };
 
-// Reuse the local GDP preparation panel after its pending rows have
-// been saved. Up and down use this space successively. There is no
-// padding between experts or storage proportional to the context.
+// Up and down use the panel successively. The down launch is its
+// final reader before moe_weighted writes the exchange partial.
 struct mx_panel {
     mx_pair * q;
     float * d;
     int slots;
 
-    mx_panel(engine_card & k, int m) : q((mx_pair *)k.gdp_rows), slots(m*USED) {
+    mx_panel(engine_card & k, int m) : q((mx_pair *)k.mx), slots(m*USED) {
         constexpr int blocks = USED*LOCAL_EXP/32;
-        static_assert(sizeof(gdp_input)*HEADS >= blocks*(sizeof(mx_pair)+sizeof(float)));
+        static_assert(mx_bytes == blocks*(sizeof(mx_pair)+sizeof(float)));
         d = (float *)(q + m*blocks);
     }
     __device__ int at(int row, int g) const { return (g/4*slots + row)*4 + g%4; }
@@ -153,10 +152,10 @@ __global__ void moe_once(activations * rows) {
     moe_pack4<false>(b.latent+32*g, b.input.values+32*g, b.input.scales+g);
 }
 
-__global__ void moe_expand(const activations * rows, const moe_plan * plan, mx_panel panel) {
+__global__ void moe_expand(const activations * rows, const moe_plan plan, mx_panel panel) {
     const int row = blockIdx.x*4 + threadIdx.x/64, lane = threadIdx.x%64;
     if (row >= panel.slots) return;
-    const auto & src = rows[plan->slot[row]/USED].input;
+    const auto & src = rows[plan.slot[row]/USED].input;
     if (lane < 48) {
         const int g = lane/2;
         __builtin_memcpy((char *)&panel.q[panel.at(row,g)]+(lane%2)*16, src.values+16*lane, 16);
@@ -164,10 +163,10 @@ __global__ void moe_expand(const activations * rows, const moe_plan * plan, mx_p
     if (lane < 24) panel.d[panel.at(row,lane)] = src.scales[lane];
 }
 
-__global__ void moe_act4(const activations * rows, const moe_plan * plan, mx_panel panel) {
-    const int row = blockIdx.x/2, s = plan->slot[row];
+__global__ void moe_act4(const activations * rows, const moe_plan plan, mx_panel panel) {
+    const int row = blockIdx.x/2, s = plan.slot[row];
     const int g = blockIdx.x%2*32 + threadIdx.x/8, idx = panel.at(row,g);
-    moe_pack4<true>(rows[s/USED].exp_up + s%USED*LOCAL_EXP + g*32, (int8_t *)&panel.q[idx], panel.d+idx);
+    moe_pack4<true>(rows[s/USED].expert + s%USED*LOCAL_EXP + g*32, (int8_t *)&panel.q[idx], panel.d+idx);
 }
 
 // Low2 keeps the original GGUF pairing (j,j+16). gfx906 PERM
@@ -182,14 +181,14 @@ __device__ inline unsigned mx_four(unsigned q) {
 // accumulator, regardless of tile shape, expert load or prompt split.
 template<bool Down, int BM, int BN, int TM, int TN>
 __global__ void __launch_bounds__((BM/TM)*(BN/TN))
-moe_mmq(mx_matrix w, const moe_plan * plan, mx_panel x, activations * rows) {
+moe_mmq(mx_matrix w, const moe_plan plan, mx_panel x, activations * rows) {
     static_assert(order::expert_prefill == order::kind::block32_fma);
     constexpr int N = Down ? LATENT : LOCAL_EXP, G = (Down ? LOCAL_EXP : LATENT)/32;
     constexpr int X = BM/TM, Y = BN/TN, NT = X*Y, depth = 4;
     constexpr int NW = (BN*4+NT-1)/NT, NX = (BM*4+NT-1)/NT;
     static_assert(N%BN == 0 && G%4 == 0 && NT%64 == 0);
-    if (blockIdx.y >= plan->count) return;
-    const auto job = plan->jobs[blockIdx.y];
+    if (blockIdx.y >= *plan.count) return;
+    const auto job = plan.jobs[blockIdx.y];
     const int id = threadIdx.x, lm = id/Y, ln = id%Y, n0 = blockIdx.x*BN;
     const int offset = (job.expert*N + n0)*G;
     const auto * weights = (const mx_vec *)w.values + offset;
@@ -272,9 +271,9 @@ moe_mmq(mx_matrix w, const moe_plan * plan, mx_panel x, activations * rows) {
     for (int i = 0; i < TM; ++i) {
         const int r = lm+i*X;
         if (r >= job.count) continue;
-        const int slot = plan->slot[job.first+r];
+        const int slot = plan.slot[job.first+r];
         auto & dest = rows[slot/USED];
-        float * y = (Down ? dest.exp_down : dest.exp_up) + slot%USED*N;
+        float * y = dest.expert + slot%USED*N;
         for (int j = 0; j < TN; ++j) y[n0+ln+j*Y] = acc[i][j];
     }
 }
@@ -303,7 +302,7 @@ __global__ void moe_weighted(const activations * rows, exchange_row * dst) {
     const auto & b = rows[blockIdx.x];
     for (int j = threadIdx.x; j < LATENT; j += blockDim.x) {
         float sum = 0;
-        for (int r = 0; r < USED; ++r) sum = fmaf(b.exp_down[r*LATENT+j], b.scaled_weight[r], sum);
+        for (int r = 0; r < USED; ++r) sum = fmaf(b.expert[r*LATENT+j], b.scaled_weight[r], sum);
         dst[blockIdx.x].part[j] = sum;
     }
 }
@@ -345,16 +344,8 @@ static moe_mode moe_path() {
     throw std::runtime_error("unknown MoE mode");
 }
 
-// Check the same complete sublayer twice. The local WY panel is dead
-// between GDP mixers. Save the incoming residual there, then swap in
-// R1's outgoing residual before replaying fast on the original input.
-struct moe_snapshot {
-    float streams[HC*D], projection[LATENT], partial[LATENT], reduced[LATENT], latent[LATENT];
-    int ids[USED];
-    float norm[USED], scaled[USED];
-};
-static_assert(WY*sizeof(moe_snapshot) <= HEADS*sizeof(wy_tile<WY>));
-
+// The snapshot lives across both passes, including the shared FFN.
+// Swap the incoming and R1 outgoing residuals before replaying fast.
 enum class moe_stage { input, projection, partial, reduced, output };
 
 template<class T>
@@ -385,8 +376,7 @@ __global__ void moe_check(moe_snapshot * snapshots, activations * rows, const ex
         moe_verify(s.reduced, x[t].update, LATENT, save, error+5, t);
     } else {
         moe_verify(s.latent, b.latent, LATENT, save, error+6, t);
-        // The convolution panel is also dead throughout this sublayer.
-        moe_verify(b.mixed, x[t].update, D, save, error+7, t);
+        moe_verify(s.update, x[t].update, D, save, error+7, t);
         if (save) {
             for (int j = threadIdx.x; j < HC*D; j += blockDim.x) {
                 const float v = b.streams[j];

@@ -1,0 +1,55 @@
+/* Host-only Mistral5 layout regression. No weights or visible GPU needed.
+   hipcc -O2 -std=c++17 --offload-arch=gfx906 -Iquartz tests/mistral5/workspace.cpp -o build/workspace
+   ROCR_VISIBLE_DEVICES="" build/workspace
+*/
+#include "arch/mistral5/m5_prelude.h"
+
+namespace m5 {
+#include "arch/mistral5/m5_hparams.h"
+#include "arch/mistral5/m5_tp.h"
+#include "arch/mistral5/m5_ref_kernels.h"
+#include "arch/mistral5/m5_engine.h"
+}
+
+// Check actual store extents independently of the layout's stage masks.
+// A seven-token chunk used to let the eighth GEMM row clobber WY tails.
+int main() {
+    using namespace m5;
+    constexpr int limit = 1 << 20;
+    const size_t capacity = buffers{}.layout(limit, CHUNK, true);
+    // Reserve address space only. No panel contents are needed.
+    std::unique_ptr<unsigned char[]> storage(new unsigned char[capacity]);
+    int cases = 0;
+    for (bool mtp : {false, true}) for (int ctx : {1, 7, INDEX_K, INDEX_K+1, 65536, limit}) {
+        size_t previous = 0;
+        for (int chunk = 1; chunk <= CHUNK; ++chunk) {
+            buffers b;
+            const size_t size = b.layout(ctx, chunk, mtp);
+            if (size < previous || size > capacity) return 1;
+            previous = size;
+            b.arena = storage.get();
+            if (b.layout(ctx, chunk, mtp) != size) return 1;
+
+            const int n = std::min(ctx, chunk);
+            const int tile = n <= 8 ? 8 : n <= 16 ? 16 : n <= 32 ? 32 : 128;
+            const int stores = (n + tile-1)/tile*tile;
+            auto end = [](auto * p, size_t count) {
+                return reinterpret_cast<unsigned char *>(p) + count*sizeof(*p);
+            };
+            if (end(b.rows, stores) > end(b.tails, 0) ||
+                end(b.exchange, stores) > end(b.exp_input, 0) ||
+                end(b.cycle_rows, NL+1) > end(b.logits, 0) ||
+                end(b.packed, (n+127)/128*128) > end(b.snapshots, 0) ||
+                end(b.snapshots, n) > end(b.moe_errors, 0) ||
+                end(b.moe_errors, 10) > b.arena + size ||
+                bool(b.dsa_ids) != (ctx > INDEX_K) || bool(b.stripes) != (ctx > INDEX_K) ||
+                bool(b.rollback) != mtp ||
+                (mtp && end(b.rollback, 3*GDP_LAYERS*(NS+NH)) > b.arena + size)) {
+                fprintf(stderr, "invalid workspace ctx=%d chunk=%d mtp=%d\n", ctx, chunk, int(mtp));
+                return 1;
+            }
+            ++cases;
+        }
+    }
+    printf("PASS %d workspace layouts\n", cases);
+}
