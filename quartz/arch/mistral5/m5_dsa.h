@@ -986,13 +986,50 @@ static void dsa_cache(engine_card & k, const ref_layer & l, int start, int m, fl
     }
 }
 
+// P2P swap of selected top-2048 key IDs for TP2-split prefill indexing.
+__global__ void dsa_push_ids(const int32_t * __restrict__ src, int32_t * __restrict__ dst, int rows) {
+    const int t = blockIdx.x;
+    if (t >= rows) return;
+    static_assert(INDEX_K % 4 == 0);
+    for (int j = 4*threadIdx.x; j < INDEX_K; j += 4*blockDim.x) {
+        int4 v;
+        __builtin_memcpy(&v, src + size_t(t)*INDEX_K + j, sizeof(v));
+        __builtin_memcpy(dst + size_t(t)*INDEX_K + j, &v, sizeof(v));
+    }
+    __threadfence_system();
+}
+
 // Each tile ends at its own visible prefix. No score for padding or a
 // future position is consumed, even at the dense-to-sparse transition.
 static int dsa_tile(int start, int left, bool batch_sparse = false) {
     if (start < INDEX_K) return std::min(left, INDEX_K-start);
-    if (batch_sparse) return std::min(left, std::min(DSA_ROWS, 120));
+    if (batch_sparse) return left;
     const int limit = std::min(left, DSA_ROWS);
     return std::min(limit, std::max(1, DSA_FLOATS/(start+limit)));
+}
+
+static void dsa_index_slice(engine_card & k, ref_kv cache, int first, int start, int row_off, int row_count) {
+    if (row_count <= 0) return;
+    auto * b = k.rows + first + row_off;
+    const int slice_start = start + row_off;
+    const int slice_stride = slice_start + row_count;
+    const int sub_cap = std::max(1, DSA_FLOATS / slice_stride);
+    const int sub_m = (sub_cap < row_count && sub_cap >= 32) ? (sub_cap & ~31) : std::min(row_count, sub_cap);
+    for (int off = 0; off < row_count; off += sub_m) {
+        const int cur = std::min(sub_m, row_count - off);
+        const int cur_start = slice_start + off;
+        const int cur_stride = cur_start + cur;
+        if (cur_stride > 32768)
+            dsa_index_fast<32, 128, true><<<dim3((cur + 31) / 32, (cur_stride + 127) / 128), 256>>>(
+                cache, b + off, cur_start, cur, k.dsa_scores);
+        else
+            dsa_index_fast<32, 128, false><<<dim3((cur_stride + 127) / 128, (cur + 31) / 32), 256>>>(
+                cache, b + off, cur_start, cur, k.dsa_scores);
+        if (cur_stride > 3072)
+            dsa_select_wide<<<cur, 512>>>(k.dsa_scores, k.dsa_ids + size_t(row_off + off) * INDEX_K, cur_start, cur_stride);
+        else
+            dsa_select<<<cur, 256>>>(k.dsa_scores, k.dsa_ids + size_t(row_off + off) * INDEX_K, cur_start, cur_stride);
+    }
 }
 
 static void dsa_run(engine_card & k, ref_kv cache, int first, int start, int m, dsa_mode mode, bool pair) {
@@ -1004,26 +1041,7 @@ static void dsa_run(engine_card & k, ref_kv cache, int first, int start, int m, 
     const dim3 grid(LOCAL_Q, m);
     if (mode != dsa_mode::r1) {
         if (sparse) {
-            // Sub-tile index+select into k.dsa_scores (bounded by DSA_FLOATS) in 32-aligned
-            // slices so dsa_index_fast avoids partial Y-blocks, then launch dsa_attn_sparse
-            // once over all m rows (up to 120 = 2 WG/CU across 60 CUs).
-            const int sub_cap = std::max(1, DSA_FLOATS / stride);
-            const int sub_m = (sub_cap < m && sub_cap >= 32) ? (sub_cap & ~31) : std::min(m, sub_cap);
-            for (int off = 0; off < m; off += sub_m) {
-                const int cur = std::min(sub_m, m - off);
-                const int cur_start = start + off;
-                const int cur_stride = cur_start + cur;
-                if (cur_stride > 32768)
-                    dsa_index_fast<32, 128, true><<<dim3((cur + 31) / 32, (cur_stride + 127) / 128), 256>>>(
-                        cache, b + off, cur_start, cur, k.dsa_scores);
-                else
-                    dsa_index_fast<32, 128, false><<<dim3((cur_stride + 127) / 128, (cur + 31) / 32), 256>>>(
-                        cache, b + off, cur_start, cur, k.dsa_scores);
-                if (cur_stride > 3072)
-                    dsa_select_wide<<<cur, 512>>>(k.dsa_scores, k.dsa_ids + size_t(off) * INDEX_K, cur_start, cur_stride);
-                else
-                    dsa_select<<<cur, 256>>>(k.dsa_scores, k.dsa_ids + size_t(off) * INDEX_K, cur_start, cur_stride);
-            }
+            dsa_index_slice(k, cache, first, start, 0, m);
             dsa_attn_sparse<<<m, 256>>>(cache, b, k.dsa_ids, capacity);
         } else {
             dsa_attn_dense<<<dim3((m + 31) / 32, LOCAL_Q), 512>>>(cache, b, start, m, capacity);

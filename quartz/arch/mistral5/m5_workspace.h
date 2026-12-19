@@ -167,7 +167,7 @@ struct buffers {
         if (ctx > INDEX_K) {
             size_t tile = at;
             const int m = std::min(n, DSA_ROWS);
-            w.put(tile, dsa_ids, m*INDEX_K, "dsa-id-tile", W::mqa);
+            w.put(tile, dsa_ids, size_t(n)*INDEX_K, "dsa-id-tile", W::mqa);
             w.put(tile, dsa_scores, std::min<int64_t>(int64_t(m)*ctx, std::max(ctx, DSA_FLOATS)),
                   "dsa-score-tile", W::mqa);
             w.put(at, stripes, 32*(INDEX_K+1), "decode-stripes", token);

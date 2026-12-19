@@ -527,6 +527,27 @@ struct prefill_chunk {
         for (int first = 0; first < m;) {
             if (aborted) throw cancelled{};
             const int n = dsa_tile(start+first, m-first, batch_sparse);
+            if constexpr (QZ_NC == 2) {
+                if (batch_sparse && start+first >= INDEX_K && n >= 2 && qz_link != QZ_LINK_HOST) {
+                    const int n0 = n >= 64 ? ((n/2 + 31) & ~31) : (n/2), n1 = n - n0;
+                    e.card[0].on();
+                    dsa_index_slice(e.card[0], e.card[0].layers[i].cache, first, start+first, 0, n0);
+                    e.card[1].on();
+                    dsa_index_slice(e.card[1], e.card[1].layers[i].cache, first, start+first, n0, n1);
+                    e.link.barrier(e.link.available);
+                    e.card[0].on();
+                    dsa_push_ids<<<n0, 256>>>(e.card[0].dsa_ids, e.card[1].dsa_ids, n0);
+                    e.card[1].on();
+                    dsa_push_ids<<<n1, 256>>>(e.card[1].dsa_ids + size_t(n0)*INDEX_K, e.card[0].dsa_ids + size_t(n0)*INDEX_K, n1);
+                    e.link.barrier(e.link.delivered);
+                    for (auto & k : e.card) {
+                        k.on();
+                        dsa_attn_sparse<<<n, 256>>>(k.layers[i].cache, k.rows + first, k.dsa_ids, int(k.table.size()) * PAGE);
+                    }
+                    first += n;
+                    continue;
+                }
+            }
             for (auto & k : e.card) {
                 k.on();
                 dsa_run(k, k.layers[i].cache, first, start+first, n, dsa, dsa_tap);
