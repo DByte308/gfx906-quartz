@@ -75,6 +75,13 @@ General checks run only at the end of a phase (see the test rules).
 Everything stays local: commits on local branches only. **No `git push`, no PRs, no remote
 branches**, for Claude and Codex alike.
 
+## Cross-card exchange rule (from step 03d)
+
+Publish a partial only after its producer has finished. Keep that generation of the source
+buffer live until every peer has signalled completion of its last read. Neither a copy
+submission nor the local rank's own completion releases the source for reuse. (R1's first
+exchange broke this: card 0 overwrote its mixer partial before card 1 had read it.)
+
 ## Test rules
 
 - **5 minutes at most per test, in the worst case**, including build-free startup and model load.
@@ -176,9 +183,15 @@ must check the last slot, and not inherit it.
   except at near-ties. This is the correctness anchor for everything after.
 
 ### 4. Prefill
+Steps: **04a** engine skeleton (R1 kernels behind the real `qz_ctx`, chunked driver) → **04b**
+dense GEMM → **04c** GDP chunk scan → **04d** MQA + indexer → **04e** MoE → **04f** exchange.
+Each fast kernel is gated bitwise against R1 running the same order (R1 adopts the fast
+kernel's order; the CPU replay emulates it).
 Sub-stages, each gated bitwise against R1:
-1. Dense GEMM: native Q8_0. **Decision:** int8 `pf_gemm` (fast, changes arithmetic vs R0) or FP16
-   staging + rocBLAS (lab, matches reference).
+1. Dense GEMM: native Q8_0, **int8 `pf_gemm` class** (Claude, autonomous): llama.cpp itself
+   quantizes activations to Q8_0 for Q8_0 weights (step 03a), so int8 GEMM keeps llama.cpp's
+   semantics; FP16 staging would not. Its quantizer must round like R1 (FP16 scale, RNE with the
+   original max). The accumulation order is the GEMM's own; R1 adopts it.
 2. GDP chunk scan (2,048 rows).
 3. MQA + indexer: score tiles sized to the visible prefix (no `M_MAX × capacity` scratch),
    **deterministic top-k** as the only path: P0's radix select (four byte histograms on the
@@ -233,7 +246,6 @@ Sub-stages, each gated bitwise against R1:
 
 ## Open decisions
 
-1. Prefill dense arithmetic: int8 `pf_gemm` vs FP16 staging (stage 4.1).
 2. Decode engine: persistent kernel vs HIP graph (stage 5).
 3. ~~Embedding table location~~ decided: pinned host, one copy.
 4. MTP NextN input semantics (stage 7).
@@ -270,3 +282,5 @@ Sub-stages, each gated bitwise against R1:
 | 2026-12-19 | B | No speed sacrificed for exactness: fast kernels choose their order, R1 and the replay follow it | maintainer question, Claude | — |
 | 2026-12-19 | 3c | Step 03c: sparse path exact (720 blocks, 18 heads replay; 99.9817% indexer overlap; deterministic). R0 argmax 59/62: the 2,046/2,047 misses are reproduced bit for bit by CPU TP2 from token IDs. **End-to-end gate = R1 bitwise = llama.cpp CPU with TP2 sums; R0 reported, floor 0.9998** | maintainer | `8c8c7cb`, `4583eb6` (mistral5) |
 | 2026-12-19 | 3d | Find the cause of the old R1 exchange's intermittent card disagreement before phase B (short amplified test) | maintainer | — |
+| 2026-12-19 | 3d | **Phase A closed.** CPU TP2 from token IDs = R1 bit for bit: 16,252,928 logits, 62/62 argmax; R0 median 0.9998538. Race = premature buffer reuse (card 0 overwrote its mixer partial before card 1 read it), reproduced 6/6, fixed exchange 0/6; rule written above | step-03d report | `1855171`, `5e1218d` (mistral5) |
+| 2026-12-19 | 4b | Dense prefill GEMM is int8 (`pf_gemm` class), quantizer rounding as R1 | Claude (autonomous): keeps llama.cpp semantics | — |
