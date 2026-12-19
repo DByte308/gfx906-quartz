@@ -337,7 +337,7 @@ struct ref_engine : engine {
     }
 
     // Negative rows are prompt tokens before the first decision.
-    int token(int id, int pos, int row, int slot = 0) {
+    int token(int id, int pos, int row, int slot = 0, float * trace = nullptr) {
         if (pos < 0 || pos >= capacity || slot < 0 || slot >= std::min(capacity, CHUNK)) throw std::runtime_error("R1 context exceeded");
         for (auto & k : card) {
             k.on();
@@ -363,6 +363,10 @@ struct ref_engine : engine {
             } else if (hp.layers[i].n_ff) {
                 for (auto & k : card) { k.on(); k.dense(k.layers[i], hp.rms_eps); }
                 write(i, true);
+            }
+            if (trace) for (int c = 0; c < 2; ++c) {
+                card[c].on();
+                M5_HIP(hipMemcpy(trace+(i*2+c)*HC*D, card[c].b->streams, HC*D*sizeof(float), hipMemcpyDeviceToHost));
             }
             if (!tap_dir.empty()) {
                 replicated(row, i, "l_out", card[0].b->streams, card[1].b->streams, HC * D);

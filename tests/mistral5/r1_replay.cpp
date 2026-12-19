@@ -4,6 +4,9 @@
        -L"$p0/cpu/bin" -Wl,-rpath,"$p0/cpu/bin" -lggml-cpu -lggml-base -o build/r1_replay
    build/r1_replay model.gguf /path/to/QZ_M5_TAP [--decode | --moe | --mqa | --gdp | --qa0 | --boundary | --whole-block0]
 
+   --decode checks the first qa0 decode row and the first sparse
+   boundary row. Use QZ_M5_MSCHK=1 QZ_M5_TAP=dir with r1_run on
+   qa0.i32 --greedy 33 and boundary.i32 --greedy 15.
    --moe replays all 29 rows of each routed sublayer from a single
    qa0 chunk. Capture with QZ_M5_MOE_TAP=1 QZ_M5_MOE_MODE=r1
    QZ_M5_GDP_MODE=r1 QZ_M5_DSA_MODE=r1 QZ_M5_TAP=dir r1_run model.gguf qa0.i32

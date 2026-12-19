@@ -2,6 +2,10 @@
 // hipcc -O2 -std=c++17 -fno-strict-aliasing --offload-arch=gfx906 -Iquartz \
 //   scripts/mistral5_ref/r1_run.cpp quartz/loader.cpp -o build/r1_run
 // Set QZ_M5_GDP_MODE=r1 QZ_M5_DSA_MODE=r1 QZ_M5_MOE_MODE=r1 for reference chunk prefill.
+// QZ_M5_MSCHK=1 with --greedy uses normal chunk prefill, then checks
+// the persistent cycle against R1. Decision 0 comes from the prompt.
+// With QZ_M5_TAP=dir, --greedy 33 on qa0 and --greedy 15 on boundary
+// produce the files for cpu_tp2 --greedy and r1_replay --decode.
 // QZ_M5_GDP_TAP=1 dumps whole GDP blocks for --gdp replay.
 // QZ_M5_MOE_TAP=1 dumps both MoE inputs and the checked outputs for --moe.
 // QZ_M5_TAP=build/taps build/r1_run model.gguf qa0.i32 [qa0.force | --greedy 21]
@@ -14,7 +18,8 @@ namespace m5 {
 #include "arch/mistral5/m5_engine.h"
 #include "arch/mistral5/m5_ref.h"
 #include "arch/mistral5/m5_prefill.h"
-constexpr int REF_CTX = 2054;  // standalone probe limit
+#include "arch/mistral5/m5_cycle.h"
+constexpr int REF_CTX = 2060;  // standalone probe limit
 }
 
 static std::vector<int32_t> read_ids(const char * path) {
@@ -53,7 +58,7 @@ int main(int argc, char ** argv) {
             rows = n;
         }
         const size_t tokens = prompt.size() + rows - 1;
-        if (tokens > m5::REF_CTX) throw std::runtime_error("R1 supports at most 2054 positions");
+        if (tokens > m5::REF_CTX) throw std::runtime_error("R1 probe context exceeded");
         std::vector<int> ids(rows);
         using clock = std::chrono::steady_clock;
         const auto start = clock::now();
@@ -61,7 +66,8 @@ int main(int argc, char ** argv) {
         engine.load(argv[1], int(tokens));
         engine.reset();
         const auto ready = clock::now();
-        if (m5::prefill_chunk::path() == m5::prefill_chunk::gdp_path::reference ||
+        const bool check = qz_env_on("QZ_M5_MSCHK");
+        if (check || m5::prefill_chunk::path() == m5::prefill_chunk::gdp_path::reference ||
             m5::dsa_path() != m5::dsa_mode::fast || m5::moe_path() != m5::moe_mode::fast) {
             const std::atomic<bool> aborted{false};
             qz_stats stats{};
@@ -73,7 +79,8 @@ int main(int argc, char ** argv) {
         for (size_t row = 1; row < rows; ++row) {
             const int input = force.empty() ? ids[row - 1] : force[row - 1];
             const auto before = clock::now();
-            ids[row] = engine.token(input, int(prompt.size() + row - 1), int(row));
+            const int pos = int(prompt.size() + row - 1);
+            ids[row] = check ? m5::decode_token(engine, input, pos, int(row)) : engine.token(input, pos, int(row));
             if (prompt.size() + row == 2050) {
                 const auto now = clock::now();
                 const double sec = std::chrono::duration<double>(now - before).count();
@@ -100,6 +107,18 @@ int main(int argc, char ** argv) {
         for (int i = 0; i < m5::NL; ++i) {
             const auto & t = ties[0][i];
             if (t.inside || t.cutoff) printf("R1 layer %d router ties: inside=%d cutoff=%d\n", i, t.inside, t.cutoff);
+        }
+        if (check) {
+            for (auto & k : engine.card)
+                if (size_t(k.cycle_launches) != rows-1) throw std::runtime_error("incorrect cycle launch count");
+            printf("MSCHK PASS: %zu steps, %zu blocks, states and logits exact, %d cycle launches per card\n",
+                   rows-1, (rows-1)*m5::NL, engine.card[0].cycle_launches);
+        }
+        if (argc == 5 && !engine.tap_dir.empty()) {
+            std::ofstream f(engine.tap_dir / (engine.prompt+".greedy"), std::ios::binary);
+            f.write((const char *)ids.data(), ids.size()*sizeof(int32_t));
+            f.close();
+            if (!f) throw std::runtime_error("cannot write greedy predictions");
         }
         printf("R1 target IDs");
         for (int id : ids) printf(" %d", id);

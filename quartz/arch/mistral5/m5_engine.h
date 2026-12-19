@@ -1,6 +1,7 @@
 // Mistral5 TP2 engine storage, shared by qz_ctx and the standalone R1 probe.
 // Included inside namespace m5 after m5_hparams.h and m5_ref_kernels.h.
 #pragma once
+#include "kernels/dev.h"
 
 static_assert(QZ_NC == 2, "R1 currently implements TP2");
 constexpr int CHUNK = 2048, MQA_LAYERS = 8, GDP_LAYERS = NL - MQA_LAYERS;
@@ -72,7 +73,22 @@ struct moe_plan {
     moe_job jobs[slots/4+NE];
 };
 
+// Reuse the grid barrier across tokens. A new request clears the
+// generation before prefill. Only the result is copied back per step.
+struct cycle_result {
+    int error[5];
+    ref_choice winner;
+    int barriers;
+    unsigned ticket;
+};
+struct cycle_control {
+    qz_barrier_state barrier;
+    cycle_result result;
+};
+
 struct buffers {
+    ref_layer * device_layers = nullptr;
+    cycle_control * control = nullptr;
     activations * rows = nullptr;
     q8_input * packed = nullptr;
     int * gemm_checks = nullptr;
@@ -100,6 +116,8 @@ struct buffers {
         // The dense matvec/GEMM panels include the final padded tile.
         const size_t n = (std::min(ctx, CHUNK) + 127) / 128 * 128;
         const size_t positions = size_t(ctx) * MQA_LAYERS;
+        f(device_layers, NL, "cycle-layers");
+        f(control, 1, "cycle-control");
         f(rows, n, "chunk-activations");
         f(packed, n, "gemm-q8");
         f(gemm_checks, max_checks, "gemm-checks");
@@ -187,6 +205,7 @@ struct weights {
 
 struct engine_card : buffers {
     int dev = -1;
+    int cycle_blocks = 0, cycle_launches = 0;
     activations * b = nullptr;  // selected chunk row
     exchange_row * x = nullptr;
     q8_matrix embedding{}, head{};
@@ -260,6 +279,7 @@ struct engine_card : buffers {
                 l.up = q("ffn_up_shexp.weight"); l.down = q("ffn_down_shexp.weight");
             }
         }
+        M5_HIP(hipMemcpy(device_layers, layers, sizeof(layers), hipMemcpyHostToDevice));
     }
 
     // Per-card R1 operations (m5_ref.h).
@@ -339,6 +359,8 @@ struct engine {
     void reset() {
         for (auto & k : card) {
             k.on();
+            M5_HIP(hipMemset(k.control, 0, sizeof(cycle_control)));
+            k.cycle_launches = 0;
             M5_HIP(hipMemset(k.state, 0, GDP_LAYERS * sizeof(*k.state)));
             M5_HIP(hipMemset(k.history, 0, GDP_LAYERS * sizeof(*k.history)));
             M5_HIP(hipMemset(k.ties, 0, NL*sizeof(router_ties)));

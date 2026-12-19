@@ -9,6 +9,7 @@ namespace m5 {
 #include "m5_engine.h"
 #include "m5_ref.h"
 #include "m5_prefill.h"
+#include "m5_cycle.h"
 
 struct context final : qz_ctx {
     ref_engine e;
@@ -74,7 +75,7 @@ struct context final : qz_ctx {
                 if (cb && !cb(user, &next, 1)) return finish(3);
                 if (st.n_gen == max_new) break;
                 if (aborted) return finish(2);
-                next = e.token(next, n_prompt + st.n_gen - 1, st.n_gen);
+                next = decode_token(e, next, n_prompt + st.n_gen - 1, st.n_gen);
                 ++st.decode_cycles;
                 if (aborted) return finish(2);
             }
