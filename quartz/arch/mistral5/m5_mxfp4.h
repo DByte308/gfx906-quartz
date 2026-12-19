@@ -934,6 +934,160 @@ moe_mmq_128(mx_matrix w, const moe_plan plan, const moe_job * jobs, const int * 
     }
 }
 
+// 16x128 CH=4 kernel for Up16: 256 threads = 8 (M/2) x 32 (N/4), 2x4 microtile
+// (2x weight reuse in registers vs 16x64, full 64-byte coalesced weight loads,
+// b32 4-exponent loads, half the grid, 83 VGPR, 21.4 KB LDS -> 3 WG/CU, 0 scratch).
+__global__ void __launch_bounds__(256, 2)
+moe_mmq_16x128_up(mx_matrix w, const moe_plan plan, const moe_job * jobs, const int * job_count,
+                  mx_panel x, mx_panel down_panel, activations * rows) {
+    static_assert(order::expert_prefill == order::kind::block32_fma);
+    constexpr int N = LOCAL_EXP;
+    constexpr int G = LATENT / 32;
+    if ((int)blockIdx.y >= *job_count) return;
+    const auto job = jobs[blockIdx.y];
+
+    __shared__ union {
+        struct {
+            mx_vec sw_q[4][2][130]; // 16640 B (2-bank padded stride)
+            mx_vec sx_q[4][2][18];  //  2304 B
+            float sw_d[4][132];     //  2112 B
+            float sx_d[4][20];      //   320 B
+        } g;                        // 21376 B -> 3 WG/CU
+        struct {
+            float e[16][132];       //  8448 B
+            uint16_t q_idx[16 * 128]; // 4096 B
+            unsigned n_lt1, n_ge1;
+        } ep;
+    } sm;
+
+    const int tid = threadIdx.x;
+    __builtin_assume((unsigned)tid < 256);
+    const int lm = tid >> 5, ln = tid & 31;
+    const int n0 = blockIdx.x * 128;
+
+    const int w_r = tid >> 2, w_k = tid & 3;
+    const size_t w_base = size_t(job.expert * N + n0) * G;
+    const auto rW  = m5_buf_rsrc((const mx_vec *)w.values + w_base, uint32_t(128 * G * 16));
+    const auto rE  = m5_buf_rsrc(w.exponents + w_base, uint32_t(128 * G));
+    const auto rXq = m5_buf_rsrc(x.q, uint32_t(size_t(G / 4) * x.slots * 4 * sizeof(mx_pair)));
+    const auto rXd = m5_buf_rsrc(x.d, uint32_t(size_t(G / 4) * x.slots * 4 * sizeof(float)));
+
+    const unsigned w_voff0 = unsigned(w_r * G + w_k) * 16u;
+    const unsigned w_voff1 = unsigned((w_r + 64) * G + w_k) * 16u;
+    const bool e_act = __builtin_amdgcn_readfirstlane(tid) < 128;
+    const unsigned e_voff = unsigned(tid * G);
+    const bool x_act = __builtin_amdgcn_readfirstlane(tid) < 64;
+    const int x_tok = tid >> 2, x_k = tid & 3;
+    const int x_row = job.first + (x_tok < job.count ? x_tok : 0);
+    const unsigned xq_voff = unsigned(x_row * 4 + x_k) * 32u;
+    const unsigned xd_voff = unsigned(x_row * 4 + x_k) * 4u;
+    const unsigned xq_grp_step = unsigned(x.slots) * 128u;
+    const unsigned xd_grp_step = unsigned(x.slots) * 16u;
+
+    mx_vec pw0, pw1, px_lo, px_hi;
+    uint32_t pe4 = 0;
+    float psx = 0.f;
+    auto prefetch = [&](unsigned ws, unsigned es, unsigned xqs, unsigned xds) {
+        pw0 = __builtin_amdgcn_raw_buffer_load_b128(rW, w_voff0, ws, 0);
+        pw1 = __builtin_amdgcn_raw_buffer_load_b128(rW, w_voff1, ws, 0);
+        if (e_act) pe4 = __builtin_amdgcn_raw_buffer_load_b32(rE, e_voff, es, 0);
+        if (x_act) {
+            px_lo = __builtin_amdgcn_raw_buffer_load_b128(rXq, xq_voff, xqs, 0);
+            px_hi = __builtin_amdgcn_raw_buffer_load_b128(rXq, xq_voff + 16u, xqs, 0);
+            psx   = __uint_as_float(__builtin_amdgcn_raw_buffer_load_b32(rXd, xd_voff, xds, 0));
+        }
+    };
+    auto stage = [&]() {
+        mx_vec lo0, hi0, lo1, hi1;
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            lo0[r] = mx_four(pw0[r]); hi0[r] = mx_four(pw0[r] >> 4);
+            lo1[r] = mx_four(pw1[r]); hi1[r] = mx_four(pw1[r] >> 4);
+        }
+        sm.g.sw_q[w_k][0][w_r]      = lo0; sm.g.sw_q[w_k][1][w_r]      = hi0;
+        sm.g.sw_q[w_k][0][w_r + 64] = lo1; sm.g.sw_q[w_k][1][w_r + 64] = hi1;
+        if (e_act) {
+            sm.g.sw_d[0][tid] = ref_exponent((uint8_t)(pe4));
+            sm.g.sw_d[1][tid] = ref_exponent((uint8_t)(pe4 >> 8));
+            sm.g.sw_d[2][tid] = ref_exponent((uint8_t)(pe4 >> 16));
+            sm.g.sw_d[3][tid] = ref_exponent((uint8_t)(pe4 >> 24));
+        }
+        if (x_act) {
+            sm.g.sx_q[x_k][0][x_tok] = px_lo;
+            sm.g.sx_q[x_k][1][x_tok] = px_hi;
+            sm.g.sx_d[x_k][x_tok] = psx;
+        }
+    };
+
+    float acc[2][4] = {};
+    const unsigned s_base = __builtin_amdgcn_readfirstlane(0x4b010800u);
+    prefetch(0, 0, 0, 0);
+    unsigned ws = 0, es = 0, xqs = 0, xds = 0;
+    #pragma unroll 1
+    for (int g = 0; g < G / 4; ++g) {
+        stage();
+        __syncthreads();
+        if (g + 1 < G / 4) {
+            ws += 64u; es += 4u; xqs += xq_grp_step; xds += xd_grp_step;
+            prefetch(ws, es, xqs, xds);
+        }
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const mx_vec xl0 = sm.g.sx_q[k][0][lm],     xh0 = sm.g.sx_q[k][1][lm];
+            const mx_vec xl1 = sm.g.sx_q[k][0][lm + 8], xh1 = sm.g.sx_q[k][1][lm + 8];
+            const float dx0 = sm.g.sx_d[k][lm], dx1 = sm.g.sx_d[k][lm + 8];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int col = ln + j * 32;
+                const mx_vec wl = sm.g.sw_q[k][0][col], wh = sm.g.sw_q[k][1][col];
+                const float dw = sm.g.sw_d[k][col];
+                int a0 = (int)s_base, a1 = (int)s_base;
+                #pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    a0 = __builtin_amdgcn_sdot4(wl[r], xl0[r], a0, false);
+                    a1 = __builtin_amdgcn_sdot4(wl[r], xl1[r], a1, false);
+                }
+                #pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    a0 = __builtin_amdgcn_sdot4(wh[r], xh0[r], a0, false);
+                    a1 = __builtin_amdgcn_sdot4(wh[r], xh1[r], a1, false);
+                }
+                acc[0][j] = fmaf(__int_as_float(a0) - __uint_as_float(s_base), dw * dx0, acc[0][j]);
+                acc[1][j] = fmaf(__int_as_float(a1) - __uint_as_float(s_base), dw * dx1, acc[1][j]);
+            }
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int i = 0; i < 2; ++i)
+        #pragma unroll
+        for (int j = 0; j < 4; ++j)
+            sm.ep.e[lm + i * 8][ln + j * 32] = acc[i][j];
+    __syncthreads();
+    moe_compact_relu_tanh<16, 128, 132>(sm.ep.e, sm.ep.q_idx, sm.ep.n_lt1, sm.ep.n_ge1, tid, job.count);
+    const int lane = tid & 7, grp0 = tid >> 3;
+    #pragma unroll
+    for (int it = 0; it < 2; ++it) {
+        const int blk = grp0 + it * 32;
+        const int rloc = blk >> 2, sub = blk & 3;
+        if (rloc >= job.count) continue;
+        const float4 v = *(const float4 *)&sm.ep.e[rloc][sub * 32 + lane * 4];
+        float mx = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+        mx = fmaxf(mx, __shfl_xor(mx, 4, 8));
+        mx = fmaxf(mx, __shfl_xor(mx, 2, 8));
+        mx = fmaxf(mx, __shfl_xor(mx, 1, 8));
+        const int g = (n0 >> 5) + sub, idx = down_panel.at(job.first + rloc, g);
+        if (!lane) down_panel.d[idx] = __half2float(__float2half_rn(mx / 127.f));
+        const float inv = mx ? 127.f / mx : 0.f;
+        unsigned bits = (unsigned(int(nearbyintf(v.x * inv))) & 255u)
+                      | ((unsigned(int(nearbyintf(v.y * inv))) & 255u) << 8)
+                      | ((unsigned(int(nearbyintf(v.z * inv))) & 255u) << 16)
+                      | ((unsigned(int(nearbyintf(v.w * inv))) & 255u) << 24);
+        *(unsigned *)((int8_t *)&down_panel.q[idx] + lane * 4) = bits;
+    }
+}
+
 // 16x64 CH=4 kernel (full 64-byte coalesced weight loads, b32 4-exponent loads, 4 W/S)
 template<bool Down>
 __global__ void __launch_bounds__(256, 4)
@@ -1166,7 +1320,7 @@ inline void moe_grouped_4b(engine_card & k, const ref_layer & l, int m, bool run
     if (max64) moe_mmq_128<false, 64><<<dim3(LOCAL_EXP / 128, max64), 256>>>(l.exp_up, k.plan, j64, k.plan.count + 0, up_x, dn_x, k.rows);
     if (max48) moe_mmq_128<false, 48><<<dim3(LOCAL_EXP / 128, max48), 256>>>(l.exp_up, k.plan, j48, k.plan.count + 1, up_x, dn_x, k.rows);
     if (max32) moe_mmq_128<false, 32><<<dim3(LOCAL_EXP / 128, max32), 256>>>(l.exp_up, k.plan, j32, k.plan.count + 2, up_x, dn_x, k.rows);
-    if (max16) moe_mmq_16x64<false><<<dim3(LOCAL_EXP / 64, max16), 256>>>(l.exp_up, k.plan, j16, k.plan.count + 3, up_x, dn_x, k.rows);
+    if (max16) moe_mmq_16x128_up<<<dim3(LOCAL_EXP / 128, max16), 256>>>(l.exp_up, k.plan, j16, k.plan.count + 3, up_x, dn_x, k.rows);
 
     if (max64) moe_mmq_128<true, 64><<<dim3(LATENT / 128, max64), 256>>>(l.exp_down, k.plan, j64, k.plan.count + 0, dn_x, dn_x, k.rows);
     if (max48) moe_mmq_128<true, 48><<<dim3(LATENT / 128, max48), 256>>>(l.exp_down, k.plan, j48, k.plan.count + 1, dn_x, dn_x, k.rows);
