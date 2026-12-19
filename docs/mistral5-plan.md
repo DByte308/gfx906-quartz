@@ -42,7 +42,7 @@ still describes it.
 
 | Measure | Lab result | Lab build |
 |---|---:|---|
-| Prefill 2,048 / 4,096 / 54,588 | 1,289 / 1,199 / 723 tok/s (**ours: 1,432 / 1,331 / 1,134**, step 04f) | P0 final (`p0-final.patch`) |
+| Prefill 2,048 / 4,096 / 54,588 | 1,289 / 1,199 / 723 tok/s (**ours: 1,935 / 1,818 / 1,575**, step 06d) | P0 final (`p0-final.patch`) |
 | Decode short code prompt, MTP off / 1 draft | 65.7 / 77.1 steps/s (**ours MTP off: 79.9**, step 05b) | P0 final |
 | Decode at 54K cached, MTP off / 1 draft | 37.0 / 48.5 steps/s (**ours MTP off: 46.9**, step 05b) | P0 final |
 | Weights per card | 24.58 GiB (+1.5 GiB pinned host embeddings) | native Q8_0 |
@@ -310,3 +310,4 @@ Sub-stages, each gated bitwise against R1:
 | 2026-12-19 | 7 | **MTP NextN input = llama.cpp's** (RMS-normalized final hidden, zero start state; teacher-forced agreement 43/58 vs lab 40/58); R1 and CPU tools can check it exactly | maintainer | — |
 | 2026-12-19 | 6 | **Default context** without `--max-ctx`: 640,000 MTP off / 499,712 MTP on, capped to the preflight maximum | maintainer | — |
 | 2026-12-19 | side | Antigravity stopped on its quota (resets ≈ 2h40m later) after 6 commits on `mistral5-isa`: router, Q8 GEMM + fusions, pack, MoE 4-bucket MMQ, DSA attention + indexer + select, GDP kernels; cold prefill 1,964 / 1,841 tok/s at 2K / 4K, 358/358 taps exact. Uncommitted `finish_sum` work left in its worktree. Merged by Codex in 06d | agy | `3851b25`…`631ff5e` (mistral5-isa) |
+| 2026-12-19 | 6d | **Step 06d passed — stage 6 done.** Antigravity's six commits merged (conflicts with paging, arena, in-chunk checkpoints resolved), no order change, 716 taps = R1. Cold prefill **1,935 / 1,818 / 1,575 tok/s** at 2,048 / 4,096 / 54,588 (lab 1,289 / 1,199 / 723); decode 79.4. Default context 640,000 / 499,712; shared change: `qz_create_default` + server uses the arch default when `--max-ctx` is omitted (other archs keep 262,144) | step-06d report | `1b5903c`, `0a29cfd`, `823d4ae` (mistral5) |
