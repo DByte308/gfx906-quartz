@@ -205,6 +205,7 @@ def print_scores(scores, expected):
 
 def compare(root, dump, details, gate="strict", prompts=None):
     label, floor = GATES[gate]
+    gate_ids = gate == "strict"
     if dump is None:
         dump, reader, layout = root / "llama", llama, "R0 self"
     elif (dump / "qa0.0.logits.0").is_file():
@@ -249,7 +250,7 @@ def compare(root, dump, details, gate="strict", prompts=None):
                     if target != actual:
                         gap = float(x[target]) - float(np.partition(x, -2)[-2])
                         violations += gap >= TIE_GAP
-                        status = "near-tie" if gap < TIE_GAP else "FAIL"
+                        status = "near-tie" if gap < TIE_GAP else ("FAIL" if gate_ids else "reported")
                         print(f"  {filename}  length={context} R0={target} dump={actual} "
                               f"R0 gap={gap:.7f}  {status}")
                 elif metric == "proposal":
@@ -289,9 +290,10 @@ def compare(root, dump, details, gate="strict", prompts=None):
                                for k, n in expected.items()):
         print("Self-check FAIL: expected every score to be exactly 1")
         return 1
-    passed = median >= floor and not violations
+    passed = median >= floor and (not gate_ids or not violations)
+    rule = f"all argmax equal unless R0 gap < {TIE_GAP}" if gate_ids else "R0 argmax reported only"
     print(f"{label} gate {'PASS' if passed else 'FAIL'}  "
-          f"(median >= {floor}, all argmax equal unless R0 gap < {TIE_GAP})")
+          f"(median >= {floor}, {rule})")
     return 0 if passed else 1
 
 
@@ -305,7 +307,7 @@ def main():
     parser.add_argument("--r0", type=Path, default=DEFAULT_ROOT, help=f"data root (default {DEFAULT_ROOT})")
     parser.add_argument("--details", action="store_true", help="print each tensor's cosine or ID overlap")
     parser.add_argument("--gate", choices=GATES, default="strict",
-                        help="logit cosine floor: strict (0.99995, default) or tp2 (0.9998)")
+                        help="strict (0.99995 and argmax, default) or tp2 (0.9998, report argmax only)")
     parser.add_argument("--prompts", nargs="+", choices=CASES, help="compare just these prompts (default: all)")
     args = parser.parse_args()
     if args.prompts and len(args.prompts) != len(set(args.prompts)):

@@ -81,9 +81,30 @@ For convolution history it joins heads within each of seven projections (Q,
 three K, three V), then joins projections. It uses rank 0 for replicated
 selections, as in `nemo/p0/compare.py`. Lab-only attention outputs have no R0 pair.
 
+## Exact TP2 gate
+
+Build `cpu_tp2.cpp` using the command in its header against the P0 CPU
+library. Use `-rdynamic` so this executable can decline the optional batch
+matmul paths in that library and use the same vector dots as single-token
+decode. No changes to the library are needed. With `model` pointing to the
+GGUF and `taps` to the R1 dump, run each prompt in a fresh process.
+
+```bash
+for p in qa0 qa1 code boundary; do
+    timeout -k 3s 275s build/cpu_tp2 "$model" "$r0" "$taps" "$p" || break
+done
+python3 -B tests/mistral5/r0_compare.py --gate tp2 "$taps"
+```
+
+`cpu_tp2` starts at zero state, reads the IDs above, and compares the
+completed logits with the R1 files. It requires every FP32 bit and
+argmax to match (exit 1 for disagreement, 2 for input errors).
+The separate `--gate tp2` comparison with single-device R0 requires
+median cosine ≥ 0.9998. It reports all argmax differences.
+
 ## How to interpret a comparison
 
-- All 62 target logit files are required. The median of their FP64-accumulated
+- In the default strict profile, all 62 target logit files are required. The median of their FP64-accumulated
   cosines must be at least **0.99995**. Each argmax must match unless the gap
   between the largest two **R0** logits is strictly less than **0.1**.
 - The summary shows coverage for diagnostics. Missing diagnostics are excluded

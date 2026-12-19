@@ -1,0 +1,281 @@
+// CPU graph shared by the block replay and the independent run from IDs.
+// P0 llama.cpp 574eca8. No Quartz loaders, weights or kernels.
+#pragma once
+
+#include <ggml.h>
+#include <ggml-cpu.h>
+#include <gguf.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <vector>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+namespace cpu_tp2 {
+using std::string;
+using std::to_string;
+using std::vector;
+using tensor = ggml_tensor;
+using context = std::unique_ptr<ggml_context, decltype(&ggml_free)>;
+constexpr int D = 3072, H = 24, K = 128, V = 64, R = 3, C = H * ((1 + R) * K + R * V);
+constexpr int HD = 256, HQ = 16, USED = 10;
+constexpr int IDX_DIM = 128, IDX_HEADS = 4, TOP_K = 2048;
+struct mismatch : std::runtime_error { using std::runtime_error::runtime_error; };
+
+// Use the original, unsliced GGUF. Nothing here includes Quartz or its loader.
+struct model {
+    context weights{nullptr, ggml_free};
+    void * base;
+    size_t size;
+
+    explicit model(const char * path) : size(std::filesystem::file_size(path)) {
+        ggml_context * meta = nullptr;
+        std::unique_ptr<gguf_context, decltype(&gguf_free)> file(
+            gguf_init_from_file(path, {true, &meta}), gguf_free);
+        weights.reset(meta);
+        if (!file || !meta) throw std::runtime_error("cannot read GGUF metadata");
+        const auto * output = ggml_get_tensor(meta, "output.weight");
+        if (!output || output->ne[0] != D || output->ne[1] != 262144 || output->type != GGML_TYPE_Q8_0)
+            throw std::runtime_error("expected the P0 NemoChonk GGUF");
+        const int fd = open(path, O_RDONLY);
+        if (fd < 0) throw std::runtime_error("cannot open GGUF");
+        base = mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0);
+        close(fd);
+        if (base == MAP_FAILED) throw std::runtime_error("cannot map GGUF");
+        auto * g = file.get();
+        for (int64_t i = 0; i < gguf_get_n_tensors(g); ++i) {
+            auto * w = ggml_get_tensor(meta, gguf_get_tensor_name(g, i));
+            const size_t offset = gguf_get_data_offset(g) + gguf_get_tensor_offset(g, i);
+            if (!w || offset > size || ggml_nbytes(w) > size - offset) {
+                munmap(base, size);
+                throw std::runtime_error("bad GGUF tensor");
+            }
+            w->data = static_cast<char *>(base) + offset;
+        }
+    }
+    ~model() { munmap(base, size); }
+};
+
+// All TP2 emulation lives here. GGML executes each half-width matmul
+// with its own CPU type traits (quantize_row_q8_0, Q8_0 or MXFP4 dot).
+// Up projections and vocabulary rows are independent, so compute them whole.
+struct tp2 {
+    ggml_context * ctx;
+    bool whole = false;
+
+    tensor * half(tensor * t, int rank) {
+        const int64_t n = t->ne[0] / 2;
+        return ggml_view_3d(ctx, t, n, t->ne[1], t->ne[2], t->nb[1], t->nb[2],
+                            rank * ggml_row_size(t->type, n));
+    }
+
+    tensor * partial(tensor * w, tensor * x, int rank) {
+        return ggml_mul_mat(ctx, half(w, rank), half(x, rank));
+    }
+
+    tensor * project(tensor * w, tensor * x, bool attention = false) {
+        if (whole && attention) return ggml_mul_mat(ctx, w, x); // negative control
+        return ggml_add(ctx, partial(w, x, 0), partial(w, x, 1));
+    }
+
+    // The specified routed reduction weights ten local down dots by FMA
+    // in router order before adding the cards.
+    static void weighted(tensor * dst, int ith, int nth, void *) {
+        auto * down = ggml_get_data_f32(dst->src[0]);
+        auto * weights = ggml_get_data_f32(dst->src[1]);
+        auto * sum = ggml_get_data_f32(dst);
+        const int n = dst->ne[0];
+        // One worker owns all ten contributions for any given token.
+        for (int t = ith; t < dst->ne[1]; t += nth) {
+            float * row = sum + t*n;
+            std::fill_n(row, n, 0.f);
+            for (int r = 0; r < USED; ++r) {
+                const int j = t*USED + r;
+                for (int i = 0; i < n; ++i) row[i] = std::fma(weights[j], down[j*n + i], row[i]);
+            }
+        }
+    }
+
+    tensor * routed(tensor * w, tensor * x, tensor * ids, tensor * weights) {
+        auto local = [&](int rank) {
+            auto * down = ggml_mul_mat_id(ctx, half(w, rank), half(x, rank), ids);
+            tensor * args[] = {down, weights};
+            return ggml_custom_4d(ctx, GGML_TYPE_F32, w->ne[1], down->ne[2], 1, 1, args, 2,
+                                  weighted, GGML_N_TASKS_MAX, nullptr);
+        };
+        return ggml_add(ctx, local(0), local(1));
+    }
+
+    tensor * combine(tensor * shared_down, tensor * shared, tensor * up, tensor * latent) {
+        auto local = [&](int rank) {
+            return ggml_add(ctx, partial(shared_down, shared, rank), partial(up, latent, rank));
+        };
+        return ggml_add(ctx, local(0), local(1));
+    }
+};
+
+// One block at a time. The caller supplies the starting GDP state and
+// history, and provides either a saved cache prefix or a causal batch.
+struct block_graph {
+    const model & file;
+    string block;
+    int tokens;
+    context arena;
+    ggml_context * ctx;
+    tp2 split;
+
+    block_graph(const model & file, int layer, int tokens, size_t bytes, bool control = false)
+        : file(file), block(layer < 0 ? "" : "blk." + to_string(layer) + "."), tokens(tokens),
+          arena(ggml_init({bytes, nullptr, false}), ggml_free), ctx(arena.get()), split{ctx, control} {
+        if (!ctx) throw std::runtime_error("cannot allocate CPU graph");
+    }
+
+    tensor * find(const char * suffix) const {
+        return ggml_get_tensor(file.weights.get(), (block + suffix).c_str());
+    }
+    tensor * w(const char * suffix) const {
+        if (auto * t = find(suffix)) return t;
+        throw std::runtime_error("missing tensor " + block + suffix);
+    }
+
+    // Use CPU ops for the actual arithmetic, including the small HC matmuls.
+    tensor * read(tensor * streams, const char * weights, const char * norm) {
+        auto * x = ggml_reshape_2d(ctx, ggml_mul_mat(ctx, w(weights), streams), D, tokens);
+        return ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-5f), w(norm));
+    }
+    tensor * write(tensor * streams, const char * mix, const char * weights, tensor * update) {
+        auto * x = ggml_mul_mat(ctx, w(mix), streams);
+        auto * y = ggml_mul_mat(ctx, ggml_reshape_2d(ctx, w(weights), 1, 3), ggml_reshape_2d(ctx, update, 1, D*tokens));
+        return ggml_add(ctx, x, y);
+    }
+    tensor * mm(const char * name, tensor * x) { return ggml_mul_mat(ctx, w(name), x); }
+
+    struct recurrent { tensor * heads, * history, * state; };
+
+    recurrent gdp(tensor * x, tensor * history, tensor * state) {
+        auto * qkv = ggml_concat(ctx, mm("attn_q.weight", x), mm("attn_k.weight", x), 0);
+        qkv = ggml_concat(ctx, qkv, mm("attn_v.weight", x), 0);
+        auto * raw = ggml_concat(ctx, history, qkv, 1);
+        auto * tail = ggml_view_2d(ctx, raw, C, 3, raw->nb[1], tokens*raw->nb[1]);
+        auto * conv = ggml_ssm_conv(ctx, ggml_cont(ctx, ggml_transpose(ctx, raw)), w("ssm_conv1d.weight"));
+        auto * mixed = ggml_silu(ctx, conv);
+        auto part = [&](int offset, int n, int count) {
+            return ggml_view_4d(ctx, mixed, n, H, count, tokens, n*sizeof(float), n*H*sizeof(float),
+                                mixed->nb[1], offset*sizeof(float));
+        };
+        auto l2 = [&](tensor * t) {
+            return ggml_scale(ctx, ggml_rms_norm(ctx, t, 1e-6f/K), 1.f/std::sqrt(float(K)));
+        };
+        auto * q = l2(part(0, K, 1));
+        auto * k = l2(part(H*K, K, R));
+        auto * v = part((1 + R)*H*K, V, R);
+        auto * beta = ggml_sigmoid(ctx, mm("ssm_beta.weight", x));
+        auto * g = ggml_softplus(ctx, ggml_add(ctx, mm("ssm_alpha.weight", x), w("ssm_dt.bias")));
+        g = ggml_mul(ctx, g, w("ssm_a.weight")); // this GGUF has no negative decay floor
+
+        // Three delta updates per token, decay on the first, read on the
+        // last. P0 pads the value axis to K and appends the final state.
+        q = ggml_pad_ext(ctx, q, 0, 0, 0, 0, R - 1, 0, 0, 0);
+        g = ggml_pad(ctx, ggml_reshape_3d(ctx, g, H, 1, tokens), 0, R - 1, 0, 0);
+        v = ggml_pad(ctx, v, K - V, 0, 0, 0);
+        q = ggml_reshape_3d(ctx, q, K, H, R*tokens);
+        k = ggml_reshape_3d(ctx, k, K, H, R*tokens);
+        v = ggml_reshape_3d(ctx, v, K, H, R*tokens);
+        beta = ggml_reshape_3d(ctx, beta, 1, H, R*tokens);
+        g = ggml_reshape_3d(ctx, g, 1, H, R*tokens);
+        auto * out = ggml_gated_delta_net_ext(ctx, q, k, v, g, beta, state, nullptr, nullptr, nullptr, nullptr, false);
+        auto * next = ggml_view_3d(ctx, out, K, V, H, K*sizeof(float), K*K*sizeof(float), R*tokens*H*K*sizeof(float));
+        auto * last = ggml_view_3d(ctx, out, V, H, tokens, K*sizeof(float), R*H*K*sizeof(float), (R - 1)*H*K*sizeof(float));
+        auto * gate = ggml_silu(ctx, mm("attn_gate.weight", x));
+        auto * gated = ggml_mul(ctx, ggml_cont_2d(ctx, last, V*H, tokens), gate);
+        auto * norm = ggml_rms_norm(ctx, ggml_reshape_3d(ctx, gated, V, H, tokens), 1e-5f);
+        auto * heads = ggml_mul(ctx, ggml_reshape_2d(ctx, norm, V*H, tokens), w("ssm_norm.weight"));
+        return {heads, tail, ggml_permute(ctx, next, 1, 0, 2, 3)};
+    }
+
+    // Independent P0 select.hip oracle. Find the cutoff by partitioning
+    // signed-float keys, then emit winners and ties in position order.
+    tensor * select(const float * scores, int length) {
+        auto key = [](float x) {
+            uint32_t u;
+            std::memcpy(&u, &x, sizeof(u));
+            return u >> 31 ? ~u : u ^ 0x80000000u;
+        };
+        vector<uint32_t> keys(length);
+        std::transform(scores, scores + length, keys.begin(), key);
+        auto kth = keys.begin() + TOP_K - 1;
+        std::nth_element(keys.begin(), kth, keys.end(), std::greater<uint32_t>());
+        auto * ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, TOP_K);
+        auto * out = static_cast<int32_t *>(ids->data);
+        int at = 0;
+        for (bool tie : {false, true}) {
+            for (int j = 0; j < length && at < TOP_K; ++j) {
+                const uint32_t value = key(scores[j]);
+                if (tie ? value == *kth : value > *kth) out[at++] = j;
+            }
+        }
+        if (at != TOP_K) throw std::runtime_error("incomplete index set");
+        return ids;
+    }
+
+    tensor * index_norm(tensor * x, const char * scale, const char * bias) {
+        return ggml_add(ctx, ggml_mul(ctx, ggml_norm(ctx, x, 1e-6f), w(scale)), w(bias));
+    }
+    tensor * index_key(tensor * x) {
+        return index_norm(mm("indexer.attn_k.weight", x), "indexer.k_norm.weight", "indexer.k_norm.bias");
+    }
+    tensor * index_scores(tensor * x, tensor * keys, tensor * mask) {
+        auto * q = index_norm(x, "indexer.q_norm.weight", "indexer.q_norm.bias");
+        q = ggml_reshape_4d(ctx, mm("indexer.attn_q_b.weight", q), IDX_DIM, IDX_HEADS, x->ne[1], 1);
+        keys = ggml_reshape_4d(ctx, keys, IDX_DIM, 1, keys->ne[1], 1);
+        auto * weights = ggml_scale(ctx, mm("indexer.proj.weight", x), 1.f/std::sqrt(float(IDX_DIM * IDX_HEADS)));
+        return ggml_lightning_indexer(ctx, q, keys, weights, ggml_cast(ctx, mask, GGML_TYPE_F16));
+    }
+
+    tensor * attention(tensor * x, tensor * k, tensor * v, tensor * mask) {
+        auto * q = ggml_reshape_3d(ctx, mm("attn_q.weight", x), HD, HQ, tokens);
+        q = ggml_cont(ctx, ggml_permute(ctx, q, 0, 2, 1, 3));
+        auto * probs = ggml_soft_max_ext(ctx, ggml_mul_mat(ctx, k, q), mask, 1.f/std::sqrt(float(HD)), 0.f);
+        auto * out = ggml_mul_mat(ctx, ggml_cont(ctx, ggml_transpose(ctx, v)), probs);
+        return ggml_cont_2d(ctx, ggml_permute(ctx, out, 0, 2, 1, 3), HD*HQ, tokens);
+    }
+
+    tensor * activate(tensor * up) {
+        auto * clamped = ggml_scale(ctx, ggml_tanh(ctx, ggml_scale(ctx, up, 1.f/16)), 16.f);
+        return ggml_sqr(ctx, ggml_relu(ctx, clamped));
+    }
+
+    struct experts { tensor * update, * ids, * norm, * scaled; };
+
+    experts moe(tensor * x, tensor * routed) {
+        auto * logits = mm("ffn_gate_inp.weight", routed);
+        auto * latent = mm("ffn_latent_down.weight", routed);
+        latent = ggml_reshape_3d(ctx, latent, latent->ne[0], 1, tokens);
+        auto * p = ggml_sigmoid(ctx, logits);
+        auto * ids = ggml_argsort_top_k(ctx, ggml_add(ctx, p, w("exp_probs_b.bias")), USED);
+        auto * raw = ggml_get_rows(ctx, ggml_reshape_3d(ctx, p, 1, p->ne[0], tokens), ids);
+        raw = ggml_reshape_2d(ctx, raw, USED, tokens);
+        auto * norm = ggml_div(ctx, raw, ggml_clamp(ctx, ggml_sum_rows(ctx, raw), 0x1p-14f, INFINITY));
+        auto * scaled = ggml_scale(ctx, norm, 3.16f);
+
+        auto * up = ggml_mul_mat_id(ctx, w("ffn_up_exps.weight"), latent, ids);
+        latent = split.routed(w("ffn_down_exps.weight"), activate(up), ids, scaled);
+        latent = ggml_mul(ctx, ggml_rms_norm(ctx, latent, 1e-5f), w("ffn_routed_norm.weight"));
+        auto * shared = activate(mm("ffn_up_shexp.weight", x));
+        auto * y = split.combine(w("ffn_down_shexp.weight"), shared, w("ffn_latent_up.weight"), latent);
+        return {y, ids, norm, scaled};
+    }
+
+};
+} // namespace cpu_tp2
