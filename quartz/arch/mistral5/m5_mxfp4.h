@@ -301,7 +301,8 @@ inline void moe_launch(engine_card & k, mx_matrix w, mx_panel x) {
 // Separate work for each token, exactly ten FMAs in router rank order.
 // Vectorized 192-thread float4 version (768/4 = 192 float4s per token).
 __global__ void __launch_bounds__(192)
-moe_weighted(const activations * __restrict__ rows, exchange_row * __restrict__ dst) {
+moe_weighted(const activations * __restrict__ rows, exchange_row * __restrict__ dst,
+             float * __restrict__ peer_dst = nullptr) {
     static_assert(order::cpu<order::expert_sum> && LATENT == 768);
     const auto & b = rows[blockIdx.x];
     const int j4 = threadIdx.x * 4;
@@ -316,6 +317,10 @@ moe_weighted(const activations * __restrict__ rows, exchange_row * __restrict__ 
         sum.w = fmaf(v.w, w, sum.w);
     }
     *(float4 *)(dst[blockIdx.x].part + j4) = sum;
+    if (peer_dst) {
+        *(float4 *)(peer_dst + size_t(blockIdx.x) * XLD + j4) = sum;
+        __threadfence_system();
+    }
 }
 
 __global__ void moe_join(const activations * rows, exchange_row * dst) {
@@ -1125,7 +1130,7 @@ inline void moe_grouped(engine_card & k, const ref_layer & l, int m) {
     moe_weighted<<<m, 192>>>(k.rows, k.exchange);
 }
 
-inline void moe_grouped_4b(engine_card & k, const ref_layer & l, int m) {
+inline void moe_grouped_4b(engine_card & k, const ref_layer & l, int m, bool run_weighted = true) {
     const int slots = m * USED;
     const int parts = (slots + 255) / 256;
     const int max64 = slots / 49;
@@ -1168,14 +1173,14 @@ inline void moe_grouped_4b(engine_card & k, const ref_layer & l, int m) {
     if (max32) moe_mmq_128<true, 32><<<dim3(LATENT / 128, max32), 256>>>(l.exp_down, k.plan, j32, k.plan.count + 2, dn_x, dn_x, k.rows);
     if (max16) moe_mmq_16x64<true><<<dim3(LATENT / 64, max16), 256>>>(l.exp_down, k.plan, j16, k.plan.count + 3, dn_x, dn_x, k.rows);
 
-    moe_weighted<<<m, 192>>>(k.rows, k.exchange);
+    if (run_weighted) moe_weighted<<<m, 192>>>(k.rows, k.exchange);
 }
 
-inline void fast_moe(engine_card & k, int i, float scale, int m) {
+inline void fast_moe(engine_card & k, int i, float scale, int m, bool run_weighted = true) {
     const auto & l = k.layers[i];
     moe_route<<<m, WAVE>>>(k.rows, l.bias, scale, k.ties+i);
     if (m <= MOE_SMALL) moe_grouped<4,1,2,1,2>(k, l, m);
-    else moe_grouped_4b(k, l, m);
+    else moe_grouped_4b(k, l, m, run_weighted);
 }
 
 enum class moe_mode { fast, r1, check };

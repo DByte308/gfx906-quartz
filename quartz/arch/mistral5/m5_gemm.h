@@ -531,12 +531,13 @@ struct m5_q8_segs {
     int n;
 };
 
-template<bool AddBias>
+template<bool AddBias, bool PeerWrite = false>
 __device__ __forceinline__ void m5_gemm_128x64_core(
     const int8_t * __restrict__ Ag, const float * __restrict__ sag, int Mp,
     const char * __restrict__ W, const __half * __restrict__ sw, int K,
     float * __restrict__ C, int ldc, int M, int N, int row0, int tok0,
-    const float * __restrict__ add_src, int add_ld) {
+    const float * __restrict__ add_src, int add_ld,
+    float * __restrict__ peer_C = nullptr) {
     using u32x4 = unsigned int __attribute__((ext_vector_type(4)));
     constexpr int BN_S = 66, BM_S = 132, BN_DS = 68, BM_DS = 132;
     __shared__ union {
@@ -657,30 +658,36 @@ __device__ __forceinline__ void m5_gemm_128x64_core(
                         v.x += b.x; v.y += b.y; v.z += b.z; v.w += b.w;
                     }
                     *(float4 *)(C + size_t(row) * ldc + row0 + c4) = v;
+                    if constexpr (PeerWrite)
+                        *(float4 *)(peer_C + size_t(row) * ldc + row0 + c4) = v;
                 } else {
                     for (int k = 0; k < 4 && row0 + c4 + k < N; ++k) {
                         float v = sm.e[tk][c4 + k];
                         if constexpr (AddBias) v += add_src[size_t(row) * add_ld + row0 + c4 + k];
                         C[size_t(row) * ldc + row0 + c4 + k] = v;
+                        if constexpr (PeerWrite)
+                            peer_C[size_t(row) * ldc + row0 + c4 + k] = v;
                     }
                 }
             }
         }
     }
+    if constexpr (PeerWrite) __threadfence_system();
 }
 
-template<int GG = 4, bool AddBias = false>
+template<int GG = 4, bool AddBias = false, bool PeerWrite = false>
 __global__ void __launch_bounds__(256, 2)
 m5_gemm_128x64(
     const int8_t * __restrict__ Ag, const float * __restrict__ sag, int Mp,
     const char * __restrict__ W, const __half * __restrict__ sw, int K,
     float * __restrict__ C, int ldc, int M, int N,
-    const float * __restrict__ add_src = nullptr, int add_ld = 0) {
+    const float * __restrict__ add_src = nullptr, int add_ld = 0,
+    float * __restrict__ peer_C = nullptr) {
     const int gx = gridDim.x, lin = blockIdx.y * gx + blockIdx.x, per = GG * gx;
     const int fy = (lin / per) * GG;
     const int gs = min((int)gridDim.y - fy, GG), r = lin - (fy / GG) * per;
     const int bx = r / gs, by = fy + r % gs;
-    m5_gemm_128x64_core<AddBias>(Ag, sag, Mp, W, sw, K, C, ldc, M, N, bx * 64, by * 128, add_src, add_ld);
+    m5_gemm_128x64_core<AddBias, PeerWrite>(Ag, sag, Mp, W, sw, K, C, ldc, M, N, bx * 64, by * 128, add_src, add_ld, peer_C);
 }
 
 template<int GG = 4>
@@ -781,7 +788,7 @@ struct dense_panel {
         return k.gemm_checks + checks.size() - 1;
     }
 
-    void project(int layer, const char * name, q8_matrix w, float * dst, int ldc = LD, int offset = 0) {
+    void project(int layer, const char * name, q8_matrix w, float * dst, int ldc = LD, int offset = 0, float * peer_dst = nullptr) {
         const int n = w.rows, cols = w.cols;
         const auto * weight = (const char *) w.values;
         const int nt = mp / PF_MT;
@@ -791,8 +798,13 @@ struct dense_panel {
         else
 #endif
         if (m > 64 && n >= 64 && cols % 128 == 0) {
-            m5_gemm_128x64<4, false><<<dim3((n + 63) / 64, nt), 256>>>(
-                q, scales, mp, weight, w.scales, cols, dst, ldc, m, n);
+            if (peer_dst) {
+                m5_gemm_128x64<4, false, true><<<dim3((n + 63) / 64, nt), 256>>>(
+                    q, scales, mp, weight, w.scales, cols, dst, ldc, m, n, nullptr, 0, peer_dst);
+            } else {
+                m5_gemm_128x64<4, false, false><<<dim3((n + 63) / 64, nt), 256>>>(
+                    q, scales, mp, weight, w.scales, cols, dst, ldc, m, n);
+            }
         } else {
             p4_gemm_launch op{m, nullptr, q, scales, mp, weight, w.scales, cols, cols, dst, ldc, n, 0, nullptr};
             if (m <= 8 && cols % 256)
@@ -811,11 +823,16 @@ struct dense_panel {
     }
 
     void project_add(q8_matrix w, float * dst, int ldc,
-                     const float * add_src, int add_ld) {
+                     const float * add_src, int add_ld, float * peer_dst = nullptr) {
         const int n = w.rows, cols = w.cols;
         const int nt = mp / PF_MT;
-        m5_gemm_128x64<4, true><<<dim3((n + 63) / 64, nt), 256>>>(
-            q, scales, mp, (const char *)w.values, w.scales, cols, dst, ldc, m, n, add_src, add_ld);
+        if (peer_dst) {
+            m5_gemm_128x64<4, true, true><<<dim3((n + 63) / 64, nt), 256>>>(
+                q, scales, mp, (const char *)w.values, w.scales, cols, dst, ldc, m, n, add_src, add_ld, peer_dst);
+        } else {
+            m5_gemm_128x64<4, true, false><<<dim3((n + 63) / 64, nt), 256>>>(
+                q, scales, mp, (const char *)w.values, w.scales, cols, dst, ldc, m, n, add_src, add_ld);
+        }
     }
 
     struct multi_spec { const char * name; q8_matrix w; float * dst; int ldc; };

@@ -43,13 +43,14 @@ __device__ __forceinline__ void rms_add(double & sum, const hc_vec * squares) {
     }
 }
 
-// One wave per row for the HC mix, read and scaling. Hold the read
-// vector in registers and pass only 512 squares per row through LDS.
+// One wave per row for the HC mix, read, scaling, and optional fused Q8_0 pack.
+// Hold the read vector in registers and pass only 512 squares per row through LDS.
 // The pre-mixer MoE shortcut reads the same streams without updating them.
-template<bool Shortcut = false>
+template<bool Shortcut = false, bool PackQ8 = false>
 __global__ void __launch_bounds__(256, 3)
 finish_sum_3072(activations * __restrict__ rows, exchange_row * x, incoming in, int rank,
-                ref_hc hc, const float * __restrict__ read, const float * __restrict__ norm, float eps, bool tap, int m) {
+                ref_hc hc, const float * __restrict__ read, const float * __restrict__ norm, float eps, bool tap, int m,
+                int mp = 0, int8_t * __restrict__ pack_q = nullptr, float * __restrict__ pack_s = nullptr) {
     static_assert(order::cpu<order::cross_card, order::hc_write, order::hc_read, order::rms_sum>);
     static_assert(D == 3072 && HC == 3 && WAVE == 64);
     constexpr int phases = 6, n = D / (4 * phases);
@@ -123,19 +124,54 @@ finish_sum_3072(activations * __restrict__ rows, exchange_row * x, incoming in, 
     }
     if (tid < 4) scale[tid] = 1.f / sqrtf(float(sum / D) + eps);
     __syncthreads();
-    if (!valid) return;
-    const float sc = scale[r];
-    #pragma unroll
-    for (int i = 0; i < D / (4 * WAVE); ++i) {
-        const int off = (i * WAVE + lane) * 16;
-        hc_store(out, off, (v[i] * sc) * hc_load(weight, off));
+    if constexpr (!PackQ8) {
+        if (!valid) return;
+        const float sc = scale[r];
+        #pragma unroll
+        for (int i = 0; i < D / (4 * WAVE); ++i) {
+            const int off = (i * WAVE + lane) * 16;
+            hc_store(out, off, (v[i] * sc) * hc_load(weight, off));
+        }
+    } else {
+        if (t >= mp) return;
+        const float sc = valid ? scale[r] : 0.f;
+        const int lane8 = lane & 7;
+        #pragma unroll
+        for (int i = 0; i < D / (4 * WAVE); ++i) {
+            const int j4 = i * WAVE + lane;
+            const int off = j4 * 16;
+            const int g = j4 >> 3;
+            const int blk = (g >> 2) * mp + t;
+            const int sub = g & 3;
+            if (valid) {
+                const hc_vec y = (v[i] * sc) * hc_load(weight, off);
+                hc_store(out, off, y);
+                float mx = fmaxf(fmaxf(fabsf(y[0]), fabsf(y[1])), fmaxf(fabsf(y[2]), fabsf(y[3])));
+                mx = fmaxf(mx, __shfl_xor(mx, 4, 8));
+                mx = fmaxf(mx, __shfl_xor(mx, 2, 8));
+                mx = fmaxf(mx, __shfl_xor(mx, 1, 8));
+                if (!lane8) pack_s[blk * 4 + sub] = __half2float(__float2half_rn(mx / 127.f));
+                const float inv = mx ? 127.f / mx : 0.f;
+                const unsigned bits = (unsigned(int(nearbyintf(y[0] * inv))) & 255u)
+                                    | ((unsigned(int(nearbyintf(y[1] * inv))) & 255u) << 8)
+                                    | ((unsigned(int(nearbyintf(y[2] * inv))) & 255u) << 16)
+                                    | ((unsigned(int(nearbyintf(y[3] * inv))) & 255u) << 24);
+                *(unsigned *)(pack_q + size_t(blk) * 128 + sub * 32 + lane8 * 4) = bits;
+            } else {
+                if (!lane8) pack_s[blk * 4 + sub] = 0.f;
+                *(unsigned *)(pack_q + size_t(blk) * 128 + sub * 32 + lane8 * 4) = 0u;
+            }
+        }
     }
 }
 
 // Half a wave per latent row. All four rows fit in LDS at once.
+// Optional fused Q8_0 pack of this card's LOCAL_LATENT slice for latent_up.
+template<bool PackQ8 = false>
 __global__ void __launch_bounds__(128, 3)
 finish_latent(activations * rows, const exchange_row * x, incoming in, int rank,
-              const float * norm, float eps, int m) {
+              const float * norm, float eps, int m,
+              int mp = 0, int8_t * __restrict__ pack_q = nullptr, float * __restrict__ pack_s = nullptr) {
     static_assert(order::cpu<order::cross_card, order::rms_sum>);
     constexpr int lanes = 32, n = LATENT / 4;
     static_assert(n % lanes == 0);
@@ -143,8 +179,9 @@ finish_latent(activations * rows, const exchange_row * x, incoming in, int rank,
     __shared__ float scale[4];
     const int tid = threadIdx.x, r = tid / lanes, lane = tid % lanes;
     const int first = blockIdx.x * 4, t = first + r;
+    const bool valid = t < m;
     hc_vec v[n / lanes];
-    if (t < m) {
+    if (valid) {
         #pragma unroll
         for (int i = 0; i < n / lanes; ++i) {
             const int j = i * lanes + lane;
@@ -162,15 +199,58 @@ finish_latent(activations * rows, const exchange_row * x, incoming in, int rank,
         scale[tid] = 1.f / sqrtf(float(sum / LATENT) + eps);
     }
     __syncthreads();
-    if (t >= m) return;
-    const float sc = scale[r];
-    #pragma unroll
-    for (int i = 0; i < n / lanes; ++i) {
-        const int j = (i * lanes + lane) * 4;
-        hc_vec w;
-        __builtin_memcpy(&w, norm + j, 16);
-        const hc_vec y = (v[i] * sc) * w;
-        __builtin_memcpy(rows[t].latent + j, &y, 16);
+    if constexpr (!PackQ8) {
+        if (!valid) return;
+        const float sc = scale[r];
+        #pragma unroll
+        for (int i = 0; i < n / lanes; ++i) {
+            const int j = (i * lanes + lane) * 4;
+            hc_vec w;
+            __builtin_memcpy(&w, norm + j, 16);
+            const hc_vec y = (v[i] * sc) * w;
+            __builtin_memcpy(rows[t].latent + j, &y, 16);
+        }
+    } else {
+        if (t >= mp) return;
+        const float sc = valid ? scale[r] : 0.f;
+        const int lane8 = lane & 7;
+        const int g0 = rank * (LOCAL_LATENT >> 5);
+        const int g1 = g0 + (LOCAL_LATENT >> 5);
+        #pragma unroll
+        for (int i = 0; i < n / lanes; ++i) {
+            const int j4 = i * lanes + lane;
+            const int j = j4 * 4;
+            const int g = j4 >> 3;
+            const bool in_slice = (g >= g0 && g < g1);
+            if (valid) {
+                hc_vec w;
+                __builtin_memcpy(&w, norm + j, 16);
+                const hc_vec y = (v[i] * sc) * w;
+                __builtin_memcpy(rows[t].latent + j, &y, 16);
+                if (in_slice) {
+                    float mx = fmaxf(fmaxf(fabsf(y[0]), fabsf(y[1])), fmaxf(fabsf(y[2]), fabsf(y[3])));
+                    mx = fmaxf(mx, __shfl_xor(mx, 4, 8));
+                    mx = fmaxf(mx, __shfl_xor(mx, 2, 8));
+                    mx = fmaxf(mx, __shfl_xor(mx, 1, 8));
+                    const int gl = g - g0;
+                    const int blk = (gl >> 2) * mp + t;
+                    const int sub = gl & 3;
+                    if (!lane8) pack_s[blk * 4 + sub] = __half2float(__float2half_rn(mx / 127.f));
+                    const float inv = mx ? 127.f / mx : 0.f;
+                    const unsigned bits = (unsigned(int(nearbyintf(y[0] * inv))) & 255u)
+                                        | ((unsigned(int(nearbyintf(y[1] * inv))) & 255u) << 8)
+                                        | ((unsigned(int(nearbyintf(y[2] * inv))) & 255u) << 16)
+                                        | ((unsigned(int(nearbyintf(y[3] * inv))) & 255u) << 24);
+                    *(unsigned *)(pack_q + size_t(blk) * 128 + sub * 32 + lane8 * 4) = bits;
+                }
+            } else if (in_slice) {
+                const int gl = g - g0;
+                const int blk = (gl >> 2) * mp + t;
+                const int sub = gl & 3;
+                if (!lane8) pack_s[blk * 4 + sub] = 0.f;
+                *(unsigned *)(pack_q + size_t(blk) * 128 + sub * 32 + lane8 * 4) = 0u;
+            }
+        }
     }
 }
 
@@ -193,6 +273,7 @@ struct prefill_chunk {
     int moe_layers = 0;
     double core_ms = 0, moe_ms = 0;
     const dsa_mode dsa = dsa_path();
+    bool packed_xn = false, packed_latent = false;
     const bool profile_dsa = stages || qz_env_on("QZ_M5_DSA_PROFILE");
     double dsa_ms = 0, mixer_ms = 0;
     double dense_ms = 0, gdp_ms = 0;
@@ -226,15 +307,30 @@ struct prefill_chunk {
         }
     }
 
-    void reduce(int i, bool ffn, int width) {
+    bool can_peer_push(int width) const {
+        return QZ_NC == 2 && qz_link != QZ_LINK_HOST && m > 64 && m * width > SMALL_SUM
+            && fused && !panels[0].check && !trace_moe;
+    }
+
+    void reduce(int i, bool ffn, int width, bool already_pushed = false) {
         if (stages) e.sync();
         const auto begin = stages ? clock::now() : clock::time_point{};
         incoming in[QZ_NC];
-        e.link.send(m, width, in);
+        if (already_pushed) {
+            for (int c = 0; c < QZ_NC; ++c) in[c] = {e.card[c].exchange->update, XLD};
+            e.link.barrier(e.link.delivered);
+        } else {
+            e.link.send(m, width, in);
+        }
         if (stages) {
             e.sync();
             send_ms += std::chrono::duration<double, std::milli>(clock::now()-begin).count();
         }
+        const bool do_pack = fused && !panels[0].check;
+        const bool pack_lat = do_pack && width == LATENT;
+        const auto & h = e.hp.layers[i];
+        const int next = !ffn && (h.n_ff || h.n_ff_exp) ? i : i+1;
+        const bool pack_xn = do_pack && width == D && next < NL && !(next == i && h.n_ff_exp > 0);
         for (int c = 0; c < QZ_NC; ++c) {
             auto & k = e.card[c];
             k.on();
@@ -242,27 +338,42 @@ struct prefill_chunk {
             if (!fused) {
                 pair_add<<<m,256>>>(k.exchange, in[c], width, c);
             } else if (width == LATENT) {
-                finish_latent<<<(m+3)/4,128>>>(k.rows, k.exchange, in[c], c, l.routed_norm, e.hp.rms_eps, m);
+                if (pack_lat) {
+                    const auto & p = panels[c];
+                    finish_latent<true><<<(p.mp+3)/4,128>>>(k.rows, k.exchange, in[c], c, l.routed_norm,
+                                                            e.hp.rms_eps, m, p.mp, p.q, p.scales);
+                } else {
+                    finish_latent<false><<<(m+3)/4,128>>>(k.rows, k.exchange, in[c], c, l.routed_norm, e.hp.rms_eps, m);
+                }
             } else {
                 // A mixer without an FFN feeds the next mixer directly.
                 // A shared or dense FFN reads this mixer's new streams.
-                const auto & h = e.hp.layers[i];
-                const int next = !ffn && (h.n_ff || h.n_ff_exp) ? i : i+1;
                 const auto & hc = ffn ? l.ffn : l.attn;
                 const auto * dest = next == NL ? nullptr : next == i ? &l.ffn : &k.layers[next].attn;
-                finish_sum_3072<<<(m+3)/4,256>>>(k.rows, k.exchange, in[c], c, hc,
-                                                 dest ? dest->read : k.head_read, dest ? dest->norm : k.head_norm,
-                                                 e.hp.rms_eps, trace_moe && ffn, m);
+                if (pack_xn) {
+                    const auto & p = panels[c];
+                    finish_sum_3072<false, true><<<(p.mp+3)/4,256>>>(
+                        k.rows, k.exchange, in[c], c, hc,
+                        dest ? dest->read : k.head_read, dest ? dest->norm : k.head_norm,
+                        e.hp.rms_eps, trace_moe && ffn, m, p.mp, p.q, p.scales);
+                } else {
+                    finish_sum_3072<false, false><<<(m+3)/4,256>>>(
+                        k.rows, k.exchange, in[c], c, hc,
+                        dest ? dest->read : k.head_read, dest ? dest->norm : k.head_norm,
+                        e.hp.rms_eps, trace_moe && ffn, m);
+                }
             }
         }
+        packed_latent = pack_lat;
+        packed_xn = pack_xn;
         if (stages) {
             e.sync();
             exchange_ms += std::chrono::duration<double, std::milli>(clock::now()-begin).count();
         }
     }
 
-    void write(int i, bool ffn) {
-        reduce(i, ffn, D);
+    void write(int i, bool ffn, bool already_pushed = false) {
+        reduce(i, ffn, D, already_pushed);
         if (!fused) for (auto & k : e.card) {
             k.on();
             const auto & hc = ffn ? k.layers[i].ffn : k.layers[i].attn;
@@ -468,10 +579,12 @@ struct prefill_chunk {
         // index projections. They cannot affect the dense attention mask.
         const bool index = !gdp && (start + m > INDEX_K || panels[0].check);
         if (!i || !fused) read_norm(i, false);
+        const bool have_xn = packed_xn;
+        packed_xn = false;
         dense([&](dense_panel & p, int) {
             const auto & l = p.k.layers[i];
             auto * b = p.k.rows;
-            p.pack(b->xn, D);
+            if (!have_xn) p.pack(b->xn, D);
             if (gdp) {
                 const dense_panel::multi_spec specs[6] = {
                     {"q", l.q, b->qkv, LD},
@@ -517,13 +630,16 @@ struct prefill_chunk {
             e.sync();
             (gdp ? gdp_ms : dsa_ms) += std::chrono::duration<double, std::milli>(clock::now()-begin).count();
         }
-        dense([&](dense_panel & p, int) {
+        const bool push_out = can_peer_push(D);
+        if (push_out) e.link.barrier(e.link.available);
+        dense([&](dense_panel & p, int c) {
             const auto & l = p.k.layers[i];
             p.pack(gdp ? p.k.rows->output : p.k.rows->heads, l.out.cols);
-            p.project(i, "out", l.out, p.k.exchange->part, XLD);
+            float * peer_dst = push_out ? e.card[c ^ 1].exchange->update : nullptr;
+            p.project(i, "out", l.out, p.k.exchange->part, XLD, 0, peer_dst);
         });
         if (tap && gdp) e.mixer_taps(0, i, start + m-1);
-        write(i, false);
+        write(i, false, push_out);
         if (!gdp && profile_dsa) {
             e.sync();
             mixer_ms += std::chrono::duration<double, std::milli>(clock::now()-mix_begin).count();
@@ -606,10 +722,20 @@ struct prefill_chunk {
             moe_compare(moe_stage::projection, !fast);
             if (profile_moe) e.sync();
             const auto begin = profile_moe ? clock::now() : clock::time_point{};
+            const bool push_lat = fast && can_peer_push(LATENT) && m > MOE_SMALL;
             if (fast) {
-                for (auto & k : e.card) {
+                for (int c = 0; c < QZ_NC; ++c) {
+                    auto & k = e.card[c];
                     k.on();
-                    fast_moe(k, i, e.hp.expert_scale, m);
+                    fast_moe(k, i, e.hp.expert_scale, m, !push_lat);
+                }
+                if (push_lat) {
+                    e.link.barrier(e.link.available);
+                    for (int c = 0; c < QZ_NC; ++c) {
+                        auto & k = e.card[c];
+                        k.on();
+                        moe_weighted<<<m, 192>>>(k.rows, k.exchange, e.card[c ^ 1].exchange->update);
+                    }
                 }
             } else {
                 e.reference_experts(i, m, experts == moe_mode::check, aborted);
@@ -620,7 +746,7 @@ struct prefill_chunk {
                 core_ms += std::chrono::duration<double, std::milli>(clock::now()-begin).count();
             }
             moe_compare(moe_stage::partial, !fast);
-            reduce(i, false, LATENT);
+            reduce(i, false, LATENT, push_lat);
             moe_compare(moe_stage::reduced, !fast);
             if (tap && (fast || experts == moe_mode::r1)) e.router_taps(0, i);
         }
@@ -632,29 +758,36 @@ struct prefill_chunk {
             }
             read_norm(i, true);
         }
+        const bool have_lat = packed_latent;
+        const bool have_xn = packed_xn && !moe;
+        packed_latent = false;
+        packed_xn = false;
         dense([&](dense_panel & p, int c) {
             const auto & l = p.k.layers[i];
             auto * b = p.k.rows;
             if (moe) {
-                p.pack(b->latent + c * (LOCAL_LATENT), LOCAL_LATENT);
+                if (!have_lat) p.pack(b->latent + c * (LOCAL_LATENT), LOCAL_LATENT);
                 p.project(i, "latent_up", l.latent_up, b->latent_part);
             }
-            p.pack(b->xn, D);
+            if (!have_xn) p.pack(b->xn, D);
             p.project(i, "ffn_up", l.up, b->ff);
             if (p.check) ref_dense_activation<<<dim3(1,m), 256>>>(b->ff, l.up.rows, LD);
         });
-        dense([&](dense_panel & p, int) {
+        const bool push_dn = can_peer_push(D) && (e.card[0].layers[i].down.cols % 128 == 0);
+        if (push_dn) e.link.barrier(e.link.available);
+        dense([&](dense_panel & p, int c) {
             const auto & l = p.k.layers[i];
             if (!p.check) p.pack_act(p.k.rows->ff, l.down.cols);
             else p.pack(p.k.rows->ff, l.down.cols);
+            float * peer_dst = push_dn ? e.card[c ^ 1].exchange->update : nullptr;
             if (moe && !p.check && m > 64 && l.down.cols % 128 == 0) {
-                p.project_add(l.down, p.k.exchange->part, XLD, p.k.rows->latent_part, LD);
+                p.project_add(l.down, p.k.exchange->part, XLD, p.k.rows->latent_part, LD, peer_dst);
             } else {
-                p.project(i, "ffn_down", l.down, p.k.exchange->part, XLD);
+                p.project(i, "ffn_down", l.down, p.k.exchange->part, XLD, 0, peer_dst);
                 if (moe) moe_join<<<m, 256>>>(p.k.rows, p.k.exchange);
             }
         });
-        write(i, true);
+        write(i, true, push_dn);
         if (moe) moe_compare(moe_stage::output, !fast);
     }
 
