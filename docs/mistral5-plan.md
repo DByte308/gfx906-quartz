@@ -216,7 +216,7 @@ Sub-stages, each gated bitwise against R1:
 
 1. Prefill dense arithmetic: int8 `pf_gemm` vs FP16 staging (stage 4.1).
 2. Decode engine: persistent kernel vs HIP graph (stage 5).
-3. Embedding table in pinned host memory or VRAM (stage 2).
+3. ~~Embedding table location~~ decided: pinned host, one copy.
 4. MTP NextN input semantics (stage 7).
 
 ## Decision log
@@ -237,3 +237,7 @@ Sub-stages, each gated bitwise against R1:
 | 2026-12-19 | 1 | Tokenizer: PR #48 regex row, kept only if IDs equal llama.cpp and 32K text < 1 s; else iterative splitter | maintainer | — |
 | 2026-12-19 | 1 | Strict tensor check, refuse unknown tensors; `blk.40` optional (MTP off without it) | maintainer | — |
 | 2026-12-19 | 0 | **Step 00 passed**: R0 set (3,616 files) + `r0_compare.py`; self 62/62, lab fails as expected at `attn_norm-0`; 4 s total | step-00 report | `6f1dd74` (mistral5) |
+| 2026-12-19 | 2 | Embeddings: Q8_0 in pinned host memory, one copy for both cards (~0.84 GiB/card VRAM saved) | Claude (autonomous) | — |
+| 2026-12-19 | 2 | MXFP4 loader: payload + E8M0 planes, compact stride, Low2 remap, `0x33` padding (shared change first) | SYNC | — |
+| 2026-12-19 | 2 | `blk.40` loaded only with `QZ_M5_MTP=1` until stage 7 | Claude (autonomous) | — |
+| 2026-12-19 | all | GPU tests stop `nemochonk-hold` and restore it after (`mxfp4-mi50/build/nemo/model/restore.sh`) | lab practice | — |
