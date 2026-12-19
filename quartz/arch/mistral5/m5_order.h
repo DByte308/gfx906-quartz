@@ -11,6 +11,11 @@ enum class kind { llama_cpu, block32_fma, wy_f32, serial_fma, online_f32 };
 // then perform one FP32 FMA into a single accumulator per output.
 
 inline constexpr kind dense          = kind::block32_fma;  // Q8_0 GEMV and GEMM, including the head
+// Prompt MXFP4 up and down: exact signed integer dot per 32 weights,
+// then FMA in increasing K-block order with E8M0/2 times the widened
+// Q8_0 scale. Every tile and expert load uses this same single chain.
+// The two row-at-a-time decode contractions retain their CPU trees.
+inline constexpr kind expert_prefill = kind::block32_fma;
 inline constexpr kind expert_up      = kind::llama_cpu;
 inline constexpr kind expert_down    = kind::llama_cpu;
 inline constexpr kind expert_sum     = kind::llama_cpu;  // weighted local latent

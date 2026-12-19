@@ -1,5 +1,4 @@
-// Layer-major prefill. Dense projections, GDP and MQA span tokens.
-// Routed experts still advance one row at a time.
+// Layer-major prefill. Dense projections, GDP, MQA and routed experts span tokens.
 #pragma once
 #include "m5_gemm.h"
 #include "m5_gdp.h"
@@ -13,6 +12,11 @@ struct prefill_chunk {
     bool last, dsa_tap, tap, profile;
     dense_panel panels[2];
     bool profile_gdp = qz_env_on("QZ_M5_GDP_PROFILE");
+    const moe_mode experts = moe_path();
+    const bool trace_moe = tap && !start && qz_env_on("QZ_M5_MOE_TAP");
+    const bool profile_moe = qz_env_on("QZ_M5_MOE_PROFILE");
+    int moe_layers = 0;
+    double core_ms = 0, moe_ms = 0;
     const dsa_mode dsa = dsa_path();
     const bool profile_dsa = qz_env_on("QZ_M5_DSA_PROFILE");
     double dsa_ms = 0, mixer_ms = 0;
@@ -232,6 +236,30 @@ struct prefill_chunk {
         }
     }
 
+    // The router reads the pre-mixer residual. In check mode keep the
+    // row-at-a-time answer in latent_part until the start of routed().
+    void shortcut(int i) {
+        if (trace_moe) moe_tap(i, "moe_before", e.card[0].rows->streams, HC*D);
+        if (profile_moe) e.sync();
+        const auto begin = profile_moe ? clock::now() : clock::time_point{};
+        if (experts != moe_mode::fast) rows([&](engine_card & k, int) {
+            const auto & l = k.layers[i];
+            k.read(l.shortcut, l.pre_exp_norm, e.hp.rms_eps,
+                   experts == moe_mode::check ? k.b->latent_part : k.b->routed);
+        });
+        if (experts != moe_mode::r1) for (auto & k : e.card) {
+            k.on();
+            const auto & l = k.layers[i];
+            auto * b = k.rows;
+            ref_read<<<m, 256>>>(b->streams, l.shortcut, b->read, LD);
+            ref_norm<<<dim3(1,m), WAVE>>>(b->read, b->routed, D, e.hp.rms_eps, l.pre_exp_norm, LD, LD);
+        }
+        if (profile_moe) {
+            e.sync();
+            moe_ms += std::chrono::duration<double, std::milli>(clock::now()-begin).count();
+        }
+    }
+
     void mixer(int i) {
         const bool gdp = e.hp.layers[i].recurrent();
         if (!gdp && profile_dsa) e.sync();
@@ -241,7 +269,6 @@ struct prefill_chunk {
         const bool index = !gdp && (start + m > INDEX_K || panels[0].check);
         rows([&](engine_card & k, int) {
             const auto & l = k.layers[i];
-            if (l.shortcut) k.read(l.shortcut, l.pre_exp_norm, e.hp.rms_eps, k.b->routed);
             k.read(l.attn.read, l.attn.norm, e.hp.rms_eps, k.b->xn);
         });
         dense([&](dense_panel & p, int) {
@@ -297,21 +324,111 @@ struct prefill_chunk {
         if (tap && gdp) e.mixer_taps(0, i, start + m-1);
     }
 
-    void ffn(int i, bool moe) {
+    // The exchange still belongs to reduce(). Only local producers and
+    // consumers change shape. Diagnostics run in stream order before reuse.
+    void moe_compare(moe_stage stage, bool save) {
+        if (experts != moe_mode::check) return;
+        for (auto & k : e.card) {
+            k.on();
+            int * error = (int *)k.gdp_snapshot;
+            if (stage == moe_stage::input)
+                ref_check(hipMemsetAsync(error, 0x7f, 10*sizeof(int)), "reset MoE checks");
+            moe_check<<<m, 256>>>((moe_snapshot *)k.wy, k.rows, k.exchange, stage, save, error);
+        }
+    }
+
+    void moe_results(int i) {
+        const char * names[] = {"latent_down", "IDs", "normalized weights", "scaled weights", "partial",
+                                "reduced", "normalized latent", "update", "residual", "shortcut"};
+        for (auto & k : e.card) {
+            k.on();
+            int errors[10];
+            ref_check(hipMemcpy(errors, k.gdp_snapshot, sizeof(errors), hipMemcpyDeviceToHost), "MoE checks");
+            for (int j = 0; j < 10; ++j) if (errors[j] != 0x7f7f7f7f)
+                throw std::runtime_error(std::string("MoE mismatch ") + names[j] + " card " + std::to_string(k.dev)
+                    + " layer " + std::to_string(i) + " row " + std::to_string(start+errors[j]));
+        }
+    }
+
+    template<class T>
+    void moe_tap(int i, const char * name, T * src, int width, size_t stride = sizeof(activations)) {
+        std::vector<T> data(m*width);
+        e.card[0].on();
+        ref_check(hipMemcpy2D(data.data(), width*sizeof(T), src, stride, width*sizeof(T), m,
+                              hipMemcpyDeviceToHost), "MoE replay rows");
+        e.save(0, i, name, data);
+    }
+
+    void routed(int i) {
+        auto * b = e.card[0].rows;
+        if (trace_moe) {
+            moe_tap(i, "moe_in", b->streams, HC*D);
+            moe_tap(i, "moe_shortcut", b->routed, D);
+        }
+        if (profile_moe) e.sync();
+        const auto begin = profile_moe ? clock::now() : clock::time_point{};
+        if (experts == moe_mode::check) {
+            moe_compare(moe_stage::input, true);
+            ffn(i, true, false);
+        }
+        ffn(i, true, experts != moe_mode::r1);
+        if (experts == moe_mode::check) moe_results(i);
+        if (profile_moe) {
+            e.sync();
+            moe_ms += std::chrono::duration<double, std::milli>(clock::now()-begin).count();
+        }
+        if (trace_moe) {
+            moe_tap(i, "moe_ids", b->ids, USED);
+            moe_tap(i, "moe_norm", b->norm_weight, USED);
+            moe_tap(i, "moe_scaled", b->scaled_weight, USED);
+            moe_tap(i, "moe_latent", b->latent, LATENT);
+            moe_tap(i, "moe_update", e.card[0].exchange->update, D, sizeof(exchange_row));
+            moe_tap(i, "moe_out", b->streams, HC*D);
+        }
+        ++moe_layers;
+    }
+
+    void ffn(int i, bool moe, bool fast) {
         if (moe) {
             dense([&](dense_panel & p, int) {
                 p.router(i, p.k.layers[i]);
                 p.pack(p.k.rows->routed, D);
                 p.project(i, "latent_down", p.k.layers[i].latent_down, p.k.rows->latent);
             });
-            rows([&](engine_card & k, int) {
-                ref_route_row(k.b, k.layers[i], e.hp, k.ties+i);
-                ref_experts_row(k.b, k.layers[i], k.x);
+            if (trace_moe && (fast || experts == moe_mode::r1))
+                moe_tap(i, "moe_projected", e.card[0].rows->latent, LATENT);
+            moe_compare(moe_stage::projection, !fast);
+            if (profile_moe) e.sync();
+            const auto begin = profile_moe ? clock::now() : clock::time_point{};
+            if (fast) {
+                for (auto & k : e.card) {
+                    k.on();
+                    fast_moe(k, i, e.hp.expert_scale, m);
+                }
+            } else rows([&](engine_card & k, int) {
+                // Count each tie just once when both paths run.
+                ref_route_row(k.b, k.layers[i], e.hp, experts == moe_mode::check ? nullptr : k.ties+i);
+                ref_experts_row<true>(k.b, k.layers[i], k.x);
             });
+            if (profile_moe) {
+                e.sync();
+                core_ms += std::chrono::duration<double, std::milli>(clock::now()-begin).count();
+            }
+            moe_compare(moe_stage::partial, !fast);
             reduce(LATENT);
-            if (tap) e.router_taps(0, i);
+            moe_compare(moe_stage::reduced, !fast);
+            if (tap && (fast || experts == moe_mode::r1)) e.router_taps(0, i);
         }
-        rows([&](engine_card & k, int) {
+        if (fast) {
+            for (auto & k : e.card) {
+                k.on();
+                const auto & l = k.layers[i];
+                auto * b = k.rows;
+                ref_norm<<<dim3(1,m), WAVE>>>(k.exchange->update, b->latent, LATENT, e.hp.rms_eps, l.routed_norm, XLD, LD);
+                ref_read<<<m, 256>>>(b->streams, l.ffn.read, b->read, LD);
+                ref_norm<<<dim3(1,m), WAVE>>>(b->read, b->xn, D, e.hp.rms_eps, l.ffn.norm, LD, LD);
+            }
+        } else rows([&](engine_card & k, int) {
             const auto & l = k.layers[i];
             if (moe) ref_norm<<<1, WAVE>>>(k.x->update, k.b->latent, LATENT, e.hp.rms_eps, l.routed_norm);
             k.read(l.ffn.read, l.ffn.norm, e.hp.rms_eps, k.b->xn);
@@ -325,19 +442,29 @@ struct prefill_chunk {
             }
             p.pack(b->xn, D);
             p.project(i, "ffn_up", l.up, b->ff);
+            if (fast) ref_dense_activation<<<dim3(1,m), 256>>>(b->ff, l.up.rows, LD);
         });
-        rows([&](engine_card & k, int) {
+        if (!fast) rows([&](engine_card & k, int) {
             ref_dense_activation<<<1, WAVE>>>(k.b->ff, k.layers[i].up.rows);
         });
         dense([&](dense_panel & p, int) {
             const auto & l = p.k.layers[i];
             p.pack(p.k.rows->ff, l.down.cols);
             p.project(i, "ffn_down", l.down, p.k.exchange->part, XLD);
+            if (fast) moe_join<<<m, 256>>>(p.k.rows, p.k.exchange);
         });
-        if (moe) rows([](engine_card & k, int) {
+        if (moe && !fast) rows([](engine_card & k, int) {
             ref_sum<order::shared_latent><<<1, WAVE>>>(k.x->part, k.b->latent_part, k.x->part, D);
         });
-        write(i, true);
+        if (fast) {
+            reduce(D);
+            for (auto & k : e.card) {
+                k.on();
+                const auto & hc = k.layers[i].ffn;
+                ref_write<<<m, 256>>>(k.rows->streams, hc.mix, hc.write, k.exchange->update, LD, XLD);
+            }
+        } else write(i, true);
+        if (moe) moe_compare(moe_stage::output, !fast);
     }
 
     int head() {
@@ -374,9 +501,11 @@ struct prefill_chunk {
             if (trace) for (int t = 0; t < m; ++t)
                 e.replicated(t, i, "l_in", e.card[0].rows[t].streams, e.card[1].rows[t].streams, HC*D);
             if (e.hp.layers[i].recurrent()) gdp_tap(i, "gdp_in");
-            mixer(i);
             const auto & l = e.hp.layers[i];
-            if (l.n_ff || l.n_ff_exp) ffn(i, l.n_ff_exp != 0);
+            if (l.n_ff_exp) shortcut(i);
+            mixer(i);
+            if (l.n_ff_exp) routed(i);
+            else if (l.n_ff) ffn(i, false, false);
             if (trace) for (int t = 0; t < m; ++t) {
                 for (auto & k : e.card) k.b = k.rows+t;
                 if (l.n_ff_exp) e.router_taps(t, i);
@@ -390,6 +519,12 @@ struct prefill_chunk {
                     MQA_LAYERS, start, m, std::min(m, std::max(0, start+m-INDEX_K)));
         if (profile_dsa) fprintf(stderr, "mistral5: rows=%d visible=%d MQA+index=%.3f ms full mixers=%.3f ms (%d blocks)\n",
                                 m, start+m, dsa_ms, mixer_ms, MQA_LAYERS);
+        if (experts == moe_mode::check)
+            fprintf(stderr, "mistral5: %d MoE layers/card x %d rows, IDs, weights, latents, updates and residuals bit-exact vs R1\n",
+                    moe_layers, m);
+        if (profile_moe)
+            fprintf(stderr, "mistral5: %d MoE layers rows=%d visible=%d routed core=%.3f ms full MoE=%.3f ms\n",
+                    moe_layers, m, start+m, core_ms, moe_ms);
         int next = head();
         if (mode == gdp_path::check)
             fprintf(stderr, "mistral5: %d GDP blocks/card, %d outputs + %d state + %d history per card bit-exact vs R1 chunk\n",

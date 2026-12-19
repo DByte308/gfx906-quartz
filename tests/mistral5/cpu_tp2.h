@@ -132,6 +132,62 @@ inline tensor * project_mm(ggml_context * ctx, tensor * w, tensor * x) {
     }
 }
 
+// Read the original 17-byte GGUF blocks, independently of Quartz's Low2
+// permutation. GGML quantizes activations from the unrounded block max.
+inline void ordered_mx(tensor * dst, int ith, int nth, void *) {
+    constexpr int8_t lut[] = {0,1,2,3,4,6,8,12,0,-1,-2,-3,-4,-6,-8,-12};
+    auto * w = dst->src[0], * x = dst->src[1], * ids = dst->src[2];
+    const int cols = w->ne[0], rows = w->ne[1];
+    auto quantize = ggml_get_type_traits_cpu(GGML_TYPE_Q8_0)->from_float;
+    vector<q8_block> a(cols/32);
+    for (int t = ith; t < dst->ne[2]; t += nth) {
+        auto * pick = (const int32_t *)((const char *)ids->data + t*ids->nb[1]);
+        for (int r = 0; r < USED; ++r) {
+            if (!r || x->ne[1] != 1) {
+                auto * src = (const char *)x->data + t*x->nb[2] + r*x->nb[1];
+                quantize((const float *)src, a.data(), cols);
+            }
+            auto * expert = (const uint8_t *)w->data + pick[r]*w->nb[2];
+            float * out = ggml_get_data_f32(dst) + (t*USED+r)*rows;
+            for (int i = 0; i < rows; ++i) {
+                auto * block = expert + i*w->nb[1];
+                float sum = 0;
+                for (int g = 0; g < cols/32; ++g, block += 17) {
+                    int dot = 0;
+                    for (int j = 0; j < 16; ++j) {
+                        const unsigned code = block[1+j];
+                        dot += lut[code & 15]*a[g].q[j] + lut[code >> 4]*a[g].q[16+j];
+                    }
+                    const uint32_t e = block[0];
+                    const uint32_t bits = e < 2 ? 0x00200000u << e : (e-1) << 23;
+                    float scale;
+                    std::memcpy(&scale, &bits, sizeof(scale));
+                    sum = std::fma(float(dot), scale * ggml_fp16_to_fp32(a[g].d), sum);
+                }
+                out[i] = sum;
+            }
+        }
+    }
+}
+
+// Only the prompt uses MMQ. Forced or generated inputs retain the CPU
+// vec_dot tree, including when evaluated in the very same graph.
+inline tensor * expert_mm(ggml_context * ctx, tensor * w, tensor * x, tensor * ids, int prefill) {
+    static_assert(order::expert_prefill == order::kind::block32_fma);
+    if (!prefill) return ggml_mul_mat_id(ctx, w, x, ids);
+    if (w->type != GGML_TYPE_MXFP4 || x->type != GGML_TYPE_F32 || w->ne[0] != x->ne[0] ||
+        w->ne[0] % 32 || (x->ne[1] != 1 && x->ne[1] != USED) || prefill > x->ne[2])
+        throw std::runtime_error("invalid MXFP4 projection");
+    tensor * args[] = {w, x, ids};
+    auto * out = ggml_custom_4d(ctx, GGML_TYPE_F32, w->ne[1], USED, prefill, 1, args, 3,
+                                ordered_mx, GGML_N_TASKS_MAX, nullptr);
+    const int tail = x->ne[2]-prefill;
+    if (!tail) return out;
+    auto * remaining = ggml_view_3d(ctx, x, x->ne[0], x->ne[1], tail, x->nb[1], x->nb[2], prefill*x->nb[2]);
+    auto * picks = ggml_view_2d(ctx, ids, USED, tail, ids->nb[1], prefill*ids->nb[1]);
+    return ggml_concat(ctx, out, ggml_mul_mat_id(ctx, w, remaining, picks), 2);
+}
+
 // Up projections and vocabulary rows are independent, so compute them whole.
 struct tp2 {
     ggml_context * ctx;
@@ -176,10 +232,10 @@ struct tp2 {
         }
     }
 
-    tensor * routed(tensor * w, tensor * x, tensor * ids, tensor * weights) {
+    tensor * routed(tensor * w, tensor * x, tensor * ids, tensor * weights, int prefill) {
         static_assert(order::cpu<order::expert_down>);
         auto local = [&](int rank) {
-            auto * down = ggml_mul_mat_id(ctx, half(w, rank), half(x, rank), ids);
+            auto * down = expert_mm(ctx, half(w, rank), half(x, rank), ids, prefill);
             tensor * args[] = {down, weights};
             return ggml_custom_4d(ctx, GGML_TYPE_F32, w->ne[1], down->ne[2], 1, 1, args, 2,
                                   weighted, GGML_N_TASKS_MAX, nullptr);
@@ -541,21 +597,21 @@ struct block_graph {
         return ggml_sqr(ctx, ggml_relu(ctx, clamped));
     }
 
-    struct experts { tensor * update, * ids, * norm, * scaled; };
+    struct experts { tensor * update, * ids, * norm, * scaled, * latent, * projected; };
 
-    experts moe(tensor * x, tensor * routed) {
+    experts moe(tensor * x, tensor * routed, int prefill = 0) {
         static_assert(order::cpu<order::router_sum, order::expert_up>);
         auto * logits = mm<order::router_dot>("ffn_gate_inp.weight", routed);
-        auto * latent = mm("ffn_latent_down.weight", routed);
-        latent = ggml_reshape_3d(ctx, latent, latent->ne[0], 1, tokens);
+        auto * projected = mm("ffn_latent_down.weight", routed);
+        auto * latent = ggml_reshape_3d(ctx, projected, projected->ne[0], 1, tokens);
         auto [ids, norm, scaled] = route(ctx, logits, w("exp_probs_b.bias"));
 
-        auto * up = ggml_mul_mat_id(ctx, w("ffn_up_exps.weight"), latent, ids);
-        latent = split.routed(w("ffn_down_exps.weight"), activate(up), ids, scaled);
+        auto * up = expert_mm(ctx, w("ffn_up_exps.weight"), latent, ids, prefill);
+        latent = split.routed(w("ffn_down_exps.weight"), activate(up), ids, scaled, prefill);
         latent = ggml_mul(ctx, ggml_rms_norm(ctx, latent, 1e-5f), w("ffn_routed_norm.weight"));
         auto * shared = activate(mm("ffn_up_shexp.weight", x));
         auto * y = split.combine(w("ffn_down_shexp.weight"), shared, w("ffn_latent_up.weight"), latent);
-        return {y, ids, norm, scaled};
+        return {y, ids, norm, scaled, latent, projected};
     }
 
 };

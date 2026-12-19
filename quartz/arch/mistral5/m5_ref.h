@@ -113,12 +113,16 @@ inline void ref_route_row(activations * b, const ref_layer & l, const hparams & 
     ref_weights<<<1, USED>>>(b->prob, b->ids, hp.expert_scale, b->norm_weight, b->scaled_weight);
 }
 
+template<bool Prefill = false>
 inline void ref_experts_row(activations * b, const ref_layer & l, exchange_row * x) {
+    constexpr auto up = Prefill ? order::expert_prefill : order::expert_up;
+    constexpr auto down = Prefill ? order::expert_prefill : order::expert_down;
+    constexpr int group = Prefill ? 32 : 1;
     ref_quantize<<<LATENT / 32, 32>>>(b->latent, &b->input);
-    ref_expert<false><<<dim3(LOCAL_EXP, USED), 8>>>(l.exp_up, b->ids, &b->input, b->exp_up);
+    ref_expert<false, up><<<dim3(LOCAL_EXP/group, USED), 8*group>>>(l.exp_up, b->ids, &b->input, b->exp_up);
     ref_dense_activation<<<USED, WAVE>>>(b->exp_up, LOCAL_EXP);
     ref_quantize<<<dim3(LOCAL_EXP / 32, USED), 32>>>(b->exp_up, b->exp_input);
-    ref_expert<true><<<dim3(LATENT, USED), 8>>>(l.exp_down, b->ids, b->exp_input, b->exp_down);
+    ref_expert<true, down><<<dim3(LATENT/group, USED), 8*group>>>(l.exp_down, b->ids, b->exp_input, b->exp_down);
     ref_expert_sum<<<1, WAVE>>>(b->exp_down, b->scaled_weight, x->part);
 }
 

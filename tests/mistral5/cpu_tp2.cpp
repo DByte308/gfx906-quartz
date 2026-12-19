@@ -5,7 +5,8 @@
        -L"$p0/cpu/bin" -Wl,-rpath,"$p0/cpu/bin" -lggml-cpu -lggml-base -o build/cpu_tp2
    timeout -k 3s 275s build/cpu_tp2 model.gguf ~/quartz-ref/mistral5/r0 taps boundary
 
-   Use --chunk for a WY and online MQA prompt followed by sequential decisions.
+   Use --chunk for WY, online MQA and ordered MXFP4 during prefill.
+   Subsequent decisions use the sequential decode orders.
    One prompt per process. Each block consumes the full causal history
    in one CPU graph, retaining only its output streams for the next block.
    The only inputs to inference are the GGUF and the two ID files.
@@ -117,7 +118,7 @@ struct forward : block_graph {
         streams = write(streams, "hc_attn_mix.weight", "hc_attn_write.weight", attn);
         if (find("ffn_norm.weight")) {
             x = read(streams, "hc_ffn_read.weight", "ffn_norm.weight");
-            auto * ff = shortcut ? moe(x, shortcut).update :
+            auto * ff = shortcut ? moe(x, shortcut, prefill).update :
                 split.project(w("ffn_down.weight"), activate(mm("ffn_up.weight", x)));
             streams = write(streams, "hc_ffn_mix.weight", "hc_ffn_write.weight", ff);
         }

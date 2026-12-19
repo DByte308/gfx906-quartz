@@ -2,8 +2,11 @@
    p0=$HOME/projects/mxfp4-mi50/build/nemo/model/p0
    g++ -O2 -std=c++17 -ffp-contract=off -rdynamic -I"$p0/llama/ggml/include" -I"$p0/llama/ggml/src/ggml-cpu" tests/mistral5/r1_replay.cpp \
        -L"$p0/cpu/bin" -Wl,-rpath,"$p0/cpu/bin" -lggml-cpu -lggml-base -o build/r1_replay
-   build/r1_replay model.gguf /path/to/QZ_M5_TAP [--mqa | --gdp | --qa0 | --boundary | --whole-block0]
+   build/r1_replay model.gguf /path/to/QZ_M5_TAP [--moe | --mqa | --gdp | --qa0 | --boundary | --whole-block0]
 
+   --moe replays all 29 rows of each routed sublayer from a single
+   qa0 chunk. Capture with QZ_M5_MOE_TAP=1 QZ_M5_MOE_MODE=r1
+   QZ_M5_GDP_MODE=r1 QZ_M5_DSA_MODE=r1 QZ_M5_TAP=dir r1_run model.gguf qa0.i32
    --mqa expects qa0/ and boundary/ below the tap directory, captured
    with QZ_M5_DSA_TAP=1 QZ_M5_DSA_MODE=check and qz_generate(max_new=1).
    Prefill all 29 qa0 tokens. For boundary append the first eight forced
@@ -126,7 +129,7 @@ struct replay : block_graph {
     }
 
     tensor * routed_ffn(tensor * x, tensor * routed) {
-        auto result = moe(x, routed);
+        auto result = moe(x, routed, online ? 1 : 0);
         check("ffn_moe_topk", result.ids);
         check("ffn_moe_weights_norm", result.norm);
         check("ffn_moe_weights_scaled", result.scaled);
@@ -167,6 +170,29 @@ struct replay : block_graph {
         for (auto & [name, t] : checks) verify(name, t);
     }
 
+    void moe_chunk() {
+        // Rebuild the shortcut from the pre-mixer streams and the
+        // shared expert input from the post-mixer streams.
+        auto residual = [&](const char * name) {
+            auto * raw = input(name, D, 3, tokens);
+            return ggml_cont_2d(ctx, ggml_permute(ctx, raw, 1, 0, 2, 3), 3, D*tokens);
+        };
+        auto * shortcut = read(residual("moe_before"), "hc_moe_read.weight", "ffn_pre_exp_norm.weight");
+        check("moe_shortcut", shortcut);
+        auto * streams = residual("moe_in");
+        auto * x = read(streams, "hc_ffn_read.weight", "ffn_norm.weight");
+        auto result = moe(x, shortcut, tokens);
+        check("moe_projected", result.projected);
+        check("moe_ids", result.ids);
+        check("moe_norm", result.norm);
+        check("moe_scaled", result.scaled);
+        check("moe_latent", result.latent);
+        check("moe_update", result.update);
+        streams = write(streams, "hc_ffn_mix.weight", "hc_ffn_write.weight", result.update);
+        check("moe_out", ggml_permute(ctx, ggml_reshape_3d(ctx, streams, 3, D, tokens), 1, 0, 2, 3));
+        run();
+    }
+
     void chunk() {
         // Full TP2 input at the start of the prompt. Build every row
         // independently of the GPU's projections, factors and state.
@@ -185,7 +211,7 @@ struct replay : block_graph {
         streams = write(streams, "hc_attn_mix.weight", "hc_attn_write.weight", attn);
         if (find("ffn_norm.weight")) {
             x = read(streams, "hc_ffn_read.weight", "ffn_norm.weight");
-            auto * ff = shortcut ? moe(x, shortcut).update :
+            auto * ff = shortcut ? moe(x, shortcut, tokens).update :
                 split.project(w("ffn_down.weight"), activate(mm("ffn_up.weight", x)));
             streams = write(streams, "hc_ffn_mix.weight", "hc_ffn_write.weight", ff);
         }
@@ -224,13 +250,14 @@ struct replay : block_graph {
 } // namespace
 
 int main(int argc, char ** argv) {
+    const bool moe = argc == 4 && !std::strcmp(argv[3], "--moe");
     const bool mqa = argc == 4 && !std::strcmp(argv[3], "--mqa");
     const bool gdp = argc == 4 && !std::strcmp(argv[3], "--gdp");
     const bool qa0 = argc == 4 && !std::strcmp(argv[3], "--qa0");
     const bool control = argc == 4 && !std::strcmp(argv[3], "--whole-block0");
     const bool boundary = argc == 4 && !std::strcmp(argv[3], "--boundary");
-    if (argc < 3 || argc > 4 || (argc == 4 && !control && !boundary && !qa0 && !gdp && !mqa)) {
-        std::fprintf(stderr, "usage: r1_replay model.gguf tap-dir [--mqa | --gdp | --qa0 | --boundary | --whole-block0]\n");
+    if (argc < 3 || argc > 4 || (argc == 4 && !control && !boundary && !qa0 && !gdp && !mqa && !moe)) {
+        std::fprintf(stderr, "usage: r1_replay model.gguf tap-dir [--moe | --mqa | --gdp | --qa0 | --boundary | --whole-block0]\n");
         return 2;
     }
     try {
@@ -262,12 +289,23 @@ int main(int argc, char ** argv) {
                         blocks, std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count());
             return 0;
         }
-        if (gdp) {
+        if (gdp || moe) {
             for (int i = 0; i < 40; ++i) {
                 replay r(file, string(argv[2]) + "/qa0.0.", i, 29, false, 29);
-                if (!r.find("ssm_conv1d.weight")) continue;
-                r.chunk();
+                if (moe) {
+                    if (!r.find("ffn_up_exps.weight")) continue;
+                    r.moe_chunk();
+                } else {
+                    if (!r.find("ssm_conv1d.weight")) continue;
+                    r.chunk();
+                }
                 ++blocks;
+            }
+            if (moe) {
+                if (blocks != 28) throw mismatch("expected 28 routed blocks");
+                std::printf("PASS %d MoE blocks, 29 rows, IDs, weights, latents, updates and residuals bit-exact in %.3f s\n",
+                            blocks, std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count());
+                return 0;
             }
             if (blocks != 32) throw mismatch("expected 32 GDP blocks");
             std::printf("PASS %d GDP blocks, 29 rows, all heads, histories, states and residuals bit-exact in %.3f s\n",

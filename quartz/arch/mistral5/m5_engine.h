@@ -62,6 +62,16 @@ struct head_result { ref_choice local, merged; };
 // A live index tile uses [queries][prefix through its last query].
 // Bound the ledger even for very long contexts by shrinking the row count.
 constexpr int DSA_ROWS = 128, DSA_FLOATS = DSA_ROWS * 32768;
+// One local plan for each card. A job owns at most one tile of sorted
+// assignments for one expert. Four is the minimum supported tile height.
+struct moe_job { int expert, first, count; };
+struct moe_plan {
+    static constexpr int slots = CHUNK*USED;
+    int offsets[(slots+255)/256][NE], slot[slots];
+    int count;
+    moe_job jobs[slots/4+NE];
+};
+
 struct buffers {
     activations * rows = nullptr;
     q8_input * packed = nullptr;
@@ -80,6 +90,7 @@ struct buffers {
     uint8_t * keep = nullptr;
     int32_t * index_ids = nullptr;
     router_ties * ties = nullptr;
+    moe_plan * plan = nullptr;
     head_result * winner = nullptr;
 
     // One list drives arena planning, allocation and cleanup, including
@@ -111,6 +122,7 @@ struct buffers {
             f(dsa_ids, DSA_ROWS * INDEX_K, "dsa-id-tile");
         }
         f(ties, NL, "router-ties");
+        f(plan, 1, "moe-plan");
         f(logits, LOCAL_VOCAB, "logits");
         f(winner, 1, "head-exchange");
     }

@@ -1,7 +1,7 @@
 // Mistral5 R1, one token and two cards. Included inside namespace m5 after
 // m5_hparams.h. Dot products and recurrent state are FP32. The RMS,
 // softmax and router sums follow the CPU's ggml_float accumulation. Only explicit
-// fmaf operations contract. Each workgroup owns one row or head.
+// fmaf operations contract.
 #pragma once
 #pragma clang fp contract(off)
 
@@ -34,8 +34,10 @@ __global__ void ref_embed(q8_matrix table, int id, float * streams) {
 }
 
 // FMA each component in stream order 0, 1, 2 (ggml-cpu three-term dot).
-__global__ void ref_read(const float * streams, const float * w, float * x) {
+__global__ void ref_read(const float * streams, const float * w, float * x, int stride = 0) {
     static_assert(order::cpu<order::hc_read>);
+    streams += blockIdx.x*stride;
+    x += blockIdx.x*stride;
     for (int i = threadIdx.x; i < D; i += blockDim.x) {
         float a = 0;
         for (int s = 0; s < HC; ++s) a = fmaf(w[s], streams[s * D + i], a);
@@ -45,8 +47,11 @@ __global__ void ref_read(const float * streams, const float * w, float * x) {
 
 // For each destination, FMA the old streams in order 0, 1, 2. Add the
 // separately rounded update product last. No destination sees a new stream.
-__global__ void ref_write(float * streams, const float * mix, const float * w, const float * update) {
+__global__ void ref_write(float * streams, const float * mix, const float * w, const float * update,
+                          int stride = 0, int update_stride = 0) {
     static_assert(order::cpu<order::hc_write>);
+    streams += blockIdx.x*stride;
+    update += blockIdx.x*update_stride;
     for (int i = threadIdx.x; i < D; i += blockDim.x) {
         float next[HC];
         for (int s = 0; s < HC; ++s) {
@@ -62,8 +67,11 @@ __global__ void ref_write(float * streams, const float * mix, const float * w, c
 // ggml_float (double). Round the mean to FP32 before adding epsilon.
 // Multiply x by 1/sqrt(mean+eps), then by its learned weight.
 // For Q/K use llama.cpp's L2 form: RMS(eps/n), then multiply by 1/sqrt(n).
-__global__ void ref_norm(const float * x, float * y, int n, float eps, const float * weight) {
+__global__ void ref_norm(const float * x, float * y, int n, float eps, const float * weight,
+                         int src_stride = 0, int dst_stride = 0) {
     static_assert(order::cpu<order::rms_sum>);
+    x += blockIdx.y*src_stride;
+    y += blockIdx.y*dst_stride;
     const int base = blockIdx.x * n;
     double ss = 0;
     for (int i = threadIdx.x; i < n; i += WAVE) {
@@ -330,8 +338,8 @@ __device__ inline float ref_relu_tanh(float x) {
 
 // Per dense, shared or routed feature: divide by 16, apply positive
 // tanh, multiply by 16, then square. One independent row per block.
-__global__ void ref_dense_activation(float * x, int n) {
-    x += blockIdx.x * n;
+__global__ void ref_dense_activation(float * x, int n, int stride = 0) {
+    x += blockIdx.x * n + blockIdx.y*stride;
     for (int i = threadIdx.x; i < n; i += blockDim.x) {
         const float t = 16.f * ref_relu_tanh(x[i] / 16.f);
         x[i] = t * t;
@@ -583,14 +591,18 @@ __device__ inline float ref_exponent(uint8_t e) {
     return __uint_as_float(e < 2 ? 0x00200000u << e : (uint32_t(e) - 1) << 23);
 }
 
-// One block per selected expert and output row. In each 32-weight group,
-// lane j takes positions 4*j..4*j+3 (low nibble first half, high second).
-// Accumulate exact four-term dots by FP32 FMA into separate even/odd group
-// sums, add even + odd, then XOR-add 4,2,1 as in ggml_vec_dot_mxfp4_q8_0.
+// Eight lanes per output. In each group of 32, lane j takes positions
+// 4*j..4*j+3 (low nibble first half, high second). For decode, FMA the
+// exact four-term dots into separate even/odd group sums, add even + odd,
+// then XOR-add 4,2,1 as in ggml_vec_dot_mxfp4_q8_0. For ordered prefill,
+// XOR-add before scaling, then FMA into a single accumulator per output.
 template<bool Down, order::kind O = Down ? order::expert_down : order::expert_up>
 __global__ void ref_expert(mx_matrix w, const int32_t * ids, const q8_input * inputs, float * out) {
-    static_assert(order::cpu<O>);
-    const int r = blockIdx.y, row = blockIdx.x, lane = threadIdx.x;
+    constexpr bool ordered = O == order::kind::block32_fma;
+    static_assert(ordered || order::cpu<O>);
+    const int r = blockIdx.y, lane = threadIdx.x % 8;
+    const int row = (blockIdx.x*blockDim.x + threadIdx.x)/8;
+    if (row >= w.rows) return;
     const q8_input & a = inputs[Down ? r : 0];
     const int groups = w.cols / 32;
     const int start = (ids[r] * w.rows + row) * groups;
@@ -602,11 +614,17 @@ __global__ void ref_expert(mx_matrix w, const int32_t * ids, const q8_input * in
             const int code = j < 16 ? pair & 15 : pair >> 4;
             dot += float(ref_low2[code]) * float(a.values[g * 32 + j]);
         }
+        if constexpr (ordered)
+            for (int step = 4; step; step /= 2) dot += __shfl_xor(dot, step, 8);
         const float scale = ref_exponent(w.exponents[start + g]) * a.scales[g];
-        sums[g & 1] = fmaf(dot, scale, sums[g & 1]);
+        const int bank = ordered ? 0 : g & 1;
+        sums[bank] = fmaf(dot, scale, sums[bank]);
     }
-    float x = sums[0] + sums[1];
-    for (int step = 4; step; step /= 2) x += __shfl_xor(x, step, 8);
+    float x = sums[0];
+    if constexpr (!ordered) {
+        x += sums[1];
+        for (int step = 4; step; step /= 2) x += __shfl_xor(x, step, 8);
+    }
     if (!lane) out[r * w.rows + row] = x;
 }
 
