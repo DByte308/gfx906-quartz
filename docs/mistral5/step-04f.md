@@ -45,8 +45,8 @@ unchanged), `m5_prefill.h`, and `m5_order.h` if a fusion moves a rounding point.
 Decode (stage 5) and HIP graphs for decode.
 
 ### Rules
-GPU protocol as before: stop `nemochonk-hold`, wait for VRAM to clear, always restore with
-`bash build/nemo/model/restore.sh` from `/home/iacopo/projects/mxfp4-mi50` and confirm loaded.
+GPU use: the MI50s are free (no `nemochonk-hold` any more). Use them when needed, leave them
+empty after; restore nothing. Load the model once per step and run all GPU gates in that process.
 110 W. Local commits only, no attribution lines, every test under 5 minutes.
 
 ### Report back (append below)

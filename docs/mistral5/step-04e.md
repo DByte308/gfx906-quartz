@@ -14,6 +14,19 @@ The 28 MoE layers run the whole chunk on the GPU:
 - the weighted sum in router rank order, `ffn_routed_norm`, latent up (split, 04b) and the shared
   expert.
 
+### First: define the router's tie-break (a bug fix, before any MoE kernel)
+Step 04d hit R1's router tie guard: equal biased scores at the top-10 cutoff (layer 18 at 2,045
+rows; layer 4 at 32K). Routing currently has no defined order for ties, so R1 stops.
+- Find what llama.cpp does: `ggml_top_k` / argsort in `ggml-cpu` at `574eca8`. Is its order on
+  equal keys defined and deterministic, and which expert wins?
+- If it is deterministic, R1, the fast path and both CPU tools follow it exactly. If it is not
+  (an unstable sort), use **lower expert ID wins** everywhere and document that this is our
+  rule, not llama.cpp's.
+- Replace the guard's abort with that rule. Keep a counter of ties seen, for the report.
+- **Gate:** a constructed router input with ties at the cutoff and inside the top 10 gives the
+  same IDs and weights in R1, the fast kernel and the CPU tool. The 2,045-row boundary run and
+  the 32K timing run from 04d now complete.
+
 ### Work in
 The `mistral5` worktree: `m5_mxfp4.h` (new), `m5_prefill.h`, `m5_order.h`, R1, and the CPU tools.
 
@@ -59,8 +72,8 @@ activation 34.5, shared quantization and vector packing 31.4, paired MMQ tiles 2
 The exchange kernels (04f), decode dispatch, MoE batches > 2,048, expert placement.
 
 ### Rules
-GPU protocol as before: stop `nemochonk-hold`, wait for VRAM to clear, always restore with
-`bash build/nemo/model/restore.sh` from `/home/iacopo/projects/mxfp4-mi50` and confirm loaded.
+GPU use: the MI50s are free (no `nemochonk-hold` any more). Use them when needed, leave them
+empty after; restore nothing. Load the model once per step and run all GPU gates in that process.
 110 W. Exchange rule. Local commits only, no attribution lines, every test under 5 minutes.
 
 ### Report back (append below)
