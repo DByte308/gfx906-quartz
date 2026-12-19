@@ -263,12 +263,78 @@ inline void wy_prefill(tensor * dst, int ith, int nth, void *) {
     }
 }
 
+// Ask the pinned CPU library for an AVX2 vector of exponentials (including
+// the old maximum). The online denominator has its own FP32 reduction.
+extern "C" double ggml_vec_soft_max_f32(int, float *, const float *, float);
+
+inline void prefill_index(tensor * dst, int ith, int nth, void *) {
+    static_assert(order::index_prefill == order::kind::serial_fma && order::cpu<order::index_sum>);
+    const int n = dst->ne[0], m = dst->ne[1];
+    auto * keys = static_cast<const ggml_fp16_t *>(dst->src[1]->data);
+    for (int j = ith; j < m*n; j += nth) {
+        const int t = j/n, p = j%n;
+        const float * q = ggml_get_data_f32(dst->src[0])+t*IDX_HEADS*IDX_DIM;
+        const float * w = ggml_get_data_f32(dst->src[2])+t*IDX_HEADS;
+        float k[IDX_DIM], score = 0;
+        ggml_fp16_to_fp32_row(keys+p*IDX_DIM, k, IDX_DIM);
+        for (int h = 0; h < IDX_HEADS; ++h) {
+            float dot = 0;
+            for (int i = 0; i < IDX_DIM; ++i) dot = std::fma(q[h*IDX_DIM+i], k[i], dot);
+            score += std::max(0.f, dot)*w[h];
+        }
+        ggml_get_data_f32(dst)[j] = score + ggml_get_data_f32(dst->src[3])[j];
+    }
+}
+
+inline void online_attention(tensor * dst, int ith, int nth, void * data) {
+    static_assert(order::mqa_prefill == order::kind::online_f32 && order::online_keys == 4);
+    const int start = *static_cast<const int *>(data);
+    auto * keys = static_cast<const ggml_fp16_t *>(dst->src[1]->data);
+    auto * values = static_cast<const ggml_fp16_t *>(dst->src[2]->data);
+    for (int j = ith; j < dst->ne[1]*HQ; j += nth) {
+        const int t = j/HQ, len = start+t+1, n = std::min(len, TOP_K);
+        auto * q = ggml_get_data_f32(dst->src[0]) + j*HD;
+        auto * y = ggml_get_data_f32(dst) + j*HD;
+        std::fill_n(y, HD, 0.f);
+        auto * ids = len > TOP_K ? static_cast<const int32_t *>(dst->src[3]->data)
+                                    + (t-std::max(0, TOP_K-start))*TOP_K : nullptr;
+        float hi = -INFINITY, sum = 0;
+        for (int base = 0; base < n; base += 4) {
+            float x[8] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY, hi}, prob[8];
+            const int count = std::min(4, n-base);
+            for (int r = 0; r < count; ++r) {
+                const int p = ids ? ids[base+r] : base+r;
+                float k[HD], a[32] = {};
+                ggml_fp16_to_fp32_row(keys+p*HD, k, HD);
+                for (int i = 0; i < HD; ++i) a[i%32] = std::fma(q[i], k[i], a[i%32]);
+                for (int i = 0; i < 32; i += 2) a[i] += a[i+1];
+                for (int step = 16; step >= 2; step /= 2)
+                    for (int i = 0; i < step; i += 2) a[i] += a[i+step];
+                x[r] = a[0]*(1.f/16.f);
+                hi = std::max(hi, x[r]);
+            }
+            ggml_vec_soft_max_f32(8, prob, x, hi);
+            const float scale = prob[4];
+            sum = std::fma(scale, sum, (prob[0]+prob[2])+(prob[1]+prob[3]));
+            for (int d = 0; d < HD; ++d) y[d] *= scale;
+            for (int r = 0; r < count; ++r) {
+                const int p = ids ? ids[base+r] : base+r;
+                float v[HD];
+                ggml_fp16_to_fp32_row(values+p*HD, v, HD);
+                for (int d = 0; d < HD; ++d) y[d] = std::fma(v[d], prob[r], y[d]);
+            }
+        }
+        const float inv = 1.f/sum;
+        for (int d = 0; d < HD; ++d) y[d] *= inv;
+    }
+}
+
 // One block at a time. The caller supplies the starting GDP state and
 // history, and provides either a saved cache prefix or a causal batch.
 struct block_graph {
     const model & file;
     string block;
-    int tokens;
+    int tokens, mqa_start = 0;
     context arena;
     ggml_context * ctx;
     tp2 split;
@@ -404,22 +470,41 @@ struct block_graph {
     tensor * index_key(tensor * x) {
         return index_norm(mm("indexer.attn_k.weight", x), "indexer.k_norm.weight", "indexer.k_norm.bias");
     }
-    tensor * index_scores(tensor * x, tensor * keys, tensor * mask) {
+    tensor * index_scores(tensor * x, tensor * keys, tensor * mask, bool online = false) {
         static_assert(order::cpu<order::index_dot, order::index_sum>);
         auto * q = index_norm(x, "indexer.q_norm.weight", "indexer.q_norm.bias");
         q = ggml_reshape_4d(ctx, mm("indexer.attn_q_b.weight", q), IDX_DIM, IDX_HEADS, x->ne[1], 1);
         keys = ggml_reshape_4d(ctx, keys, IDX_DIM, 1, keys->ne[1], 1);
         auto * weights = ggml_scale(ctx, mm<order::index_proj>("indexer.proj.weight", x), 1.f/std::sqrt(float(IDX_DIM * IDX_HEADS)));
+        if (online) {
+            tensor * args[] = {q, keys, weights, mask};
+            return ggml_custom_4d(ctx, GGML_TYPE_F32, keys->ne[2], x->ne[1], 1, 1, args, 4,
+                                  prefill_index, GGML_N_TASKS_MAX, nullptr);
+        }
         return ggml_lightning_indexer(ctx, q, keys, weights, ggml_cast(ctx, mask, GGML_TYPE_F16));
     }
 
-    tensor * attention(tensor * x, tensor * k, tensor * v, tensor * mask) {
+    tensor * attention(tensor * x, tensor * k, tensor * v, tensor * mask,
+                       int prefill = 0, int start = 0, tensor * ids = nullptr) {
         static_assert(order::cpu<order::attention_dot, order::softmax_sum, order::attention_value>);
-        auto * q = ggml_reshape_3d(ctx, mm("attn_q.weight", x), HD, HQ, tokens);
+        auto * q = mm("attn_q.weight", x);
+        tensor * prompt = nullptr;
+        if (prefill) {
+            if (start+prefill > TOP_K && !ids) throw std::runtime_error("missing sparse prefill IDs");
+            mqa_start = start;
+            tensor * args[] = {q, k, v, ids};
+            prompt = ggml_custom_4d(ctx, GGML_TYPE_F32, HD*HQ, prefill, 1, 1, args, ids ? 4 : 3,
+                                    online_attention, GGML_N_TASKS_MAX, &mqa_start);
+            if (prefill == tokens) return prompt;
+            q = ggml_view_2d(ctx, q, HD*HQ, tokens-prefill, q->nb[1], prefill*q->nb[1]);
+            mask = ggml_view_2d(ctx, mask, k->ne[1], tokens-prefill, mask->nb[1], prefill*mask->nb[1]);
+        }
+        q = ggml_reshape_3d(ctx, q, HD, HQ, tokens-prefill);
         q = ggml_cont(ctx, ggml_permute(ctx, q, 0, 2, 1, 3));
         auto * probs = ggml_soft_max_ext(ctx, ggml_mul_mat(ctx, k, q), mask, 1.f/std::sqrt(float(HD)), 0.f);
         auto * out = ggml_mul_mat(ctx, ggml_cont(ctx, ggml_transpose(ctx, v)), probs);
-        return ggml_cont_2d(ctx, ggml_permute(ctx, out, 0, 2, 1, 3), HD*HQ, tokens);
+        auto * tail = ggml_cont_2d(ctx, ggml_permute(ctx, out, 0, 2, 1, 3), HD*HQ, tokens-prefill);
+        return prompt ? ggml_concat(ctx, prompt, tail, 1) : tail;
     }
 
     tensor * activate(tensor * up) {

@@ -59,6 +59,9 @@ struct activations {
 struct exchange_row { float part[D], update[D]; };
 struct head_result { ref_choice local, merged; };
 
+// A live index tile uses [queries][prefix through its last query].
+// Bound the ledger even for very long contexts by shrinking the row count.
+constexpr int DSA_ROWS = 128, DSA_FLOATS = DSA_ROWS * 32768;
 struct buffers {
     activations * rows = nullptr;
     q8_input * packed = nullptr;
@@ -72,13 +75,15 @@ struct buffers {
     float (*state)[NS] = nullptr, (*history)[NH] = nullptr;
     __half (*keys)[HD] = nullptr, (*values)[HD] = nullptr, (*index_keys)[IDX_DIM] = nullptr;
     float * scores = nullptr, * index_scores = nullptr, * logits = nullptr;
+    float * dsa_scores = nullptr;
+    int32_t * dsa_ids = nullptr;
     uint8_t * keep = nullptr;
     int32_t * index_ids = nullptr;
     int * tied_layer = nullptr;
     head_result * winner = nullptr;
 
     // One list drives arena planning, allocation and cleanup, including
-    // partially initialized cards. Attention scratch serves one query at a time.
+    // partially initialized cards. Decode keeps its own one-row scratch.
     template<class F>
     void visit(int ctx, F f) {
         // The dense matvec/GEMM panels include the final padded tile.
@@ -101,6 +106,10 @@ struct buffers {
         f(index_scores, ctx, "index-scores");
         f(keep, ctx, "index-mask");
         f(index_ids, INDEX_K, "index-top-k");
+        if (ctx > INDEX_K) {
+            f(dsa_scores, std::min<int64_t>(int64_t(DSA_ROWS)*ctx, std::max(ctx, DSA_FLOATS)), "dsa-score-tile");
+            f(dsa_ids, DSA_ROWS * INDEX_K, "dsa-id-tile");
+        }
         f(tied_layer, 1, "router-tie");
         f(logits, LOCAL_VOCAB, "logits");
         f(winner, 1, "head-exchange");

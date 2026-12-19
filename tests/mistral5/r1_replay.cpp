@@ -2,8 +2,13 @@
    p0=$HOME/projects/mxfp4-mi50/build/nemo/model/p0
    g++ -O2 -std=c++17 -ffp-contract=off -rdynamic -I"$p0/llama/ggml/include" -I"$p0/llama/ggml/src/ggml-cpu" tests/mistral5/r1_replay.cpp \
        -L"$p0/cpu/bin" -Wl,-rpath,"$p0/cpu/bin" -lggml-cpu -lggml-base -o build/r1_replay
-   build/r1_replay model.gguf /path/to/QZ_M5_TAP [--gdp | --qa0 | --boundary | --whole-block0]
+   build/r1_replay model.gguf /path/to/QZ_M5_TAP [--mqa | --gdp | --qa0 | --boundary | --whole-block0]
 
+   --mqa expects qa0/ and boundary/ below the tap directory, captured
+   with QZ_M5_DSA_TAP=1 QZ_M5_DSA_MODE=check and qz_generate(max_new=1).
+   Prefill all 29 qa0 tokens. For boundary append the first eight forced
+   IDs to the 2046-token prompt and set QZ_M5_TEST_CHUNK=2045, leaving
+   three dense and six sparse rows in the tapped chunk.
    --gdp checks all 29 rows of every qa0 GDP block using the taps from
    QZ_M5_GDP_MODE=r1 QZ_M5_GDP_TAP=1 QZ_M5_TAP=dir r1_run model.gguf qa0.i32
    Default: the three short prompts. --qa0 replays qa0 rows 0 through 8.
@@ -20,6 +25,7 @@ using namespace cpu_tp2;
 struct replay : block_graph {
     string prefix;
     int layer, length;
+    bool online = false;
     vector<std::pair<string, tensor *>> checks;
 
     replay(const model & file, const string & row, int i, int length, bool control = false, int n = 1)
@@ -71,13 +77,14 @@ struct replay : block_graph {
         auto * mask = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n);
         for (int j = 0; j < n; ++j) ggml_get_data_f32(mask)[j] = j < length ? 0.f : -INFINITY;
         auto * keys = cache("indexer_key", index_key(x), n);
-        if (length <= TOP_K) return mask;
-        auto * scores = index_scores(x, keys, mask);
+        if (length <= TOP_K) return online ? nullptr : mask;
+        auto * scores = index_scores(x, keys, mask, online);
         run(scores);
         verify(path("indexer_score", layer), ggml_view_1d(ctx, scores, length, 0));
         auto * ids = select(ggml_get_data_f32(scores), length);
         verify(path("indexer_top_k", layer), ids);
 
+        if (online) return ids;
         // build_top_k_mask preserves the original positions and padding.
         auto * sparse = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n);
         std::fill_n(ggml_get_data_f32(sparse), n, -INFINITY);
@@ -92,7 +99,30 @@ struct replay : block_graph {
         const int n = (length + 255) / 256 * 256;
         auto * k = cache("key", mm("attn_k.weight", x), n);
         auto * v = cache("value", mm("attn_v.weight", x), n);
-        return attention(x, k, v, indexer(x, n));
+        auto * selection = indexer(x, n);
+        if (!online) return attention(x, k, v, selection);
+        auto * heads = attention(x, k, v, nullptr, 1, length-1, selection);
+        check("mqa_heads", heads);
+        return heads;
+    }
+
+    double online_replay() {
+        online = true;
+        execute();
+        // This is the *same* R1 query and cache, with the ID list already
+        // verified against an independent CPU order statistic in indexer().
+        vector<float> a(HD*HQ), b(HD*HQ);
+        load(path("mqa_heads", layer), a.data(), a.size()*sizeof(float));
+        load(path("two_pass", layer), b.data(), b.size()*sizeof(float));
+        double aa = 0, bb = 0, ab = 0;
+        for (int j = 0; j < HD*HQ; ++j) {
+            aa += double(a[j])*a[j];
+            bb += double(b[j])*b[j];
+            ab += double(a[j])*b[j];
+        }
+        const double cosine = ab/std::sqrt(aa*bb);
+        if (!(cosine >= 0.999999)) throw mismatch(path("two_pass", layer)+" cosine "+to_string(cosine));
+        return cosine;
     }
 
     tensor * routed_ffn(tensor * x, tensor * routed) {
@@ -194,12 +224,13 @@ struct replay : block_graph {
 } // namespace
 
 int main(int argc, char ** argv) {
+    const bool mqa = argc == 4 && !std::strcmp(argv[3], "--mqa");
     const bool gdp = argc == 4 && !std::strcmp(argv[3], "--gdp");
     const bool qa0 = argc == 4 && !std::strcmp(argv[3], "--qa0");
     const bool control = argc == 4 && !std::strcmp(argv[3], "--whole-block0");
     const bool boundary = argc == 4 && !std::strcmp(argv[3], "--boundary");
-    if (argc < 3 || argc > 4 || (argc == 4 && !control && !boundary && !qa0 && !gdp)) {
-        std::fprintf(stderr, "usage: r1_replay model.gguf tap-dir [--gdp | --qa0 | --boundary | --whole-block0]\n");
+    if (argc < 3 || argc > 4 || (argc == 4 && !control && !boundary && !qa0 && !gdp && !mqa)) {
+        std::fprintf(stderr, "usage: r1_replay model.gguf tap-dir [--mqa | --gdp | --qa0 | --boundary | --whole-block0]\n");
         return 2;
     }
     try {
@@ -207,6 +238,30 @@ int main(int argc, char ** argv) {
         ggml_cpu_init();
         model file(argv[1]);
         int blocks = 0, heads = 0;
+        if (mqa) {
+            for (bool longer : {false, true}) {
+                const string name = longer ? "boundary" : "qa0";
+                const int count = longer ? 9 : 29, first = longer ? 2046 : 1;
+                int layers = 0;
+                for (int i = 0; i < 40; ++i) {
+                    if (replay(file, "", i, 1).find("ssm_conv1d.weight")) continue;
+                    double worst = 1;
+                    for (int row = 0; row < count; ++row) {
+                        const string prefix = string(argv[2])+"/"+name+"/generate."+to_string(row)+".";
+                        replay r(file, prefix, i, first+row);
+                        worst = std::min(worst, r.online_replay());
+                    }
+                    std::printf("%s block %d: %d rows exact, minimum online/two-pass cosine %.13f\n",
+                                name.c_str(), i, count, worst);
+                    ++layers;
+                    blocks += count;
+                }
+                if (layers != 8) throw mismatch("expected eight MQA blocks");
+            }
+            std::printf("PASS %d MQA block rows bit-exact including FP16 writes, scores, ordered IDs, heads and residuals in %.3f s\n",
+                        blocks, std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count());
+            return 0;
+        }
         if (gdp) {
             for (int i = 0; i < 40; ++i) {
                 replay r(file, string(argv[2]) + "/qa0.0.", i, 29, false, 29);

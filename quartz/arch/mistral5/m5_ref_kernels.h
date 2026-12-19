@@ -364,8 +364,10 @@ __global__ void ref_store_kv(ref_kv cache, int pos, const float * k, const float
 // time (4,2,1), summing groups in order in double. Round the variance,
 // then apply the scale, learned gain and bias as three separate operations.
 __global__ void ref_layer_norm(const float * x, float * y, int n, float eps,
-                               const float * weight, const float * bias) {
+                               const float * weight, const float * bias, int stride = 0) {
     static_assert(order::cpu<order::layer_norm>);
+    x += blockIdx.x * stride;
+    y += blockIdx.x * stride;
     double sum = 0;
     for (int i = threadIdx.x; i < n; i += WAVE) {
         const float v = x[i];

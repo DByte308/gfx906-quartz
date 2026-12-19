@@ -200,7 +200,7 @@ struct ref_engine : engine {
         M5_HIP(hipMemcpy(b.data(), x1, n * sizeof(T), hipMemcpyDeviceToHost));
         if (memcmp(a.data(), b.data(), n * sizeof(T)))
             throw std::runtime_error(std::string(name) + "-" + std::to_string(i) + " differs across cards at row " + std::to_string(row));
-        if (traced(row)) save(row, i, name, a);
+        if (traced(row) || qz_env_on("QZ_M5_DSA_TAP")) save(row, i, name, a);
     }
 
     // Both snapshots use exactly the same joined layout. Capture the old
@@ -225,7 +225,7 @@ struct ref_engine : engine {
         save(row, i, before ? "history_in" : "conv_input", history);
     }
 
-    void mixer_taps(int row, int i, int pos) {
+    void mixer_taps(int row, int i, int pos, int slot = 0, int stride = 0) {
         replicated(row, i, "attn_norm", card[0].b->xn, card[1].b->xn, D);
         if (hp.layers[i].recurrent()) {
             recurrent_taps(row, i, false);
@@ -238,8 +238,10 @@ struct ref_engine : engine {
             replicated(row, i, "value", a.value[0], b.value[0], (pos + 1) * HD);
             replicated(row, i, "indexer_key", a.index[0], b.index[0], (pos + 1) * IDX_DIM);
             if (pos + 1 > INDEX_K) {
-                replicated(row, i, "indexer_score", card[0].index_scores, card[1].index_scores, pos + 1);
-                replicated(row, i, "indexer_top_k", card[0].index_ids, card[1].index_ids, INDEX_K);
+                auto scores = [&](engine_card & k) { return stride ? k.dsa_scores+slot*stride : k.index_scores; };
+                auto ids = [&](engine_card & k) { return stride ? k.dsa_ids+slot*INDEX_K : k.index_ids; };
+                replicated(row, i, "indexer_score", scores(card[0]), scores(card[1]), pos + 1);
+                replicated(row, i, "indexer_top_k", ids(card[0]), ids(card[1]), INDEX_K);
             }
         }
     }
@@ -429,4 +431,63 @@ inline void ref_gdp_chunk(engine_card & k, const ref_layer & l, const hparams & 
         ref_wy_step<<<dim3(HEADS, V), STATE>>>(k.wy[t/WY], l.state, k.rows, len, t-skip, last || len == WY);
     }
     for (int t = 0; t < m; ++t) ref_gdp_finish(k.rows+t, l, hp);
+}
+
+// Prefill-only R1. One thread per visible key, no matrix tiles. The
+// indexer accumulates each head left-to-right before weighting its ReLU.
+__global__ void ref_prefill_index(ref_kv cache, const activations * b, int n, float * scores) {
+    static_assert(order::index_prefill == order::kind::serial_fma && order::cpu<order::index_sum>);
+    const int p = blockIdx.x * blockDim.x + threadIdx.x;
+    if (p >= n) return;
+    float score = 0;
+    for (int h = 0; h < IDX_HEADS; ++h) {
+        float dot = 0;
+        for (int i = 0; i < IDX_DIM; ++i)
+            dot = fmaf(b->index_query[h*IDX_DIM+i], __half2float(cache.index[p][i]), dot);
+        score += fmaxf(dot, 0.f) * b->index_weight[h];
+    }
+    scores[p] = score + 0.f;
+}
+
+// R1 owns one query head per workgroup. Four 32-thread dots feed LDS.
+// Thread zero performs the online recurrence explicitly. The other
+// threads accumulate two independent value dimensions in list order.
+__global__ void ref_online(ref_kv cache, const activations * rows, const int32_t * ids,
+                           int start, float * out) {
+    static_assert(order::mqa_prefill == order::kind::online_f32 && order::online_keys == 4);
+    const int h = blockIdx.x, t = blockIdx.y, j = threadIdx.x, lane = j%32;
+    const int n = ids ? INDEX_K : start+t+1;
+    if (ids) ids += t*INDEX_K;
+    __shared__ float prob[4], scale, inv;
+    float hi = -INFINITY, sum = 0, y[2] = {};
+    for (int base = 0; base < n; base += 4) {
+        const int a = base + j/32;
+        const int pos = a < n ? (ids ? ids[a] : a) : 0;
+        float z = 0;
+        for (int i = lane; i < HD; i += 32)
+            z = fmaf(rows[t].query[h*HD+i], __half2float(cache.key[pos][i]), z);
+        for (int step : {1, 16, 8, 4, 2}) z += __shfl_xor(z, step, 32);
+        if (!lane) prob[j/32] = a < n ? z*(1.f/16.f) : -INFINITY;
+        __syncthreads();
+        if (!j) {
+            const float old = hi;
+            for (int r = 0; r < 4; ++r) hi = fmaxf(hi, prob[r]);
+            scale = base ? ref_vec_exp(old-hi) : 0.f;
+            for (int r = 0; r < 4; ++r) prob[r] = base+r < n ? ref_vec_exp(prob[r]-hi) : 0.f;
+            sum = fmaf(sum, scale, (prob[0]+prob[2])+(prob[1]+prob[3]));
+            if (base+4 >= n) inv = 1.f/sum;
+        }
+        __syncthreads();
+        for (int d = 0; d < 2; ++d) {
+            y[d] *= scale;
+            for (int r = 0; r < 4 && base+r < n; ++r) {
+                const int p = ids ? ids[base+r] : base+r;
+                y[d] = fmaf(__half2float(cache.value[p][j+128*d]), prob[r], y[d]);
+            }
+        }
+        __syncthreads();
+    }
+    out += t*(sizeof(activations)/sizeof(float)) + h*HD + j;
+    out[0] = y[0]*inv;
+    out[128] = y[1]*inv;
 }

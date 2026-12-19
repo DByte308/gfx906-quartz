@@ -5,7 +5,7 @@
        -L"$p0/cpu/bin" -Wl,-rpath,"$p0/cpu/bin" -lggml-cpu -lggml-base -o build/cpu_tp2
    timeout -k 3s 275s build/cpu_tp2 model.gguf ~/quartz-ref/mistral5/r0 taps boundary
 
-   Use --chunk for a WY prompt followed by sequential decisions.
+   Use --chunk for a WY and online MQA prompt followed by sequential decisions.
    One prompt per process. Each block consumes the full causal history
    in one CPU graph, retaining only its output streams for the next block.
    The only inputs to inference are the GGUF and the two ID files.
@@ -60,7 +60,7 @@ struct forward : block_graph {
         return ggml_repeat_4d(ctx, ggml_reshape_2d(ctx, emb, 1, D*tokens), 3, D*tokens, 1, 1);
     }
 
-    tensor * mqa(tensor * x) {
+    tensor * mqa(tensor * x, int prefill) {
         const int n = (tokens + 255) / 256 * 256;
         auto cache = [&](tensor * y) {
             return ggml_cast(ctx, ggml_pad(ctx, y, 0, n - tokens, 0, 0), GGML_TYPE_F16);
@@ -70,23 +70,33 @@ struct forward : block_graph {
         for (int t = 0; t < tokens; ++t)
             for (int j = 0; j < n; ++j) data[t*n+j] = j <= t ? 0.f : -INFINITY;
 
+        // Prefill consumes the ordered list directly. Decode retains its
+        // padded time axis and the original CPU indexer dot product.
+        tensor * ids = nullptr;
         if (tokens > TOP_K) {
-            // Every key comes from this block's own input. Only the last
-            // six queries need scores. Ignore padding and future positions
-            // when selecting, retaining time order in the attention dot.
-            const int count = tokens - TOP_K;
-            auto * query = ggml_view_2d(ctx, x, D, count, x->nb[1], TOP_K*x->nb[1]);
-            auto * causal = ggml_view_2d(ctx, mask, n, count, mask->nb[1], TOP_K*mask->nb[1]);
-            auto * scores = index_scores(query, cache(index_key(x)), causal);
-            run(scores);
-            for (int t = TOP_K; t < tokens; ++t) {
-                auto * selected = select(ggml_get_data_f32(scores) + (t - TOP_K)*n, t + 1);
-                auto * row = data + t*n;
-                std::fill_n(row, n, -INFINITY);
-                for (int i = 0; i < TOP_K; ++i) row[static_cast<int32_t *>(selected->data)[i]] = 0.f;
+            auto * keys = cache(index_key(x));
+            for (bool online : {true, false}) {
+                const int first = online ? TOP_K : std::max(TOP_K, prefill);
+                const int count = (online ? prefill : tokens)-first;
+                if (count <= 0) continue;
+                auto * query = ggml_view_2d(ctx, x, D, count, x->nb[1], first*x->nb[1]);
+                auto * causal = ggml_view_2d(ctx, mask, n, count, mask->nb[1], first*mask->nb[1]);
+                auto * scores = index_scores(query, keys, causal, online);
+                run(scores);
+                if (online) ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, TOP_K, count);
+                for (int j = 0; j < count; ++j) {
+                    auto * chosen = select(ggml_get_data_f32(scores)+j*n, first+j+1);
+                    auto * list = static_cast<int32_t *>(chosen->data);
+                    if (online) std::copy_n(list, TOP_K, static_cast<int32_t *>(ids->data)+j*TOP_K);
+                    else {
+                        auto * row = data+(first+j)*n;
+                        std::fill_n(row, n, -INFINITY);
+                        for (int i = 0; i < TOP_K; ++i) row[list[i]] = 0.f;
+                    }
+                }
             }
         }
-        return attention(x, cache(mm("attn_k.weight", x)), cache(mm("attn_v.weight", x)), mask);
+        return attention(x, cache(mm("attn_k.weight", x)), cache(mm("attn_v.weight", x)), mask, prefill, 0, ids);
     }
 
     void layer(vector<float> & data, const vector<int32_t> & ids, bool first, int prefill) {
@@ -101,7 +111,7 @@ struct forward : block_graph {
             auto * state = ggml_set_zero(ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, K, H));
             heads = gdp(x, history, state, prefill).heads;
         } else {
-            heads = mqa(x);
+            heads = mqa(x, prefill);
         }
         auto * attn = split.project(w("attn_output.weight"), heads, true);
         streams = write(streams, "hc_attn_mix.weight", "hc_attn_write.weight", attn);
