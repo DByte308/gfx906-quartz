@@ -196,7 +196,7 @@ struct exchange {
                 else {
                     ref_hc hc{nullptr, nullptr, phase ? p->ffn_mix : p->attn_mix,
                               phase ? p->ffn_write : p->attn_write};
-                    finish_sum<D><<<m,WAVE>>>(k.rows, k.exchange, in[c], c, hc, hc.write, p->peer, 1e-5f, true);
+                    finish_sum_3072<<<(m+3)/4,256>>>(k.rows, k.exchange, in[c], c, hc, hc.write, p->peer, 1e-5f, true, m);
                     // Constant sums are generated without a host round trip.
                     expected_sum<<<1,WAVE>>>(p, phase ? 47.f : 3.f);
                     ref_write<<<1,WAVE>>>(p->streams, hc.mix, hc.write, p->update);

@@ -17,50 +17,159 @@ __global__ void prefill_embed(q8_matrix table, const int * ids, activations * ro
     }
 }
 
-// One wave per row. Preserve ref_write's three FMAs, rounded update
-// product and add, then ref_read's three FMAs. The RMS sum visits all
-// rounded FP32 squares in element order in double, exactly as ref_norm.
-// The routed intermediate needs only the reduction and RMS steps.
-template<int Width>
-__global__ void finish_sum(activations * rows, exchange_row * x, incoming in, int rank,
-                           ref_hc hc, const float * read, const float * norm, float eps, bool tap) {
-    static_assert(order::cpu<order::hc_write, order::hc_read, order::rms_sum>);
-    static_assert(Width == D || Width == LATENT);
-    const int t = blockIdx.x;
-    auto & b = rows[t];
-    float v[Width/WAVE];
-    double ss = 0;
-    #pragma unroll 1
-    for (int i = 0; i < Width/WAVE; ++i) {
-        const int j = i*WAVE + threadIdx.x;
-        const float update = in.sum(rank,t,j,x[t].part[j]);
-        float a = 0;
-        if constexpr (Width == D) {
-            if (tap) x[t].update[j] = update;
-            float old[HC];
-            #pragma unroll
-            for (int k = 0; k < HC; ++k) old[k] = b.streams[k*D+j];
-            #pragma unroll
-            for (int s = 0; s < HC; ++s) {
-                float mix = 0;
-                #pragma unroll
-                for (int k = 0; k < HC; ++k) mix = fmaf(hc.mix[s*HC+k], old[k], mix);
-                const float next = mix + hc.write[s]*update;
-                b.streams[s*D+j] = next;
-                a = fmaf(read[s], next, a);
-            }
-        } else a = update;
-        v[i] = a;
-        const float sq = a*a;
-        #pragma unroll
-        for (int lane = 0; lane < WAVE; ++lane) ss += __shfl(sq, lane, WAVE);
+using hc_vec = float __attribute__((ext_vector_type(4)));
+
+__device__ __forceinline__ hc_vec hc_load(__amdgpu_buffer_rsrc_t r, int off) {
+    return __builtin_bit_cast(hc_vec, __builtin_amdgcn_raw_buffer_load_b128(r, off, 0, 0));
+}
+
+__device__ __forceinline__ void hc_store(__amdgpu_buffer_rsrc_t r, int off, hc_vec v) {
+    using bits = unsigned __attribute__((ext_vector_type(4)));
+    __builtin_amdgcn_raw_buffer_store_b128(__builtin_bit_cast(bits, v), r, off, 0, 0);
+}
+
+// Four rows share a wave for the serial part of RMS. Lane r sums the
+// rounded squares for row r, always in element order, across all phases.
+template<int N>
+__device__ __forceinline__ void rms_add(double & sum, const hc_vec * squares) {
+    #pragma unroll 4
+    for (int j = 0; j < N; ++j) {
+        const hc_vec q = squares[j];
+        sum += q.x;
+        sum += q.y;
+        sum += q.z;
+        sum += q.w;
     }
-    const float scale = 1.f/sqrtf(float(ss/Width)+eps);
-    float * out = Width == D ? b.xn : b.latent;
+}
+
+// One wave per row for the HC mix, read and scaling. Hold the read
+// vector in registers and pass only 512 squares per row through LDS.
+// The pre-mixer MoE shortcut reads the same streams without updating them.
+template<bool Shortcut = false>
+__global__ void __launch_bounds__(256, 3)
+finish_sum_3072(activations * __restrict__ rows, exchange_row * x, incoming in, int rank,
+                ref_hc hc, const float * __restrict__ read, const float * __restrict__ norm, float eps, bool tap, int m) {
+    static_assert(order::cpu<order::cross_card, order::hc_write, order::hc_read, order::rms_sum>);
+    static_assert(D == 3072 && HC == 3 && WAVE == 64);
+    constexpr int phases = 6, n = D / (4 * phases);
+    __shared__ hc_vec squares[4][n+1];
+    __shared__ float scale[4];
+    const int tid = threadIdx.x, r = tid / WAVE, lane = tid % WAVE;
+    const int first = 4 * blockIdx.x, t = first + r;
+    const bool valid = t < m;
+    // Keep tail waves participating in every barrier. Their descriptors
+    // have zero range, so they neither read nor write the first row.
+    const int row = valid ? t : 0, bytes = valid ? D * 4 : 0;
+    const auto part = m5_buf_rsrc(Shortcut ? nullptr : x[row].part, bytes);
+    const auto peer = m5_buf_rsrc(Shortcut ? nullptr : in.data + size_t(row) * in.stride, bytes);
+    const auto streams = m5_buf_rsrc(rows[row].streams, HC * bytes);
+    const auto out = m5_buf_rsrc(Shortcut ? rows[row].routed : rows[row].xn, bytes);
+    const auto weight = m5_buf_rsrc(norm, D * 4);
+
+    // Fetch the wave-uniform coefficients before the in-place stores.
+    float mix_w[HC*HC], write_w[HC], read_w[HC];
+    if constexpr (!Shortcut) {
+        __builtin_memcpy(mix_w, hc.mix, sizeof(mix_w));
+        __builtin_memcpy(write_w, hc.write, sizeof(write_w));
+    }
+    __builtin_memcpy(read_w, read, sizeof(read_w));
+    hc_vec v[D / (4 * WAVE)];
+    double sum = 0;
     #pragma unroll
-    for (int i = 0; i < Width/WAVE; ++i) {
-        const int j = i*WAVE + threadIdx.x;
-        out[j] = (v[i]*scale)*norm[j];
+    for (int ph = 0; ph < phases; ++ph) {
+        #pragma unroll
+        for (int i = 0; i < n / WAVE; ++i) {
+            const int j = i * WAVE + lane, off = (ph * n + j) * 16;
+            hc_vec update;
+            if constexpr (!Shortcut) {
+                const hc_vec a = hc_load(part, off), b = hc_load(peer, off);
+                update = rank ? b + a : a + b;
+            }
+            const hc_vec s0 = hc_load(streams, off);
+            const hc_vec s1 = hc_load(streams, off + D*4);
+            const hc_vec s2 = hc_load(streams, off + D*8);
+            hc_vec value = {};
+            if constexpr (Shortcut) {
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    value[k] = fmaf(read_w[0], s0[k], 0.f);
+                    value[k] = fmaf(read_w[1], s1[k], value[k]);
+                    value[k] = fmaf(read_w[2], s2[k], value[k]);
+                }
+            } else {
+                if (tap && valid) __builtin_memcpy(x[row].update + off/4, &update, 16);
+                #pragma unroll
+                for (int s = 0; s < HC; ++s) {
+                    hc_vec next;
+                    #pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        float mix = fmaf(mix_w[s*HC], s0[k], 0.f);
+                        mix = fmaf(mix_w[s*HC+1], s1[k], mix);
+                        mix = fmaf(mix_w[s*HC+2], s2[k], mix);
+                        next[k] = mix + write_w[s]*update[k];
+                        value[k] = fmaf(read_w[s], next[k], value[k]);
+                    }
+                    hc_store(streams, off + s*D*4, next);
+                }
+            }
+            v[ph * (n/WAVE) + i] = value;
+            squares[r][j] = value * value;
+            __builtin_amdgcn_sched_barrier(0);
+        }
+        __syncthreads();
+        if (tid < 4) rms_add<n>(sum, squares[tid]);
+        __syncthreads();
+    }
+    if (tid < 4) scale[tid] = 1.f / sqrtf(float(sum / D) + eps);
+    __syncthreads();
+    if (!valid) return;
+    const float sc = scale[r];
+    #pragma unroll
+    for (int i = 0; i < D / (4 * WAVE); ++i) {
+        const int off = (i * WAVE + lane) * 16;
+        hc_store(out, off, (v[i] * sc) * hc_load(weight, off));
+    }
+}
+
+// Half a wave per latent row. All four rows fit in LDS at once.
+__global__ void __launch_bounds__(128, 3)
+finish_latent(activations * rows, const exchange_row * x, incoming in, int rank,
+              const float * norm, float eps, int m) {
+    static_assert(order::cpu<order::cross_card, order::rms_sum>);
+    constexpr int lanes = 32, n = LATENT / 4;
+    static_assert(n % lanes == 0);
+    __shared__ hc_vec squares[4][n+1];
+    __shared__ float scale[4];
+    const int tid = threadIdx.x, r = tid / lanes, lane = tid % lanes;
+    const int first = blockIdx.x * 4, t = first + r;
+    hc_vec v[n / lanes];
+    if (t < m) {
+        #pragma unroll
+        for (int i = 0; i < n / lanes; ++i) {
+            const int j = i * lanes + lane;
+            hc_vec a, b;
+            __builtin_memcpy(&a, x[t].part + j*4, 16);
+            __builtin_memcpy(&b, in.data + t*in.stride + j*4, 16);
+            v[i] = rank ? b + a : a + b;
+            squares[r][j] = v[i] * v[i];
+        }
+    }
+    __syncthreads();
+    if (tid < 4 && first + tid < m) {
+        double sum = 0;
+        rms_add<n>(sum, squares[tid]);
+        scale[tid] = 1.f / sqrtf(float(sum / LATENT) + eps);
+    }
+    __syncthreads();
+    if (t >= m) return;
+    const float sc = scale[r];
+    #pragma unroll
+    for (int i = 0; i < n / lanes; ++i) {
+        const int j = (i * lanes + lane) * 4;
+        hc_vec w;
+        __builtin_memcpy(&w, norm + j, 16);
+        const hc_vec y = (v[i] * sc) * w;
+        __builtin_memcpy(rows[t].latent + j, &y, 16);
     }
 }
 
@@ -130,8 +239,7 @@ struct prefill_chunk {
             if (!fused) {
                 pair_add<<<m,256>>>(k.exchange, in[c], width, c);
             } else if (width == LATENT) {
-                finish_sum<LATENT><<<m,WAVE>>>(k.rows, k.exchange, in[c], c, {}, nullptr,
-                                                l.routed_norm, e.hp.rms_eps, false);
+                finish_latent<<<(m+3)/4,128>>>(k.rows, k.exchange, in[c], c, l.routed_norm, e.hp.rms_eps, m);
             } else {
                 // A mixer without an FFN feeds the next mixer directly.
                 // A shared or dense FFN reads this mixer's new streams.
@@ -139,9 +247,9 @@ struct prefill_chunk {
                 const int next = !ffn && (h.n_ff || h.n_ff_exp) ? i : i+1;
                 const auto & hc = ffn ? l.ffn : l.attn;
                 const auto * dest = next == NL ? nullptr : next == i ? &l.ffn : &k.layers[next].attn;
-                finish_sum<D><<<m,WAVE>>>(k.rows, k.exchange, in[c], c, hc,
-                                           dest ? dest->read : k.head_read, dest ? dest->norm : k.head_norm,
-                                           e.hp.rms_eps, trace_moe && ffn);
+                finish_sum_3072<<<(m+3)/4,256>>>(k.rows, k.exchange, in[c], c, hc,
+                                                 dest ? dest->read : k.head_read, dest ? dest->norm : k.head_norm,
+                                                 e.hp.rms_eps, trace_moe && ffn, m);
             }
         }
         if (stages) {
@@ -339,9 +447,8 @@ struct prefill_chunk {
         if (experts != moe_mode::r1) for (auto & k : e.card) {
             k.on();
             const auto & l = k.layers[i];
-            auto * b = k.rows;
-            ref_read<<<m, 256>>>(b->streams, l.shortcut, b->read, LD);
-            ref_norm<<<dim3(1,m), WAVE>>>(b->read, b->routed, D, e.hp.rms_eps, l.pre_exp_norm, LD, LD);
+            finish_sum_3072<true><<<(m+3)/4,256>>>(k.rows, nullptr, {}, 0, {}, l.shortcut,
+                                                      l.pre_exp_norm, e.hp.rms_eps, false, m);
         }
         if (profile_moe) {
             e.sync();
