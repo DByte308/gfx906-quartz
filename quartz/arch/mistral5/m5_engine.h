@@ -39,7 +39,7 @@ struct activations {
     float index_key[IDX_DIM], index_query[IDX_HEADS * IDX_DIM], index_weight[IDX_HEADS];
     float routed[D], prob[NE], norm_weight[USED], scaled_weight[USED];
     int32_t ids[USED];
-    float latent[LATENT], latent_part[D], exp_up[USED * LOCAL_EXP], exp_down[USED * LATENT];
+    alignas(16) float latent[LATENT], latent_part[D], exp_up[USED * LOCAL_EXP], exp_down[USED * LATENT];
     q8_input exp_input[USED];
 };
 
@@ -48,6 +48,9 @@ struct head_result { ref_choice local, merged; };
 
 struct buffers {
     activations * rows = nullptr;
+    q8_input * packed = nullptr;
+    int * gemm_checks = nullptr;
+    static constexpr int max_checks = 512;
     exchange_row * exchange = nullptr;
     float (*state)[NS] = nullptr, (*history)[NH] = nullptr;
     __half (*keys)[HD] = nullptr, (*values)[HD] = nullptr, (*index_keys)[IDX_DIM] = nullptr;
@@ -61,9 +64,12 @@ struct buffers {
     // partially initialized cards. Attention scratch serves one query at a time.
     template<class F>
     void visit(int ctx, F f) {
-        const size_t n = std::min(ctx, CHUNK);
+        // The dense matvec/GEMM panels include the final padded tile.
+        const size_t n = (std::min(ctx, CHUNK) + 127) / 128 * 128;
         const size_t positions = size_t(ctx) * MQA_LAYERS;
         f(rows, n, "chunk-activations");
+        f(packed, n, "gemm-q8");
+        f(gemm_checks, max_checks, "gemm-checks");
         f(exchange, n, "exchange");
         f(state, GDP_LAYERS, "gdp-state");
         f(history, GDP_LAYERS, "conv-history");

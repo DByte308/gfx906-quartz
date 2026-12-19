@@ -83,10 +83,10 @@ __global__ void ref_norm(const float * x, float * y, int n, float eps, const flo
 // Match ggml-cpu's x86 Q8_0 input conversion. One group per 32 values,
 // XOR max-abs 16..1. Round max/127 to binary16. Round x*(127/max) to
 // nearest even using the unrounded max, with zero multiplier for an all-zero block.
-__global__ void ref_quantize(const float * x, q8_input * a) {
+__global__ void ref_quantize(const float * x, q8_input * a, int ldx = 0, int stride = sizeof(q8_input)) {
     const int i = blockIdx.x * 32 + threadIdx.x;
-    a += blockIdx.y;  // one independent activation row per selected expert on down
-    const float v = x[blockIdx.y * gridDim.x * 32 + i];
+    a = (q8_input *) ((char *) a + size_t(blockIdx.y) * stride);
+    const float v = x[blockIdx.y * (ldx ? ldx : gridDim.x * 32) + i];
     float hi = fabsf(v);
     for (int step = 16; step; step /= 2) hi = fmaxf(hi, __shfl_xor(hi, step, 32));
     if (!threadIdx.x) a->scales[blockIdx.x] = __half2float(__float2half_rn(hi / 127.f));
@@ -393,13 +393,20 @@ __device__ inline float ref_f32_dot_sum(float dot) {
 
 // One row per expert or indexer head. Scale after the full dot.
 template<order::kind O>
-__global__ void ref_f32_project(const float * w, const float * x, float * y, float scale) {
+__global__ void ref_f32_project(const float * w, const float * x, float * y, float scale,
+                                int stride = 0, int * mismatch = nullptr) {
     static_assert(order::cpu<O>);
     const int row = blockIdx.x;
+    x += blockIdx.y * stride;
+    y += blockIdx.y * stride;
     float dot = 0;
     for (int i = threadIdx.x; i < D; i += 32) dot = fmaf(w[row * D + i], x[i], dot);
     dot = ref_f32_dot_sum(dot);
-    if (!threadIdx.x) y[row] = dot * scale;
+    if (!threadIdx.x) {
+        if (!mismatch) y[row] = dot * scale;
+        else if (__float_as_uint(dot * scale) != __float_as_uint(y[row]))
+            atomicMin(mismatch, int(blockIdx.y * gridDim.x) + row);
+    }
 }
 
 // One group per visible position. As in ggml_lightning_indexer, apply

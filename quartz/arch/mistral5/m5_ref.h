@@ -26,6 +26,18 @@ inline void engine_card::mixer(int i, int pos, const hparams & hp) {
     project(l.out, x->part);
 }
 
+inline void ref_attend_row(engine_card & k, activations * b, ref_kv cache, int pos) {
+    const uint8_t * mask = nullptr;
+    if (pos + 1 > INDEX_K) {
+        ref_index_scores<<<pos + 1, 32>>>(cache, b->index_query, b->index_weight, k.index_scores);
+        ref_index_select<<<1, 1>>>(k.index_scores, pos + 1, k.index_ids, k.keep);
+        mask = k.keep;
+    }
+    ref_scores<<<dim3(pos + 1, LOCAL_Q), 32>>>(cache, b->query, mask, k.scores, pos + 1);
+    ref_softmax<<<LOCAL_Q, 8>>>(k.scores, pos + 1);
+    ref_attend<<<dim3(HD, LOCAL_Q), 32>>>(cache, k.scores, pos + 1, b->heads);
+}
+
 // build_mqa sends plain Q/K/V projections into attention. No RoPE.
 inline void engine_card::mqa(const ref_layer & l, int pos, float eps) {
     project(l.q, b->query);
@@ -36,30 +48,17 @@ inline void engine_card::mqa(const ref_layer & l, int pos, float eps) {
     project(l.index_k, b->index_key);
     ref_layer_norm<<<1, WAVE>>>(b->index_key, b->index_key, IDX_DIM, eps, l.k_norm, l.k_bias);
     ref_store_kv<<<1, HD>>>(l.cache, pos, b->key, b->value, b->index_key);
-    const uint8_t * mask = nullptr;
     if (pos + 1 > INDEX_K) {
         ref_layer_norm<<<1, WAVE>>>(b->xn, b->read, D, eps, l.q_norm, l.q_bias);
         quantize(b->read, D);
         project(l.index_q, b->index_query);
         ref_f32_project<order::index_proj><<<IDX_HEADS, 32>>>(l.index_proj, b->xn, b->index_weight, 1.f / sqrtf(float(IDX_DIM * IDX_HEADS)));
-        ref_index_scores<<<pos + 1, 32>>>(l.cache, b->index_query, b->index_weight, index_scores);
-        ref_index_select<<<1, 1>>>(index_scores, pos + 1, index_ids, keep);
-        mask = keep;
     }
-    ref_scores<<<dim3(pos + 1, LOCAL_Q), 32>>>(l.cache, b->query, mask, scores, pos + 1);
-    ref_softmax<<<LOCAL_Q, 8>>>(scores, pos + 1);
-    ref_attend<<<dim3(HD, LOCAL_Q), 32>>>(l.cache, scores, pos + 1, b->heads);
+    ref_attend_row(*this, b, l.cache, pos);
     quantize(b->heads, LOCAL_Q * HD);
 }
 
-inline void engine_card::gdp(const ref_layer & l, const hparams & hp) {
-    project(l.q, b->qkv);
-    project(l.k, b->qkv + Q);
-    project(l.v, b->qkv + QK);
-    project(l.alpha, b->alpha);
-    project(l.beta, b->beta);
-    project(l.gate, b->gate);
-
+inline void ref_gdp_row(activations * b, const ref_layer & l, const hparams & hp) {
     ref_conv<<<(1 + 2 * R) * HEADS, STATE>>>(b->qkv, l.conv, l.history, b->mixed);
     ref_silu<<<(1 + R) * HEADS, STATE>>>(b->mixed);
     ref_silu<<<R * HEADS, V>>>(b->mixed + QK);
@@ -77,6 +76,17 @@ inline void engine_card::gdp(const ref_layer & l, const hparams & hp) {
     ref_silu<<<HEADS, V>>>(b->gate);
     ref_gate<<<HEADS, V>>>(b->output, b->gate);
     ref_norm<<<HEADS, WAVE>>>(b->output, b->output, V, hp.rms_eps, l.norm);
+}
+
+inline void engine_card::gdp(const ref_layer & l, const hparams & hp) {
+    project(l.q, b->qkv);
+    project(l.k, b->qkv + Q);
+    project(l.v, b->qkv + QK);
+    project(l.alpha, b->alpha);
+    project(l.beta, b->beta);
+    project(l.gate, b->gate);
+
+    ref_gdp_row(b, l, hp);
     quantize(b->output, VO);
 }
 
@@ -90,20 +100,28 @@ inline void engine_card::dense(const ref_layer & l, float eps) {
     project(l.down, x->part);
 }
 
-inline void engine_card::experts(int i, const hparams & hp) {
-    const auto & l = layers[i];
-    ref_f32_project<order::router_dot><<<NE, 32>>>(l.router, b->routed, b->prob, 1.f);
+inline void ref_route_row(activations * b, const ref_layer & l, const hparams & hp, int * tied_layer, int i) {
     ref_sigmoid<<<1, NE>>>(b->prob);
     ref_select<<<1, 1>>>(b->prob, l.bias, b->ids, tied_layer, i);
     ref_weights<<<1, USED>>>(b->prob, b->ids, hp.expert_scale, b->norm_weight, b->scaled_weight);
-    quantize(b->routed, D);
-    project(l.latent_down, b->latent);
-    quantize(b->latent, LATENT);
+}
+
+inline void ref_experts_row(activations * b, const ref_layer & l, exchange_row * x) {
+    ref_quantize<<<LATENT / 32, 32>>>(b->latent, &b->input);
     ref_expert<false><<<dim3(LOCAL_EXP, USED), 8>>>(l.exp_up, b->ids, &b->input, b->exp_up);
     ref_dense_activation<<<USED, WAVE>>>(b->exp_up, LOCAL_EXP);
     ref_quantize<<<dim3(LOCAL_EXP / 32, USED), 32>>>(b->exp_up, b->exp_input);
     ref_expert<true><<<dim3(LATENT, USED), 8>>>(l.exp_down, b->ids, b->exp_input, b->exp_down);
     ref_expert_sum<<<1, WAVE>>>(b->exp_down, b->scaled_weight, x->part);
+}
+
+inline void engine_card::experts(int i, const hparams & hp) {
+    const auto & l = layers[i];
+    ref_f32_project<order::router_dot><<<NE, 32>>>(l.router, b->routed, b->prob, 1.f);
+    ref_route_row(b, l, hp, tied_layer, i);
+    quantize(b->routed, D);
+    project(l.latent_down, b->latent);
+    ref_experts_row(b, l, x);
 }
 
 // After summing the routed latent, each card normalizes all 768 values
@@ -229,6 +247,10 @@ struct ref_engine : engine {
 
     int head(int row) {
         for (int c = 0; c < 2; ++c) { card[c].on(); card[c].output(c, hp.rms_eps); }
+        return merge_head(row);
+    }
+
+    int merge_head(int row) {
         // Publish both winners together. Each blocking D2H read waits for
         // its merge, so both peers are done before either local is reused.
         sync();
