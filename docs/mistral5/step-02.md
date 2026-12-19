@@ -99,3 +99,39 @@ and both cards' free MiB).
 ## Report
 
 _(Codex appends here.)_
+
+### 2026-12-19 — Stopped for a TP2 split decision
+
+Merged local `main` into `mistral5` in `5014309`. The split comparison triggered
+the stop condition in the brief before implementation. No split was selected.
+There are no loader or architecture changes, and the five gates have not run.
+
+Two tensor families differ. Both revisions of PR #48 agree with the lab's
+`nemo/route/tp2_memory.py` split sets. Line numbers below refer to
+`quartz/arch/nemochonk/nc_engine.h` in the PR.
+
+| Tensor | Brief, per card | PR #48, per card | Source lines at `8fa8013` / `576d6fd` |
+|---|---|---|---|
+| `ffn_latent_up.weight` | Replicate 768 input columns | Split the contraction into 384 columns, equivalent to 12 native Q8_0 blocks per row | 518–523 / 476–481 |
+| GDP `ssm_norm.weight` | Replicate all 1,536 F32 values | Split with the local groups, 12 × 64 = 768 values | 470–474 / 428–432 |
+
+`ffn_latent_down.weight` stays replicated in both. The latent-up difference
+is about which columns each card owns, independent of the known Q8_0
+element-to-block index conversion. The norm difference is specific to GDP.
+
+From `results/nemo/model/inventory.csv`, replicating both adds **35,192,832
+bytes per card** with MTP off (28 × 1,253,376 bytes for latent up plus
+32 × 3,072 bytes for GDP norms). With MTP on the difference is 36,446,208
+bytes per card. These are raw weight deltas before allocation overhead.
+The maintainer needs to choose replication or the PR split for each family.
+
+No GPU test started. The original `nemochonk-hold` unit stayed active and
+running with PID 741239. No stop or restore was needed. The restore script
+creates a new unit under that same name. The live PID matched the loaded
+record in `build/nemo/model/hold.log`.
+
+```text
+{"status": "loaded", "pid": 741239, "context": 33024, "seconds": 23.9}
+43 free MiB 171   power cap 110 W
+63 free MiB 171   power cap 110 W
+```
