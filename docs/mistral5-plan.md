@@ -43,8 +43,8 @@ still describes it.
 | Measure | Lab result | Lab build |
 |---|---:|---|
 | Prefill 2,048 / 4,096 / 54,588 | 1,289 / 1,199 / 723 tok/s (**ours: 1,935 / 1,818 / 1,575**, step 06d) | P0 final (`p0-final.patch`) |
-| Decode short code prompt, MTP off / 1 draft | 65.7 / 77.1 steps/s (**ours MTP off: 79.9**, step 05b) | P0 final |
-| Decode at 54K cached, MTP off / 1 draft | 37.0 / 48.5 steps/s (**ours MTP off: 46.9**, step 05b) | P0 final |
+| Decode short code prompt, MTP off / 1 draft | 65.7 / 77.1 steps/s (**ours: 81.3 / 104.3**, step 07b) | P0 final |
+| Decode at 54K cached, MTP off / 1 draft | 37.0 / 48.5 steps/s (**ours: 45.0 / 59.8**, step 07b) | P0 final |
 | Weights per card | 24.58 GiB (+1.5 GiB pinned host embeddings) | native Q8_0 |
 | Max positions, MTP off / on | 622,592 / 536,576 (499,712 recommended) | native / P0 final |
 | Routed layer, isolated | 187K layer tok/s at 32K | SYNC route bench |
@@ -318,3 +318,5 @@ Sub-stages, each gated bitwise against R1:
 | 2026-12-19 | side | Prefill ISA round 2 handed to a **second Codex session** (maintainer), not Antigravity: worktree `gfx906-quartz-agy`, branch `mistral5-isa2` from `c031566` (merged 06d); starts from Antigravity's unverified `finish_sum_3072` (`4bd16f7` on `mistral5-isa`), then re-profiles. Same rules: bit-identical only, shares the MI50s with the stage-7 session | maintainer | `174f267` (mistral5-isa2) |
 | 2026-12-19 | 7a | **Step 07a passed** (88 s, one load): NextN per llama.cpp (enorm(emb) ‖ hnorm(prev normalized target) → eh_proj → block 40 → shared_head_norm → trunk head; 9th cache at t); resident `m5_draft` + `m5_verify<2>` back to back, no host wait, no graph; exact rollback (state, conv, K/V, index, ties). MTP = MTP off on 114 IDs / 29.9 M logits; 5,280 verified blocks = R1; NextN = R1 = CPU. 64.5 steps/s (acceptance 13/18) < 79.4 MTP off: verify rows run sequentially — 07b shares weight reads | step-07a report | `bd55ab9` (mistral5) |
 | 2026-12-19 | side | **Prefill ISA round 2 done** (second Codex session, `mistral5-isa2`): vectorized TP2 finish (88.7 → 28.5 ms per chunk), routed latent sum, fused shortcut HC read + norm, DPP router reduction; 716 taps exact. Cold prefill **2,122 / 1,984 / 1,696 tok/s** at 2K / 4K / 54K (from 1,954 / 1,836 / 1,575). Stopped on the rule (three dense attempts < 2%). Stage per 2,048 chunk at 2K: dense 374, MoE 283, GDP 105, MQA 63 ms. Proposals needing a precision decision: FP16 TP2 payloads (≤ ≈49 ms/chunk), Q8 router (≈34 ms/chunk, may change expert picks near the cutoff). To merge into `mistral5` after 07b | isa-prefill.md report | `a972532`…`56ec1e7` (mistral5-isa2) |
+| 2026-12-19 | 7b | **Step 07b passed — stage 7 done.** Verifier shares Q8, MXFP4 expert and head reads across the 2 rows; outputs = MTP off (114 IDs, 29.9 M logits), 5,280 verified blocks = R1, rollback exact. Decode **104.3 steps/s** short code with MTP (81.3 off; lab 77.1), **59.8** after 54,588 (45.0 off; lab 48.5). Depth stays 1: deeper drafts need more speculative state, not measured | step-07b report | `bee0357` (mistral5) |
+| 2026-12-19 | C | Step 07c merges prefill round 2 and runs the phase C check | Claude (autonomous) | — |
