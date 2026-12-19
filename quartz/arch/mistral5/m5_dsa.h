@@ -121,8 +121,8 @@ dsa_index_fast(ref_kv cache, const activations * __restrict__ rows, int start, i
 
 // P0 radix select. Per-wave integer histograms and a descending scan
 // refine a one-based rank, most significant byte first.
-__device__ __forceinline__ unsigned dsa_cutoff(const float * scores, int n, unsigned & rank) {
-    const int tid = threadIdx.x, wave = tid/64, lane = tid%64;
+__device__ __forceinline__ unsigned dsa_cutoff(const float * scores, int n, unsigned & rank, int tx = threadIdx.x) {
+    const int tid = tx, wave = tid/64, lane = tid%64;
     __shared__ unsigned hist[4][256], carry[4], chosen, remain;
     unsigned prefix = 0, mask = 0;
     rank = INDEX_K;
