@@ -2261,9 +2261,8 @@ def main():
         args.top_p = 1.0 if Handler.eng.arch == "inkling2_loop" else 0.95
     Handler.args = args
     Handler.model_id = model_id(Handler.eng)
-    drafted = Handler.eng.info.dspine or (Handler.eng.arch != "qwen4exp" and bool(args.drafter))
-    if Handler.eng.arch == "nemochonk":
-        drafted = env_on("QZ_M5_MTP")
+    # Qwen4 and Mistral5 report the loaded mode, including a missing draft block.
+    drafted = Handler.eng.info.dspine or (Handler.eng.arch not in ("qwen4exp", "nemochonk") and bool(args.drafter))
     log("ready in %.1f s | ctx %d | %s%s%s%s | %s:%d%s" % (
         time.time() - t0, Handler.eng.max_ctx, Handler.eng.drafter_name(drafted), " + vision" if args.mmproj else "",
         " | %d cards" % args.tp if args.tp != 2 else "",
