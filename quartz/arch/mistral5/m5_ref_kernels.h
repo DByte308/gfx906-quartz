@@ -533,16 +533,19 @@ __device__ inline ref_choice better(ref_choice a, ref_choice b) {
     return b.score > a.score || (b.score == a.score && b.id < a.id) ? b : a;
 }
 
-// Select by descending sigmoid + bias. Scan the IDs in ascending order.
-// Track the runner-up at the cutoff too. ggml's argsort has no secondary
-// key, so flag any tie affecting these ranks rather than silently resolving it.
-__global__ void ref_select(const float * prob, const float * bias, int32_t * ids, int * tied, int layer) {
+// The P0 CPU argsort compares scores only and is unstable. Mistral5
+// breaks equal biased scores by lower expert ID, even for a displaced
+// insertion candidate. Count adjacent equal ranks, including ranks 10/11.
+struct router_ties { int inside, cutoff; };
+
+__global__ void ref_select(const float * prob, const float * bias, int32_t * ids, router_ties * ties) {
     ref_choice top[USED + 1];
     for (auto & item : top) item = {-INFINITY, NE};
     for (int e = 0; e < NE; ++e) {
         ref_choice candidate{prob[e] + bias[e], e};
         for (int j = 0; j <= USED; ++j) {
-            if (candidate.score > top[j].score) {
+            if (candidate.score > top[j].score ||
+                (candidate.score == top[j].score && candidate.id < top[j].id)) {
                 const auto old = top[j];
                 top[j] = candidate;
                 candidate = old;
@@ -550,7 +553,8 @@ __global__ void ref_select(const float * prob, const float * bias, int32_t * ids
         }
     }
     for (int j = 0; j < USED; ++j) {
-        if (top[j].score == top[j + 1].score) *tied = layer + 1;
+        if (ties && top[j].score == top[j+1].score)
+            atomicAdd(j+1 == USED ? &ties->cutoff : &ties->inside, 1);
         ids[j] = top[j].id;
     }
 }

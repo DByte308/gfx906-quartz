@@ -329,6 +329,35 @@ inline void online_attention(tensor * dst, int ith, int nth, void * data) {
     }
 }
 
+// ggml_argsort_top_k at 574eca8 uses an unstable score-only sort.
+// Use the Mistral5 secondary key in both CPU oracles.
+inline void router_ids(tensor * dst, int ith, int nth, void *) {
+    const int ne = dst->src[0]->ne[0];
+    vector<int32_t> ids(ne);
+    for (int t = ith; t < dst->ne[1]; t += nth) {
+        const auto * score = ggml_get_data_f32(dst->src[0]) + t*ne;
+        for (int e = 0; e < ne; ++e) ids[e] = e;
+        std::partial_sort(ids.begin(), ids.begin()+USED, ids.end(), [&](int a, int b) {
+            return score[a] == score[b] ? a < b : score[a] > score[b];
+        });
+        std::copy_n(ids.data(), USED, static_cast<int32_t *>(dst->data)+t*USED);
+    }
+}
+
+struct selection { tensor * ids, * norm, * scaled; };
+
+inline selection route(ggml_context * ctx, tensor * logits, tensor * bias) {
+    static_assert(order::cpu<order::router_sum>);
+    const int n = logits->ne[1];
+    auto * p = ggml_sigmoid(ctx, logits);
+    tensor * args[] = {ggml_add(ctx, p, bias)};
+    auto * ids = ggml_custom_4d(ctx, GGML_TYPE_I32, USED, n, 1, 1, args, 1, router_ids, GGML_N_TASKS_MAX, nullptr);
+    auto * raw = ggml_get_rows(ctx, ggml_reshape_3d(ctx, p, 1, p->ne[0], n), ids);
+    raw = ggml_reshape_2d(ctx, raw, USED, n);
+    auto * norm = ggml_div(ctx, raw, ggml_clamp(ctx, ggml_sum_rows(ctx, raw), 0x1p-14f, INFINITY));
+    return {ids, norm, ggml_scale(ctx, norm, 3.16f)};
+}
+
 // One block at a time. The caller supplies the starting GDP state and
 // history, and provides either a saved cache prefix or a causal batch.
 struct block_graph {
@@ -519,12 +548,7 @@ struct block_graph {
         auto * logits = mm<order::router_dot>("ffn_gate_inp.weight", routed);
         auto * latent = mm("ffn_latent_down.weight", routed);
         latent = ggml_reshape_3d(ctx, latent, latent->ne[0], 1, tokens);
-        auto * p = ggml_sigmoid(ctx, logits);
-        auto * ids = ggml_argsort_top_k(ctx, ggml_add(ctx, p, w("exp_probs_b.bias")), USED);
-        auto * raw = ggml_get_rows(ctx, ggml_reshape_3d(ctx, p, 1, p->ne[0], tokens), ids);
-        raw = ggml_reshape_2d(ctx, raw, USED, tokens);
-        auto * norm = ggml_div(ctx, raw, ggml_clamp(ctx, ggml_sum_rows(ctx, raw), 0x1p-14f, INFINITY));
-        auto * scaled = ggml_scale(ctx, norm, 3.16f);
+        auto [ids, norm, scaled] = route(ctx, logits, w("exp_probs_b.bias"));
 
         auto * up = ggml_mul_mat_id(ctx, w("ffn_up_exps.weight"), latent, ids);
         latent = split.routed(w("ffn_down_exps.weight"), activate(up), ids, scaled);

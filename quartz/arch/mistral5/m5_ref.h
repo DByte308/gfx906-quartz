@@ -107,9 +107,9 @@ inline void engine_card::dense(const ref_layer & l, float eps) {
     project(l.down, x->part);
 }
 
-inline void ref_route_row(activations * b, const ref_layer & l, const hparams & hp, int * tied_layer, int i) {
+inline void ref_route_row(activations * b, const ref_layer & l, const hparams & hp, router_ties * ties) {
     ref_sigmoid<<<1, NE>>>(b->prob);
-    ref_select<<<1, 1>>>(b->prob, l.bias, b->ids, tied_layer, i);
+    ref_select<<<1, 1>>>(b->prob, l.bias, b->ids, ties);
     ref_weights<<<1, USED>>>(b->prob, b->ids, hp.expert_scale, b->norm_weight, b->scaled_weight);
 }
 
@@ -125,7 +125,7 @@ inline void ref_experts_row(activations * b, const ref_layer & l, exchange_row *
 inline void engine_card::experts(int i, const hparams & hp) {
     const auto & l = layers[i];
     ref_f32_project<order::router_dot><<<NE, 32>>>(l.router, b->routed, b->prob, 1.f);
-    ref_route_row(b, l, hp, tied_layer, i);
+    ref_route_row(b, l, hp, ties+i);
     quantize(b->routed, D);
     project(l.latent_down, b->latent);
     ref_experts_row(b, l, x);
@@ -269,9 +269,6 @@ struct ref_engine : engine {
             k.on();
             ref_merge<<<1, 1>>>(&card[0].winner->local, &card[1].winner->local, &k.winner->merged);
             M5_HIP(hipMemcpy(&choices[c], &k.winner->merged, sizeof(ref_choice), hipMemcpyDeviceToHost));
-            int tied;
-            M5_HIP(hipMemcpy(&tied, k.tied_layer, sizeof(tied), hipMemcpyDeviceToHost));
-            if (tied) throw std::runtime_error("router score tie at layer " + std::to_string(tied - 1));
         }
         if (memcmp(choices, choices + 1, sizeof(ref_choice)) || choices[0].id >= VOCAB)
             throw std::runtime_error("invalid or unequal merged argmax");

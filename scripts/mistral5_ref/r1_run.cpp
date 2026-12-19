@@ -89,6 +89,17 @@ int main(int argc, char ** argv) {
         printf("R1 trunk and head: load %.3f s, %zu tokens in %.6f s, %.2f tokens/s%s\n",
                std::chrono::duration<double>(ready - start).count(), tokens, elapsed, tokens / elapsed,
                engine.tap_dir.empty() ? "" : " including taps and stream checks");
+        m5::router_ties ties[2][m5::NL];
+        for (int c = 0; c < 2; ++c) {
+            auto & k = engine.card[c];
+            k.on();
+            m5::ref_check(hipMemcpy(ties[c], k.ties, sizeof(ties[c]), hipMemcpyDeviceToHost), "router ties");
+        }
+        if (memcmp(ties[0], ties[1], sizeof(ties[0]))) throw std::runtime_error("router tie counts differ");
+        for (int i = 0; i < m5::NL; ++i) {
+            const auto & t = ties[0][i];
+            if (t.inside || t.cutoff) printf("R1 layer %d router ties: inside=%d cutoff=%d\n", i, t.inside, t.cutoff);
+        }
         printf("R1 target IDs");
         for (int id : ids) printf(" %d", id);
         printf("\n");

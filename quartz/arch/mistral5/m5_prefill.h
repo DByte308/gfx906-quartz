@@ -4,6 +4,7 @@
 #include "m5_gemm.h"
 #include "m5_gdp.h"
 #include "m5_dsa.h"
+#include "m5_mxfp4.h"
 
 struct prefill_chunk {
     ref_engine & e;
@@ -304,7 +305,7 @@ struct prefill_chunk {
                 p.project(i, "latent_down", p.k.layers[i].latent_down, p.k.rows->latent);
             });
             rows([&](engine_card & k, int) {
-                ref_route_row(k.b, k.layers[i], e.hp, k.tied_layer, i);
+                ref_route_row(k.b, k.layers[i], e.hp, k.ties+i);
                 ref_experts_row(k.b, k.layers[i], k.x);
             });
             reduce(LATENT);

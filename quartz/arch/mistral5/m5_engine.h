@@ -79,7 +79,7 @@ struct buffers {
     int32_t * dsa_ids = nullptr;
     uint8_t * keep = nullptr;
     int32_t * index_ids = nullptr;
-    int * tied_layer = nullptr;
+    router_ties * ties = nullptr;
     head_result * winner = nullptr;
 
     // One list drives arena planning, allocation and cleanup, including
@@ -110,7 +110,7 @@ struct buffers {
             f(dsa_scores, std::min<int64_t>(int64_t(DSA_ROWS)*ctx, std::max(ctx, DSA_FLOATS)), "dsa-score-tile");
             f(dsa_ids, DSA_ROWS * INDEX_K, "dsa-id-tile");
         }
-        f(tied_layer, 1, "router-tie");
+        f(ties, NL, "router-ties");
         f(logits, LOCAL_VOCAB, "logits");
         f(winner, 1, "head-exchange");
     }
@@ -322,7 +322,7 @@ struct engine {
             k.on();
             M5_HIP(hipMemset(k.state, 0, GDP_LAYERS * sizeof(*k.state)));
             M5_HIP(hipMemset(k.history, 0, GDP_LAYERS * sizeof(*k.history)));
-            M5_HIP(hipMemset(k.tied_layer, 0, sizeof(int)));
+            M5_HIP(hipMemset(k.ties, 0, NL*sizeof(router_ties)));
         }
     }
 
