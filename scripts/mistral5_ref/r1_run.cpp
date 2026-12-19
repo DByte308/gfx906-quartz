@@ -1,4 +1,4 @@
-// Standalone R1 dense attention probe. From the worktree root:
+// Standalone R1 TP2 probe. From the worktree root:
 // hipcc -O2 -std=c++17 -fno-strict-aliasing --offload-arch=gfx906 -Iquartz \
 //   scripts/mistral5_ref/r1_run.cpp quartz/loader.cpp -o build/r1_run
 // QZ_M5_TAP=build/taps build/r1_run model.gguf qa0.i32 [qa0.force | --greedy 21]
@@ -24,7 +24,7 @@ namespace m5 {
 static std::vector<int32_t> read_ids(const char * path) {
     std::ifstream f(path, std::ios::binary | std::ios::ate);
     const std::streamoff bytes = f.tellg();
-    if (bytes <= 0 || bytes > m5::DENSE_CTX * 4 || bytes % sizeof(int32_t)) throw std::runtime_error(std::string("invalid ID file ") + path);
+    if (bytes <= 0 || bytes > m5::REF_CTX * 4 || bytes % sizeof(int32_t)) throw std::runtime_error(std::string("invalid ID file ") + path);
     std::vector<int32_t> ids(bytes / sizeof(int32_t));
     if (!f.seekg(0).read((char *) ids.data(), bytes)) throw std::runtime_error(std::string("cannot read ") + path);
     for (int32_t id : ids)
@@ -53,11 +53,11 @@ int main(int argc, char ** argv) {
         if (argc == 5) {
             char * end;
             const long n = strtol(argv[4], &end, 10);
-            if (*end || n < 1 || n > m5::DENSE_CTX) throw std::runtime_error("invalid greedy decision count");
+            if (*end || n < 1 || n > m5::REF_CTX) throw std::runtime_error("invalid greedy decision count");
             rows = n;
         }
         const size_t tokens = prompt.size() + rows - 1;
-        if (tokens > m5::DENSE_CTX) throw std::runtime_error("dense attention supports at most 2048 positions");
+        if (tokens > m5::REF_CTX) throw std::runtime_error("R1 supports at most 2054 positions");
         std::vector<int> ids(rows);
         using clock = std::chrono::steady_clock;
         const auto start = clock::now();
@@ -67,7 +67,15 @@ int main(int argc, char ** argv) {
             ids[0] = engine.token(prompt[i], int(i), int(i) + 1 - int(prompt.size()));
         for (size_t row = 1; row < rows; ++row) {
             const int input = force.empty() ? ids[row - 1] : force[row - 1];
+            const auto before = clock::now();
             ids[row] = engine.token(input, int(prompt.size() + row - 1), int(row));
+            if (prompt.size() + row == 2050) {
+                const auto now = clock::now();
+                const double sec = std::chrono::duration<double>(now - before).count();
+                const double total = std::chrono::duration<double>(now - ready).count();
+                printf("R1 at 2050: %.6f s (%.2f tokens/s), first 2050 in %.6f s (%.2f tokens/s)\n",
+                       sec, 1 / sec, total, 2050 / total);
+            }
         }
         engine.sync();
         const double elapsed = std::chrono::duration<double>(clock::now() - ready).count();

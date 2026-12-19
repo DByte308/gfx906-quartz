@@ -1,4 +1,4 @@
-// R1 dense-context driver. Included inside namespace m5, after m5_ref_kernels.h.
+// R1 TP2 driver. Included inside namespace m5, after m5_ref_kernels.h.
 // Only scripts/mistral5_ref/r1_run.cpp instantiates this path.
 #pragma once
 
@@ -19,6 +19,8 @@ struct ref_layer {
     q8_matrix q, k, v, gate, alpha, beta, out, up, down;
     const float * conv, * dt, * a, * norm;
     ref_kv * cache;
+    q8_matrix index_k, index_q;
+    const float * k_norm, * k_bias, * q_norm, * q_bias, * index_proj;
     const float * shortcut, * pre_exp_norm, * router, * bias, * routed_norm;
     q8_matrix latent_down, latent_up;
     mx_matrix exp_up, exp_down;
@@ -32,7 +34,10 @@ struct ref_buffers {
     float output[VO], ff[LOCAL_FF];
     q8_input input;
     ref_kv kv[MQA_LAYERS];
-    float query[LOCAL_Q * HD], key[HD], value[HD], scores[LOCAL_Q * DENSE_CTX], heads[LOCAL_Q * HD];
+    float query[LOCAL_Q * HD], key[HD], value[HD], scores[LOCAL_Q * REF_CTX], heads[LOCAL_Q * HD];
+    float index_key[IDX_DIM], index_query[IDX_HEADS * IDX_DIM], index_weight[IDX_HEADS], index_scores[REF_CTX];
+    int32_t index_ids[INDEX_K];
+    uint8_t keep[REF_CTX];
     float routed[D], prob[NE], norm_weight[USED], scaled_weight[USED];
     int32_t ids[USED];
     int tied_layer;
@@ -107,6 +112,10 @@ struct ref_card {
             } else {
                 if (slot >= MQA_LAYERS) throw std::runtime_error("too many MQA layers");
                 l.cache = &b->kv[slot++];
+                l.index_k = q("indexer.attn_k.weight"); l.index_q = q("indexer.attn_q_b.weight");
+                l.k_norm = f("indexer.k_norm.weight"); l.k_bias = f("indexer.k_norm.bias");
+                l.q_norm = f("indexer.q_norm.weight"); l.q_bias = f("indexer.q_norm.bias");
+                l.index_proj = f("indexer.proj.weight");
             }
             if (!layout.n_ff && !layout.n_ff_exp) continue;
             l.ffn = {f("hc_ffn_read.weight"), f("ffn_norm.weight"), f("hc_ffn_mix.weight"), f("hc_ffn_write.weight")};
@@ -143,18 +152,32 @@ struct ref_card {
         if (l.shortcut) read(l.shortcut, l.pre_exp_norm, hp.rms_eps, b->routed);
         read(l.attn.read, l.attn.norm, hp.rms_eps, b->xn);
         quantize(b->xn, D);
-        if (l.cache) mqa(l, pos);
+        if (l.cache) mqa(l, pos, hp.ln_eps);
         else gdp(l, i, hp);
         project(l.out, b->part);
     }
 
     // build_mqa sends plain Q/K/V projections into attention. No RoPE.
-    void mqa(const ref_layer & l, int pos) {
+    void mqa(const ref_layer & l, int pos, float eps) {
         project(l.q, b->query);
         project(l.k, b->key);
         project(l.v, b->value);
-        ref_store_kv<<<1, HD>>>(l.cache, pos, b->key, b->value);
-        ref_scores<<<dim3(pos + 1, LOCAL_Q), 32>>>(l.cache, b->query, b->scores);
+        // All four projections share the quantized mixer input. Cache the
+        // normalized index key even when all positions are still visible.
+        project(l.index_k, b->index_key);
+        ref_layer_norm<<<1, WAVE>>>(b->index_key, b->index_key, IDX_DIM, eps, l.k_norm, l.k_bias);
+        ref_store_kv<<<1, HD>>>(l.cache, pos, b->key, b->value, b->index_key);
+        const uint8_t * mask = nullptr;
+        if (pos + 1 > INDEX_K) {
+            ref_layer_norm<<<1, WAVE>>>(b->xn, b->read, D, eps, l.q_norm, l.q_bias);
+            quantize(b->read, D);
+            project(l.index_q, b->index_query);
+            ref_f32_project<<<IDX_HEADS, 32>>>(l.index_proj, b->xn, b->index_weight, 1.f / sqrtf(float(IDX_DIM * IDX_HEADS)));
+            ref_index_scores<<<pos + 1, 32>>>(l.cache, b->index_query, b->index_weight, b->index_scores);
+            ref_index_select<<<1, 1>>>(b->index_scores, pos + 1, b->index_ids, b->keep);
+            mask = b->keep;
+        }
+        ref_scores<<<dim3(pos + 1, LOCAL_Q), 32>>>(l.cache, b->query, mask, b->scores);
         ref_softmax<<<LOCAL_Q, 8>>>(b->scores, pos + 1);
         ref_attend<<<dim3(HD, LOCAL_Q), 32>>>(l.cache, b->scores, pos + 1, b->heads);
         quantize(b->heads, LOCAL_Q * HD);
@@ -200,7 +223,7 @@ struct ref_card {
 
     void experts(int i, const hparams & hp) {
         const auto & l = layers[i];
-        ref_router<<<NE, 32>>>(l.router, b->routed, b->prob);
+        ref_f32_project<<<NE, 32>>>(l.router, b->routed, b->prob, 1.f);
         ref_sigmoid<<<1, NE>>>(b->prob);
         ref_select<<<1, 1>>>(b->prob, l.bias, b->ids, &b->tied_layer, i);
         ref_weights<<<1, USED>>>(b->prob, b->ids, hp.expert_scale, b->norm_weight, b->scaled_weight);
@@ -246,10 +269,7 @@ struct ref_engine {
             throw std::runtime_error("invalid Mistral5 GGUF");
         if (qz_dev_select() || qz_ncard != 2 || qz_nphys != 2 || qz_link != QZ_LINK_P2P || !qz_peer_enable())
             throw std::runtime_error("R1 requires two MI50s with peer access");
-        // The dense context requires neither the indexer nor the draft block.
-        auto unused = [](const char * name) {
-            return !strncmp(name, "blk.40.", 7) || strstr(name, ".indexer.") != nullptr;
-        };
+        auto unused = [](const char * name) { return !strncmp(name, "blk.40.", 7); };
         std::vector<qz_load_target> targets;
         for (int c = 0; c < 2; ++c) {
             ref_card & k = card[c];
@@ -309,7 +329,9 @@ struct ref_engine {
         ++written;
     }
 
-    static bool traced(int row) { return row == 0 || row == 1 || row == 4; }
+    bool traced(int row) const {
+        return row == 0 || row == 1 || row == 4 || (prompt == "boundary" && row >= 0);
+    }
 
     template<class T>
     void replicated(int row, int i, const char * name, const T * x0, const T * x1, int n) {
@@ -352,11 +374,16 @@ struct ref_engine {
             recurrent_taps(row, i, false);
         } else {
             // Include the newly written row so replay can verify its projection
-            // and FP16 rounding before using the prefix for dense attention.
+            // and FP16 rounding before using the prefix for attention.
             const auto * a = card[0].layers[i].cache;
             const auto * b = card[1].layers[i].cache;
             replicated(row, i, "key", a->key[0], b->key[0], (pos + 1) * HD);
             replicated(row, i, "value", a->value[0], b->value[0], (pos + 1) * HD);
+            replicated(row, i, "indexer_key", a->index[0], b->index[0], (pos + 1) * IDX_DIM);
+            if (pos + 1 > INDEX_K) {
+                replicated(row, i, "indexer_score", card[0].b->index_scores, card[1].b->index_scores, pos + 1);
+                replicated(row, i, "indexer_top_k", card[0].b->index_ids, card[1].b->index_ids, INDEX_K);
+            }
         }
     }
 
@@ -402,7 +429,7 @@ struct ref_engine {
 
     // Negative rows are prompt tokens before the first decision.
     int token(int id, int pos, int row) {
-        if (pos < 0 || pos >= DENSE_CTX) throw std::runtime_error("dense context exceeded");
+        if (pos < 0 || pos >= REF_CTX) throw std::runtime_error("R1 context exceeded");
         for (auto & k : card) {
             k.on();
             ref_embed<<<1, WAVE>>>(k.embedding, id, k.b->streams);

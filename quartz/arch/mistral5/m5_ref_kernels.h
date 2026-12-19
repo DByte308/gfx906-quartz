@@ -10,7 +10,7 @@ constexpr int Q = HEADS * STATE, VO = HEADS * V;
 constexpr int QK = (1 + R) * Q, CHANNELS = QK + R * VO;
 constexpr int LOCAL_FF = FF / 2, WAVE = 64;
 constexpr int LOCAL_EXP = FF_EXP / 2, USED = 10, LOCAL_Q = HQ / 2;
-constexpr int DENSE_CTX = 2048, LOCAL_VOCAB = VOCAB / 2;
+constexpr int INDEX_K = 2048, REF_CTX = 2054, LOCAL_VOCAB = VOCAB / 2;
 
 struct q8_matrix {
     const int8_t * values;
@@ -325,15 +325,108 @@ __global__ void ref_sum(const float * a, const float * b, float * y, int n) {
 }
 
 struct ref_kv {
-    __half key[DENSE_CTX][HD], value[DENSE_CTX][HD];
+    __half key[REF_CTX][HD], value[REF_CTX][HD], index[REF_CTX][IDX_DIM];
 };
 
 // The sole KV head is replicated. Round each unrotated component to FP16
 // (nearest even) before this position participates in attention.
-__global__ void ref_store_kv(ref_kv * cache, int pos, const float * k, const float * v) {
+__global__ void ref_store_kv(ref_kv * cache, int pos, const float * k, const float * v, const float * index) {
     const int j = threadIdx.x;
     cache->key[pos][j] = __float2half_rn(k[j]);
     cache->value[pos][j] = __float2half_rn(v[j]);
+    if (j < IDX_DIM) cache->index[pos][j] = __float2half_rn(index[j]);
+}
+
+// Indexer LayerNorm. ggml_vec_sum_f32 sums in double, then rounds before
+// dividing. ggml_vec_cvar_f32 reduces centered FP32 squares eight at a
+// time (4,2,1), summing groups in order in double. Round the variance,
+// then apply the scale, learned gain and bias as three separate operations.
+__global__ void ref_layer_norm(const float * x, float * y, int n, float eps,
+                               const float * weight, const float * bias) {
+    double sum = 0;
+    for (int i = threadIdx.x; i < n; i += WAVE) {
+        const float v = x[i];
+        for (int j = 0; j < WAVE; ++j) sum += __shfl(v, j, WAVE);
+    }
+    const float mean = float(sum) / n;
+    double ss = 0;
+    for (int i = threadIdx.x; i < n; i += WAVE) {
+        const float v = x[i] - mean;
+        float sq = v * v;
+        for (int step : {4, 2, 1}) sq += __shfl_xor(sq, step, 8);
+        for (int j = 0; j < WAVE; j += 8) ss += __shfl(sq, j, WAVE);
+    }
+    const float scale = 1.f / sqrtf(float(ss / n) + eps);
+    for (int i = threadIdx.x; i < n; i += WAVE)
+        y[i] = ((x[i] - mean) * scale) * weight[i] + bias[i];
+}
+
+// CPU ggml_vec_dot_f32: 32 stride-32 FMA partials, then these offsets.
+// Used for both the router and the indexer (including widened FP16 keys).
+__device__ inline float ref_f32_dot_sum(float dot) {
+    for (int step : {16, 8, 4, 1, 2}) dot += __shfl_xor(dot, step, 32);
+    return dot;
+}
+
+// One row per expert or indexer head. Scale after the full dot.
+__global__ void ref_f32_project(const float * w, const float * x, float * y, float scale) {
+    const int row = blockIdx.x;
+    float dot = 0;
+    for (int i = threadIdx.x; i < D; i += 32) dot = fmaf(w[row * D + i], x[i], dot);
+    dot = ref_f32_dot_sum(dot);
+    if (!threadIdx.x) y[row] = dot * scale;
+}
+
+// One group per visible position. As in ggml_lightning_indexer, apply
+// ReLU, multiply by the prescaled weight, then add in ascending head
+// order without contraction. All visible positions have a zero mask.
+__global__ void ref_index_scores(const ref_kv * cache, const float * q, const float * w, float * scores) {
+    const int t = blockIdx.x;
+    float score = 0;
+    for (int h = 0; h < IDX_HEADS; ++h) {
+        float dot = 0;
+        for (int i = threadIdx.x; i < IDX_DIM; i += 32)
+            dot = fmaf(q[h * IDX_DIM + i], __half2float(cache->index[t][i]), dot);
+        score += fmaxf(ref_f32_dot_sum(dot), 0.f) * w[h];
+    }
+    if (!threadIdx.x) scores[t] = score + 0.f;
+}
+
+__device__ inline uint32_t ref_index_key(float score) {
+    const uint32_t bits = __float_as_uint(score);
+    return bits >> 31 ? ~bits : bits ^ 0x80000000u;
+}
+
+// One thread owns P0's four histograms, most significant byte first.
+// Rank is one-based within the matching prefix. Emit strict winners,
+// then cutoff ties, each in position order. Keep the original time axis
+// for attention so a masked entry never shifts a reduction lane.
+__global__ void ref_index_select(const float * scores, int n, int32_t * ids, uint8_t * keep) {
+    __shared__ int count[256];
+    uint32_t cutoff = 0, mask = 0;
+    int rank = INDEX_K;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        for (int j = 0; j < 256; ++j) count[j] = 0;
+        for (int t = 0; t < n; ++t) {
+            const uint32_t key = ref_index_key(scores[t]);
+            if ((key & mask) == cutoff) ++count[(key >> shift) & 255u];
+        }
+        int byte = 255;
+        while (rank > count[byte]) rank -= count[byte--];
+        cutoff |= uint32_t(byte) << shift;
+        mask |= 255u << shift;
+    }
+    int at = 0;
+    for (int t = 0; t < n; ++t) {
+        keep[t] = ref_index_key(scores[t]) > cutoff;
+        if (keep[t]) ids[at++] = t;
+    }
+    for (int t = 0; t < n && at < INDEX_K; ++t) {
+        if (ref_index_key(scores[t]) == cutoff) {
+            keep[t] = 1;
+            ids[at++] = t;
+        }
+    }
 }
 
 // ggml_vec_dot_f16_f32 on AVX: four vectors of eight partials, each
@@ -345,27 +438,27 @@ __device__ inline float ref_half_dot_sum(float x) {
 
 // One block per query head and visible position. FMA FP32 Q with widened
 // FP16 K in increasing dimension, stride 32. Apply 1/sqrt(256) after reduction.
-__global__ void ref_scores(const ref_kv * cache, const float * q, float * scores) {
+__global__ void ref_scores(const ref_kv * cache, const float * q, const uint8_t * keep, float * scores) {
     const int t = blockIdx.x, h = blockIdx.y;
     float dot = 0;
     for (int i = threadIdx.x; i < HD; i += 32)
         dot = fmaf(__half2float(cache->key[t][i]), q[h * HD + i], dot);
     dot = ref_half_dot_sum(dot);
-    if (!threadIdx.x) scores[h * DENSE_CTX + t] = dot * (1.f / 16.f);
+    if (!threadIdx.x) scores[h * REF_CTX + t] = keep && !keep[t] ? -INFINITY : dot * (1.f / 16.f);
 }
 
 // One block per head. Subtract the row maximum. Sum exponentials in groups
 // of eight (4,2,1), add group totals in time order as ggml_float, then
 // multiply by the FP32 reciprocal. Masked positions contribute zero.
 __global__ void ref_softmax(float * scores, int n) {
-    float * row = scores + blockIdx.x * DENSE_CTX;
+    float * row = scores + blockIdx.x * REF_CTX;
     float hi = -INFINITY;
     for (int t = threadIdx.x; t < n; t += 8) hi = fmaxf(hi, row[t]);
     for (int step = 4; step; step /= 2) hi = fmaxf(hi, __shfl_xor(hi, step, 8));
     double sum = 0;
     for (int i = 0; i < n; i += 8) {
         const int t = i + threadIdx.x;
-        float a = t < n ? ref_vec_exp(row[t] - hi) : 0.f;
+        float a = t < n && row[t] != -INFINITY ? ref_vec_exp(row[t] - hi) : 0.f;
         if (t < n) row[t] = a;
         for (int step = 4; step; step /= 2) a += __shfl_xor(a, step, 8);
         sum += a;
@@ -381,19 +474,9 @@ __global__ void ref_attend(const ref_kv * cache, const float * prob, int n, floa
     const int j = blockIdx.x, h = blockIdx.y;
     float dot = 0;
     for (int t = threadIdx.x; t < n; t += 32)
-        dot = fmaf(__half2float(cache->value[t][j]), prob[h * DENSE_CTX + t], dot);
+        dot = fmaf(__half2float(cache->value[t][j]), prob[h * REF_CTX + t], dot);
     dot = ref_half_dot_sum(dot);
     if (!threadIdx.x) out[h * HD + j] = dot;
-}
-
-// One row per expert. FMA the FP32 router dot in 32 stride-32 partials,
-// then combine offsets 16,8,4,1,2, as in the CPU's ggml_vec_dot_f32.
-__global__ void ref_router(const float * w, const float * routed, float * logits) {
-    const int e = blockIdx.x;
-    float dot = 0;
-    for (int i = threadIdx.x; i < D; i += 32) dot = fmaf(w[e * D + i], routed[i], dot);
-    for (int step : {16, 8, 4, 1, 2}) dot += __shfl_xor(dot, step, 32);
-    if (!threadIdx.x) logits[e] = dot;
 }
 
 // FP32 sigmoid: negate, scalar exp, add one, reciprocal. Keep the
