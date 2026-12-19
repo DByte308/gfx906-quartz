@@ -15,17 +15,20 @@ inline constexpr kind dense          = kind::block32_fma;  // prefill Q8_0, incl
 // then FMA in increasing K-block order with E8M0/2 times the widened
 // Q8_0 scale. Every tile and expert load uses this same single chain.
 inline constexpr kind expert_prefill = kind::block32_fma;
-// Decode follows the native Q8 GEMV partition (eight consecutive
-// elements per lane, 32 lanes through K=512, otherwise 64). Keep the
-// Q8_0 operands and accumulate one scaled integer dot per visit by FMA.
+// Native Q8 decode (qz_gemv_coal16_t1). Add the two int32
+// half-block dots exactly. Multiply by the weight scale, then by the
+// activation scale, with separate FP32 roundings. Lane b%64 adds
+// blocks b in order, then reduce XOR 32,16,8,4,2,1.
 // MXFP4 assigns whole blocks of 32 to lanes, including the TP2 down
 // slice of 64 blocks. In both cases visit K in increasing lane strides,
 // then add XOR partners width/2 ... 1. Unused lanes start at +0.
-inline constexpr kind dense_decode(int k) { return k <= 512 ? kind::lane32 : kind::lane64; }
+inline constexpr kind dense_decode   = kind::lane64;
 inline constexpr kind expert_up      = kind::lane32;
 inline constexpr kind expert_down    = kind::lane64;
 inline constexpr int lanes(kind k) { return k == kind::lane32 ? 32 : k == kind::lane64 ? 64 : 0; }
-inline constexpr int q8_lane_values = 8;
+// Decode HC and routed RMS: round squares to FP32, sum in double
+// at stride 256, reduce XOR 32..1 per wave, then (0+2)+(1+3).
+inline constexpr int decode_rms_threads = 256;
 inline constexpr kind expert_sum     = kind::llama_cpu;  // weighted local latent
 inline constexpr kind router_dot     = kind::llama_cpu;
 inline constexpr kind router_sum     = kind::llama_cpu;

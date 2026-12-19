@@ -3,7 +3,7 @@
 
 inline void engine_card::read(const float * weights, const float * norm, float eps, float * dst) {
     ref_read<<<1, WAVE>>>(b->streams, weights, b->read);
-    ref_norm<<<1, WAVE>>>(b->read, dst, D, eps, norm);
+    ref_decode_norm<<<1, WAVE>>>(b->read, dst, D, eps, norm);
 }
 
 inline void engine_card::quantize(const float * x, int n) {
@@ -15,7 +15,7 @@ inline void engine_card::project(q8_matrix w, float * y) {
 }
 
 inline void engine_card::decode_project(q8_matrix w, float * y) {
-    const int width = order::lanes(order::dense_decode(w.cols));
+    const int width = order::lanes(order::dense_decode);
     ref_decode_q8<<<w.rows, width>>>(w, &b->input, y);
 }
 
@@ -146,7 +146,7 @@ inline void engine_card::experts(int i, const hparams & hp) {
 // and contracts its own 384. Combine with the shared partial locally.
 inline void engine_card::finish_moe(int i, int rank, float eps) {
     const auto & l = layers[i];
-    ref_norm<<<1, WAVE>>>(x->update, b->latent, LATENT, eps, l.routed_norm);
+    ref_decode_norm<<<1, WAVE>>>(x->update, b->latent, LATENT, eps, l.routed_norm);
     quantize(b->latent + rank * (LATENT / 2), LATENT / 2);
     decode_project(l.latent_up, b->latent_part);
     dense(l, eps);

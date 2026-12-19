@@ -122,16 +122,13 @@ inline void ordered_q8(tensor * dst, int ith, int nth, void * data) {
         for (int i = share ? ith : 0; i < n; i += share ? nth : 1) {
             const auto * row = (const q8_block *) ((const char *) w->data + i * w->nb[1]);
             float part[64] = {};
-            const int width = t < prefill ? 1 : order::lanes(order::dense_decode(k));
-            const int step = t < prefill ? 32 : order::q8_lane_values;
+            const int width = t < prefill ? 1 : order::lanes(order::dense_decode);
             for (int b = 0; b < k / 32; ++b) {
-                const float scale = ggml_fp16_to_fp32(row[b].d) * ggml_fp16_to_fp32(a[b].d);
-                for (int j = 0; j < 32; j += step) {
-                    int dot = 0;
-                    for (int u = j; u < j+step; ++u) dot += int(row[b].q[u])*int(a[b].q[u]);
-                    auto & acc = part[((b*32+j)/step)%width];
-                    acc = std::fma(float(dot), scale, acc);
-                }
+                int dot = 0;
+                for (int u = 0; u < 32; ++u) dot += int(row[b].q[u])*int(a[b].q[u]);
+                const float sw = ggml_fp16_to_fp32(row[b].d), sx = ggml_fp16_to_fp32(a[b].d);
+                if (t < prefill) part[0] = std::fma(float(dot), sw*sx, part[0]);
+                else part[b%width] += (float(dot)*sw)*sx;
             }
             y[i] = lane_sum(part, width);
         }
@@ -431,6 +428,29 @@ inline selection route(ggml_context * ctx, tensor * logits, tensor * bias) {
     return {ids, norm, ggml_scale(ctx, norm, 3.16f)};
 }
 
+// Only HC and the routed latent change RMS order at the prompt boundary.
+// The squares round in FP32 and all additions are in double.
+inline void stream_rms(tensor * dst, int ith, int nth, void * data) {
+    constexpr int threads = order::decode_rms_threads;
+    static_assert(threads == 256 && order::cpu<order::rms_sum>);
+    const int prefill = *static_cast<int *>(data), n = dst->ne[0];
+    const auto * src = dst->src[0];
+    for (int t = ith; t < dst->ne[1]; t += nth) {
+        const auto * x = (const float *)((const char *)src->data+t*src->nb[1]);
+        double part[threads] = {};
+        for (int i = 0; i < n; ++i) part[t < prefill ? 0 : i%threads] += x[i]*x[i];
+        if (t >= prefill) {
+            for (int base = 0; base < threads; base += 64)
+                for (int d = 32; d; d /= 2)
+                    for (int j = 0; j < d; ++j) part[base+j] += part[base+j+d];
+            part[0] = (part[0]+part[128])+(part[64]+part[192]);
+        }
+        const float inv = 1.f/std::sqrt(float(part[0]/n)+1e-5f);
+        auto * y = ggml_get_data_f32(dst)+t*n;
+        for (int i = 0; i < n; ++i) y[i] = x[i]*inv;
+    }
+}
+
 // One block at a time. The caller supplies the starting GDP state and
 // history, and provides either a saved cache prefix or a causal batch.
 struct block_graph {
@@ -455,11 +475,17 @@ struct block_graph {
         throw std::runtime_error("missing tensor " + block + suffix);
     }
 
-    // Use CPU ops for the actual arithmetic, including the small HC matmuls.
+    tensor * rms(tensor * x) {
+        if (split.prefill == tokens) return ggml_rms_norm(ctx, x, 1e-5f);
+        return ggml_custom_4d(ctx, GGML_TYPE_F32, x->ne[0], tokens, 1, 1, &x, 1,
+                              stream_rms, GGML_N_TASKS_MAX, prompt_count(ctx, split.prefill));
+    }
+
+    // Keep the HC matmuls in the CPU graph.
     tensor * read(tensor * streams, const char * weights, const char * norm) {
         static_assert(order::cpu<order::hc_read, order::rms_sum>);
         auto * x = ggml_reshape_2d(ctx, ggml_mul_mat(ctx, w(weights), streams), D, tokens);
-        return ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-5f), w(norm));
+        return ggml_mul(ctx, rms(x), w(norm));
     }
     tensor * write(tensor * streams, const char * mix, const char * weights, tensor * update) {
         static_assert(order::cpu<order::hc_write>);
@@ -625,7 +651,7 @@ struct block_graph {
 
         auto * up = expert_mm(ctx, w("ffn_up_exps.weight"), latent, ids, prefill);
         latent = split.routed(w("ffn_down_exps.weight"), activate(up), ids, scaled, prefill);
-        latent = ggml_mul(ctx, ggml_rms_norm(ctx, latent, 1e-5f), w("ffn_routed_norm.weight"));
+        latent = ggml_mul(ctx, rms(latent), w("ffn_routed_norm.weight"));
         auto * shared = activate(mm("ffn_up_shexp.weight", x));
         auto * y = split.combine(w("ffn_down_shexp.weight"), shared, w("ffn_latent_up.weight"), latent);
         return {y, ids, norm, scaled, latent, projected};

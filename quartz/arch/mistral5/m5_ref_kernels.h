@@ -134,18 +134,32 @@ __global__ void ref_matvec(q8_matrix w, const q8_input * a, float * y,
     }
 }
 
+// Emulate four waves with one. Keep the reference independent of the
+// fast path's workgroup reduction and fused HC read.
+__global__ void ref_decode_norm(const float * x, float * out, int n, float eps, const float * weight) {
+    static_assert(order::decode_rms_threads == 4*WAVE);
+    double part[4] = {};
+    for (int w = 0; w < 4; ++w) {
+        for (int i = w*WAVE+threadIdx.x; i < n; i += order::decode_rms_threads)
+            part[w] += x[i]*x[i];
+        for (int d = WAVE/2; d; d /= 2) part[w] += __shfl_xor(part[w], d, WAVE);
+    }
+    const double sum = (part[0]+part[2])+(part[1]+part[3]);
+    const float inv = 1.f/sqrtf(float(sum/n)+eps);
+    for (int i = threadIdx.x; i < n; i += WAVE) out[i] = (x[i]*inv)*weight[i];
+}
+
 // Decode oracle. One workgroup owns one output. Deliberately use
 // scalar byte products here, independent of the cycle's packed dots.
 __global__ void ref_decode_q8(q8_matrix w, const q8_input * a, float * y) {
     const int row = blockIdx.x, lane = threadIdx.x;
-    const int width = order::lanes(order::dense_decode(w.cols));
-    constexpr int N = order::q8_lane_values;
+    constexpr int width = order::lanes(order::dense_decode), N = 32;
     float sum = 0;
     for (int i = lane*N; i < w.cols; i += width*N) {
         const int at = row*w.cols+i;
         int dot = 0;
         for (int j = 0; j < N; ++j) dot += int(w.values[at+j])*int(a->values[i+j]);
-        sum = fmaf(float(dot), __half2float(w.scales[at/32])*a->scales[i/32], sum);
+        sum += (float(dot)*__half2float(w.scales[at/32]))*a->scales[i/32];
     }
     for (int d = width/2; d; d /= 2) sum += __shfl_xor(sum, d, width);
     if (!lane) y[row] = sum;

@@ -56,13 +56,11 @@ __global__ void dsa_index(ref_kv cache, const activations * rows, int start, int
 
 // P0 radix select. Per-wave integer histograms and a descending scan
 // refine a one-based rank, most significant byte first.
-__global__ void dsa_select(const float * scores, int32_t * ids, int start, int stride) {
+__device__ __forceinline__ unsigned dsa_cutoff(const float * scores, int n, unsigned & rank) {
     const int tid = threadIdx.x, wave = tid/64, lane = tid%64;
-    const int n = start + blockIdx.x + 1;
-    scores += blockIdx.x * stride;
-    ids += blockIdx.x * INDEX_K;
     __shared__ unsigned hist[4][256], carry[4], chosen, remain;
-    unsigned prefix = 0, mask = 0, rank = INDEX_K;
+    unsigned prefix = 0, mask = 0;
+    rank = INDEX_K;
     for (int shift = 24; shift >= 0; shift -= 8) {
         for (int w = 0; w < 4; ++w) hist[w][tid] = 0;
         __syncthreads();
@@ -91,7 +89,16 @@ __global__ void dsa_select(const float * scores, int32_t * ids, int start, int s
         mask |= 255u << shift;
         rank = remain;
     }
+    return prefix;
+}
 
+__global__ void dsa_select(const float * scores, int32_t * ids, int start, int stride) {
+    const int tid = threadIdx.x, wave = tid/64, lane = tid%64;
+    const int n = start + blockIdx.x + 1;
+    scores += blockIdx.x * stride;
+    ids += blockIdx.x * INDEX_K;
+    unsigned rank;
+    const unsigned prefix = dsa_cutoff(scores, n, rank);
     // The final rank is the number of ties needed. Two independent
     // position scans can therefore emit both ranges in a single pass.
     __shared__ int counts[2][4];
