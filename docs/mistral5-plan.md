@@ -242,3 +242,4 @@ Sub-stages, each gated bitwise against R1:
 | 2026-12-19 | 2 | `blk.40` loaded only with `QZ_M5_MTP=1` until stage 7 | Claude (autonomous) | — |
 | 2026-12-19 | all | GPU tests stop `nemochonk-hold` and restore it after (`mxfp4-mi50/build/nemo/model/restore.sh`) | lab practice | — |
 | 2026-12-19 | 1 | **Step 01 passed**: 1,075 tensors checked, layer map = `blocks.csv`, 8/8 refusals, 556 device functions of other archs identical, tokenizer 28,359/28,359 IDs in 0.09 s (regex kept). Watch: llama.cpp does whole-piece lookup before BPE for `tekken-num3`, which we don't; no difference seen yet | step-01 report | `39c5a41` (mistral5) |
+| 2026-12-19 | 2 | Follow PR #48: `ssm_norm` split with its GDP heads (768/card); `ffn_latent_up` split by contraction (384 cols/card), its partial summed in the same reduction as the shared expert. Saves 33.56 MiB/card | Claude (autonomous), step-02 report `acfc2ad` | — |
