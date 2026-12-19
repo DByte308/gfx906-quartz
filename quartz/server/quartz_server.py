@@ -338,6 +338,8 @@ class Engine:
 
     def drafter_name(self, drafted):
         """Name of the decode mode for the log line."""
+        if self.arch == "nemochonk":
+            return "mtp" if drafted else "plain"
         if self.arch == "qwen35":
             if env_on("QZ_PLAIN"):
                 return "plain"
@@ -419,6 +421,9 @@ class Engine:
         if tools:
             args["tools"] = tools
         args.update(kwargs or {})
+        if self.arch == "nemochonk":
+            # v15 lines 9 and 106 use the vocabulary's explicit BOS and EOS.
+            args.update(messages=self.dialect.normalize(messages), bos_token="<s>", eos_token="</s>")
         return self.template.render(**args)
 
     def tokenize(self, text, special=True):
@@ -1609,11 +1614,15 @@ class Handler(BaseHTTPRequestHandler):
     _QWEN4_EFFORT = {"off": "off", "none": "off", "minimal": "low", "low": "low",
                      "medium": "high", "high": "high", "xhigh": "xhigh", "max": "xhigh"}
 
+    # Mistral v15 lines 2-7 and 37 have three levels and no off switch.
+    _MISTRAL_EFFORT = {"off": "low", "none": "low", "minimal": "low", "low": "low",
+                       "medium": "high", "high": "high", "xhigh": "max", "max": "max"}
+
     def _effort(self, v):
         """A reasoning_effort the loaded model takes, as the template wants it: one of the
         names above, or for Inkling a number in 0..0.99. Anything else is a 400 that lists
         what this model accepts."""
-        names = self._QWEN4_EFFORT if self.eng.arch == "qwen4exp" else self._EFFORTS
+        names = {"qwen4exp": self._QWEN4_EFFORT, "nemochonk": self._MISTRAL_EFFORT}.get(self.eng.arch, self._EFFORTS)
         if isinstance(v, str) and v.strip().lower() in names:
             return v.strip().lower()
         if self.eng.arch == "inkling2_loop" and not isinstance(v, bool) and isinstance(v, (int, float)) and 0 <= v <= 0.99:
@@ -1703,6 +1712,13 @@ class Handler(BaseHTTPRequestHandler):
             if eff is not None:
                 kw["reasoning_effort"] = eff
         off = kw.get("enable_thinking") is False or effort_off(kw.get("reasoning_effort"))
+        if self.eng.arch == "nemochonk":
+            eff = kw.get("reasoning_effort")
+            if eff is not None:
+                kw["reasoning_effort"] = self._MISTRAL_EFFORT[self._effort(eff)]
+            if off:
+                kw["reasoning_effort"] = "low"
+            return kw, False
         if self.eng.arch == "qwen4exp":
             eff = kw.get("reasoning_effort")
             if eff is not None:
@@ -1738,7 +1754,8 @@ class Handler(BaseHTTPRequestHandler):
                                      " (QZ_IMG_CACHE)" % self.eng.img_cache)
                 kw, no_think = self._template_kwargs(req)
                 tags = self.eng.dialect.template_tags
-                text = self.eng.render(escape_specials(normalize_messages(req.get("messages", [])), tags),
+                messages = normalize_messages(req["messages"], keep_arguments=self.eng.arch == "nemochonk")
+                text = self.eng.render(escape_specials(messages, tags),
                                        escape_specials(req.get("tools"), tags), kw)
                 if no_think:
                     text = self.eng.dialect.answer_open(text)
@@ -2180,9 +2197,9 @@ def main():
     ap.add_argument("--dspine", dest="drafter", help=argparse.SUPPRESS)   # the old name, kept for scripts
     ap.add_argument("--progress", type=float, default=0, metavar="SECONDS",
                     help="log decode progress every SECONDS (0: off)")
-    ap.add_argument("--reasoning-effort", default="medium", choices=["xhigh", "medium", "low", "none", "template"],
-                    help="default chat-template reasoning_effort when the request names none (none: thinking off, "
-                         "the answer opens directly; template: the template's own)")
+    ap.add_argument("--reasoning-effort", default="medium", choices=["max", "xhigh", "high", "medium", "low", "none", "template"],
+                    help="default chat-template reasoning_effort when omitted (none means low for Mistral, "
+                         "thinking off otherwise, template uses the model default)")
     args = ap.parse_args()
     if args.max_ctx is not None and args.max_ctx < 1024:
         ap.error("--max-ctx must be at least 1024")
@@ -2245,6 +2262,8 @@ def main():
     Handler.args = args
     Handler.model_id = model_id(Handler.eng)
     drafted = Handler.eng.info.dspine or (Handler.eng.arch != "qwen4exp" and bool(args.drafter))
+    if Handler.eng.arch == "nemochonk":
+        drafted = env_on("QZ_M5_MTP")
     log("ready in %.1f s | ctx %d | %s%s%s%s | %s:%d%s" % (
         time.time() - t0, Handler.eng.max_ctx, Handler.eng.drafter_name(drafted), " + vision" if args.mmproj else "",
         " | %d cards" % args.tp if args.tp != 2 else "",
