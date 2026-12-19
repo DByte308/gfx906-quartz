@@ -1,7 +1,7 @@
 # Step 03c: reference path R1, part 3: indexer and sparse attention; end of phase A
 
 Phase A (correct model). Plan: [mistral5-plan.md](../mistral5-plan.md), stage 3.
-Depends on step 03b. This step ends phase A, so it also runs the phase's general check.
+Depends on step 03b2. This step ends phase A, so it also runs the phase's general check.
 
 ## Brief
 
@@ -34,9 +34,12 @@ Same protocol: stop `nemochonk-hold`, always restore and confirm at the end, 110
 ### Gate (each ≤ 5 min)
 1. **boundary** (2,046 → 2,054 decisions): argmax equal to R0 except near-ties;
    `indexer_top_k` overlap at 2,050 reported, target ≥ 99.98% (P0's lab value).
-2. **Phase A general check (end of phase, ≤ 5 min):** `r0_compare.py` on all four prompts, all
-   62 decisions: the strict gate passes.
-3. **Determinism:** the boundary run twice gives byte-identical taps and selected indices.
+2. **Block replay** (from step 03b2) extended to the indexer and sparse attention: on the
+   boundary rows past 2,048, the replayed indexer scores, the selected indices (same order) and
+   the block outputs are bit-identical to R1.
+3. **Phase A general check (end of phase, ≤ 5 min):** `r0_compare.py --gate tp2` on all four
+   prompts, all 62 decisions, passes.
+4. **Determinism:** the boundary run twice gives byte-identical taps and selected indices.
 
 ### Out of scope
 Fast kernels (phase B), MTP, and long prompts beyond the boundary set.

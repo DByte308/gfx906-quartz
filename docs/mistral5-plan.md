@@ -92,8 +92,15 @@ Correctness ladder, used by every gate:
 - **R0 llama.cpp** (CPU, `574eca8`, from SYNC P0): layer readouts, router IDs, logits on fixed
   token IDs. Numerical agreement, first divergence only at near-ties.
 - **R1 our reference path** (`m5_ref.h`, like `qwen4_ref.h`): slow, simple, same arithmetic order
-  as the fast path. Fast kernels must match it **bitwise**. R1 itself must agree with R0: same
-  argmax except at near-ties, with a cosine floor on the logits.
+  as the fast path. Fast kernels must match it **bitwise**. R1 is validated against llama.cpp in
+  two ways (decided after step 03b):
+  - **Block replay, exact:** each block, fed R1's own inputs, is recomputed with llama.cpp's CPU
+    primitives in llama.cpp's graph order, with only the TP2 split contractions emulated (two
+    halves summed card 0 + card 1). The output must be bit-identical to R1's.
+  - **End to end, close:** same argmax as R0 except where the R0 top-2 gap < 0.1, and median
+    logit cosine ≥ 0.9998. A TP2 engine cannot reach the earlier 0.99995: the split sums change
+    rounding at block 0 (≈1e−6), and 40 layers and router flips amplify it (step 03b: 0.99985,
+    53/53 argmax, 2,481/2,520 router picks equal).
 - **R2 lab ordered library** (`native-ordered`, `mtp`): performance targets only. Not a bitwise
   reference, because our embeddings follow llama.cpp (Q8_0 → FP32) and the lab's use BF16.
 
@@ -246,3 +253,4 @@ Sub-stages, each gated bitwise against R1:
 | 2026-12-19 | 2 | **Step 02 passed**: 24.5806 GiB weights/card (= lab native), embeddings 0.80 GiB in host once; TP2 load 20.5 s; round trip 4.08 GB, 0 differences; qwen4 ledger + 578 device functions unchanged. Preflight counts weights + cache only (752,025 positions max): workspaces come in phase B | step-02 report | `fbdcbaa`, `9b0f1b4`, `2474fd3` (mistral5) |
 | 2026-12-19 | 3a | **Step 03a passed**: blocks 0–2, 36/36 readouts ≥ 0.9999978 vs R0, `attn_norm-0` byte-identical, cards and reruns byte-identical, 267 tok/s. R1 follows llama.cpp CPU order (Q8 activations × Q8_0 weights, FMA trees) | step-03a report | `f9fc510` (mistral5) |
 | 2026-12-19 | 4.1 | Note for the int8-vs-FP16 prefill decision: the reference (llama.cpp CPU) multiplies Q8_0 weights with Q8-quantized activations, so int8 `pf_gemm` matches its arithmetic class | step-03a | — |
+| 2026-12-19 | 3b | Step 03b: kernels bit-exact vs llama.cpp CPU, logits 0.99985 (53/53 argmax) — drift from TP2 split sums, not a bug. **R1 gate = per-block replay bit-exact (TP2 split emulated) + argmax except near-ties + median cosine ≥ 0.9998** (replaces 0.99995) | maintainer | `5c58c1d` (mistral5) |
