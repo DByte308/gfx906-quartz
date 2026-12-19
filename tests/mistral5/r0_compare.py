@@ -14,6 +14,7 @@ import numpy as np
 MANIFEST = Path(__file__).with_name("r0_manifest.json")
 DEFAULT_ROOT = Path.home() / "quartz-ref/mistral5/r0"
 LOGIT_FLOOR = 0.99995
+GATES = {"strict": ("Strict", LOGIT_FLOOR), "tp2": ("TP2", 0.9998)}
 TIE_GAP = 0.1
 READOUT_FLOOR = 0.99999
 
@@ -202,7 +203,8 @@ def print_scores(scores, expected):
             print(f"{key:26} {count:>8}  unavailable")
 
 
-def compare(root, dump, details):
+def compare(root, dump, details, gate="strict", prompts=None):
+    label, floor = GATES[gate]
     if dump is None:
         dump, reader, layout = root / "llama", llama, "R0 self"
     elif (dump / "qa0.0.logits.0").is_file():
@@ -215,7 +217,8 @@ def compare(root, dump, details):
     first_drift = first_low = None
     matches = violations = proposals = r0_hits = dump_hits = 0
 
-    for prompt, (length, _, rows) in CASES.items():
+    for prompt in prompts or CASES:
+        length, _, rows = CASES[prompt]
         correct = 0
         for row in range(rows):
             prefix = f"{prompt}.{row}."
@@ -286,9 +289,9 @@ def compare(root, dump, details):
                                for k, n in expected.items()):
         print("Self-check FAIL: expected every score to be exactly 1")
         return 1
-    passed = median >= LOGIT_FLOOR and not violations
-    print(f"Strict gate {'PASS' if passed else 'FAIL'}  "
-          f"(median >= {LOGIT_FLOOR}, all argmax equal unless R0 gap < {TIE_GAP})")
+    passed = median >= floor and not violations
+    print(f"{label} gate {'PASS' if passed else 'FAIL'}  "
+          f"(median >= {floor}, all argmax equal unless R0 gap < {TIE_GAP})")
     return 0 if passed else 1
 
 
@@ -301,7 +304,12 @@ def main():
     mode.add_argument("--make-manifest", action="store_true", help="print a new manifest to stdout")
     parser.add_argument("--r0", type=Path, default=DEFAULT_ROOT, help=f"data root (default {DEFAULT_ROOT})")
     parser.add_argument("--details", action="store_true", help="print each tensor's cosine or ID overlap")
+    parser.add_argument("--gate", choices=GATES, default="strict",
+                        help="logit cosine floor: strict (0.99995, default) or tp2 (0.9998)")
+    parser.add_argument("--prompts", nargs="+", choices=CASES, help="compare just these prompts (default: all)")
     args = parser.parse_args()
+    if args.prompts and len(args.prompts) != len(set(args.prompts)):
+        parser.error("each prompt can only be selected once")
     try:
         data = inventory(args.r0)
         if args.make_manifest:
@@ -310,7 +318,7 @@ def main():
         verify(data)
         if args.verify:
             return 0
-        return compare(args.r0, args.dump, args.details)
+        return compare(args.r0, args.dump, args.details, args.gate, args.prompts)
     except (OSError, ValueError) as error:
         print(f"R0 input error: {error}", file=sys.stderr)
         return 2

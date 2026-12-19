@@ -327,9 +327,9 @@ struct ref_engine {
         if (traced(row)) save(row, i, name, a);
     }
 
-    void mixer_taps(int row, int i) {
-        replicated(row, i, "attn_norm", card[0].b->xn, card[1].b->xn, D);
-        if (!hp.layers[i].recurrent()) return;
+    // Both snapshots use exactly the same joined layout. Capture the old
+    // history and state before the mixer overwrites them in place.
+    void recurrent_taps(int row, int i, bool before) {
         constexpr int NS = HEADS * STATE * V, NH = (CONV - 1) * CHANNELS;
         std::vector<float> state(2 * NS), history(2 * NH), local(NH);
         for (int c = 0; c < 2; ++c) {
@@ -346,8 +346,22 @@ struct ref_engine {
                 }
             }
         }
-        save(row, i, "new_state", state);
-        save(row, i, "conv_input", history);
+        save(row, i, before ? "state_in" : "new_state", state);
+        save(row, i, before ? "history_in" : "conv_input", history);
+    }
+
+    void mixer_taps(int row, int i, int pos) {
+        replicated(row, i, "attn_norm", card[0].b->xn, card[1].b->xn, D);
+        if (hp.layers[i].recurrent()) {
+            recurrent_taps(row, i, false);
+        } else {
+            // Include the newly written row so replay can verify its projection
+            // and FP16 rounding before using the prefix for dense attention.
+            const auto * a = card[0].layers[i].cache;
+            const auto * b = card[1].layers[i].cache;
+            replicated(row, i, "key", a->key[0], b->key[0], (pos + 1) * HD);
+            replicated(row, i, "value", a->value[0], b->value[0], (pos + 1) * HD);
+        }
     }
 
     void router_taps(int row, int i) {
@@ -401,9 +415,13 @@ struct ref_engine {
         }
         const bool tap = !tap_dir.empty() && traced(row);
         for (int i = 0; i < NL; ++i) {
+            if (tap) {
+                replicated(row, i, "l_in", card[0].b->streams, card[1].b->streams, HC * D);
+                if (hp.layers[i].recurrent()) recurrent_taps(row, i, true);
+            }
             for (auto & k : card) { k.on(); k.mixer(i, pos, hp); }
             write(i, false);
-            if (tap) mixer_taps(row, i);
+            if (tap) mixer_taps(row, i, pos);
             if (hp.layers[i].n_ff_exp) {
                 for (auto & k : card) { k.on(); k.experts(i, hp); }
                 reduce(LATENT);
