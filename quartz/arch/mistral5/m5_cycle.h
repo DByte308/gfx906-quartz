@@ -297,12 +297,13 @@ struct cycle_grid {
         cycle_project<K>(sm, w, out, stride, nullptr, tx, bx);
     }
 
-    __device__ __forceinline__ void f32(const float * __restrict__ w, const float * __restrict__ x, float * __restrict__ out, int rows, float scale) const {
+    template<class W>
+    __device__ __forceinline__ void f32(W __restrict__ w, const float * __restrict__ x, float * __restrict__ out, int rows, float scale) const {
         static_assert(order::cpu<order::router_dot, order::index_proj>);
         static_assert(D % 128 == 0);
         const int lane = tid()%32;
         for (int row = tid()/32; row < rows; row += size()/32) {
-            const float * __restrict__ wr = w + size_t(row)*D;
+            W __restrict__ wr = w + size_t(row)*D;
             float sum[T] = {};
             #pragma unroll 1
             for (int base = 0; base < D; base += 128) {
@@ -311,7 +312,7 @@ struct cycle_grid {
                 #pragma unroll
                 for (int u = 0; u < 4; ++u) {
                     const int i = base + u*32 + lane;
-                    ww[u] = wr[i];
+                    ww[u] = ref_load_f32(wr, i);
                     #pragma unroll
                     for (int t = 0; t < T; ++t) xx[t][u] = cycle_at(x,t)[i];
                 }

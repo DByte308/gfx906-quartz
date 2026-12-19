@@ -41,7 +41,8 @@ struct ref_layer {
     ref_kv cache;
     q8_matrix index_k, index_q;
     const float * k_norm, * k_bias, * q_norm, * q_bias, * index_proj;
-    const float * shortcut, * pre_exp_norm, * router, * bias, * routed_norm;
+    const float * shortcut, * pre_exp_norm, * bias, * routed_norm;
+    const uint16_t * router;
     q8_matrix latent_down, latent_up;
     mx_matrix exp_up, exp_down;
 };
@@ -243,6 +244,19 @@ struct engine_card : buffers {
             return *t;
         };
         auto f = [&](const char * name) { return (const float *) tensor(name, GGML_TYPE_F32).vals; };
+        auto bf16_router = [&](const char * name) -> const uint16_t * {
+            const auto & t = tensor(name, GGML_TYPE_F32);
+            constexpr int n = NE * D;
+            auto * tmp = reinterpret_cast<uint16_t *>(rows);
+            auto * err = reinterpret_cast<uint32_t *>(tmp + n);
+            M5_HIP(hipMemsetAsync(err, 0, sizeof(uint32_t)));
+            pack_router_bf16<<<256, 256>>>((const uint32_t *) t.vals, tmp, n, err);
+            uint32_t host_err = 0;
+            M5_HIP(hipMemcpy(&host_err, err, sizeof(uint32_t), hipMemcpyDeviceToHost));
+            if (host_err) throw std::runtime_error("router weight " + prefix + name + " has non-zero low 16 bits");
+            M5_HIP(hipMemcpy(t.vals, tmp, size_t(n) * sizeof(uint16_t), hipMemcpyDeviceToDevice));
+            return (const uint16_t *) t.vals;
+        };
         auto q = [&](const char * name) {
             const auto & t = tensor(name, GGML_TYPE_Q8_0);
             return q8_matrix{(const int8_t *) t.vals, (const __half *) t.scal, (int) t.ne1, (int) t.ne0};
@@ -294,7 +308,7 @@ struct engine_card : buffers {
             } else {
                 if (i != NL) l.shortcut = f("hc_moe_read.weight");
                 l.pre_exp_norm = f("ffn_pre_exp_norm.weight");
-                l.router = f("ffn_gate_inp.weight"); l.bias = f("exp_probs_b.bias");
+                l.router = bf16_router("ffn_gate_inp.weight"); l.bias = f("exp_probs_b.bias");
                 l.latent_down = q("ffn_latent_down.weight"); l.latent_up = q("ffn_latent_up.weight");
                 l.exp_up = mx("ffn_up_exps.weight"); l.exp_down = mx("ffn_down_exps.weight");
                 l.routed_norm = f("ffn_routed_norm.weight");

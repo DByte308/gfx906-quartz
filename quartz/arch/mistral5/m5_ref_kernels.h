@@ -455,16 +455,34 @@ __device__ inline float ref_f32_dot_sum(float dot) {
     return dot;
 }
 
+__device__ __forceinline__ float ref_load_f32(const float * p, int i) { return p[i]; }
+__device__ __forceinline__ float ref_load_f32(const uint16_t * p, int i) {
+    return __uint_as_float(uint32_t(p[i]) << 16);
+}
+
+__global__ void pack_router_bf16(const uint32_t * __restrict__ src, uint16_t * __restrict__ dst,
+                                 int n, uint32_t * __restrict__ err) {
+    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const int stride = gridDim.x * blockDim.x;
+    uint32_t bad = 0;
+    for (int i = tid; i < n; i += stride) {
+        const uint32_t v = src[i];
+        bad |= (v & 0xffffu);
+        dst[i] = uint16_t(v >> 16);
+    }
+    if (bad) atomicOr(err, bad);
+}
+
 // One row per expert or indexer head. Scale after the full dot.
-template<order::kind O>
-__global__ void ref_f32_project(const float * w, const float * x, float * y, float scale,
+template<order::kind O, class W = const float *>
+__global__ void ref_f32_project(W w, const float * x, float * y, float scale,
                                 int stride = 0, int * mismatch = nullptr) {
     static_assert(order::cpu<O>);
     const int row = blockIdx.x;
     x += blockIdx.y * stride;
     y += blockIdx.y * stride;
     float dot = 0;
-    for (int i = threadIdx.x; i < D; i += 32) dot = fmaf(w[row * D + i], x[i], dot);
+    for (int i = threadIdx.x; i < D; i += 32) dot = fmaf(ref_load_f32(w, row * D + i), x[i], dot);
     dot = ref_f32_dot_sum(dot);
     if (!threadIdx.x) {
         if (!mismatch) y[row] = dot * scale;

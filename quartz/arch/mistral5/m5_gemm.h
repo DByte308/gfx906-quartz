@@ -224,7 +224,7 @@ index_weight_gemm(const float * __restrict__ w, const float * __restrict__ x,
 // chunks into 32 KB LDS (2x fewer barriers, 2x MLP, 63 VGPR -> 4 W/S); each
 // dot preserves R1's stride-32 FMA chains and ref_f32_dot_sum's 16,8,4,1,2 tree.
 __global__ void __launch_bounds__(1024, 1)
-router_gemm(const float * __restrict__ w, const float * __restrict__ x, float * __restrict__ y, int m) {
+router_gemm(const uint16_t * __restrict__ w, const float * __restrict__ x, float * __restrict__ y, int m) {
     static_assert(order::cpu<order::router_dot>);
     static_assert(NE % 32 == 0 && D % 128 == 0);
     constexpr int BK = 128, GG = 4;
@@ -251,17 +251,28 @@ router_gemm(const float * __restrict__ w, const float * __restrict__ x, float * 
 
     const void * base = load_w ? (const void *)(w + size_t(n0) * D)
                                : (const void *)(x + size_t(m0) * LD);
-    const uint32_t nbytes = load_w ? uint32_t(32 * D * 4)
+    const uint32_t nbytes = load_w ? uint32_t(32 * D * 2)
                                    : uint32_t(min(32, max(0, m - m0)) * LD * 4);
     const auto rsrc = m5_buf_rsrc(base, nbytes);
-    const unsigned voff0 = load_w ? (unsigned(lr * D + lc4) * 4u)
+    const unsigned voff0 = load_w ? (unsigned(lr * D + lc4) * 2u)
                                   : (x_ok ? (unsigned(lr * LD + lc4) * 4u) : 0xffffffffu);
-    const unsigned voff1 = load_w ? (unsigned(lr * D + lc4 + 64) * 4u)
+    const unsigned voff1 = load_w ? (unsigned(lr * D + lc4 + 64) * 2u)
                                   : (x_ok ? (unsigned(lr * LD + lc4 + 64) * 4u) : 0xffffffffu);
 
     using u32x4 = unsigned int __attribute__((ext_vector_type(4)));
-    u32x4 pv0 = __builtin_amdgcn_raw_buffer_load_b128(rsrc, voff0, 0u, 0);
-    u32x4 pv1 = __builtin_amdgcn_raw_buffer_load_b128(rsrc, voff1, 0u, 0);
+    using u32x2 = unsigned int __attribute__((ext_vector_type(2)));
+    auto unpack_bf16x4 = [](u32x2 v) -> u32x4 {
+        return u32x4{(v[0] & 0xffffu) << 16, v[0] & 0xffff0000u,
+                     (v[1] & 0xffffu) << 16, v[1] & 0xffff0000u};
+    };
+    u32x4 pv0, pv1;
+    if (load_w) {
+        pv0 = unpack_bf16x4(__builtin_amdgcn_raw_buffer_load_b64(rsrc, voff0, 0u, 0));
+        pv1 = unpack_bf16x4(__builtin_amdgcn_raw_buffer_load_b64(rsrc, voff1, 0u, 0));
+    } else {
+        pv0 = __builtin_amdgcn_raw_buffer_load_b128(rsrc, voff0, 0u, 0);
+        pv1 = __builtin_amdgcn_raw_buffer_load_b128(rsrc, voff1, 0u, 0);
+    }
 
     float sum[4][8] = {};
     auto compute = [&]() {
@@ -288,9 +299,15 @@ router_gemm(const float * __restrict__ w, const float * __restrict__ x, float * 
         *(u32x4 *)&sBuf[load_w][lr][lc4 + 64] = pv1;
         __syncthreads();
         if (k0 + BK < D) {
-            const unsigned soff = unsigned(k0 + BK) * 4u;
-            pv0 = __builtin_amdgcn_raw_buffer_load_b128(rsrc, voff0, soff, 0);
-            pv1 = __builtin_amdgcn_raw_buffer_load_b128(rsrc, voff1, soff, 0);
+            if (load_w) {
+                const unsigned soff = unsigned(k0 + BK) * 2u;
+                pv0 = unpack_bf16x4(__builtin_amdgcn_raw_buffer_load_b64(rsrc, voff0, soff, 0));
+                pv1 = unpack_bf16x4(__builtin_amdgcn_raw_buffer_load_b64(rsrc, voff1, soff, 0));
+            } else {
+                const unsigned soff = unsigned(k0 + BK) * 4u;
+                pv0 = __builtin_amdgcn_raw_buffer_load_b128(rsrc, voff0, soff, 0);
+                pv1 = __builtin_amdgcn_raw_buffer_load_b128(rsrc, voff1, soff, 0);
+            }
         }
         compute();
         __syncthreads();
