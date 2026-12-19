@@ -51,7 +51,8 @@ struct ref_layer {
 // whole row and its optional block traces overlay idle prefill storage.
 struct cycle_activations {
     float streams[HC * D], read[D], xn[D];
-    float qkv[CHANNELS], mixed[CHANNELS], gate[VO], alpha[HEADS], beta[R * HEADS];
+    union { float qkv[CHANNELS]; int index_ids[INDEX_K]; };
+    float mixed[CHANNELS], gate[VO], alpha[HEADS], beta[R * HEADS];
     float output[VO], ff[LOCAL_FF];
     q8_input input;
     float query[LOCAL_Q * HD], key[HD], value[HD], heads[LOCAL_Q * HD];

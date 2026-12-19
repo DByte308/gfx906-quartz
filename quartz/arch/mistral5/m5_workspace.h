@@ -119,8 +119,9 @@ struct buffers {
         // grid. Only row zero is live in ordinary decode. Tracing writes
         // the streams in the next NL rows, after prefill has committed
         // every pending WY group and read back the GEMM check status.
-        w.put(cycle, cycle_rows, NL+1, "cycle-activations", W::decode, 0, 1);
-        w.put(at, rows, out, "chunk-activations", W::prefill | verify, n, 0, width);
+        // The verifier keeps two cycle rows live in that same allocation.
+        w.put(cycle, cycle_rows, NL+1, "cycle-activations", token, 0, 1, 2);
+        w.put(at, rows, out, "chunk-activations", W::prefill, n);
         w.put(at, tails, GDP_LAYERS, "gdp-tail", W::prefill);
         w.put(at, gemm_checks, max_checks, "gemm-checks", W::prefill);
         at = std::max(at, cycle);

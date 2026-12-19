@@ -124,8 +124,9 @@ struct context final : qz_ctx {
                 } else if (e.mtp && st.n_gen+2 <= max_new && (!seq.npg || pos+2 <= win.wend)) {
                     // Never grow or privatize a page just for speculation.
                     const int tap = taps && proposals < 8 ? proposals : -1;
-                    const auto r = check ? std::make_unique<mtp_check>()->check(e, next, pos, force, tap)
-                                         : launch_mtp(e, next, pos, false, force);
+                    const auto r = (check || force)
+                        ? std::make_unique<mtp_check>()->check(e, next, pos, force, tap)
+                        : launch_mtp(e, next, pos, false);
                     ++proposals;
                     ++st.decode_cycles;
                     next = r.first;

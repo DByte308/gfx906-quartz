@@ -98,7 +98,8 @@ struct mtp_check : cycle_check {
             ref_check(hipMemset(k.logits, 0xff, 2*LOCAL_VOCAB*sizeof(float)), "poison verify");
             ref_check(hipMemset(k.draft_logits, 0xff, LOCAL_VOCAB*sizeof(float)), "poison draft");
         }
-        const auto result = launch_mtp(e, id, start, true, force);
+        const int test_id = force ? proposal(prediction, target[0], force) : -1;
+        const auto result = launch_mtp(e, id, start, true, test_id);
         if (prediction != result.draft || target[0] != result.first || target[1] != result.second)
             throw std::runtime_error("MTP MSCHK winner mismatch");
         for (int c : {0,1}) {

@@ -7,10 +7,11 @@ constexpr int SMALL_SUM = 4*D;
 struct alignas(128) pair_slot {
     float data[SMALL_SUM];
     unsigned ready, draft_ready;
+    unsigned verify_ready[D/256]; // independent paired slices in the slot's existing padding
 };
 struct pair_inbox {
     pair_slot slot[2];
-    ref_choice head, draft_head;
+    ref_choice head, draft_head, second_head;
     unsigned fault;
 };
 

@@ -130,8 +130,20 @@ vocabulary logits bitwise.
 
 For rollback tests, `QZ_M5_TEST_DRAFT=1` supplies the first target winner
 as the proposed token, and `-1` supplies its successor modulo the
-vocabulary size. Both still execute the draft block and verify both
-target rows. Leave the override unset for acceptance measurements.
+vocabulary size. Either override runs the independent R1 check to obtain
+the first winner before the paired grid starts. The real draft still
+runs. Both target rows, including rejected candidates, are checked
+against serial R1. Leave the override, taps and MSCHK off for timing.
+
+For a device profile, compile the Mistral5 translation unit with
+`-DQZ_M5_CYCLE_PROFILE` and set `QZ_M5_PROFILE_POS` to the zero-based
+input position of a round. Each card prints a draft and a cycle line.
+The cycle covers both target rows. Positions consumed by promotion have
+no new round. Times are microseconds, with the last workgroup arrival
+separating phase work from grid release. The profiling build inserts
+one extra barrier per MQA layer to separate KV restoration from packing.
+Promotion and NextN cache seeding run afterwards on the default streams
+and require separate timing.
 
 ## How to interpret a comparison
 

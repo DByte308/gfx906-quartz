@@ -1,4 +1,4 @@
-// Single-token greedy TP2 decode. Included in namespace m5 after prefill.
+// Greedy TP2 decode and multi-row verification. Included in namespace m5 after prefill.
 #pragma once
 #pragma clang fp contract(off)
 #include "kernels/xchg.h"
@@ -10,7 +10,7 @@ constexpr int CYCLE_THREADS = 256, BARRIER_STRIDE = 2048;
 // zero records release. The interval ending at the *last* arrival is
 // phase work. Only the remaining release latency is charged to the
 // barrier. Raw timestamps are the fixed-frequency gfx906 realtime clock.
-enum class phase { dense, gdp, mqa, route, up, down, exchange, head, embed, count };
+enum class phase { dense, gdp, mqa, route, up, down, exchange, head, embed, norm, eh, restore, count };
 #ifdef QZ_M5_CYCLE_PROFILE
 struct cycle_profile {
     static constexpr int max_grid = 256;
@@ -20,14 +20,15 @@ struct cycle_profile {
     } points[BARRIER_STRIDE];
     uint64_t begin, end;
 };
-__device__ cycle_profile cycle_times;
+__device__ cycle_profile cycle_times, draft_times;
 
 // Opt in at compile time, then choose one zero-based token position
 // with QZ_M5_PROFILE_POS. No trace storage or reads in normal builds.
-inline void report_cycle(int rank, int pos, int blocks, int n) {
+inline void report_cycle(int rank, int pos, int blocks, int n, bool draft = false) {
     if (qz_env_int("QZ_M5_PROFILE_POS", -1) != pos) return;
     auto p = std::make_unique<cycle_profile>();
-    ref_check(hipMemcpyFromSymbol(p.get(), HIP_SYMBOL(cycle_times), sizeof(*p)), "cycle profile");
+    if (draft) ref_check(hipMemcpyFromSymbol(p.get(), HIP_SYMBOL(draft_times), sizeof(*p)), "draft profile");
+    else ref_check(hipMemcpyFromSymbol(p.get(), HIP_SYMBOL(cycle_times), sizeof(*p)), "cycle profile");
     uint64_t prev = p->begin, barrier = 0, ticks[int(phase::count)] = {};
     for (int i = 0; i < n; ++i) {
         const auto & s = p->points[i];
@@ -39,10 +40,10 @@ inline void report_cycle(int rank, int pos, int blocks, int n) {
         prev = s.release;
     }
     ticks[int(phase::head)] += p->end-prev;
-    constexpr const char * names[] = {"dense","gdp","mqa","route","up","down","exchange","head","embed"};
+    constexpr const char * names[] = {"dense","gdp","mqa","route","up","down","exchange","head","embed","norm","eh","restore"};
     static_assert(sizeof(names)/sizeof(*names) == int(phase::count));
     constexpr double us = 1.0/25;  // MI50 s_memrealtime, 25 MHz
-    fprintf(stderr, "m5 cycle rank=%d pos=%d us", rank, pos);
+    fprintf(stderr, "m5 %s rank=%d pos=%d us", draft ? "draft" : "cycle", rank, pos);
     for (int i = 0; i < int(phase::count); ++i) fprintf(stderr, " %s=%.2f", names[i], us*ticks[i]);
     fprintf(stderr, " barriers=%.2f total=%.2f\n", us*barrier, us*(p->end-p->begin));
 }
@@ -78,26 +79,36 @@ struct cycle_flags {
     int * xerr;
 };
 
+// Live GDP planes always finish at row zero. A speculative row
+// writes directly to the candidate plane, without copying the old
+// state out and back. Only page-backed KV needs an undo operation.
+struct verify_storage {
+    float * state, * history, * rollback, * hidden, * trace;
+    verify_suffix * suffix;
+    static constexpr int ns = GDP_LAYERS*NS, nh = GDP_LAYERS*NH;
+};
+
+template<int T = 1>
 struct cycle_grid {
+    static_assert(T == 1 || T == 2);
     const cycle_args & a;
     const cycle_row & p;
-    cycle_input & sm;
+    cycle_input (&sm)[T];
     int generation;
     unsigned ticket;
-    int row = 0;
     bool draft = false;
-    float * trace = nullptr;
+    verify_storage verify = {};
 
     __device__ int tid() const { return blockIdx.x*blockDim.x+threadIdx.x; }
     __device__ int size() const { return gridDim.x*blockDim.x; }
     __device__ __forceinline__ void bar(phase kind = phase::dense) {
 #ifdef QZ_M5_CYCLE_PROFILE
-        auto & stamp = cycle_times.points[generation-a.pos*BARRIER_STRIDE];
+        auto & stamp = (draft ? draft_times : cycle_times).points[generation-a.pos*BARRIER_STRIDE];
         asm volatile("s_waitcnt vmcnt(0) lgkmcnt(0)" ::: "memory");
         __syncthreads();
         if (!threadIdx.x) stamp.arrive[blockIdx.x] = __builtin_amdgcn_s_memrealtime();
 #endif
-        qz_grid_barrier(&a.control[row].barrier, ++generation);
+        qz_grid_barrier(&a.control[0].barrier, ++generation);
 #ifdef QZ_M5_CYCLE_PROFILE
         if (!tid()) {
             stamp.release = __builtin_amdgcn_s_memrealtime();
@@ -107,8 +118,10 @@ struct cycle_grid {
     }
 
     // The last barrier before each send publishes all the local partials.
-    // Only block 0 pushes. Each writer fences its own stores before lane
-    // zero releases a ticket. The wait observes only our own ready word.
+    // Decode uses one block. In verification each block owns matching
+    // 256-column slices of both rows and its own flag in the slot. All
+    // writers fence their stores before thread zero releases the flag.
+    // Each block waits only on its own local word before consuming.
     // As in prefill, i+2 cannot be sent before the peer has consumed i
     // and sent i+1. Tickets span prefill, R1 checks and token boundaries.
     __device__ cycle_flags flags() const {
@@ -117,36 +130,48 @@ struct cycle_grid {
         // still consuming the draft. Keep draft payloads and flags apart.
         auto & src = a.mine->slot[slot];
         auto & dst = a.peer->slot[slot];
+        if constexpr (T == 2)
+            return {a.rank, src.verify_ready, {dst.verify_ready}, a.control[0].result.error};
         return {a.rank, draft ? &src.draft_ready : &src.ready,
-                {draft ? &dst.draft_ready : &dst.ready}, a.control[row].result.error};
+                {draft ? &dst.draft_ready : &dst.ready}, a.control[0].result.error};
     }
 
     __device__ __forceinline__ void exchange(int n, const ref_hc * hc) {
         static_assert(order::cpu<order::cross_card, order::hc_write> && D%4 == 0 && LATENT%4 == 0);
         ++ticket;
-        if (!blockIdx.x) {
+        static_assert(CYCLE_THREADS == 256 && D%256 == 0 && LATENT%256 == 0);
+        const int width = T == 2 ? CYCLE_THREADS : n;
+        const int start = blockIdx.x*width;
+        if (start < n) {
             const int s = ticket&1;
             const auto f = flags();
-            for (int j = 4*threadIdx.x; j < n; j += 4*blockDim.x)
-                __builtin_memcpy(a.peer->slot[s].data+(draft ? D : 0)+j, p.x->part+j, sizeof(float4));
+            static_assert(SMALL_SUM >= (T+1)*D);
+            const int offset = draft ? SMALL_SUM-D : 0;
+            #pragma unroll
+            for (int t = 0; t < T; ++t)
+                for (int j = start+4*threadIdx.x; j < start+width; j += 4*blockDim.x)
+                    __builtin_memcpy(a.peer->slot[s].data+offset+t*D+j, p.x[t].part+j, sizeof(float4));
             __threadfence_system();
             __syncthreads();
             if (!threadIdx.x) {
-                qz_xflag(f, ticket);
-                qz_xwait(f, ticket);
+                qz_xflag_b(f, ticket, blockIdx.x);
+                qz_xwait_b(f, ticket, blockIdx.x);
             }
             __syncthreads();
             #pragma unroll 4
-            for (int j = threadIdx.x; j < n; j += blockDim.x) {
-                const float y = qz_xsum<1>(f, p.x->part[j], a.mine->slot[s].data+(draft ? D : 0), j);
-                if (!hc) p.x->update[j] = y;
-                else {
-                    float old[HC];
-                    for (int k = 0; k < HC; ++k) old[k] = p.b->streams[k*D+j];
-                    for (int k = 0; k < HC; ++k) {
-                        float v = 0;
-                        for (int h = 0; h < HC; ++h) v = fmaf(hc->mix[k*HC+h], old[h], v);
-                        p.b->streams[k*D+j] = v + hc->write[k]*y;
+            for (int j = start+threadIdx.x; j < start+width; j += blockDim.x) {
+                #pragma unroll
+                for (int t = 0; t < T; ++t) {
+                    const float y = qz_xsum<1>(f, p.x[t].part[j], a.mine->slot[s].data+offset+t*D, j);
+                    if (!hc) p.x[t].update[j] = y;
+                    else {
+                        float old[HC];
+                        for (int k = 0; k < HC; ++k) old[k] = p.b[t].streams[k*D+j];
+                        for (int k = 0; k < HC; ++k) {
+                            float v = 0;
+                            for (int h = 0; h < HC; ++h) v = fmaf(hc->mix[k*HC+h], old[h], v);
+                            p.b[t].streams[k*D+j] = v + hc->write[k]*y;
+                        }
                     }
                 }
             }
@@ -156,7 +181,7 @@ struct cycle_grid {
 
     // One wave owns one norm. Keep R1's ordered double sum of rounded
     // FP32 squares, including L2's epsilon and the final 1/sqrt(n).
-    __device__ __forceinline__ void norm(const float * x, float * out, int n, float eps, const float * w) const {
+    __device__ __forceinline__ void norm(float * x, int n, float eps, float gain, bool weighted) const {
         static_assert(order::cpu<order::rms_sum>);
         const int lane = threadIdx.x%WAVE;
         double sum = 0;
@@ -165,9 +190,9 @@ struct cycle_grid {
             #pragma unroll
             for (int i = 0; i < WAVE; ++i) sum += __shfl(sq, i, WAVE);
         }
-        const float scale = 1.f/sqrtf(float(sum/n) + (w ? eps : eps/n));
+        const float scale = 1.f/sqrtf(float(sum/n) + (weighted ? eps : eps/n));
         for (int j = lane; j < n; j += WAVE)
-            out[j] = (x[j]*scale) * (w ? w[j] : 1.f/sqrtf(float(n)));
+            x[j] = (x[j]*scale) * gain;
     }
 
     __device__ __forceinline__ float rms(double sum, int n) const {
@@ -180,25 +205,36 @@ struct cycle_grid {
         return 1.f/sqrtf(float(ss/n)+a.rms);
     }
 
-    __device__ __forceinline__ void read(const float * w, const float * gain, float * dst, phase kind = phase::dense) {
+    __device__ __forceinline__ void hc_read(const float * w, const float * gain, float * dst) {
         static_assert(order::cpu<order::hc_read>);
-        if (!blockIdx.x) {
-            float v[D/CYCLE_THREADS];
-            double sum = 0;
+        float value[T][D/CYCLE_THREADS];
+        double sum[T] = {};
+        #pragma unroll
+        for (int i = 0; i < D/CYCLE_THREADS; ++i) {
+            const int j = i*CYCLE_THREADS+threadIdx.x;
             #pragma unroll
-            for (int i = 0; i < D/CYCLE_THREADS; ++i) {
-                const int j = i*CYCLE_THREADS+threadIdx.x;
-                v[i] = 0;
-                for (int k = 0; k < HC; ++k) v[i] = fmaf(w[k], p.b->streams[k*D+j], v[i]);
-                sum += v[i]*v[i];
-            }
-            const float inv = rms(sum, D);
-            #pragma unroll
-            for (int i = 0; i < D/CYCLE_THREADS; ++i) {
-                const int j = i*CYCLE_THREADS+threadIdx.x;
-                dst[j] = (v[i]*inv)*gain[j];
+            for (int t = 0; t < T; ++t) {
+                float x = 0;
+                for (int k = 0; k < HC; ++k) x = fmaf(w[k], p.b[t].streams[k*D+j], x);
+                value[t][i] = x;
+                sum[t] += x*x;
             }
         }
+        float inv[T];
+        for (int t = 0; t < T; ++t) {
+            if (t) __syncthreads(); // previous rms has consumed part[]
+            inv[t] = rms(sum[t], D);
+        }
+        #pragma unroll
+        for (int i = 0; i < D/CYCLE_THREADS; ++i) {
+            const int j = i*CYCLE_THREADS+threadIdx.x;
+            const float wj = gain[j];
+            for (int t = 0; t < T; ++t) cycle_at(dst,t)[j] = (value[t][i]*inv[t])*wj;
+        }
+    }
+
+    __device__ __forceinline__ void read(const float * w, const float * gain, float * dst, phase kind = phase::dense) {
+        if (!blockIdx.x) hc_read(w, gain, dst);
         bar(kind);
     }
 
@@ -207,41 +243,49 @@ struct cycle_grid {
     __device__ __forceinline__ void pack(const float * x, int n, bool activate = false, int count = 1, phase kind = phase::dense) {
         for (int i = tid(); i < n*count; i += size()) {
             const int j = i%n;
-            auto & dst = count == 1 ? p.b->input : p.b->exp_input[i/n];
-            float v = x[i];
-            if (activate) {
-                const float y = 16.f*ref_relu_tanh(v/16.f);
-                v = y*y;
+            #pragma unroll
+            for (int t = 0; t < T; ++t) {
+                auto & dst = count == 1 ? p.b[t].input : p.b[t].exp_input[i/n];
+                float v = cycle_at(x,t)[i];
+                if (activate) {
+                    const float y = 16.f*ref_relu_tanh(v/16.f);
+                    v = y*y;
+                }
+                const float hi = qz_amax32(fabsf(v));
+                if (!(j%32)) dst.scales[j/32] = __half2float(__float2half_rn(hi/127.f));
+                dst.values[j] = int8_t(nearbyintf(v*(hi ? 127.f/hi : 0.f)));
             }
-            const float hi = qz_amax32(fabsf(v));
-            if (!(j%32)) dst.scales[j/32] = __half2float(__float2half_rn(hi/127.f));
-            dst.values[j] = int8_t(nearbyintf(v*(hi ? 127.f/hi : 0.f)));
         }
         bar(kind);
     }
 
     template<int K>
-    __device__ __forceinline__ void project(q8_matrix w, float * out) {
-        cycle_stage<K>(sm, p.b->input);
-        cycle_project<K>(sm, w, out);
+    __device__ __forceinline__ void project(q8_matrix w, float * out, size_t stride = sizeof(cycle_activations)) {
+        cycle_stage<K>(sm, p.b);
+        cycle_project<K>(sm, w, out, stride);
     }
 
     __device__ __forceinline__ void f32(const float * w, const float * x, float * out, int rows, float scale) const {
         static_assert(order::cpu<order::router_dot, order::index_proj>);
         const int lane = tid()%32;
         for (int row = tid()/32; row < rows; row += size()/32) {
-            float v = 0;
+            float sum[T] = {};
             #pragma unroll 8
-            for (int i = lane; i < D; i += 32) v = fmaf(w[row*D+i], x[i], v);
-            v = ref_f32_dot_sum(v);
-            if (!lane) out[row] = v*scale;
+            for (int i = lane; i < D; i += 32) {
+                const float weight = w[row*D+i];
+                for (int t = 0; t < T; ++t) sum[t] = fmaf(weight, cycle_at(x,t)[i], sum[t]);
+            }
+            for (int t = 0; t < T; ++t) {
+                sum[t] = ref_f32_dot_sum(sum[t]);
+                if (!lane) cycle_at(out,t)[row] = sum[t]*scale;
+            }
         }
     }
 
     __device__ __forceinline__ void gdp(const ref_layer & l) {
         static_assert(order::cpu<order::conv, order::state_dot>);
         auto & b = *p.b;
-        cycle_stage<D>(sm, b.input);
+        cycle_stage<D>(sm, p.b);
         cycle_project<D>(sm, l.q, b.qkv);
         cycle_project<D>(sm, l.k, b.qkv+Q);
         cycle_project<D>(sm, l.v, b.qkv+QK);
@@ -250,24 +294,38 @@ struct cycle_grid {
         cycle_project<D>(sm, l.gate, b.gate);
         bar(phase::gdp);
         for (int j = tid(); j < CHANNELS; j += size()) {
-            float sum = 0;
-            for (int k = 0; k < CONV-1; ++k) sum += l.history[k*CHANNELS+j]*l.conv[j*CONV+k];
-            sum += b.qkv[j]*l.conv[j*CONV+CONV-1];
-            b.mixed[j] = sum/(1.f+ref_vec_exp(-sum));
-            for (int k = 0; k < CONV-2; ++k) l.history[k*CHANNELS+j] = l.history[(k+1)*CHANNELS+j];
-            l.history[(CONV-2)*CHANNELS+j] = b.qkv[j];
+            float history[CONV-1], filter[CONV];
+            for (int k = 0; k < CONV-1; ++k) history[k] = l.history[k*CHANNELS+j];
+            for (int k = 0; k < CONV; ++k) filter[k] = l.conv[j*CONV+k];
+            #pragma unroll
+            for (int t = 0; t < T; ++t) {
+                auto & r = p.b[t];
+                float sum = 0;
+                for (int k = 0; k < CONV-1; ++k) sum += history[k]*filter[k];
+                sum += r.qkv[j]*filter[CONV-1];
+                r.mixed[j] = sum/(1.f+ref_vec_exp(-sum));
+                for (int k = 0; k < CONV-2; ++k) history[k] = history[k+1];
+                history[CONV-2] = r.qkv[j];
+                float * dst = t ? verify.rollback+verify_storage::ns+(l.history-verify.history) : l.history;
+                for (int k = 0; k < CONV-1; ++k) dst[k*CHANNELS+j] = history[k];
+            }
         }
-        if (tid() < R*HEADS) b.beta[tid()] = 1.f/(1.f+ref_scalar_exp(-b.beta[tid()]));
-        if (tid() < HEADS) {
-            const int h = tid();
-            const float t = b.alpha[h]+l.dt[h];
-            float g = (t > 20.f ? t : ref_log1p(ref_scalar_exp(t)))*l.a[h];
-            if (a.minimum < 0) g = fmaxf(a.minimum, fminf(g, 0.f));
-            b.alpha[h] = ref_scalar_exp(g);
+        for (int t = 0; t < T; ++t) {
+            auto & r = p.b[t];
+            if (tid() < R*HEADS) r.beta[tid()] = 1.f/(1.f+ref_scalar_exp(-r.beta[tid()]));
+            if (tid() < HEADS) {
+                const int h = tid();
+                const float x = r.alpha[h]+l.dt[h];
+                float g = (x > 20.f ? x : ref_log1p(ref_scalar_exp(x)))*l.a[h];
+                if (a.minimum < 0) g = fmaxf(a.minimum, fminf(g, 0.f));
+                r.alpha[h] = ref_scalar_exp(g);
+            }
         }
         bar(phase::gdp);
-        for (int i = tid()/WAVE; i < (R+1)*HEADS; i += size()/WAVE)
-            norm(b.mixed+i*STATE, b.mixed+i*STATE, STATE, 1e-6f, nullptr);
+        for (int i = tid()/WAVE; i < T*(R+1)*HEADS; i += size()/WAVE) {
+            float * x = p.b[i/((R+1)*HEADS)].mixed+i%((R+1)*HEADS)*STATE;
+            norm(x, STATE, 1e-6f, 1.f/sqrtf(float(STATE)), false);
+        }
         bar(phase::gdp);
 
         // One 32-lane group owns a column through all three updates.
@@ -278,27 +336,40 @@ struct cycle_grid {
             const int h = v/V;
             float * col = l.state + h*STATE*V+v%V;
             float z[4];
-            for (int j = 0; j < 4; ++j) z[j] = col[(lane+32*j)*V]*b.alpha[h];
-            for (int u = 0; u <= R; ++u) {
-                const float * vec = b.mixed+(u == R ? 0 : u+1)*Q+h*STATE;
-                float dot = 0;
-                for (int j = 0; j < 4; ++j) dot = fmaf(z[j], vec[lane+32*j], dot);
-                dot = ref_f32_dot_sum(dot);
-                if (u == R) {
-                    if (!lane) {
-                        const float gate = b.gate[v]/(1.f+ref_vec_exp(-b.gate[v]));
-                        b.output[v] = (dot*(1.f/sqrtf(float(STATE))))*gate;
+            for (int j = 0; j < 4; ++j) z[j] = col[(lane+32*j)*V];
+            #pragma unroll
+            for (int t = 0; t < T; ++t) {
+                auto & r = p.b[t];
+                for (int j = 0; j < 4; ++j) z[j] *= r.alpha[h];
+                for (int u = 0; u <= R; ++u) {
+                    const float * vec = r.mixed+(u == R ? 0 : u+1)*Q+h*STATE;
+                    float dot = 0;
+                    for (int j = 0; j < 4; ++j) dot = fmaf(z[j], vec[lane+32*j], dot);
+                    dot = ref_f32_dot_sum(dot);
+                    if (u == R) {
+                        if (!lane) {
+                            const float gate = r.gate[v]/(1.f+ref_vec_exp(-r.gate[v]));
+                            r.output[v] = (dot*(1.f/sqrtf(float(STATE))))*gate;
+                        }
+                    } else {
+                        const float delta = (r.mixed[QK+u*VO+v]-dot)*r.beta[u*HEADS+h];
+                        for (int j = 0; j < 4; ++j) z[j] = fmaf(vec[lane+32*j], delta, z[j]);
                     }
-                } else {
-                    const float delta = (b.mixed[QK+u*VO+v]-dot)*b.beta[u*HEADS+h];
-                    for (int j = 0; j < 4; ++j) z[j] = fmaf(vec[lane+32*j], delta, z[j]);
                 }
+                float * dst = t ? verify.rollback+(col-verify.state) : col;
+                for (int j = 0; j < 4; ++j) dst[(lane+32*j)*V] = z[j];
             }
-            for (int j = 0; j < 4; ++j) col[(lane+32*j)*V] = z[j];
         }
         bar(phase::gdp);
-        for (int h = tid()/WAVE; h < HEADS; h += size()/WAVE)
-            norm(b.output+h*V, b.output+h*V, V, a.rms, l.norm+h*V);
+        for (int h = tid()/WAVE; h < HEADS; h += size()/WAVE) {
+            // The per-lane gains are shared by the two normalizations.
+            static_assert(V == WAVE);
+            const float gain = l.norm[h*V+tid()%WAVE];
+            for (int t = 0; t < T; ++t) {
+                float * x = p.b[t].output+h*V;
+                norm(x, V, a.rms, gain, true);
+            }
+        }
         bar(phase::gdp);
         pack(b.output, VO, false, 1, phase::gdp);
     }
@@ -342,23 +413,32 @@ struct cycle_grid {
             scale = 1.f/sqrtf(float(ss/n)+a.ln);
         }
         __syncthreads();
-        for (int i = j; i < n; i += CYCLE_THREADS)
-            y[i] = ((x[i]-mean)*scale)*weight[i]+bias[i];
+        for (int i = j; i < n; i += CYCLE_THREADS) {
+            const float z = (x[i]-mean)*scale;
+            y[i] = T == 1 ? z*weight[i]+bias[i] : z;
+        }
     }
 
-    // One workgroup refines the cutoff in four MSB-first passes. Emit
-    // ties in increasing position order. The time mask preserves the
-    // original dot lanes when a key outside the selected set is skipped.
-    __device__ __forceinline__ void select(int n) const {
+    __device__ __forceinline__ void affine(float * x, int n, const float * weight, const float * bias) const {
+        for (int j = tid(); j < n; j += size()) {
+            const float w = weight[j], b = bias[j];
+            for (int t = 0; t < T; ++t) {
+                float & y = cycle_at(x,t)[j];
+                y = y*w+b;
+            }
+        }
+    }
+
+    // Emit ties in increasing position order. Each segment starts with
+    // the exact output offset and tie budget left by earlier segments.
+    __device__ __forceinline__ void emit(int start, int n, const float * scores, int * selected, uint8_t * keep,
+                                         unsigned cutoff, int ties, int count) const {
         const int j = threadIdx.x;
-        unsigned rank;
-        const unsigned cutoff = dsa_cutoff(p.index_scores, n, rank);
         __shared__ int hits[4], chosen[4];
-        int ties = int(rank), count = 0;
         const int lane = j%WAVE, wave = j/WAVE;
-        for (int base = 0; base < n; base += blockDim.x) {
+        for (int base = start; base < n; base += blockDim.x) {
             const int t = base+j;
-            const unsigned key = t < n ? ref_index_key(p.index_scores[t]) : 0;
+            const unsigned key = t < n ? ref_index_key(scores[t]) : 0;
             const auto equal = __ballot(t < n && key == cutoff);
             if (!lane) hits[wave] = __popcll(equal);
             __syncthreads();
@@ -374,45 +454,140 @@ struct cycle_grid {
                 ties -= hits[w];
                 count += chosen[w];
             }
-            if (live) p.selected[pos] = t;
-            if (t < n) p.keep[t] = live;
+            if (live) selected[pos] = t;
+            if (t < n) keep[t] = live;
             __syncthreads();
         }
     }
 
-    __device__ __forceinline__ void index(const ref_layer & l, int n) {
-        static_assert(order::cpu<order::index_dot, order::index_sum>);
-        auto & b = *p.b;
-        pack(b.read, D, false, 1, phase::mqa);
-        project<D>(l.index_q, b.index_query);
-        f32(l.index_proj, b.xn, b.index_weight, IDX_HEADS, 1.f/sqrtf(float(IDX_DIM*IDX_HEADS)));
-        bar(phase::mqa);
-        const int lane = tid()%32;
-        for (int t = tid()/32; t < n; t += size()/32) {
-            float score = 0;
-            #pragma unroll
-            for (int h = 0; h < IDX_HEADS; ++h) {
-                float dot = 0;
-                for (int j = lane; j < IDX_DIM; j += 32)
-                    dot = fmaf(b.index_query[h*IDX_DIM+j], __half2float(l.cache.index[l.cache.phys(t)][j]), dot);
-                score += fmaxf(ref_f32_dot_sum(dot), 0.f)*b.index_weight[h];
+    // During selection the attention score plane is idle. Use its
+    // first T rows for index scores. Row one's mask fits the idle
+    // index-score plane and its IDs overlay its unused GDP input.
+    __device__ int * selection(int r) const { return r ? p.b[1].index_ids : p.selected; }
+    __device__ uint8_t * mask(int r) const { return r ? reinterpret_cast<uint8_t *>(p.index_scores) : p.keep; }
+
+    // At long contexts one block scanning the prefix dominates
+    // verification. Interleave the two queries across the grid. Bin
+    // counts are integers, so each MSB-first digit is independent of
+    // block arrival order. The four histograms per query and the small
+    // prefix table are dead before attention builds its time stripes.
+    static constexpr int bins = 4*T*256;
+    __device__ __forceinline__ void select_pair() {
+        static_assert(T == 2 && bins+2*256 <= 32*(INDEX_K+1));
+        const int j = threadIdx.x, lane = j%WAVE, wave = j/WAVE;
+        const int r = blockIdx.x%T, group = blockIdx.x/T;
+        const int groups = (gridDim.x+T-1-r)/T;
+        const int n = a.pos+r+1;
+        const float * scores = p.scores+r*(a.pos+T);
+        const int span = (n+groups-1)/groups;
+        const int start = span*group, end = min(start+span,n);
+        __shared__ unsigned carry[4], digit, remain;
+        auto * hist = reinterpret_cast<unsigned *>(scratch());
+        unsigned prefix = 0, valid = 0, rank = INDEX_K;
+        for (int shift = 24; shift >= 0; shift -= 8) {
+            int * total = p.stripes+(r*4+shift/8)*256;
+            for (int w = 0; w < 4; ++w) hist[w*256+j] = 0;
+            __syncthreads();
+            for (int i = start+j; i < end; i += CYCLE_THREADS) {
+                const unsigned key = ref_index_key(scores[i]);
+                if ((key & valid) == prefix) atomicAdd(hist+wave*256+((key>>shift)&255), 1u);
             }
-            if (!lane) p.index_scores[t] = score+0.f;
+            __syncthreads();
+            int local = 0;
+            for (int w = 0; w < 4; ++w) local += hist[w*256+j];
+            if (local) atomicAdd(total+j, local);
+            bar(phase::mqa);
+            // Descending inclusive scan, as in dsa_cutoff. Every block
+            // recovers the same rank without a second grid broadcast.
+            const unsigned count = total[255-j];
+            unsigned sum = count;
+            for (int d = 1; d < WAVE; d *= 2) {
+                const unsigned a = __shfl_up(sum,d);
+                if (lane >= d) sum += a;
+            }
+            if (lane == WAVE-1) carry[wave] = sum;
+            __syncthreads();
+            for (int w = 0; w < wave; ++w) sum += carry[w];
+            if (sum >= rank && sum-count < rank) {
+                digit = 255-j;
+                remain = rank-(sum-count);
+            }
+            __syncthreads();
+            prefix |= digit << shift;
+            valid |= 255u << shift;
+            rank = remain;
+        }
+        // Prefix the counts of strictly better keys and equal keys
+        // separately. No two blocks can claim the same output position.
+        int gt = 0, eq = 0;
+        for (int i = start+j; i < end; i += CYCLE_THREADS) {
+            const unsigned key = ref_index_key(scores[i]);
+            gt += int(key > prefix);
+            eq += int(key == prefix);
+        }
+        for (int d = WAVE/2; d; d /= 2) {
+            gt += __shfl_xor(gt,d);
+            eq += __shfl_xor(eq,d);
+        }
+        if (!lane) { hist[wave] = gt; hist[4+wave] = eq; }
+        __syncthreads();
+        int * counts = p.stripes+bins;
+        if (j < 2) {
+            int sum = 0;
+            for (int w = 0; w < 4; ++w) sum += hist[4*j+w];
+            counts[blockIdx.x*2+j] = sum;
         }
         bar(phase::mqa);
-        if (!blockIdx.x) select(n);
+        gt = eq = 0;
+        for (int g = lane; g < group; g += WAVE) {
+            gt += counts[2*(g*T+r)];
+            eq += counts[2*(g*T+r)+1];
+        }
+        for (int d = WAVE/2; d; d /= 2) {
+            gt += __shfl_xor(gt,d);
+            eq += __shfl_xor(eq,d);
+        }
+        emit(start, end, scores, selection(r), mask(r), prefix, int(rank)-eq, gt+min(eq,int(rank)));
+    }
+
+    __device__ __forceinline__ void index(const ref_layer & l) {
+        static_assert(order::cpu<order::index_dot, order::index_sum> && LOCAL_Q >= T);
+        const int lane = tid()%32, n = a.pos+T;
+        if constexpr (T == 2)
+            for (int i = tid(); i < bins; i += size()) p.stripes[i] = 0;
+        for (int t = tid()/32; t < n; t += size()/32) {
+            float score[T] = {};
+            #pragma unroll
+            for (int h = 0; h < IDX_HEADS; ++h) {
+                float dot[T] = {};
+                for (int j = lane; j < IDX_DIM; j += 32) {
+                    const float k = __half2float(l.cache.index[l.cache.phys(t)][j]);
+                    for (int r = 0; r < T; ++r) dot[r] = fmaf(p.b[r].index_query[h*IDX_DIM+j], k, dot[r]);
+                }
+                for (int r = 0; r < T; ++r)
+                    score[r] += fmaxf(ref_f32_dot_sum(dot[r]), 0.f)*p.b[r].index_weight[h];
+            }
+            if (!lane) for (int r = 0; r < T; ++r) p.scores[r*n+t] = score[r]+0.f;
+        }
+        bar(phase::mqa);
+        if constexpr (T == 2) select_pair();
+        else if (!blockIdx.x) {
+            unsigned rank;
+            const unsigned cutoff = dsa_cutoff(p.scores, n, rank);
+            emit(0, n, p.scores, p.selected, p.keep, cutoff, rank, 0);
+        }
         bar(phase::mqa);
     }
 
     // The prefill ID tile is idle. Give each of the 32 original
     // reduction lanes its own list, ordered by time. One wave builds
     // each list in parallel with the score dots. No masked V fetches.
-    __device__ __forceinline__ void stripes() const {
+    __device__ __forceinline__ void stripes(const int * selected) const {
         const int col = tid()/WAVE, lane = tid()%WAVE;
         if (col >= 32) return;
         int n = 0;
         for (int start = 0; start < INDEX_K; start += WAVE) {
-            const int t = p.selected[start+lane];
+            const int t = selected[start+lane];
             const auto bits = __ballot(t%32 == col);
             const int i = n+__popcll(bits & ((1ull<<lane)-1));
             if (t%32 == col) p.stripes[(1+i)*32+col] = t;
@@ -424,32 +599,32 @@ struct cycle_grid {
     // One block per head. Only the first retained key of each original
     // eight-key group writes its sum. All missing terms are +0, exactly
     // as in R1. Add these totals in chronological order in double.
-    __device__ __forceinline__ void softmax(int n, int count, bool sparse) const {
+    __device__ __forceinline__ void softmax(int n, int count, bool sparse, const int * selected, const uint8_t * keep) const {
         __shared__ float maxima[4], inv;
         float * totals = scratch();
         const int j = threadIdx.x;
         float * row = p.scores+blockIdx.x*n;
         float hi = -INFINITY;
         for (int i = j; i < count; i += CYCLE_THREADS)
-            hi = fmaxf(hi, row[sparse ? p.selected[i] : i]);
+            hi = fmaxf(hi, row[sparse ? selected[i] : i]);
         for (int d = WAVE/2; d; d /= 2) hi = fmaxf(hi, __shfl_xor(hi,d,WAVE));
         if (!(j%WAVE)) maxima[j/WAVE] = hi;
         __syncthreads();
         hi = fmaxf(fmaxf(maxima[0], maxima[1]), fmaxf(maxima[2], maxima[3]));
         for (int i = j; i < count; i += CYCLE_THREADS) {
-            const int t = sparse ? p.selected[i] : i;
+            const int t = sparse ? selected[i] : i;
             row[t] = ref_vec_exp(row[t]-hi);
         }
         __syncthreads();
         const int groups = sparse ? count : (count+7)/8;
         for (int i = j; i < groups; i += CYCLE_THREADS) {
-            const int base = sparse ? p.selected[i]&~7 : i*8;
+            const int base = sparse ? selected[i]&~7 : i*8;
             float total = 0;
-            if (!sparse || !i || p.selected[i-1] < base) {
+            if (!sparse || !i || selected[i-1] < base) {
                 float v[8];
                 for (int k = 0; k < 8; ++k) {
                     const int t = base+k;
-                    v[k] = t < n && (!sparse || p.keep[t]) ? row[t] : 0.f;
+                    v[k] = t < n && (!sparse || keep[t]) ? row[t] : 0.f;
                 }
                 total = ((v[0]+v[4])+(v[2]+v[6]))+((v[1]+v[5])+(v[3]+v[7]));
             }
@@ -464,35 +639,19 @@ struct cycle_grid {
         }
         __syncthreads();
         for (int i = j; i < count; i += CYCLE_THREADS)
-            row[sparse ? p.selected[i] : i] *= inv;
+            row[sparse ? selected[i] : i] *= inv;
     }
 
-    __device__ __forceinline__ void mqa(const ref_layer & l) {
+    __device__ __forceinline__ void attention(const ref_layer & l, int r) {
         static_assert(order::cpu<order::attention_dot, order::softmax_sum, order::attention_value>);
-        auto & b = *p.b;
-        const int n = a.pos+row+1, lane = tid()%32;
+        const int lane = tid()%32, n = a.pos+r+1;
         const bool sparse = n > INDEX_K;
-        cycle_stage<D>(sm, b.input);
-        cycle_project<D>(sm, l.q, b.query);
-        cycle_project<D>(sm, l.k, b.key);
-        cycle_project<D>(sm, l.v, b.value);
-        cycle_project<D>(sm, l.index_k, b.index_key);
-        bar(phase::mqa);
-        if (!blockIdx.x) layer_norm(b.index_key, b.index_key, IDX_DIM, l.k_norm, l.k_bias);
-        if (sparse && blockIdx.x == 1) layer_norm(b.xn, b.read, D, l.q_norm, l.q_bias);
-        bar(phase::mqa);
-        for (int j = tid(); j < HD; j += size()) {
-            l.cache.key[l.cache.phys(n-1)][j] = __float2half_rn(b.key[j]);
-            l.cache.value[l.cache.phys(n-1)][j] = __float2half_rn(b.value[j]);
-            if (j < IDX_DIM) l.cache.index[l.cache.phys(n-1)][j] = __float2half_rn(b.index_key[j]);
-        }
-        bar(phase::mqa);
-        if (sparse) index(l, n);
-
+        auto & b = p.b[r];
+        const int * selected = selection(r);
         const int count = min(n, INDEX_K);
-        if (sparse) stripes();
+        if (sparse) stripes(selected);
         for (int i = tid()/32; i < LOCAL_Q*count; i += size()/32) {
-            const int t = sparse ? p.selected[i%INDEX_K] : i%count, h = i/count;
+            const int t = sparse ? selected[i%INDEX_K] : i%count, h = i/count;
             float dot = 0;
             for (int j = lane; j < HD; j += 32)
                 dot = fmaf(__half2float(l.cache.key[l.cache.phys(t)][j]), b.query[h*HD+j], dot);
@@ -500,7 +659,7 @@ struct cycle_grid {
             if (!lane) p.scores[h*n+t] = dot*(1.f/16.f);
         }
         bar(phase::mqa);
-        if (blockIdx.x < LOCAL_Q) softmax(n,count,sparse);
+        if (blockIdx.x < LOCAL_Q) softmax(n,count,sparse,selected,mask(r));
         bar(phase::mqa);
         const int len = sparse ? p.stripes[lane] : (n+31-lane)/32;
         // Reuse each probability for adjacent V columns. Each column
@@ -522,19 +681,88 @@ struct cycle_grid {
             }
         }
         bar(phase::mqa);
+    }
+
+    // Speculative bytes are saved before publication. After the last
+    // attention reader, swap them back and retain the candidate instead.
+    template<bool Restore>
+    __device__ __forceinline__ void kv(const ref_layer & l, int layer) const {
+        for (int i = tid(); i < T*HD; i += size()) {
+            const int t = i/HD, j = i%HD;
+            if (Restore && !t) continue;
+            const int at = l.cache.phys(a.pos+t);
+            auto & b = p.b[t];
+            auto store = [&](auto & plane, float * src, __half * shadow) {
+                auto & live = plane[at][j];
+                const __half candidate = __float2half_rn(src[j]);
+                if constexpr (Restore) {
+                    live = shadow[j];
+                    shadow[j] = candidate;
+                } else {
+                    if (t) shadow[j] = live;
+                    live = candidate;
+                }
+            };
+            auto * backup = t ? &verify.suffix->kv[layer] : nullptr;
+            store(l.cache.key, b.key, t ? backup->key : nullptr);
+            store(l.cache.value, b.value, t ? backup->value : nullptr);
+            if (j < IDX_DIM) store(l.cache.index, b.index_key, t ? backup->index : nullptr);
+        }
+    }
+
+    __device__ __forceinline__ void mqa(const ref_layer & l, int layer) {
+        auto & b = *p.b;
+        const bool sparse = a.pos+T > INDEX_K;
+        cycle_stage<D>(sm, p.b);
+        cycle_project<D>(sm, l.q, b.query);
+        cycle_project<D>(sm, l.k, b.key);
+        cycle_project<D>(sm, l.v, b.value);
+        cycle_project<D>(sm, l.index_k, b.index_key);
+        bar(phase::mqa);
+        if (blockIdx.x < T) {
+            auto & r = p.b[blockIdx.x];
+            layer_norm(r.index_key, r.index_key, IDX_DIM, l.k_norm, l.k_bias);
+        } else if (sparse && blockIdx.x < 2*T) {
+            auto & r = p.b[blockIdx.x-T];
+            layer_norm(r.xn, r.read, D, l.q_norm, l.q_bias);
+        }
+        bar(phase::mqa);
+        if constexpr (T > 1) {
+            affine(b.index_key, IDX_DIM, l.k_norm, l.k_bias);
+            if (sparse) affine(b.read, D, l.q_norm, l.q_bias);
+            bar(phase::mqa);
+        }
+        kv<false>(l, layer);
+        if (sparse) {
+            pack(b.read, D, false, 1, phase::mqa);
+            project<D>(l.index_q, b.index_query);
+            f32(l.index_proj, b.xn, b.index_weight, IDX_HEADS, 1.f/sqrtf(float(IDX_DIM*IDX_HEADS)));
+        }
+        bar(phase::mqa);
+        if (sparse) index(l);
+        // Reuse one set of time stripes and score scratch. Each row
+        // sees only its own prefix, including on a dense/sparse split.
+        #pragma unroll 1
+        for (int t = 0; t < T; ++t) attention(l, t);
+        if constexpr (T > 1) {
+            kv<true>(l, layer);
+#ifdef QZ_M5_CYCLE_PROFILE
+            bar(phase::restore); // isolate rollback from packing in the trace
+#endif
+        }
         pack(b.heads, LOCAL_Q*HD, false, 1, phase::mqa);
     }
 
     // Select one expert at a time. Only the comparison includes the
     // correction bias, and a tie always takes the lower expert ID.
-    __device__ __forceinline__ void route(const ref_layer & l, int layer) const {
+    __device__ __forceinline__ int route(cycle_activations & b, const float * bias, router_ties & ties) const {
         static_assert(order::cpu<order::router_sum>);
-        const int lane = threadIdx.x;
-        auto & b = *p.b;
+        const int lane = threadIdx.x%WAVE;
+        int id = -1;
         float scores[NE/WAVE];
         for (int j = 0; j < NE/WAVE; ++j) {
             const int e = j*WAVE+lane;
-            scores[j] = b.prob[e]+l.bias[e];
+            scores[j] = b.prob[e]+bias[j];
         }
         double sum = 0;
         float previous = INFINITY;
@@ -544,10 +772,11 @@ struct cycle_grid {
             for (int d = WAVE/2; d; d /= 2)
                 best = better(best, {__shfl_xor(best.score,d), __shfl_xor(best.id,d)});
             if (!lane && r && best.score == previous)
-                ++(r == USED ? p.ties[layer].cutoff : p.ties[layer].inside);
+                ++(r == USED ? ties.cutoff : ties.inside);
             if (r == USED) break;
             previous = best.score;
             sum += b.prob[best.id];
+            if (lane == r) id = best.id;
             if (!lane) b.ids[r] = best.id;
             for (int j = 0; j < NE/WAVE; ++j)
                 if (best.id == j*WAVE+lane) scores[j] = -INFINITY;
@@ -556,6 +785,7 @@ struct cycle_grid {
             const float weight = b.prob[b.ids[r]]/fmaxf(float(sum), 0x1p-14f);
             b.scaled_weight[r] = weight*a.expert_scale;
         }
+        return id;
     }
 
     __device__ __forceinline__ void routed(const ref_layer & l, int layer) {
@@ -563,30 +793,83 @@ struct cycle_grid {
         auto & b = *p.b;
         f32(l.router, b.routed, b.prob, NE, 1.f);
         pack(b.routed, D, false, 1, phase::route);
-        for (int i = tid(); i < NE; i += size()) b.prob[i] = 1.f/(1.f+ref_scalar_exp(-b.prob[i]));
+        for (int i = tid(); i < NE; i += size())
+            for (int t = 0; t < T; ++t) {
+                float & x = p.b[t].prob[i];
+                x = 1.f/(1.f+ref_scalar_exp(-x));
+            }
         project<D>(l.latent_down, b.latent);
         bar(phase::route);
-        if (tid() < WAVE) route(l, layer);
+        if constexpr (T == 1) {
+            if (tid() < WAVE) {
+                float bias[NE/WAVE];
+                for (int j = 0; j < NE/WAVE; ++j) bias[j] = l.bias[j*WAVE+tid()];
+                route(b, bias, p.ties[layer]);
+            }
+        } else if (!blockIdx.x) {
+            // One bias read, two independent selections. Build the union
+            // only after both rank lists and tie counts are available.
+            float * bias = scratch();
+            for (int i = tid(); i < NE; i += CYCLE_THREADS) bias[i] = l.bias[i];
+            __syncthreads();
+            __shared__ int second[USED];
+            __shared__ router_ties delta;
+            int id = -1;
+            const int lane = tid()%WAVE, t = tid()/WAVE;
+            if (t < T) {
+                float values[NE/WAVE];
+                for (int j = 0; j < NE/WAVE; ++j) values[j] = bias[j*WAVE+lane];
+                router_ties local{};
+                id = route(p.b[t], values, local);
+                if (t && lane < USED) second[lane] = id;
+                if (!lane) {
+                    if (t) delta = local;
+                    else {
+                        p.ties[layer].inside += local.inside;
+                        p.ties[layer].cutoff += local.cutoff;
+                    }
+                }
+            }
+            __syncthreads();
+            if (!t) {
+                if (!lane) {
+                    auto & sum = verify.suffix->ties[layer];
+                    sum.inside = p.ties[layer].inside+delta.inside;
+                    sum.cutoff = p.ties[layer].cutoff+delta.cutoff;
+                }
+                cycle_union(id, lane < USED ? second[lane] : -1, p.selected);
+            }
+        }
         pack(b.latent, LATENT, false, 1, phase::route);
-        cycle_expert<false,4>(l.exp_up,b);
+        cycle_expert<false,4,T>(l.exp_up,p.b,p.selected);
         bar(phase::up);
         pack(b.exp_up, LOCAL_EXP, true, USED, phase::route);
-        cycle_expert<true,4>(l.exp_down,b);
+        cycle_expert<true,4,T>(l.exp_down,p.b,p.selected);
         bar(phase::down);
         for (int j = tid(); j < LATENT; j += size()) {
-            float sum = 0;
-            for (int r = 0; r < USED; ++r) sum = fmaf(b.exp_down[r*LATENT+j], b.scaled_weight[r], sum);
-            p.x->part[j] = sum;
+            for (int t = 0; t < T; ++t) {
+                auto & x = p.b[t];
+                float sum = 0;
+                for (int r = 0; r < USED; ++r) sum = fmaf(x.exp_down[r*LATENT+j], x.scaled_weight[r], sum);
+                p.x[t].part[j] = sum;
+            }
         }
         bar(phase::route);
         exchange(LATENT, nullptr);
         if (!blockIdx.x) {
-            double sum = 0;
-            for (int i = threadIdx.x; i < LATENT; i += CYCLE_THREADS)
-                sum += p.x->update[i]*p.x->update[i];
-            const float inv = rms(sum, LATENT);
-            for (int i = threadIdx.x; i < LATENT; i += CYCLE_THREADS)
-                b.latent[i] = (p.x->update[i]*inv)*l.routed_norm[i];
+            float inv[T];
+            for (int t = 0; t < T; ++t) {
+                double sum = 0;
+                for (int i = threadIdx.x; i < LATENT; i += CYCLE_THREADS)
+                    sum += p.x[t].update[i]*p.x[t].update[i];
+                if (t) __syncthreads();
+                inv[t] = rms(sum, LATENT);
+            }
+            for (int i = threadIdx.x; i < LATENT; i += CYCLE_THREADS) {
+                const float gain = l.routed_norm[i];
+                for (int t = 0; t < T; ++t)
+                    p.b[t].latent[i] = (p.x[t].update[i]*inv[t])*gain;
+            }
         }
         bar(phase::route);
         pack(b.latent+a.rank*(LATENT/2), LATENT/2, false, 1, phase::route);
@@ -597,13 +880,16 @@ struct cycle_grid {
     __device__ __forceinline__ void block(int i) {
         const auto & l = a.layers[i];
         auto & b = *p.b;
-        if (l.shortcut) read(l.shortcut, l.pre_exp_norm, b.routed, phase::route);
+        if constexpr (T == 2) {
+            // Both consume the pre-mixer streams, with independent norms.
+            if (l.shortcut && blockIdx.x == 1) hc_read(l.shortcut, l.pre_exp_norm, b.routed);
+        } else if (l.shortcut) read(l.shortcut, l.pre_exp_norm, b.routed, phase::route);
         read(l.attn.read, l.attn.norm, b.xn);
         pack(b.xn, D);
         if (l.state) gdp(l);
-        else mqa(l);
-        if (l.state) project<VO>(l.out, p.x->part);
-        else project<LOCAL_Q*HD>(l.out, p.x->part);
+        else mqa(l, i);
+        if (l.state) project<VO>(l.out, p.x->part, sizeof(exchange_row));
+        else project<LOCAL_Q*HD>(l.out, p.x->part, sizeof(exchange_row));
         bar();
         exchange(D, &l.attn);
 
@@ -614,61 +900,78 @@ struct cycle_grid {
             project<D>(l.up, b.ff);
             bar();
             pack(b.ff, l.up.rows, true);
-            if (l.shortcut) project<LOCAL_EXP>(l.down, p.x->part);
-            else project<LOCAL_FF>(l.down, p.x->part);
+            if (l.shortcut) project<LOCAL_EXP>(l.down, p.x->part, sizeof(exchange_row));
+            else project<LOCAL_FF>(l.down, p.x->part, sizeof(exchange_row));
             bar();
             if (l.shortcut) {
                 static_assert(order::cpu<order::shared_latent>);
-                for (int j = tid(); j < D; j += size()) p.x->part[j] += b.latent_part[j];
+                for (int j = tid(); j < D; j += size())
+                    for (int t = 0; t < T; ++t) p.x[t].part[j] += p.b[t].latent_part[j];
                 bar();
             }
             exchange(D, &l.ffn);
         }
         // The arena reserves NL+1 cycle rows. The next HC read has
         // a barrier before any stream can change, even at the head.
-        if (a.trace) {
-            float * dst = trace ? trace+(row*NL+i)*HC*D : p.b[i+1].streams;
-            for (int j = tid(); j < HC*D; j += size()) dst[j] = b.streams[j];
+        if (a.trace) for (int t = 0; t < T; ++t) {
+            float * dst = T > 1 ? verify.trace+(t*NL+i)*HC*D : p.b[i+1].streams;
+            for (int j = tid(); j < HC*D; j += size()) dst[j] = p.b[t].streams[j];
         }
     }
 
-    __device__ __forceinline__ void embed(int id) {
+    __device__ __forceinline__ void embed(int id, int next = -1) {
+        if constexpr (T == 2) {
+            if (tid() < NL) verify.suffix->ties[tid()] = p.ties[tid()];
+        }
         for (int j = tid(); j < D; j += size()) {
-            const int at = id*D+j;
-            const float v = __half2float(a.embedding.scales[at/32])*float(a.embedding.values[at]);
-            for (int s = 0; s < HC; ++s) p.b->streams[s*D+j] = v;
+            for (int t = 0; t < T; ++t) {
+                const int at = (t ? next : id)*D+j;
+                const float x = __half2float(a.embedding.scales[at/32])*float(a.embedding.values[at]);
+                for (int s = 0; s < HC; ++s) p.b[t].streams[s*D+j] = x;
+            }
         }
         bar(phase::embed);
     }
 
     __device__ __forceinline__ void head() {
         if (!draft) read(a.head_read, a.head_norm, p.b->xn, phase::head);
+        if constexpr (T > 1) {
+            for (int j = tid(); j < D; j += size())
+                for (int t = 0; t < T; ++t) verify.hidden[t*D+j] = p.b[t].xn[j];
+        }
         pack(p.b->xn, D, false, 1, phase::head);
         // The ID tile is free. Retain one local winner per wave while
         // writing the full logit vector, then merge the wave winners.
-        cycle_stage<D>(sm, p.b->input);
-        cycle_project<D>(sm, a.head, p.logits, p.selected);
+        cycle_stage<D>(sm, p.b);
+        cycle_project<D>(sm, a.head, p.logits, LOCAL_VOCAB*sizeof(float), p.selected);
         bar(phase::head);
         ++ticket;
         if (tid() < WAVE) {
-            ref_choice best{-INFINITY, VOCAB};
-            for (int w = tid(); w < size()/WAVE; w += WAVE) {
-                const int i = p.selected[w];
-                if (i < LOCAL_VOCAB) best = better(best, {p.logits[i], a.rank*LOCAL_VOCAB+i});
+            ref_choice best[T];
+            #pragma unroll
+            for (int t = 0; t < T; ++t) {
+                best[t] = {-INFINITY, VOCAB};
+                for (int w = tid(); w < size()/WAVE; w += WAVE) {
+                    const int i = p.selected[t*(size()/WAVE)+w];
+                    if (i < LOCAL_VOCAB) best[t] = better(best[t], {p.logits[t*LOCAL_VOCAB+i], a.rank*LOCAL_VOCAB+i});
+                }
+                for (int d = WAVE/2; d; d /= 2)
+                    best[t] = better(best[t], {__shfl_xor(best[t].score,d), __shfl_xor(best[t].id,d)});
             }
-            for (int d = WAVE/2; d; d /= 2)
-                best = better(best, {__shfl_xor(best.score,d), __shfl_xor(best.id,d)});
             if (!tid()) {
-                auto & result = a.control[row].result;
                 const auto f = flags();
-                if (draft) a.peer->draft_head = best;
-                else a.peer->head = best;
+                if (draft) a.peer->draft_head = best[0];
+                else a.peer->head = best[0];
+                if constexpr (T == 2) a.peer->second_head = best[1];
                 qz_xflag(f, ticket);
                 qz_xwait(f, ticket);
-                const auto other = draft ? a.mine->draft_head : a.mine->head;
-                result.winner = a.rank ? better(other, best) : better(best, other);
-                result.barriers = generation-a.pos*BARRIER_STRIDE;
-                result.ticket = ticket;
+                for (int t = 0; t < T; ++t) {
+                    auto & result = a.control[t].result;
+                    const auto other = t ? a.mine->second_head : (draft ? a.mine->draft_head : a.mine->head);
+                    result.winner = a.rank ? better(other, best[t]) : better(best[t], other);
+                    result.barriers = generation-a.pos*BARRIER_STRIDE;
+                    result.ticket = ticket;
+                }
             }
         }
     }
@@ -683,8 +986,8 @@ __global__ void __launch_bounds__(CYCLE_THREADS, 2) m5_cycle(cycle_args a) {
     __syncthreads();
     // Valid positions are below 2^20. Reserving 2^11 generations per
     // token avoids a memset launch between successive resident grids.
-    __shared__ cycle_input sm;
-    cycle_grid g{a, row, sm, a.pos*BARRIER_STRIDE, a.ticket};
+    __shared__ cycle_input sm[1];
+    cycle_grid<> g{a, row, sm, a.pos*BARRIER_STRIDE, a.ticket};
     g.embed(a.id);
     for (int i = 0; i < NL; ++i) g.block(i);
     g.head();
