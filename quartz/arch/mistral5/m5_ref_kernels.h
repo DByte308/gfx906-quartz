@@ -134,6 +134,23 @@ __global__ void ref_matvec(q8_matrix w, const q8_input * a, float * y,
     }
 }
 
+// Decode oracle. One workgroup owns one output. Deliberately use
+// scalar byte products here, independent of the cycle's packed dots.
+__global__ void ref_decode_q8(q8_matrix w, const q8_input * a, float * y) {
+    const int row = blockIdx.x, lane = threadIdx.x;
+    const int width = order::lanes(order::dense_decode(w.cols));
+    constexpr int N = order::q8_lane_values;
+    float sum = 0;
+    for (int i = lane*N; i < w.cols; i += width*N) {
+        const int at = row*w.cols+i;
+        int dot = 0;
+        for (int j = 0; j < N; ++j) dot += int(w.values[at+j])*int(a->values[i+j]);
+        sum = fmaf(float(dot), __half2float(w.scales[at/32])*a->scales[i/32], sum);
+    }
+    for (int d = width/2; d; d /= 2) sum += __shfl_xor(sum, d, width);
+    if (!lane) y[row] = sum;
+}
+
 // One row per projection/head. Add four rounded products oldest first, then
 // shift raw projections into history [time][channel], never convolved values.
 __global__ void ref_conv(const float * x, const float * w, float * hist, float * y) {
@@ -591,41 +608,36 @@ __device__ inline float ref_exponent(uint8_t e) {
     return __uint_as_float(e < 2 ? 0x00200000u << e : (uint32_t(e) - 1) << 23);
 }
 
-// Eight lanes per output. In each group of 32, lane j takes positions
-// 4*j..4*j+3 (low nibble first half, high second). For decode, FMA the
-// exact four-term dots into separate even/odd group sums, add even + odd,
-// then XOR-add 4,2,1 as in ggml_vec_dot_mxfp4_q8_0. For ordered prefill,
-// XOR-add before scaling, then FMA into a single accumulator per output.
+// Prefill: eight lanes form one exact byte dot before each FMA.
+// Decode: one lane forms each full block dot, then reduce the FP32
+// partials. The Low2 byte holds weights j and j+16.
 template<bool Down, order::kind O = Down ? order::expert_down : order::expert_up>
 __global__ void ref_expert(mx_matrix w, const int32_t * ids, const q8_input * inputs, float * out) {
     constexpr bool ordered = O == order::kind::block32_fma;
-    static_assert(ordered || order::cpu<O>);
-    const int r = blockIdx.y, lane = threadIdx.x % 8;
-    const int row = (blockIdx.x*blockDim.x + threadIdx.x)/8;
+    constexpr int width = ordered ? 8 : order::lanes(O);
+    static_assert(width > 0);
+    const int r = blockIdx.y, lane = threadIdx.x % width;
+    const int row = (blockIdx.x*blockDim.x + threadIdx.x)/width;
     if (row >= w.rows) return;
     const q8_input & a = inputs[Down ? r : 0];
     const int groups = w.cols / 32;
     const int start = (ids[r] * w.rows + row) * groups;
-    float sums[2] = {};
-    for (int g = 0; g < groups; ++g) {
-        float dot = 0;
-        for (int j = lane * 4; j < lane * 4 + 4; ++j) {
+    float sum = 0;
+    for (int g = ordered ? 0 : lane; g < groups; g += ordered ? 1 : width) {
+        int dot = 0;
+        for (int j = ordered ? lane*4 : 0; j < (ordered ? lane*4+4 : 32); ++j) {
             const uint8_t pair = w.values[(start + g) * 16 + j % 16];
             const int code = j < 16 ? pair & 15 : pair >> 4;
-            dot += float(ref_low2[code]) * float(a.values[g * 32 + j]);
+            dot += int(ref_low2[code]) * int(a.values[g * 32 + j]);
         }
         if constexpr (ordered)
             for (int step = 4; step; step /= 2) dot += __shfl_xor(dot, step, 8);
         const float scale = ref_exponent(w.exponents[start + g]) * a.scales[g];
-        const int bank = ordered ? 0 : g & 1;
-        sums[bank] = fmaf(dot, scale, sums[bank]);
+        sum = fmaf(float(dot), scale, sum);
     }
-    float x = sums[0];
-    if constexpr (!ordered) {
-        x += sums[1];
-        for (int step = 4; step; step /= 2) x += __shfl_xor(x, step, 8);
-    }
-    if (!lane) out[r * w.rows + row] = x;
+    if constexpr (!ordered)
+        for (int d = width/2; d; d /= 2) sum += __shfl_xor(sum, d, width);
+    if (!lane) out[r * w.rows + row] = sum;
 }
 
 // On each card, ten weighted FMAs in router rank order before the TP sum.

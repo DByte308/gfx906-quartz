@@ -14,6 +14,11 @@ inline void engine_card::project(q8_matrix w, float * y) {
     ref_matvec<<<(w.rows + 31) / 32, 256>>>(w, &b->input, y);
 }
 
+inline void engine_card::decode_project(q8_matrix w, float * y) {
+    const int width = order::lanes(order::dense_decode(w.cols));
+    ref_decode_q8<<<w.rows, width>>>(w, &b->input, y);
+}
+
 inline void engine_card::mixer(int i, int pos, const hparams & hp) {
     const ref_layer & l = layers[i];
     // Both reads use the incoming streams. Only the shared expert reads
@@ -23,7 +28,7 @@ inline void engine_card::mixer(int i, int pos, const hparams & hp) {
     quantize(b->xn, D);
     if (l.cache.key) mqa(l, pos, hp.ln_eps);
     else gdp(l, hp);
-    project(l.out, x->part);
+    decode_project(l.out, x->part);
 }
 
 inline void ref_attend_row(engine_card & k, activations * b, ref_kv cache, int pos) {
@@ -40,18 +45,18 @@ inline void ref_attend_row(engine_card & k, activations * b, ref_kv cache, int p
 
 // build_mqa sends plain Q/K/V projections into attention. No RoPE.
 inline void engine_card::mqa(const ref_layer & l, int pos, float eps) {
-    project(l.q, b->query);
-    project(l.k, b->key);
-    project(l.v, b->value);
+    decode_project(l.q, b->query);
+    decode_project(l.k, b->key);
+    decode_project(l.v, b->value);
     // All four projections share the quantized mixer input. Cache the
     // normalized index key even when all positions are still visible.
-    project(l.index_k, b->index_key);
+    decode_project(l.index_k, b->index_key);
     ref_layer_norm<<<1, WAVE>>>(b->index_key, b->index_key, IDX_DIM, eps, l.k_norm, l.k_bias);
     ref_store_kv<<<1, HD>>>(l.cache, pos, b->key, b->value, b->index_key);
     if (pos + 1 > INDEX_K) {
         ref_layer_norm<<<1, WAVE>>>(b->xn, b->read, D, eps, l.q_norm, l.q_bias);
         quantize(b->read, D);
-        project(l.index_q, b->index_query);
+        decode_project(l.index_q, b->index_query);
         ref_f32_project<order::index_proj><<<IDX_HEADS, 32>>>(l.index_proj, b->xn, b->index_weight, 1.f / sqrtf(float(IDX_DIM * IDX_HEADS)));
     }
     ref_attend_row(*this, b, l.cache, pos);
@@ -86,12 +91,12 @@ inline void ref_gdp_row(activations * b, const ref_layer & l, const hparams & hp
 }
 
 inline void engine_card::gdp(const ref_layer & l, const hparams & hp) {
-    project(l.q, b->qkv);
-    project(l.k, b->qkv + Q);
-    project(l.v, b->qkv + QK);
-    project(l.alpha, b->alpha);
-    project(l.beta, b->beta);
-    project(l.gate, b->gate);
+    decode_project(l.q, b->qkv);
+    decode_project(l.k, b->qkv + Q);
+    decode_project(l.v, b->qkv + QK);
+    decode_project(l.alpha, b->alpha);
+    decode_project(l.beta, b->beta);
+    decode_project(l.gate, b->gate);
 
     ref_gdp_row(b, l, hp);
     quantize(b->output, VO);
@@ -101,10 +106,10 @@ inline void engine_card::gdp(const ref_layer & l, const hparams & hp) {
 inline void engine_card::dense(const ref_layer & l, float eps) {
     read(l.ffn.read, l.ffn.norm, eps, b->xn);
     quantize(b->xn, D);
-    project(l.up, b->ff);
+    decode_project(l.up, b->ff);
     ref_dense_activation<<<1, WAVE>>>(b->ff, l.up.rows);
     quantize(b->ff, l.up.rows);
-    project(l.down, x->part);
+    decode_project(l.down, x->part);
 }
 
 inline void ref_route_row(activations * b, const ref_layer & l, const hparams & hp, router_ties * ties) {
@@ -118,11 +123,13 @@ inline void ref_experts_row(activations * b, const ref_layer & l, exchange_row *
     constexpr auto up = Prefill ? order::expert_prefill : order::expert_up;
     constexpr auto down = Prefill ? order::expert_prefill : order::expert_down;
     constexpr int group = Prefill ? 32 : 1;
+    constexpr int up_threads = Prefill ? 8*group : order::lanes(up);
+    constexpr int down_threads = Prefill ? 8*group : order::lanes(down);
     ref_quantize<<<LATENT / 32, 32>>>(b->latent, &b->input);
-    ref_expert<false, up><<<dim3(LOCAL_EXP/group, USED), 8*group>>>(l.exp_up, b->ids, &b->input, b->exp_up);
+    ref_expert<false, up><<<dim3(LOCAL_EXP/group, USED), up_threads>>>(l.exp_up, b->ids, &b->input, b->exp_up);
     ref_dense_activation<<<USED, WAVE>>>(b->exp_up, LOCAL_EXP);
     ref_quantize<<<dim3(LOCAL_EXP / 32, USED), 32>>>(b->exp_up, b->exp_input);
-    ref_expert<true, down><<<dim3(LATENT/group, USED), 8*group>>>(l.exp_down, b->ids, b->exp_input, b->exp_down);
+    ref_expert<true, down><<<dim3(LATENT/group, USED), down_threads>>>(l.exp_down, b->ids, b->exp_input, b->exp_down);
     ref_expert_sum<<<1, WAVE>>>(b->exp_down, b->scaled_weight, x->part);
 }
 
@@ -131,7 +138,7 @@ inline void engine_card::experts(int i, const hparams & hp) {
     ref_f32_project<order::router_dot><<<NE, 32>>>(l.router, b->routed, b->prob, 1.f);
     ref_route_row(b, l, hp, ties+i);
     quantize(b->routed, D);
-    project(l.latent_down, b->latent);
+    decode_project(l.latent_down, b->latent);
     ref_experts_row(b, l, x);
 }
 
@@ -141,7 +148,7 @@ inline void engine_card::finish_moe(int i, int rank, float eps) {
     const auto & l = layers[i];
     ref_norm<<<1, WAVE>>>(x->update, b->latent, LATENT, eps, l.routed_norm);
     quantize(b->latent + rank * (LATENT / 2), LATENT / 2);
-    project(l.latent_up, b->latent_part);
+    decode_project(l.latent_up, b->latent_part);
     dense(l, eps);
     ref_sum<order::shared_latent><<<1, WAVE>>>(x->part, b->latent_part, x->part, D);
 }
@@ -149,7 +156,7 @@ inline void engine_card::finish_moe(int i, int rank, float eps) {
 inline void engine_card::output(int rank, float eps) {
     read(head_read, head_norm, eps, b->xn);
     quantize(b->xn, D);
-    project(head, logits);
+    decode_project(head, logits);
     ref_argmax<<<1, WAVE>>>(logits, rank * LOCAL_VOCAB, &winner->local);
 }
 

@@ -7,6 +7,9 @@
 
    Use --chunk for WY, online MQA and ordered MXFP4 during prefill.
    Subsequent decisions use the sequential decode orders.
+   --greedy adds the 32 actual decode steps after qa0 prefill. Supply
+   qa0.greedy (33 int32 predictions) in tap-dir. Verify every prediction
+   against the CPU argmax, including all IDs used as decode inputs.
    One prompt per process. Each block consumes the full causal history
    in one CPU graph, retaining only its output streams for the next block.
    The only inputs to inference are the GGUF and the two ID files.
@@ -101,6 +104,7 @@ struct forward : block_graph {
     }
 
     void layer(vector<float> & data, const vector<int32_t> & ids, bool first, int prefill) {
+        split.prefill = prefill;
         auto * streams = first ? embed(ids) : ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 3, D*tokens);
         if (!first) std::memcpy(streams->data, data.data(), ggml_nbytes(streams));
         auto * x = read(streams, "hc_attn_read.weight", "attn_norm.weight");
@@ -126,7 +130,8 @@ struct forward : block_graph {
         std::memcpy(data.data(), streams->data, ggml_nbytes(streams));
     }
 
-    vector<float> head(const vector<float> & data) {
+    vector<float> head(const vector<float> & data, bool chunk) {
+        split.prefill = chunk ? 1 : 0;
         // Only decision rows need vocabulary projections.
         auto * streams = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 3, D*tokens);
         std::memcpy(streams->data, data.data() + data.size() - 3*D*tokens, ggml_nbytes(streams));
@@ -137,19 +142,19 @@ struct forward : block_graph {
     }
 };
 
-vector<float> infer(const model & file, const fs::path & root, const prompt & p, bool chunk) {
+vector<float> infer(const model & file, const fs::path & root, const prompt & p, bool chunk, const vector<int32_t> & greedy) {
     auto ids = load<int32_t>(root / (p.name + ".i32"), p.inputs);
-    auto force = load<int32_t>(root / (p.name + ".force"), p.forced);
+    auto force = greedy.empty() ? load<int32_t>(root / (p.name + ".force"), p.forced) : greedy;
     // Decision 0 follows the prompt. The last prediction is never an input.
     ids.insert(ids.end(), force.begin(), force.begin() + p.rows - 1);
     for (int id : ids) if (id < 0 || id >= VOCAB) throw std::runtime_error("invalid token ID");
     vector<float> data(3*D*ids.size());
     for (int i = 0; i < LAYERS; ++i)
         forward(file, i, ids.size()).layer(data, ids, i == 0, chunk ? p.inputs : 0);
-    return forward(file, -1, p.rows).head(data);
+    return forward(file, -1, p.rows).head(data, chunk);
 }
 
-bool compare(const vector<float> & logits, const fs::path & taps, const prompt & p) {
+bool compare(const vector<float> & logits, const fs::path & taps, const prompt & p, const vector<int32_t> & greedy) {
     int exact = 0, same_id = 0;
     for (int row = 0; row < p.rows; ++row) {
         const auto name = p.name + "." + to_string(row) + ".logits";
@@ -166,6 +171,8 @@ bool compare(const vector<float> & logits, const fs::path & taps, const prompt &
         }
         int id = std::max_element(cpu, cpu + VOCAB) - cpu;
         int ref = std::max_element(saved.begin(), saved.end()) - saved.begin();
+        if (!greedy.empty() && greedy[row] != id)
+            throw std::runtime_error("incorrect greedy ID at " + name);
         exact += !count;
         same_id += id == ref;
         std::printf("%s length=%d CPU=%d R1=%d unequal=%d", name.c_str(), p.inputs + row, id, ref, count);
@@ -180,17 +187,24 @@ bool compare(const vector<float> & logits, const fs::path & taps, const prompt &
 } // namespace
 
 int main(int argc, char ** argv) {
-    const bool chunk = argc == 6 && !std::strcmp(argv[5], "--chunk");
+    const bool generated = argc == 6 && !std::strcmp(argv[5], "--greedy");
+    const bool chunk = generated || (argc == 6 && !std::strcmp(argv[5], "--chunk"));
     if (argc != 5 && !chunk) {
-        std::fprintf(stderr, "usage: cpu_tp2 model.gguf id-dir tap-dir qa0|qa1|code|boundary [--chunk]\n");
+        std::fprintf(stderr, "usage: cpu_tp2 model.gguf id-dir tap-dir qa0|qa1|code|boundary [--chunk|--greedy]\n");
         return 2;
     }
     try {
         const auto start = std::chrono::steady_clock::now();
         ggml_cpu_init();
-        const auto p = lookup(argv[4]);
-        auto logits = infer(model(argv[1]), argv[2], p, chunk);
-        bool ok = compare(logits, argv[3], p);
+        auto p = lookup(argv[4]);
+        vector<int32_t> greedy;
+        if (generated) {
+            if (p.name != "qa0") throw std::runtime_error("--greedy expects qa0");
+            p.rows = 33;
+            greedy = load<int32_t>(fs::path(argv[3]) / "qa0.greedy", p.rows);
+        }
+        auto logits = infer(model(argv[1]), argv[2], p, chunk, greedy);
+        bool ok = compare(logits, argv[3], p, greedy);
         std::printf("Elapsed %.3f s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
         return ok ? 0 : 1;
     } catch (const std::exception & e) {

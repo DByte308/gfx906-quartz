@@ -265,7 +265,8 @@ struct engine_card : buffers {
     // Per-card R1 operations (m5_ref.h).
     void read(const float * weights, const float * norm, float eps, float * dst);
     void quantize(const float * x, int n);
-    void project(q8_matrix w, float * y);
+    void project(q8_matrix w, float * y);  // final prefill row
+    void decode_project(q8_matrix w, float * y);
     void mixer(int i, int pos, const hparams & hp);
     void mqa(const ref_layer & l, int pos, float eps);
     void gdp(const ref_layer & l, const hparams & hp);

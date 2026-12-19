@@ -4,20 +4,28 @@
 #pragma once
 
 namespace m5::order {
-enum class kind { llama_cpu, block32_fma, wy_f32, serial_fma, online_f32 };
+enum class kind { llama_cpu, block32_fma, wy_f32, serial_fma, online_f32, lane32, lane64 };
 
 // pf_gemm and pf_gemm_sm visit K in ascending 32-element blocks. Sum
 // each signed byte dot exactly, multiply the two widened half scales,
 // then perform one FP32 FMA into a single accumulator per output.
 
-inline constexpr kind dense          = kind::block32_fma;  // Q8_0 GEMV and GEMM, including the head
+inline constexpr kind dense          = kind::block32_fma;  // prefill Q8_0, including its last-row head
 // Prompt MXFP4 up and down: exact signed integer dot per 32 weights,
 // then FMA in increasing K-block order with E8M0/2 times the widened
 // Q8_0 scale. Every tile and expert load uses this same single chain.
-// The two row-at-a-time decode contractions retain their CPU trees.
 inline constexpr kind expert_prefill = kind::block32_fma;
-inline constexpr kind expert_up      = kind::llama_cpu;
-inline constexpr kind expert_down    = kind::llama_cpu;
+// Decode follows the native Q8 GEMV partition (eight consecutive
+// elements per lane, 32 lanes through K=512, otherwise 64). Keep the
+// Q8_0 operands and accumulate one scaled integer dot per visit by FMA.
+// MXFP4 assigns whole blocks of 32 to lanes, including the TP2 down
+// slice of 64 blocks. In both cases visit K in increasing lane strides,
+// then add XOR partners width/2 ... 1. Unused lanes start at +0.
+inline constexpr kind dense_decode(int k) { return k <= 512 ? kind::lane32 : kind::lane64; }
+inline constexpr kind expert_up      = kind::lane32;
+inline constexpr kind expert_down    = kind::lane64;
+inline constexpr int lanes(kind k) { return k == kind::lane32 ? 32 : k == kind::lane64 ? 64 : 0; }
+inline constexpr int q8_lane_values = 8;
 inline constexpr kind expert_sum     = kind::llama_cpu;  // weighted local latent
 inline constexpr kind router_dot     = kind::llama_cpu;
 inline constexpr kind router_sum     = kind::llama_cpu;
@@ -45,7 +53,7 @@ inline constexpr kind index_prefill  = kind::serial_fma;
 inline constexpr kind mqa_prefill    = kind::online_f32;
 inline constexpr int online_keys = 4;
 
-// The row-at-a-time decoder retains the original CPU trees.
+// Decode uses the original padded time axis and two-pass CPU trees.
 inline constexpr kind index_dot      = kind::llama_cpu;
 inline constexpr kind index_sum      = kind::llama_cpu;
 inline constexpr kind attention_dot  = kind::llama_cpu;

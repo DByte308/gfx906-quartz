@@ -2,7 +2,7 @@
    p0=$HOME/projects/mxfp4-mi50/build/nemo/model/p0
    g++ -O2 -std=c++17 -ffp-contract=off -rdynamic -I"$p0/llama/ggml/include" -I"$p0/llama/ggml/src/ggml-cpu" tests/mistral5/r1_replay.cpp \
        -L"$p0/cpu/bin" -Wl,-rpath,"$p0/cpu/bin" -lggml-cpu -lggml-base -o build/r1_replay
-   build/r1_replay model.gguf /path/to/QZ_M5_TAP [--moe | --mqa | --gdp | --qa0 | --boundary | --whole-block0]
+   build/r1_replay model.gguf /path/to/QZ_M5_TAP [--decode | --moe | --mqa | --gdp | --qa0 | --boundary | --whole-block0]
 
    --moe replays all 29 rows of each routed sublayer from a single
    qa0 chunk. Capture with QZ_M5_MOE_TAP=1 QZ_M5_MOE_MODE=r1
@@ -110,6 +110,7 @@ struct replay : block_graph {
     }
 
     double online_replay() {
+        split.prefill = tokens;
         online = true;
         execute();
         // This is the *same* R1 query and cache, with the ID list already
@@ -171,6 +172,7 @@ struct replay : block_graph {
     }
 
     void moe_chunk() {
+        split.prefill = tokens;
         // Rebuild the shortcut from the pre-mixer streams and the
         // shared expert input from the post-mixer streams.
         auto residual = [&](const char * name) {
@@ -194,6 +196,7 @@ struct replay : block_graph {
     }
 
     void chunk() {
+        split.prefill = tokens;
         // Full TP2 input at the start of the prompt. Build every row
         // independently of the GPU's projections, factors and state.
         auto * raw = input("gdp_in", D, 3, tokens);
@@ -250,14 +253,15 @@ struct replay : block_graph {
 } // namespace
 
 int main(int argc, char ** argv) {
+    const bool decode = argc == 4 && !std::strcmp(argv[3], "--decode");
     const bool moe = argc == 4 && !std::strcmp(argv[3], "--moe");
     const bool mqa = argc == 4 && !std::strcmp(argv[3], "--mqa");
     const bool gdp = argc == 4 && !std::strcmp(argv[3], "--gdp");
     const bool qa0 = argc == 4 && !std::strcmp(argv[3], "--qa0");
     const bool control = argc == 4 && !std::strcmp(argv[3], "--whole-block0");
     const bool boundary = argc == 4 && !std::strcmp(argv[3], "--boundary");
-    if (argc < 3 || argc > 4 || (argc == 4 && !control && !boundary && !qa0 && !gdp && !mqa && !moe)) {
-        std::fprintf(stderr, "usage: r1_replay model.gguf tap-dir [--moe | --mqa | --gdp | --qa0 | --boundary | --whole-block0]\n");
+    if (argc < 3 || argc > 4 || (argc == 4 && !decode && !control && !boundary && !qa0 && !gdp && !mqa && !moe)) {
+        std::fprintf(stderr, "usage: r1_replay model.gguf tap-dir [--decode | --moe | --mqa | --gdp | --qa0 | --boundary | --whole-block0]\n");
         return 2;
     }
     try {
@@ -313,11 +317,15 @@ int main(int argc, char ** argv) {
             return 0;
         }
         for (string prompt : {"qa0", "qa1", "code", "boundary"}) {
-            if ((prompt == "boundary") != boundary || (qa0 && prompt != "qa0")) continue;
+            if (decode) {
+                if (prompt != "qa0" && prompt != "boundary") continue;
+            } else if ((prompt == "boundary") != boundary || (qa0 && prompt != "qa0")) continue;
             for (int row = 0; row < 9; ++row) {
-                if (!boundary && !qa0 && row != 0 && row != 1 && row != 4) continue;
+                // First greedy step and first sparse decode step.
+                if (decode && row != (prompt == "qa0" ? 1 : 3)) continue;
+                if (!decode && !boundary && !qa0 && row != 0 && row != 1 && row != 4) continue;
                 string prefix = string(argv[2]) + "/" + prompt + "." + to_string(row) + ".";
-                int length = (boundary ? 2046 : prompt == "qa1" ? 28 : 29) + row;
+                int length = (prompt == "boundary" ? 2046 : prompt == "qa1" ? 28 : 29) + row;
                 for (int i = 0; i < 40; ++i) {
                     replay(file, prefix, i, length, control).execute();
                     if (control) {

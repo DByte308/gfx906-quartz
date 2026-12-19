@@ -87,13 +87,28 @@ struct model {
     ~model() { munmap(base, size); }
 };
 
-// GGML still quantizes activations and executes MXFP4. For dense
-// projections, reproduce the GEMM directly on the original GGUF blocks.
+// GGML quantizes activations. Reproduce both projection families
+// directly on the original GGUF blocks.
 // Respect the parent row strides of split views on both operands.
 struct q8_block { ggml_fp16_t d; int8_t q[32]; };
 static_assert(sizeof(q8_block) == 34);
 
-inline void ordered_q8(tensor * dst, int ith, int nth, void *) {
+// Store the prompt length with the graph. A single graph can contain
+// a prompt and a decode tail, and the indexer operates on a subview.
+inline int * prompt_count(ggml_context * ctx, int n) {
+    auto * p = static_cast<int *>(ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1)->data);
+    *p = n;
+    return p;
+}
+
+inline float lane_sum(float * partial, int width) {
+    for (int half = width/2; half; half /= 2)
+        for (int i = 0; i < half; ++i) partial[i] += partial[i+half];
+    return partial[0];
+}
+
+inline void ordered_q8(tensor * dst, int ith, int nth, void * data) {
+    const int prefill = *static_cast<int *>(data);
     auto * w = dst->src[0];
     auto * x = dst->src[1];
     const int k = w->ne[0], n = w->ne[1];
@@ -106,20 +121,25 @@ inline void ordered_q8(tensor * dst, int ith, int nth, void *) {
         auto * y = ggml_get_data_f32(dst) + t*n;
         for (int i = share ? ith : 0; i < n; i += share ? nth : 1) {
             const auto * row = (const q8_block *) ((const char *) w->data + i * w->nb[1]);
-            float sum = 0;
+            float part[64] = {};
+            const int width = t < prefill ? 1 : order::lanes(order::dense_decode(k));
+            const int step = t < prefill ? 32 : order::q8_lane_values;
             for (int b = 0; b < k / 32; ++b) {
-                int dot = 0;
-                for (int j = 0; j < 32; ++j) dot += int(row[b].q[j]) * int(a[b].q[j]);
-                float scale = ggml_fp16_to_fp32(row[b].d) * ggml_fp16_to_fp32(a[b].d);
-                sum = std::fma(float(dot), scale, sum);
+                const float scale = ggml_fp16_to_fp32(row[b].d) * ggml_fp16_to_fp32(a[b].d);
+                for (int j = 0; j < 32; j += step) {
+                    int dot = 0;
+                    for (int u = j; u < j+step; ++u) dot += int(row[b].q[u])*int(a[b].q[u]);
+                    auto & acc = part[((b*32+j)/step)%width];
+                    acc = std::fma(float(dot), scale, acc);
+                }
             }
-            y[i] = sum;
+            y[i] = lane_sum(part, width);
         }
     }
 }
 
 template<order::kind O = order::dense>
-inline tensor * project_mm(ggml_context * ctx, tensor * w, tensor * x) {
+inline tensor * project_mm(ggml_context * ctx, tensor * w, tensor * x, int prefill) {
     if constexpr (order::cpu<O>) return ggml_mul_mat(ctx, w, x);
     else {
         static_assert(O == order::kind::block32_fma);
@@ -128,13 +148,14 @@ inline tensor * project_mm(ggml_context * ctx, tensor * w, tensor * x) {
             throw std::runtime_error("invalid dense projection");
         tensor * args[] = {w, x};
         return ggml_custom_4d(ctx, GGML_TYPE_F32, w->ne[1], x->ne[1], 1, 1, args, 2,
-                              ordered_q8, GGML_N_TASKS_MAX, nullptr);
+                              ordered_q8, GGML_N_TASKS_MAX, prompt_count(ctx, prefill));
     }
 }
 
 // Read the original 17-byte GGUF blocks, independently of Quartz's Low2
 // permutation. GGML quantizes activations from the unrounded block max.
-inline void ordered_mx(tensor * dst, int ith, int nth, void *) {
+inline void ordered_mx(tensor * dst, int ith, int nth, void * data) {
+    const int prefill = *static_cast<int *>(data);
     constexpr int8_t lut[] = {0,1,2,3,4,6,8,12,0,-1,-2,-3,-4,-6,-8,-12};
     auto * w = dst->src[0], * x = dst->src[1], * ids = dst->src[2];
     const int cols = w->ne[0], rows = w->ne[1];
@@ -151,7 +172,9 @@ inline void ordered_mx(tensor * dst, int ith, int nth, void *) {
             float * out = ggml_get_data_f32(dst) + (t*USED+r)*rows;
             for (int i = 0; i < rows; ++i) {
                 auto * block = expert + i*w->nb[1];
-                float sum = 0;
+                const int width = t < prefill ? 1 :
+                    order::lanes(x->ne[1] == 1 ? order::expert_up : order::expert_down);
+                float part[64] = {};
                 for (int g = 0; g < cols/32; ++g, block += 17) {
                     int dot = 0;
                     for (int j = 0; j < 16; ++j) {
@@ -162,36 +185,31 @@ inline void ordered_mx(tensor * dst, int ith, int nth, void *) {
                     const uint32_t bits = e < 2 ? 0x00200000u << e : (e-1) << 23;
                     float scale;
                     std::memcpy(&scale, &bits, sizeof(scale));
-                    sum = std::fma(float(dot), scale * ggml_fp16_to_fp32(a[g].d), sum);
+                    auto & acc = part[g%width];
+                    acc = std::fma(float(dot), scale * ggml_fp16_to_fp32(a[g].d), acc);
                 }
-                out[i] = sum;
+                out[i] = lane_sum(part, width);
             }
         }
     }
 }
 
-// Only the prompt uses MMQ. Forced or generated inputs retain the CPU
-// vec_dot tree, including when evaluated in the very same graph.
 inline tensor * expert_mm(ggml_context * ctx, tensor * w, tensor * x, tensor * ids, int prefill) {
     static_assert(order::expert_prefill == order::kind::block32_fma);
-    if (!prefill) return ggml_mul_mat_id(ctx, w, x, ids);
+    static_assert(order::lanes(order::expert_up) && order::lanes(order::expert_down));
     if (w->type != GGML_TYPE_MXFP4 || x->type != GGML_TYPE_F32 || w->ne[0] != x->ne[0] ||
         w->ne[0] % 32 || (x->ne[1] != 1 && x->ne[1] != USED) || prefill > x->ne[2])
         throw std::runtime_error("invalid MXFP4 projection");
     tensor * args[] = {w, x, ids};
-    auto * out = ggml_custom_4d(ctx, GGML_TYPE_F32, w->ne[1], USED, prefill, 1, args, 3,
-                                ordered_mx, GGML_N_TASKS_MAX, nullptr);
-    const int tail = x->ne[2]-prefill;
-    if (!tail) return out;
-    auto * remaining = ggml_view_3d(ctx, x, x->ne[0], x->ne[1], tail, x->nb[1], x->nb[2], prefill*x->nb[2]);
-    auto * picks = ggml_view_2d(ctx, ids, USED, tail, ids->nb[1], prefill*ids->nb[1]);
-    return ggml_concat(ctx, out, ggml_mul_mat_id(ctx, w, remaining, picks), 2);
+    return ggml_custom_4d(ctx, GGML_TYPE_F32, w->ne[1], USED, x->ne[2], 1, args, 3,
+                          ordered_mx, GGML_N_TASKS_MAX, prompt_count(ctx, prefill));
 }
 
 // Up projections and vocabulary rows are independent, so compute them whole.
 struct tp2 {
     ggml_context * ctx;
     bool whole = false;
+    int prefill = 0;
 
     tensor * half(tensor * t, int rank) {
         const int64_t n = t->ne[0] / 2;
@@ -200,7 +218,7 @@ struct tp2 {
     }
 
     tensor * partial(tensor * w, tensor * x, int rank) {
-        return project_mm(ctx, half(w, rank), half(x, rank));
+        return project_mm(ctx, half(w, rank), half(x, rank), prefill);
     }
 
     tensor * reduce(tensor * first, tensor * second) {
@@ -209,7 +227,7 @@ struct tp2 {
     }
 
     tensor * project(tensor * w, tensor * x, bool attention = false) {
-        if (whole && attention) return project_mm(ctx, w, x); // negative control
+        if (whole && attention) return project_mm(ctx, w, x, prefill); // negative control
         return reduce(partial(w, x, 0), partial(w, x, 1));
     }
 
@@ -233,7 +251,6 @@ struct tp2 {
     }
 
     tensor * routed(tensor * w, tensor * x, tensor * ids, tensor * weights, int prefill) {
-        static_assert(order::cpu<order::expert_down>);
         auto local = [&](int rank) {
             auto * down = expert_mm(ctx, half(w, rank), half(x, rank), ids, prefill);
             tensor * args[] = {down, weights};
@@ -452,7 +469,7 @@ struct block_graph {
     }
     template<order::kind O = order::dense>
     tensor * mm(const char * name, tensor * x) {
-        return project_mm<O>(ctx, w(name), x);
+        return project_mm<O>(ctx, w(name), x, split.prefill);
     }
 
     struct recurrent { tensor * heads, * history, * state; };
@@ -558,7 +575,7 @@ struct block_graph {
     tensor * index_scores(tensor * x, tensor * keys, tensor * mask, bool online = false) {
         static_assert(order::cpu<order::index_dot, order::index_sum>);
         auto * q = index_norm(x, "indexer.q_norm.weight", "indexer.q_norm.bias");
-        q = ggml_reshape_4d(ctx, mm("indexer.attn_q_b.weight", q), IDX_DIM, IDX_HEADS, x->ne[1], 1);
+        q = ggml_reshape_4d(ctx, project_mm(ctx, w("indexer.attn_q_b.weight"), q, online ? x->ne[1] : 0), IDX_DIM, IDX_HEADS, x->ne[1], 1);
         keys = ggml_reshape_4d(ctx, keys, IDX_DIM, 1, keys->ne[1], 1);
         auto * weights = ggml_scale(ctx, mm<order::index_proj>("indexer.proj.weight", x), 1.f/std::sqrt(float(IDX_DIM * IDX_HEADS)));
         if (online) {
@@ -600,7 +617,7 @@ struct block_graph {
     struct experts { tensor * update, * ids, * norm, * scaled, * latent, * projected; };
 
     experts moe(tensor * x, tensor * routed, int prefill = 0) {
-        static_assert(order::cpu<order::router_sum, order::expert_up>);
+        static_assert(order::cpu<order::router_sum>);
         auto * logits = mm<order::router_dot>("ffn_gate_inp.weight", routed);
         auto * projected = mm("ffn_latent_down.weight", routed);
         auto * latent = ggml_reshape_3d(ctx, projected, projected->ne[0], 1, tokens);
