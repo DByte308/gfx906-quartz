@@ -145,6 +145,31 @@ public:
         return true;
     }
 
+    // Opt-in teardown after the engine has drained both cards. Also covers
+    // partial init. The store owns the staging ring, events and mappings,
+    // while the arch owns the streams, KV allocations and prefix slots.
+    void close() {
+        for (int c = 0; c < ncard; ++c) {
+            if (ev[c][0] || ev[c][1]) (void) hipSetDevice(qz_dev_of(c));
+            for (int j = 0; j < 2; ++j) {
+                if (ev[c][j]) (void) hipEventDestroy(ev[c][j]);
+                if (half[c][j]) (void) hipHostFree(half[c][j]);
+                ev[c][j] = nullptr;
+                half[c][j] = nullptr;
+            }
+            if (blob_st[c]) (void) hipHostFree(blob_st[c]);
+            blob_st[c] = nullptr;
+        }
+        for (const auto & m : maps) munmap(m.first, m.second);
+        for (const auto & m : spare) munmap(m.first, m.second);
+        maps.clear();
+        spare.clear();
+        entries.clear();
+        held = entry{};
+        live = 0;
+        on = false;
+    }
+
     static double now_s() { return (double) time(nullptr); }
     static int lcp(const std::vector<uint64_t> & a, const std::vector<uint64_t> & b) {
         int q = 0;

@@ -338,7 +338,153 @@ class _InklingStream:
         return self.calls
 
 
-DIALECTS = {"qwen35": Qwen, "qwen4exp": Qwen4, "inkling2_loop": Inkling}
+class Mistral(Dialect):
+    """NemoChonk's tokenizer v15 template. The model opens its own thinking."""
+    template_tags = ("<s>", "</s>", "[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]",
+                     "[AVAILABLE_TOOLS]", "[/AVAILABLE_TOOLS]", "[MODEL_SETTINGS]", "[/MODEL_SETTINGS]",
+                     "[INST]", "[/INST]", "[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]",
+                     "[TOOL_RESULTS]", "[/TOOL_RESULTS]")
+    _reason_tags = frozenset((b"[THINK]", b"[/THINK]"))
+    _tool_tags = frozenset((b"[TOOL_CALLS]", b"[ARGS]"))
+    _call_prefix = re.compile(r"\[TOOL_CALLS\]\s*([^\[\]\s]+)\s*\[ARGS\]\s*")
+
+    def output_specials(self, think_open, tools):
+        return self._reason_tags | self._tool_tags if tools else self._reason_tags
+
+    @staticmethod
+    def normalize(messages):
+        """Preserve text and thinking blocks, and count roles as v15 does."""
+        def blocks(value):
+            if isinstance(value, str):
+                return [{"type": "text", "text": value}] if value else []
+            return value
+
+        def join(a, b):
+            if not a or not b:
+                return a or b
+            if isinstance(a, str) and isinstance(b, str):
+                return a + "\n\n" + b
+            return blocks(a) + blocks("\n\n") + blocks(b)
+
+        system, turns = None, []
+        expected = "user"
+        for raw in messages:
+            m = dict(raw)
+            role = m["role"]
+            content = m.get("content") or ""
+            # Lines 12-31 and 112-113 allow only one leading system message.
+            if role in ("system", "developer"):
+                system = join(system, content)
+                continue
+            if role == "assistant":
+                # Lines 74-90 take thinking as a content block. An empty
+                # tool-call turn is valid, an empty plain turn has no text.
+                if m.get("reasoning_content"):
+                    content = [{"type": "thinking", "thinking": m["reasoning_content"]}] + blocks(content)
+                if not content and not m.get("tool_calls"):
+                    continue
+            m["content"] = content
+            # Lines 39-48 ignore tool calls and results for alternation.
+            if role == "user" or (role == "assistant" and not m.get("tool_calls")):
+                if role != expected:
+                    if turns and turns[-1]["role"] == role and not turns[-1].get("tool_calls"):
+                        turns[-1]["content"] = join(turns[-1]["content"], content)
+                        continue
+                    # No adjacent turn to merge. Keep tool history in place.
+                    # An empty user string is legal (54), an assistant needs text (74).
+                    turns.append({"role": expected, "content": "" if expected == "user" else " "})
+                expected = "assistant" if role == "user" else "user"
+            turns.append(m)
+        if system is not None:
+            turns.insert(0, {"role": "system", "content": system})
+        return turns
+
+    @classmethod
+    def parse_calls(cls, tail):
+        # Lines 92-104 repeat a prefix and a JSON object for each call.
+        # Decode by JSON extent so a marker inside a string stays data.
+        def invalid_constant(value):
+            raise ValueError(value)  # Python also accepts NaN and infinities by default.
+
+        calls = []
+        decoder = json.JSONDecoder(parse_constant=invalid_constant)
+        while tail:
+            match = cls._call_prefix.match(tail)
+            if not match:
+                break
+            try:
+                args, end = decoder.raw_decode(tail, match.end())
+            except (ValueError, RecursionError):
+                break
+            if not isinstance(args, dict):
+                break
+            calls.append(_call(match[1], tail[match.end():end]))
+            tail = tail[end:].lstrip()
+        return calls, tail  # incomplete or malformed suffix stays visible
+
+    def stream(self, think_open, tools, reasoning, content, calls):
+        return _MistralStream(self, think_open, tools, reasoning, content, calls)
+
+    def parse(self, text, think_open, tools, complete=True):
+        reasoning, content = [], []
+        stream = self.stream(think_open, tools, lambda s: reasoning.append(s) or True,
+                             lambda s: content.append(s) or True, lambda _: True)
+        stream.feed(text)
+        calls = stream.close(complete)
+        return "".join(reasoning) or None, "".join(content), calls
+
+
+class _MistralStream:
+    def __init__(self, dialect, think_open, tools, reasoning, content, calls):
+        self.dialect, self.think = dialect, think_open
+        self.send_r, self.send_c, self.send_calls = reasoning, content, calls
+        self.markers = ("[THINK]", "[TOOL_CALLS]") if tools else ("[THINK]",)
+        self.buf, self.tail = "", []
+        self.after_think = False
+
+    def feed(self, s):
+        if self.tail:
+            self.tail.append(s)
+            return True
+        self.buf += s
+        while self.buf:
+            if self.after_think:
+                self.buf = self.buf.lstrip("\n")
+                if not self.buf:
+                    return True
+                self.after_think = False
+            markers = ("[/THINK]",) if self.think else self.markers
+            send = self.send_r if self.think else self.send_c
+            i, tag = min(((self.buf.index(t), t) for t in markers if t in self.buf), default=(-1, None))
+            if tag is None:
+                # Hold only the longest suffix that can start a split marker.
+                keep = max((n for t in markers for n in range(1, len(t)) if self.buf.endswith(t[:n])), default=0)
+                n = len(self.buf) - keep
+                out, self.buf = self.buf[:n], self.buf[n:]
+                return send(out) if out else True
+            if i and not send(self.buf[:i]):
+                return False
+            if tag == "[TOOL_CALLS]":
+                self.tail.append(self.buf[i:])
+                self.buf = ""
+                return True
+            self.think = tag == "[THINK]"
+            self.after_think = not self.think
+            self.buf = self.buf[i+len(tag):]
+        return True
+
+    def close(self, complete=True):
+        if self.buf:
+            (self.send_r if self.think else self.send_c)(self.buf)
+        calls, raw = self.dialect.parse_calls("".join(self.tail))
+        if raw and not self.send_c(raw):
+            return []
+        if calls:
+            self.send_calls(calls)
+        return calls
+
+
+DIALECTS = {"qwen35": Qwen, "qwen4exp": Qwen4, "inkling2_loop": Inkling, "nemochonk": Mistral}
 
 
 def for_arch(arch):

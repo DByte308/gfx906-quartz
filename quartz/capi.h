@@ -19,7 +19,7 @@ typedef struct qz_stats {
                                     // gone), -1 error; 4 (a drafter switch) stays inside the
                                     // engine, where generate goes on
     int n_cached;                   // prompt tokens from the prefix cache
-    int dspine;                     // speculative mode: Qwen4 1=MTP, 2=DFlash2 serial
+    int dspine;                     // speculative mode: Mistral5 and Qwen4 1=MTP, Qwen4 2=DFlash2 serial
     int wide_cycles;                // DSpine rounds with the 12-row verify
     int n_switch;                   // MTP <-> DFlash2 switches during decode (Qwen4 switch mode)
     double sw_mtp_ms, sw_df_ms, sw_catch_ms;   // decode ms in each drafter, and the switch catch-up
@@ -31,6 +31,8 @@ typedef bool (*qz_emit_cb)(void * user, const int32_t * toks, int n);
 // slot_t: Qwen MTP rows per round, 3, 4 or 0 for adaptive; adapt_slack: the adaptive depth
 // slack (the server passes 0 and 1). Other models ignore both.
 qz_ctx * qz_create(const char * model, int max_ctx, int slot_t, int adapt_slack);
+// Use the registered context default, as when the server omits --max-ctx.
+qz_ctx * qz_create_default(const char * model, int slot_t, int adapt_slack);
 int      qz_max_ctx(const qz_ctx * c);
 // Qwen4 DFlash2 GGUF validation on the CPU. Returns 0 on success, -1 on error.
 int      qz_qwen4_drafter_preflight(const char * model, const char * drafter);
@@ -83,7 +85,7 @@ typedef struct qz_model_info {
     int max_ctx;            // as qz_max_ctx
     int img_pad;            // image placeholder token, -1 when the arch takes no images
     int vision;             // 1: a projector is attached (qz_vision_attach)
-    int dspine;             // 1: decodes on the DSpine block drafter
+    int dspine;             // loaded speculative mode, e.g. 1 for Mistral5 or Qwen4 MTP
     int img_cache;          // images the encoded-image cache holds: the most a request can carry
 } qz_model_info;
 int      qz_model_info_get(const qz_ctx * c, qz_model_info * out);   // 0 ok

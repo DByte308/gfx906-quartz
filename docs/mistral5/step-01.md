@@ -87,3 +87,120 @@ first differing token and stop.
 ## Report
 
 _(Codex appends here.)_
+
+### 2026-12-19 — Step 01 passed
+
+Local `mistral5` merged `main` at `4439663` in `452d9c8`. All comparisons use
+that merge as the baseline. Commits in order of application follow.
+
+| Commit | Change |
+|---|---|
+| `6a61ae1` | Name MXFP4 in GGUF tensor diagnostics |
+| `81b7d87` | Apply `-fno-strict-aliasing` to Mistral5 objects only |
+| `595b004` | Register PR #48's `tekken-num3` regex after checking token IDs |
+| `39c5a41` | Register `nemochonk`, validate the header and tensor map, and stop before engine creation |
+
+#### Build and existing architectures
+
+| Check | Wall time | Result |
+|---|---:|---|
+| `make -j16` | 92.660 s | PASS, `libquartz.so` exports `qz_mistral5_create` |
+| `nm` comparison | 0.699 s | PASS, same names and types for the three existing create functions, 1,215 matching architecture-related dynamic symbols and unchanged external definitions across seven existing architecture objects |
+| `hipcc --cuda-device-only -S` for gfx906 | 78.215 s + 1.127 s comparison | PASS, all 556 function bodies byte-identical, including labels and comments |
+
+The baseline build took 92.216 s and its device assembly took 78.556 s.
+The first whole-file comparison flagged a different compiler-generated
+`__hip_cuid_*` object name. Normalizing only that identifier made all seven
+files identical. The per-function comparison needed no normalization.
+Inkling2 contributed 136 functions, Qwen3.8 135 and Qwen4 285.
+The existing make commands also matched before and after the new object rule.
+
+#### Real GGUF
+
+`qz_create` returned null in **0.123103 s** (0.226 s including library load).
+The existing dispatcher enumerated HIP devices with `QZ_LINK=host`. No kernel
+launched and no weights were loaded. A separate file-position probe took
+0.270 s. Both GGUF opens closed at logical offset 19,248,407, before the
+first tensor at 19,248,416.
+
+```text
+mistral5: Nano Official blocks=41 nextn=1 context=1048576 embedding=3072 vocab=262144 streams=3
+mistral5: heads=16 key=256 value=256 rope_base=10000 rms_eps=1e-05 ln_eps=1e-06 indexer=4x128 top_k=2048
+mistral5: ssm conv=4 groups=24 state=128 dt_rank=24 inner=1536 decay_min=0
+mistral5: experts=512 used=10 shared=1 scale=3.16 norm=1 gating=2 latent=768 bias=score
+mistral5: checked 1075 tensors, has_mtp = true
+mistral5: engine not implemented (step 01)
+PASS qz_create 0.123103 s, 41/41 blocks match blocks.csv, null context
+```
+
+Compared every printed block number, role, mixer and FFN with `blocks.csv`.
+The trunk has 32 GDP and eight MQA blocks. MQA occurs at 3, 7, 12, 17, 22,
+27, 32 and 36. Dense FFNs occur at 0, 1, 38 and 39. Blocks 2, 6, 11, 16,
+21, 26, 31 and 35 omit the FFN. The other 28 use MoE. Block 40 is MQA/MoE.
+The file contains 612 F32, 405 Q8_0 and 58 MXFP4 tensors.
+
+#### Refusals and the optional block
+
+P0's gguf-py wrote small header-only fixtures with the real tensor descriptors.
+All eight cases passed in 0.179 s total. The first call includes device selection.
+
+```text
+PASS shape 0.024182 s quartz: tensor blk.3.ffn_up_exps.weight is MXFP4 [800, 4096, 512, 1], expected [768, 4096, 512] MXFP4
+PASS unknown 0.001819 s mistral5: unknown tensor blk.3.unexpected.weight
+PASS hparam 0.000271 s mistral5: nemochonk.ssm.time_step_rank is 23, expected 24
+PASS type 0.001786 s quartz: tensor blk.3.ffn_down_exps.weight is Q8_0 [4096, 768, 512, 1], expected [4096, 768, 512] MXFP4
+PASS array 0.000277 s mistral5: nemochonk.attention.head_count_kv[3] is 0, expected 1
+PASS partial-mtp 0.001807 s mistral5: missing tensor blk.40.nextn.enorm.weight
+PASS no-mtp 0.001771 s mistral5: checked 1048 tensors, has_mtp = false
+PASS trunk 0.001790 s mistral5: checked 1048 tensors, has_mtp = false
+```
+
+Both complete trunk-only fixtures reached the intended step 01 stop. One
+retained 41 metadata entries and the other declared 40 blocks and zero NextN
+layers. Both matched all 40 trunk rows. A direct stub check (0.026 s) verified
+`info`, `max_ctx`, argument-check order, return code and failure statistics.
+
+#### Tokenizer decision
+
+**Keep the regex.** Compared the built library against P0's CPU `libllama.so`
+at `574eca8` with `vocab_only=true`, no added or parsed special tokens, and
+separate Unicode implementations. The mixed input covered Latin, CJK, Arabic,
+digit runs of lengths 1–7, code, tabs, spaces and newlines.
+
+| Text | Matched IDs | llama.cpp | Quartz |
+|---|---:|---:|---:|
+| Mixed, 182 bytes | 62/62 | 0.000581 s | 0.001096 s |
+| Full `data/nemo/route/32768/prompt.txt`, 97,678 bytes | 28,359/28,359 | 0.030247 s | 0.085903 s |
+
+The final probe took 1.129 s including both vocabulary loads. The earlier
+isolated tokenizer check also passed (0.086870 s for the corpus). The lab's
+`trace.py` restricted its vocabulary to the first 8,192 rows, prepended two
+IDs and truncated the sequence. The full vocabulary gives 28,359 IDs for the
+same text on both sides. No splitter was added.
+
+#### Source cross-check
+
+- PR #48's `nc_hparams.h` and tokenizer row are identical at `576d6fd` and
+  local `refs/pr/48` (`8fa8013`). The tensor names and dimensions used by
+  PR #48 agree with the GGUF and llama.cpp's `src/models/nemochonk.cpp`.
+  The PR binds tensors in `nc_engine.h` and lacks a complete schema check.
+- PR #48 takes the head width from the key length and omits separate checks
+  for value length, SSM time-step rank, expert gating function and RoPE base.
+  The GGUF gives 256, 24, 2 (sigmoid) and 10,000 respectively. The PR defaults
+  missing values and accepts scalar or short layer arrays. This probe checks
+  the complete arrays and supported values. The file omits `ssm.decay_min`,
+  which defaults to zero in both implementations. Both vocabulary counts agree.
+- llama.cpp accepts either `score` or `logit` router bias. PR #48 maps any
+  non-`logit` value to score space. The file and this probe use `score`.
+- PR #48 permits missing draft indexer tensors. llama.cpp requires them
+  for a loaded draft, and both allow an absent draft `ffn_pre_exp_norm`.
+  The GGUF has all 27 draft tensors. Under the strict whole-block rule the
+  probe requires all 27 if any appear. Here `has_mtp` means the block is
+  present. PR #48's runtime `has_mtp()` also tests TP4 and execution support.
+- PR #48's BF16 embedding path and element-based dense column maps differ
+  from this GGUF's Q8_0 storage and the loader's 32-element block units.
+  The probe checks the stored types only. It does no slicing or conversion.
+- llama.cpp enables whole-piece lookup before BPE merges for `tekken-num3`.
+  Quartz uses its existing BPE path. The two required inputs showed no ID
+  differences. PR #48 also adds plain `tekken` as a fallback, while this
+  GGUF explicitly declares `tekken-num3`. Only that row was added.

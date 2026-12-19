@@ -16,6 +16,7 @@ static inline const char * qz_type_name(ggml_type t) {
     switch (t) {
         case GGML_TYPE_F32: return "F32"; case GGML_TYPE_F16: return "F16";
         case GGML_TYPE_BF16: return "BF16"; case GGML_TYPE_Q8_0: return "Q8_0";
+        case GGML_TYPE_MXFP4: return "MXFP4";
         default: return "other";
     }
 }

@@ -95,6 +95,9 @@ requests by continuous batching ([concurrent serving](concurrent-serving.md)).
 | `QZ_INK_PF_SUB` | `1024` | Inkling: the same for a request entering a running batch |
 | `QZ_Q35_GHOST` | `1` | Qwen3.8: a lone stream decodes during a joiner's prefill through the 2-stream verify with a ghost copy of itself (its outputs dropped). `0`: it waits for the prefill |
 | `QZ_INK_SLOTS` | `8` | Inkling: batch slots allocated at start (2048-row SWA rings, 160 MB per slot and card), the most requests one batch takes; the start-up memory check counts them. `0` or `1`: no batching, and that memory left to the context |
+| `QZ_M5_MTP` | on (when the GGUF has `blk.40`) | NemoChonk: the MTP block drafts one token per round and the target verifies it in one 2-row pass; greedy output is bit-identical to `0`, sampled output keeps the sampler's distribution. `0` turns it off, which frees the MTP weights and cache: default context 640,000 instead of 499,712 |
+| `QZ_M5_KEYED` | `1` | NemoChonk sampling keyed by seed and position, as `QZ_Q4_KEYED`: the same seed gives the same tokens with MTP on or off and after a park. `0`: stateful RNGs |
+| `QZ_M5_PREFIX` | `1` | NemoChonk: prefix checkpoints and the sequence store. `0` off |
 
 ### Testing and logs
 
@@ -130,6 +133,13 @@ requests by continuous batching ([concurrent serving](concurrent-serving.md)).
 | `QZ_INK_BPROF` | off | Inkling: after each batch, the round's ms per part (drafts, verify, picks, commit, drafter fill, page growth); syncs between parts |
 | `QZ_INK_MSCHK` | off | Inkling: the multi-stream verify's unit test. The first request is copied into batch slot 1 after 8 tokens; every round of later requests also runs a 2-stream verify and checks its rows bit-equal to the solo verify's and slot 1's picks against its own run. No batching. `2`: the same through the wide verify (slot 1 adds 8 rows), checked with a tolerance: per row the largest logit difference, and every top-1 flip against the solo row's margin (a flip whose margin is over twice the row's difference is reported as a clear flip, not rounding) |
 | `QZ_Q4_PFPROF` | off | Qwen4: per prefill chunk, the first card's time per section kind summed over the layers (PLE, GDN, attention, exchanges, MoE, and inside them the mix, GDN projections / conv / scan, router, MoE sort, experts gate+up and down), from events between kernels (no syncs) |
+| `QZ_M5_MSCHK` | off | NemoChonk: every decode step (and with MTP both verify rows and the draft) is replayed by the reference path and compared bit for bit, block by block; sampled steps also check the top-k candidates and the pick against the full logits. Slow; a test |
+| `QZ_M5_GDP_MODE`, `QZ_M5_DSA_MODE`, `QZ_M5_MOE_MODE` | `fast` | NemoChonk prefill: `r1` runs the reference GDP scan / sparse attention and indexer / routed experts, `check` runs both and compares. GDP also takes `seq` and `local` |
+| `QZ_M5_GEMM_CHECK` | off | NemoChonk: compares the dense prefill projections, router and head with the reference |
+| `QZ_M5_TAP` | unset | NemoChonk: directory for per-layer, state, cache and logit dumps (with `QZ_M5_GDP_TAP`, `QZ_M5_DSA_TAP`, `QZ_M5_MOE_TAP`, `QZ_M5_MTP_TAP` for more) used by the CPU replays in `tests/mistral5` |
+| `QZ_M5_TEST_CHUNK` | `2048` | NemoChonk: prefill chunk limit (1..2048) for the chunk-invariance tests |
+| `QZ_M5_TEST_DRAFT` | `0` | NemoChonk greedy MTP: a positive value forces every draft to be accepted, a negative one forces it to be rejected (rollback tests) |
+| `QZ_M5_PROFILE` | off | NemoChonk: per prefill chunk, the time of each stage (dense, GDP, MQA + indexer, MoE, exchange) with a sync between them; `QZ_M5_GEMM_PROFILE`, `QZ_M5_GDP_PROFILE`, `QZ_M5_DSA_PROFILE`, `QZ_M5_MOE_PROFILE` time one stage. Decode phases: build with `-DQZ_M5_CYCLE_PROFILE` and set `QZ_M5_PROFILE_POS` |
 | `QZ_SCHED_LOG` | off | One `qz_sched:` line per prefill, stop for a joiner (`yield`), `resume`, batch, hand-off and finished request, with ids, positions and times |
 | `QZ_KV_POOL_PAGES` | all | Cap the VRAM pages the pool hands out, to test the page-out path |
 | `QZ_VIRT` | `1` | `2` runs two cards per GPU, each on alternate CUs (CU-masked streams), so `QZ_TP=4` runs on two GPUs. Correct, not fast. Needs P2P. Not for Qwen4: its decode kernels give wrong output on the 30-CU halves |

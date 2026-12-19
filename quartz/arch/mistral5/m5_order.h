@@ -1,0 +1,84 @@
+// Arithmetic policy shared by R1 and the independent CPU replay. No HIP or
+// GGML dependencies. A new order must have implementations on both sides:
+// the CPU-only cases below fail to compile until their dispatch is extended.
+#pragma once
+#include "../../core/nc.h"
+
+namespace m5::order {
+enum class kind { llama_cpu, block32_fma, wy_f32, serial_fma, online_f32, lane32, lane64 };
+
+// pf_gemm and pf_gemm_sm visit K in ascending 32-element blocks. Sum
+// each signed byte dot exactly, multiply the two widened half scales,
+// then perform one FP32 FMA into a single accumulator per output.
+
+inline constexpr int splits = QZ_NC;
+inline constexpr kind dense          = kind::block32_fma;  // prefill Q8_0, including its last-row head
+// The TP4 latent-up slice has six Q8 blocks. Its 4-row tile stops
+// after block 5, with precisely the same single FMA chain as TP2.
+inline constexpr kind latent_up_prefill = splits == 4 ? kind::block32_fma : dense;
+// Prompt MXFP4 up and down: exact signed integer dot per 32 weights,
+// then FMA in increasing K-block order with E8M0/2 times the widened
+// Q8_0 scale. Every tile and expert load uses this same single chain.
+inline constexpr kind expert_prefill = kind::block32_fma;
+// Native Q8 decode (qz_gemv_coal16_t1). Add the two int32
+// half-block dots exactly. Multiply by the weight scale, then by the
+// activation scale, with separate FP32 roundings. Lane b%64 adds
+// blocks b in order, then reduce XOR 32,16,8,4,2,1.
+// MXFP4 assigns whole blocks of 32 to lanes, including the TP2 down
+// slice of 64 blocks (32 on TP4). In both cases visit K in increasing lane strides,
+// then add XOR partners width/2 ... 1. Unused lanes start at +0.
+inline constexpr kind dense_decode   = kind::lane64;
+inline constexpr kind expert_up      = kind::lane32;
+inline constexpr kind expert_down    = kind::lane64;
+// One-token NextN (including the prompt cache seed) and every
+// verification row use the same reductions as a standalone decode.
+inline constexpr kind mtp_eh = kind::lane64, mtp_dense = kind::lane64, mtp_head = kind::lane64;
+inline constexpr kind mtp_up = kind::lane32, mtp_down = kind::lane64;
+inline constexpr kind verify_dense = dense_decode;
+static_assert(mtp_eh == dense_decode && mtp_dense == dense_decode && mtp_head == dense_decode &&
+              mtp_up == expert_up && mtp_down == expert_down && verify_dense == dense_decode);
+inline constexpr int lanes(kind k) { return k == kind::lane32 ? 32 : k == kind::lane64 ? 64 : 0; }
+// Decode HC and routed RMS: round squares to FP32, sum in double
+// at stride 256, reduce XOR 32..1 per wave, then (0+2)+(1+3).
+inline constexpr int decode_rms_threads = 256;
+inline constexpr kind expert_sum     = kind::llama_cpu;  // weighted local latent
+inline constexpr kind router_dot     = kind::llama_cpu;
+inline constexpr kind router_sum     = kind::llama_cpu;
+inline constexpr kind hc_read        = kind::llama_cpu;
+inline constexpr kind hc_write       = kind::llama_cpu;
+inline constexpr kind rms_sum        = kind::llama_cpu;
+inline constexpr kind conv           = kind::llama_cpu;
+inline constexpr kind state_dot      = kind::llama_cpu;  // sequential decode
+// Prompt-wide WY groups, including across driver chunk boundaries.
+// FP32 products of decays in time order. Dots add the even and
+// odd FMA chains once. Triangular solves, output and state updates
+// visit the three steps per token in increasing order, one FMA per step.
+inline constexpr kind gdp_prefill    = kind::wy_f32;
+inline constexpr int wy_tokens = 8, wy_chains = 2;
+inline constexpr kind layer_norm     = kind::llama_cpu;
+inline constexpr kind index_proj     = kind::llama_cpu;
+// Prompt index GEMM: a single FMA chain in increasing dimension,
+// followed by the same four uncontracted weighted ReLUs as decode.
+// Prompt QK: stride-32 FMA chains, then XOR 1,16,8,4,2. Scale by 1/16.
+// Four consecutive entries (time or selected-ID order) per online step.
+// Use ggml vector exp, add probabilities (0+2)+(1+3), FMA the old
+// denominator by the rescale into this sum. Rescale the numerator,
+// FMA values in order and multiply by one FP32 reciprocal at the end.
+inline constexpr kind index_prefill  = kind::serial_fma;
+inline constexpr kind mqa_prefill    = kind::online_f32;
+inline constexpr int online_keys = 4;
+
+// Decode uses the original padded time axis and two-pass CPU trees.
+inline constexpr kind index_dot      = kind::llama_cpu;
+inline constexpr kind index_sum      = kind::llama_cpu;
+inline constexpr kind attention_dot  = kind::llama_cpu;
+inline constexpr kind softmax_sum    = kind::llama_cpu;
+inline constexpr kind attention_value = kind::llama_cpu;
+inline constexpr kind shared_latent  = kind::llama_cpu;
+// FP32 in ascending rank pairs. TP4 adds (0+1) + (2+3) after the
+// pair exchange. Local trees are unchanged, with zero unused lanes.
+inline constexpr kind cross_card     = kind::llama_cpu;
+
+template<kind... Orders>
+inline constexpr bool cpu = ((Orders == kind::llama_cpu) && ...);
+} // namespace m5::order

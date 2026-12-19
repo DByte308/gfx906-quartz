@@ -11,16 +11,16 @@
 struct qz_arch_entry {
     const char * arch;   // GGUF general.architecture
     qz_ctx * (*create)(const char * path, const qz_create_opts & o);
+    int default_ctx = 262144; // historical server default, zero delegates to the arch
 };
 static const qz_arch_entry qz_archs[] = {
     { "qwen35",        qz_qwen35_create },
     { "qwen4exp",      qz_qwen4_create },
     { "inkling2_loop", qz_inkling2_create },
+    { "nemochonk",    qz_mistral5_create, 0 },
 };
 
-extern "C" {
-
-qz_ctx * qz_create(const char * model, int max_ctx, int slot_t, int adapt_slack) {
+static qz_ctx * create_model(const char * model, const int * max_ctx, int slot_t, int adapt_slack) {
     if (!model) return nullptr;
     std::string arch;
     {
@@ -34,13 +34,25 @@ qz_ctx * qz_create(const char * model, int max_ctx, int slot_t, int adapt_slack)
     }
     if (qz_dev_select()) return nullptr;
     qz_create_opts o;
-    o.max_ctx = max_ctx; o.slot_t = slot_t; o.adapt_slack = adapt_slack;
-    for (const auto & a : qz_archs)
-        if (arch == a.arch) return a.create(model, o);
+    o.slot_t = slot_t; o.adapt_slack = adapt_slack;
+    for (const auto & a : qz_archs) if (arch == a.arch) {
+        o.max_ctx = max_ctx ? *max_ctx : a.default_ctx;
+        return a.create(model, o);
+    }
     fprintf(stderr, "quartz: unsupported architecture '%s'; supported:", arch.c_str());
     for (const auto & a : qz_archs) fprintf(stderr, " %s", a.arch);
     fprintf(stderr, "\n");
     return nullptr;
+}
+
+extern "C" {
+
+qz_ctx * qz_create(const char * model, int max_ctx, int slot_t, int adapt_slack) {
+    return create_model(model, &max_ctx, slot_t, adapt_slack);
+}
+
+qz_ctx * qz_create_default(const char * model, int slot_t, int adapt_slack) {
+    return create_model(model, nullptr, slot_t, adapt_slack);
 }
 
 int qz_max_ctx(const qz_ctx * c) { return c ? c->max_ctx() : 0; }

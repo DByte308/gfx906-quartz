@@ -10,10 +10,10 @@ commands are in the [README](../README.md), flags and environment variables in
 |---|---|---|
 | GPU | 2× AMD MI50/MI60 (gfx906) 32 GB, PCIe peer access recommended; or 4× with peer access on every pair (experimental, `--tp 4`) | all |
 | Toolchain | ROCm (`hipcc`, HIP runtime, rocBLAS, rocPRIM headers), a C++17 compiler. Tested on TheRock HIP 7.14 | build, run |
-| Model (`--model`) | Qwen3.8-27B or a fine-tune as Q8_0 GGUF with the nextn (MTP) block, ~28 GB; Inkling-2-Mini as Q8_0 GGUF, ~28 GB; Qwen4-35B-A3B Q8_0 as a 2-file split GGUF (model 38.2 GB + engram table 21.8 GB), passed as its first file | all |
+| Model (`--model`) | Qwen3.8-27B or a fine-tune as Q8_0 GGUF with the nextn (MTP) block, ~28 GB; Inkling-2-Mini as Q8_0 GGUF, ~28 GB; Qwen4-35B-A3B Q8_0 as a 2-file split GGUF (model 38.2 GB + engram table 21.8 GB), passed as its first file; NemoChonk-Nano-95B-A7B-Preview as the Q8_0/MXFP4/MTP GGUF, 55.2 GB | all |
 | Drafter (`--drafter`) | Qwen3.8: DSpine draft GGUF, ~2.1 GB. Inkling: DSpark draft GGUF, ~0.4 GB. Qwen4: DFlash2 draft GGUF (or omit to use the built-in MTP block) | speculative decode |
 | Projector (`--mmproj`) | Qwen3.8: `qwen3vl_merger` GGUF, ~0.9 GB. Inkling: `inkling2v` GGUF, ~0.6 GB. Qwen4: the Qwen4-35B-A3B `qwen3vl_merger` GGUF, ~0.9 GB | images |
-| Host RAM | Qwen4: about 25 GB free, for the 22.7 GB it pins | Qwen4 |
+| Host RAM | Qwen4: about 25 GB free, for the 22.7 GB it pins. NemoChonk: about 1 GB pinned (token embedding and prefix checkpoints) | Qwen4, NemoChonk |
 | Runtime | Python 3 with `jinja2` | server |
 
 ## Hardware
@@ -28,7 +28,7 @@ commands are in the [README](../README.md), flags and environment variables in
   have peer access: the host-memory link is two cards only, and a pair without P2P
   refuses the start. The start checks each pair and prints a matrix of write
   bandwidth and flag round trip; the exchange is only as fast as the slowest
-  pair. Images (`--mmproj`) and Qwen4 are two cards only. It has run on a 4x MI50 machine
+  pair. Images (`--mmproj`) and Qwen4 are two cards only. NemoChonk's four-card path is checked on `QZ_VIRT=2` only so far. It has run on a 4x MI50 machine
   with PCIe P2P on every pair, and emulated on two cards (`QZ_VIRT=2`,
   [configuration](configuration.md#environment)).
 - **P2P is recommended, not required.** With peer access the cards write into
@@ -78,6 +78,16 @@ the engram table are one copy in pinned host RAM, 22.3 GB, and the prefix
 checkpoints 0.4 GB more. The start refuses when the pinned total is over 90 % of
 the available host memory. With `--mmproj` the ledger adds the projector's file
 size plus 1 GB per card, so a 262,144-token start may need a smaller context.
+
+**NemoChonk-Nano-95B-A7B**, per card: 26.4 GB of weights (27.3 GB with the MTP
+block, the default), the K/V and indexer keys of the 8 attention layers (and the
+MTP block's): 10,240 bytes per position without MTP, 11,520 with it, so 5.8 GB at
+the default 499,712 positions (6.6 GB at 640,000 without MTP), and one 0.54 GB
+workspace that the prefill stages and decode share. The two cards hold the same
+amounts. The token embedding (0.86 GB, Q8_0) is one copy in pinned host RAM for
+both cards, and the prefix checkpoints take about 0.14 GB per card more. The
+start computes the largest context that fits (695,296 positions without MTP,
+536,576 with it on 32 GB cards) and refuses a larger `--max-ctx`.
 
 With four cards each card holds about a quarter of the weights (Qwen 8.3 GB,
 Inkling 7.4 GB) plus its own share of the KV cache and the buffers, which do not

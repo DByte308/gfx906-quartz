@@ -1,0 +1,218 @@
+// The greedy verifier consumes its local draft ID on device without a
+// host wait. Sampled verification takes the host's coupled NextN pick.
+#pragma once
+#pragma clang fp contract(off)
+
+constexpr int DRAFT_SENDS = 4, TARGET_SENDS = 101;
+
+__device__ __forceinline__ void nextn_norm(cycle_grid<> & g, const float * x, float * dst, const float * gain) {
+    if (!blockIdx.x) {
+        double sum = 0;
+        for (int j = threadIdx.x; j < D; j += CYCLE_THREADS) sum += x[j]*x[j];
+        const float inv = g.rms(sum, D);
+        for (int j = threadIdx.x; j < D; j += CYCLE_THREADS) dst[j] = (x[j]*inv)*gain[j];
+    }
+    g.bar(phase::norm);
+}
+
+__global__ void __launch_bounds__(CYCLE_THREADS, 2)
+m5_draft(cycle_args a, nextn_weights w, const float * previous, float * hidden) {
+#ifdef QZ_M5_CYCLE_PROFILE
+    if (!threadIdx.x && !blockIdx.x) draft_times.begin = __builtin_amdgcn_s_memrealtime();
+#endif
+    __shared__ cycle_row row;
+    __shared__ cycle_input sm[1];
+    if (!threadIdx.x) row = a.row;
+    __syncthreads();
+    cycle_grid<> g{a, row, sm, a.pos*BARRIER_STRIDE, a.ticket, true};
+    const auto & l = a.layers[NL];
+    auto & b = *row.b;
+    g.embed(a.id);
+    nextn_norm(g, b.streams, b.streams, w.enorm);
+    nextn_norm(g, previous, b.streams+D, w.hnorm);
+    g.pack(b.streams, 2*D, false, 1, phase::eh);
+    g.project<2*D>(w.eh, b.streams);
+    g.bar(phase::eh);
+    nextn_norm(g, b.streams, b.xn, l.attn.norm);
+    nextn_norm(g, b.streams, b.routed, l.pre_exp_norm);
+    g.pack(b.xn, D);
+    g.mqa(l, NL);
+    g.project<LOCAL_Q*HD>(l.out, row.x->part);
+    g.bar();
+    g.exchange(D, nullptr);
+    for (int j = g.tid(); j < D; j += g.size()) b.streams[j] += row.x->update[j];
+    g.bar();
+    nextn_norm(g, b.streams, b.xn, l.ffn.norm);
+    g.routed(l, NL);
+    g.pack(b.xn, D);
+    g.project<D>(l.up, b.ff);
+    g.bar();
+    g.pack(b.ff, LOCAL_EXP, true);
+    g.project<LOCAL_EXP>(l.down, row.x->part);
+    g.bar();
+    for (int j = g.tid(); j < D; j += g.size()) row.x->part[j] += b.latent_part[j];
+    g.bar();
+    g.exchange(D, nullptr);
+    for (int j = g.tid(); j < D; j += g.size()) b.streams[j] += row.x->update[j];
+    g.bar();
+    nextn_norm(g, b.streams, b.xn, w.head_norm);
+    for (int j = g.tid(); j < D; j += g.size()) hidden[j] = b.xn[j];
+    g.head();
+#ifdef QZ_M5_CYCLE_PROFILE
+    if (!g.tid()) draft_times.end = __builtin_amdgcn_s_memrealtime();
+#endif
+}
+
+inline verify_storage verify_buffers(engine_card & k) {
+    return {k.state[0], k.history[0], k.rollback, k.mtp_hidden, k.verify_trace, k.suffix};
+}
+
+// The test override changes the proposed ID, never the target's verdict.
+// The real proposal and its logits remain available for comparison.
+__host__ __device__ inline int proposal(int draft, int target, int force) {
+    return force ? (target + int(force < 0)) % VOCAB : draft;
+}
+
+// One resident grid, one barrier timeline and one set of exchange tickets.
+// Both target inputs must be known before the first projection. Pass
+// an explicit ID for sampled proposals and diagnostic overrides.
+template<int T>
+__global__ void __launch_bounds__(CYCLE_THREADS, 2)
+m5_verify(cycle_args a, verify_storage v, int proposed) {
+    static_assert(T == 2);
+#ifdef QZ_M5_CYCLE_PROFILE
+    if (!threadIdx.x && !blockIdx.x) cycle_times.begin = __builtin_amdgcn_s_memrealtime();
+#endif
+    __shared__ cycle_row row;
+    __shared__ cycle_input sm[T];
+    if (!threadIdx.x) row = a.row;
+    __syncthreads();
+    cycle_grid<T> g{a, row, sm, a.pos*BARRIER_STRIDE, a.ticket, false, v};
+    g.embed(a.id, proposed >= 0 ? proposed : a.control[VERIFY_ROWS].result.winner.id);
+    for (int i = 0; i < NL; ++i) g.block(i);
+    g.head();
+#ifdef QZ_M5_CYCLE_PROFILE
+    if (!g.tid()) cycle_times.end = __builtin_amdgcn_s_memrealtime();
+#endif
+}
+
+__global__ void promote_row(verify_storage v, const ref_layer * layers, router_ties * ties,
+                            int pos, float * logits) {
+    const int tid = blockDim.x*blockIdx.x+threadIdx.x, size = gridDim.x*blockDim.x;
+    for (int i = tid; i < v.ns; i += size) v.state[i] = v.rollback[i];
+    for (int i = tid; i < v.nh; i += size) v.history[i] = v.rollback[v.ns+i];
+    if (tid < NL) ties[tid] = v.suffix->ties[tid];
+    for (int i = tid; i < NL*HD; i += size) {
+        const int layer = i/HD, j = i%HD;
+        const auto & kv = layers[layer].cache;
+        if (!kv.key) continue;
+        const int at = kv.phys(pos);
+        const auto & src = v.suffix->kv[layer];
+        kv.key[at][j] = src.key[j];
+        kv.value[at][j] = src.value[j];
+        if (j < IDX_DIM) kv.index[at][j] = src.index[j];
+    }
+    for (int i = tid; i < LOCAL_VOCAB; i += size) logits[i] = logits[LOCAL_VOCAB+i];
+}
+
+struct mtp_round {
+    int draft, first, second;
+    bool accepted;
+};
+
+template<class Kernel> inline int resident_blocks(engine_card & k, Kernel kernel) {
+    int active;
+    const int cu = qz_card_ncu(k.rank);
+    ref_check(hipOccupancyMaxActiveBlocksPerMultiprocessor(&active, kernel, CYCLE_THREADS, 0), "MTP residency");
+    if (active < 1 || cu < std::max(LOCAL_Q,D/CYCLE_THREADS)) throw std::runtime_error("no resident MTP grid");
+    return std::min(cu*std::min(active,2), INDEX_K/(2*(CYCLE_THREADS/WAVE)));
+}
+
+inline mtp_round launch_mtp(ref_engine & e, int id, int pos, bool trace, int test_id = -1,
+                            sampling * draws = nullptr) {
+    if (!e.mtp || pos < 0 || pos+1 >= e.capacity) throw std::runtime_error("invalid MTP round");
+    for (auto & k : e.card) if (!k.verify_blocks) {
+        k.on();
+        k.draft_blocks = resident_blocks(k, m5_draft);
+        k.verify_blocks = resident_blocks(k, m5_verify<2>);
+    }
+    e.resident_boundary(false);
+    auto draft_on = [&](int c) {
+        auto & k = e.card[c];
+        k.on();
+        auto a = cycle_arguments(e, c, id, pos, trace, draws != nullptr);
+        a.control += VERIFY_ROWS;
+        a.row.logits = k.draft_logits;
+        m5_draft<<<k.draft_blocks,CYCLE_THREADS,0,k.resident>>>(a, k.nextn, k.mtp_hidden, k.draft_hidden);
+        ref_check(hipGetLastError(), "MTP draft");
+    };
+    int proposed = test_id;
+    if (draws) {
+        for (int c = 0; c < QZ_NC; ++c) draft_on(c);
+        e.resident_boundary(true);
+        proposed = draws->pick(e, pos+1, true);
+    }
+    for (int c = 0; c < QZ_NC; ++c) {
+        auto & k = e.card[c];
+        if (draws) k.on();
+        else draft_on(c);
+        auto a = cycle_arguments(e, c, id, pos, trace, draws != nullptr);
+        a.ticket += DRAFT_SENDS;
+        m5_verify<2><<<k.verify_blocks,CYCLE_THREADS,0,k.resident>>>(a, verify_buffers(k), proposed);
+        ref_check(hipGetLastError(), "MTP verify");
+    }
+    e.resident_boundary(true);
+    cycle_control result[QZ_NC][VERIFY_ROWS+1];
+    for (int c = 0; c < QZ_NC; ++c) {
+        auto & k = e.card[c];
+        k.on();
+        ref_check(hipMemcpy(result[c], k.control, sizeof(result[c]), hipMemcpyDeviceToHost), "MTP result");
+    }
+    for (int t : {VERIFY_ROWS, 0, 1}) {
+        if (t == VERIFY_ROWS) e.link.ticket += DRAFT_SENDS;
+        if (t == 0) e.link.ticket += TARGET_SENDS; // one ticket per pair of partials
+        for (int c = 0; c < QZ_NC; ++c) {
+            const auto & r = result[c][t].result;
+            if (r.error[1] || r.ticket != e.link.ticket || r.barriers+VERIFY_ROWS >= BARRIER_STRIDE ||
+                (!draws && (unsigned(r.winner.id) >= VOCAB ||
+                            memcmp(&r.winner, &result[0][t].result.winner, sizeof(ref_choice)))))
+                throw std::runtime_error("invalid MTP exchange or winner on card " + std::to_string(c) +
+                                         " row " + std::to_string(t));
+        }
+    }
+#ifdef QZ_M5_CYCLE_PROFILE
+    for (int c = 0; c < QZ_NC; ++c) {
+        auto & k = e.card[c];
+        k.on();
+        report_cycle(c, pos, k.draft_blocks, result[c][VERIFY_ROWS].result.barriers, true);
+        report_cycle(c, pos, k.verify_blocks, result[c][0].result.barriers);
+    }
+#endif
+    if (draws) {
+        const auto decision = draws->accept(e, pos+1, proposed);
+        const int second = decision.accepted ? draws->pick(e, pos+2, false, 1) : -1;
+        return {proposed, decision.id, second, decision.accepted};
+    }
+    auto * r = result[0];
+    const int draft = r[VERIFY_ROWS].result.winner.id, first = r[0].result.winner.id;
+    return {draft, first, r[1].result.winner.id, first == (test_id >= 0 ? test_id : draft)};
+}
+
+// Commit only a token the caller actually consumes. Row zero already
+// has its predictor KV from m5_draft. A promoted token (or a single
+// decode at the window edge) still needs its own KV, using the preceding
+// target hidden. No draft forward is needed for a discarded suffix.
+inline void advance_nextn(ref_engine & e, int id, int pos, bool promote) {
+    for (auto & k : e.card) {
+        k.on();
+        if (promote) promote_row<<<256,256>>>(verify_buffers(k), k.device_layers, k.ties, pos, k.logits);
+        copy_hidden(k.rows->xn, promote ? k.mtp_hidden+D : k.cycle_rows->xn);
+        seed_nextn(k, e.hp, &id, pos, 1);
+    }
+}
+
+inline int decode_one(ref_engine & e, int id, int pos, int row, sampling * draws = nullptr) {
+    int next = decode_token(e, id, pos, row, draws);
+    if (e.mtp) advance_nextn(e, id, pos, false);
+    return next;
+}
