@@ -42,7 +42,7 @@ still describes it.
 
 | Measure | Lab result | Lab build |
 |---|---:|---|
-| Prefill 2,048 / 4,096 / 54,588 | 1,289 / 1,199 / 723 tok/s (**ours: 2,112 / 1,968 / 1,689**, step 07c) | P0 final (`p0-final.patch`) |
+| Prefill 2,048 / 4,096 / 54,588 | 1,289 / 1,199 / 723 tok/s (**ours: 2,236 / 2,126 / 1,882**, ISA round 3) | P0 final (`p0-final.patch`) |
 | Decode short code prompt, MTP off / 1 draft | 65.7 / 77.1 steps/s (**ours: 81.3 / 104.3**, step 07b) | P0 final |
 | Decode at 54K cached, MTP off / 1 draft | 37.0 / 48.5 steps/s (**ours: 45.0 / 59.8**, step 07b) | P0 final |
 | Weights per card | 24.58 GiB (+1.5 GiB pinned host embeddings) | native Q8_0 |
@@ -330,3 +330,4 @@ Sub-stages, each gated bitwise against R1:
 | 2026-12-19 | 9c | **MTP on by default** (`QZ_M5_MTP=0` for maximum context); default context 499,712 with it, 640,000 without. Not merged into `main` yet: docs written on the branch for review first | maintainer | — |
 | 2026-12-19 | 9c | **Step 09c passed**: MTP on by default when `blk.40` is present (499,712 default context), `QZ_M5_MTP=0` off (640,000), a GGUF without `blk.40` loads with MTP off and one notice; outputs equal between modes and to 07c; server reports the mode at start | step-09c report | `90bf579`, `56c2688` (mistral5) |
 | 2026-12-19 | docs | User docs on `mistral5` for review before the merge into `main`: README model section, `adding-a-model.md` row, `requirements.md` (model, host RAM, memory), `configuration.md` (`QZ_M5_*`), `docs/mistral5.md` (forward pass from llama.cpp `574eca8`, how quartz runs it, how it is checked) | Claude | docs commit on `mistral5` |
+| 2026-12-19 | side | **Prefill ISA round 3 merged into `main`** (Antigravity, `mistral5-isa3` through `fd1724b`, 8 commits: wide select + sparse batching, router BK=128, peer push fused into GEMM/MoE epilogues, exact register-tiled FlashAttention dense and sparse, MoE Up16 16×128 tail kernel, Q8 pack fused into `gdp_finish`, L2-tiled indexer above 32K). Clean merge; `m5_order.h`, R1, CPU tools and the decode/MTP kernels unchanged. Checks (Claude, one lock, each < 1 min): qa0 + boundary 716 taps = R1 over P2P and `QZ_LINK=host`; GEMM check 444 panels per card bit-exact on qa0 and boundary; `exchange_race push` 0/12 overwrites; greedy 32 IDs at 29 / 2,048 / 4,096 / 20,000 identical to `a245952`, MTP off = on, host = P2P; `make lib` and `make tp4` build. Cold prefill MTP off **2,236 / 2,126 / 1,882 tok/s** at 2,048 / 4,096 / 54,588 (07c: 2,112 / 1,968 / 1,689); MTP on not remeasured with the reference corpus (README column kept from 07c). Decode untouched. Optimization directions: `docs/mistral5/optimization-directions.md` | Claude | `e91b517` (main) |

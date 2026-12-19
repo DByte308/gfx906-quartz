@@ -164,7 +164,7 @@ On 2x MI50 at 110 W, one request:
 
 | | MTP off | MTP on |
 |:---|---:|---:|
-| Prefill, cold 2,048 / 4,096 / 54,588 tokens | 2,112 / 1,968 / 1,689 tok/s | 1,925 / 1,809 / 1,567 tok/s |
+| Prefill, cold 2,048 / 4,096 / 54,588 tokens | 2,236 / 2,126 / 1,882 tok/s | 1,925 / 1,809 / 1,567 tok/s |
 | Decode, short code prompt | 81 tok/s | 103 tok/s |
 | Decode after a 54,588-token prompt | 45 tok/s | 60 tok/s |
 
