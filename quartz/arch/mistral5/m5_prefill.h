@@ -5,20 +5,81 @@
 #include "m5_dsa.h"
 #include "m5_mxfp4.h"
 
+// Input IDs occupy the start of the idle assignment plan until the
+// embedding kernel completes. Its table is immutable pinned host memory.
+__global__ void prefill_embed(q8_matrix table, const int * ids, activations * rows) {
+    const int t = blockIdx.x;
+    for (int j = threadIdx.x; j < D; j += blockDim.x) {
+        const int at = ids[t]*D+j;
+        const float x = __half2float(table.scales[at/32]) * float(table.values[at]);
+        for (int s = 0; s < HC; ++s) rows[t].streams[s*D+j] = x;
+    }
+}
+
+// One wave per row. Preserve ref_write's three FMAs, rounded update
+// product and add, then ref_read's three FMAs. The RMS sum visits all
+// rounded FP32 squares in element order in double, exactly as ref_norm.
+// The routed intermediate needs only the reduction and RMS steps.
+template<int Width>
+__global__ void finish_sum(activations * rows, exchange_row * x, incoming in, int rank,
+                           ref_hc hc, const float * read, const float * norm, float eps, bool tap) {
+    static_assert(order::cpu<order::hc_write, order::hc_read, order::rms_sum>);
+    static_assert(Width == D || Width == LATENT);
+    const int t = blockIdx.x;
+    auto & b = rows[t];
+    float v[Width/WAVE];
+    double ss = 0;
+    #pragma unroll 1
+    for (int i = 0; i < Width/WAVE; ++i) {
+        const int j = i*WAVE + threadIdx.x;
+        const float update = in.sum(rank,t,j,x[t].part[j]);
+        float a = 0;
+        if constexpr (Width == D) {
+            if (tap) x[t].update[j] = update;
+            float old[HC];
+            #pragma unroll
+            for (int k = 0; k < HC; ++k) old[k] = b.streams[k*D+j];
+            #pragma unroll
+            for (int s = 0; s < HC; ++s) {
+                float mix = 0;
+                #pragma unroll
+                for (int k = 0; k < HC; ++k) mix = fmaf(hc.mix[s*HC+k], old[k], mix);
+                const float next = mix + hc.write[s]*update;
+                b.streams[s*D+j] = next;
+                a = fmaf(read[s], next, a);
+            }
+        } else a = update;
+        v[i] = a;
+        const float sq = a*a;
+        #pragma unroll
+        for (int lane = 0; lane < WAVE; ++lane) ss += __shfl(sq, lane, WAVE);
+    }
+    const float scale = 1.f/sqrtf(float(ss/Width)+eps);
+    float * out = Width == D ? b.xn : b.latent;
+    #pragma unroll
+    for (int i = 0; i < Width/WAVE; ++i) {
+        const int j = i*WAVE + threadIdx.x;
+        out[j] = (v[i]*scale)*norm[j];
+    }
+}
+
 struct prefill_chunk {
     ref_engine & e;
     const std::atomic<bool> & aborted;
     int start, m;
     bool last, dsa_tap, tap, profile;
     dense_panel panels[2];
-    bool profile_gdp = qz_env_on("QZ_M5_GDP_PROFILE");
+    const bool stages = qz_env_on("QZ_M5_PROFILE");
+    double exchange_ms = 0, send_ms = 0;
+    const bool profile_gdp = stages || qz_env_on("QZ_M5_GDP_PROFILE");
     const moe_mode experts = moe_path();
+    const bool fused = experts == moe_mode::fast;
     const bool trace_moe = tap && !start && qz_env_on("QZ_M5_MOE_TAP");
-    const bool profile_moe = qz_env_on("QZ_M5_MOE_PROFILE");
+    const bool profile_moe = stages || qz_env_on("QZ_M5_MOE_PROFILE");
     int moe_layers = 0;
     double core_ms = 0, moe_ms = 0;
     const dsa_mode dsa = dsa_path();
-    const bool profile_dsa = qz_env_on("QZ_M5_DSA_PROFILE");
+    const bool profile_dsa = stages || qz_env_on("QZ_M5_DSA_PROFILE");
     double dsa_ms = 0, mixer_ms = 0;
     double dense_ms = 0, gdp_ms = 0;
     struct cancelled {};
@@ -33,48 +94,77 @@ struct prefill_chunk {
             throw std::runtime_error("DSA taps require check or r1 mode");
     }
 
-    // Keep both queues fed without changing the causal order on either
-    // device. At the last GDP row the tap needs the incoming state as well.
-    template<class F>
-    void rows(F f, int snapshot = -1) {
-        for (int t = 0; t < m; ++t) {
-            if (aborted) throw cancelled{};
-            if (tap && t == m-1 && snapshot >= 0) e.recurrent_taps(0, snapshot, true);
-            for (auto & k : e.card) {
-                k.on();
-                k.b = k.rows + t;
-                k.x = k.exchange + t;
-                f(k, t);
-            }
-        }
-    }
-
     // Opt-in timing barriers measure the wall share of both cards together,
     // including packing. No validation or timing waits on the normal path.
     template<class F>
     void dense(F f) {
-        if (profile) e.sync();
-        const auto begin = profile ? clock::now() : clock::time_point{};
+        if (stages || profile) e.sync();
+        const auto begin = stages || profile ? clock::now() : clock::time_point{};
         for (int c = 0; c < 2; ++c) {
             e.card[c].on();
             f(panels[c], c);
         }
-        if (profile) {
+        if (stages || profile) {
             e.sync();
             dense_ms += std::chrono::duration<double, std::milli>(clock::now()-begin).count();
         }
     }
 
-    void reduce(int width) {
-        e.link.reduce(m, width);
+    void reduce(int i, bool ffn, int width) {
+        if (stages) e.sync();
+        const auto begin = stages ? clock::now() : clock::time_point{};
+        incoming in[2];
+        e.link.send(m, width, in);
+        if (stages) {
+            e.sync();
+            send_ms += std::chrono::duration<double, std::milli>(clock::now()-begin).count();
+        }
+        for (int c : {0,1}) {
+            auto & k = e.card[c];
+            k.on();
+            const auto & l = k.layers[i];
+            if (!fused) {
+                pair_add<<<m,256>>>(k.exchange, in[c], width, c);
+            } else if (width == LATENT) {
+                finish_sum<LATENT><<<m,WAVE>>>(k.rows, k.exchange, in[c], c, {}, nullptr,
+                                                l.routed_norm, e.hp.rms_eps, false);
+            } else {
+                // A mixer without an FFN feeds the next mixer directly.
+                // A shared or dense FFN reads this mixer's new streams.
+                const auto & h = e.hp.layers[i];
+                const int next = !ffn && (h.n_ff || h.n_ff_exp) ? i : i+1;
+                const auto & hc = ffn ? l.ffn : l.attn;
+                const auto * dest = next == NL ? nullptr : next == i ? &l.ffn : &k.layers[next].attn;
+                finish_sum<D><<<m,WAVE>>>(k.rows, k.exchange, in[c], c, hc,
+                                           dest ? dest->read : k.head_read, dest ? dest->norm : k.head_norm,
+                                           e.hp.rms_eps, trace_moe && ffn);
+            }
+        }
+        if (stages) {
+            e.sync();
+            exchange_ms += std::chrono::duration<double, std::milli>(clock::now()-begin).count();
+        }
     }
 
     void write(int i, bool ffn) {
-        reduce(D);
-        rows([&](engine_card & k, int) {
+        reduce(i, ffn, D);
+        if (!fused) for (auto & k : e.card) {
+            k.on();
             const auto & hc = ffn ? k.layers[i].ffn : k.layers[i].attn;
-            ref_write<<<1, WAVE>>>(k.b->streams, hc.mix, hc.write, k.x->update);
-        });
+            ref_write<<<m,256>>>(k.rows->streams, hc.mix, hc.write, k.exchange->update, LD, XLD);
+        }
+    }
+
+    // The first mixer reads the embedding. All subsequent reads are
+    // produced by finish_sum, except on the unfused diagnostic path.
+    void read_norm(int i, bool ffn) {
+        for (auto & k : e.card) {
+            k.on();
+            const auto * hc = i == NL ? nullptr : ffn ? &k.layers[i].ffn : &k.layers[i].attn;
+            auto * b = k.rows;
+            ref_read<<<m,256>>>(b->streams, hc ? hc->read : k.head_read, b->read, LD);
+            ref_norm<<<dim3(1,m),WAVE>>>(b->read, b->xn, D, e.hp.rms_eps, hc ? hc->norm : k.head_norm, LD, LD);
+        }
     }
 
     enum class gdp_path { fast, reference, sequential, check, local };
@@ -111,7 +201,17 @@ struct prefill_chunk {
     void recurrent(int i) {
         const int skip = start % WY;
         if (mode == gdp_path::sequential) {
-            rows([&](engine_card & k, int) { ref_gdp_row(k.b, k.layers[i], e.hp); }, i);
+            for (auto & k : e.card) {
+                k.on();
+                e.reference_gdp(k, k.layers[i], m-int(tap));
+            }
+            if (tap) {
+                e.recurrent_taps(0, i, true);
+                for (auto & k : e.card) {
+                    k.on();
+                    ref_gdp_row(k.b, k.layers[i], e.hp);
+                }
+            }
             return;
         }
         if (mode == gdp_path::local && (start || !tap))
@@ -162,7 +262,7 @@ struct prefill_chunk {
                 } else {
                     // Isolate a single scan's error from all preceding
                     // layers' rounding, quantization and router decisions.
-                    for (int t = 0; t < m; ++t) ref_gdp_row(k.rows+t, l, e.hp);
+                    e.reference_gdp(k, l, m);
                     ref_check(hipMemcpy(local.data()+c*NS, l.state, NS*sizeof(float), hipMemcpyDeviceToHost),
                               "sequential state on same inputs");
                 }
@@ -179,26 +279,6 @@ struct prefill_chunk {
         gdp_tap(i, "gdp_heads", true);
     }
 
-    // All-row taps for the last chunk only. Save the joined head output
-    // before the output projection or a subsequent expert can reuse it.
-    void mqa_taps(int i, int first, int n) {
-        for (int t = first; t < first+n; ++t) {
-            for (auto & k : e.card) k.b = k.rows+t;
-            e.mixer_taps(t, i, start+t, t-first, start+first+n);
-            constexpr int width = LOCAL_Q * HD;
-            std::vector<float> data(2*width);
-            for (bool old : {false, true}) {
-                for (int c = 0; c < 2; ++c) {
-                    auto & k = e.card[c];
-                    k.on();
-                    const float * y = old ? k.b->exp_up : dsa == dsa_mode::check ? k.b->ff : k.b->heads;
-                    ref_check(hipMemcpy(data.data()+c*width, y, width*sizeof(float), hipMemcpyDeviceToHost), "MQA heads");
-                }
-                e.save(t, i, old ? "two_pass" : "mqa_heads", data);
-            }
-        }
-    }
-
     void attention(int i) {
         for (auto & k : e.card) {
             k.on();
@@ -211,7 +291,7 @@ struct prefill_chunk {
                 k.on();
                 dsa_run(k, k.layers[i].cache, first, start+first, n, dsa, dsa_tap);
             }
-            if (dsa_tap) mqa_taps(i, first, n);
+            if (dsa_tap) e.mqa_taps(i, start, first, n, dsa == dsa_mode::check);
             else if (tap && first+n == m) {
                 // The standard taps contain only the last query.
                 e.mixer_taps(0, i, start+m-1, n-1, start+m);
@@ -231,16 +311,19 @@ struct prefill_chunk {
     }
 
     // The router reads the pre-mixer residual. In check mode keep the
-    // row-at-a-time answer in latent_part until the start of routed().
+    // single-wave answer in latent_part until the start of routed().
     void shortcut(int i) {
         if (trace_moe) moe_tap(i, "moe_before", e.card[0].rows->streams, HC*D);
         if (profile_moe) e.sync();
         const auto begin = profile_moe ? clock::now() : clock::time_point{};
-        if (experts != moe_mode::fast) rows([&](engine_card & k, int) {
+        if (experts != moe_mode::fast) for (auto & k : e.card) {
+            k.on();
             const auto & l = k.layers[i];
-            k.read(l.shortcut, l.pre_exp_norm, e.hp.rms_eps,
-                   experts == moe_mode::check ? k.b->latent_part : k.b->routed);
-        });
+            auto * b = k.rows;
+            ref_read<<<m, WAVE>>>(b->streams, l.shortcut, b->read, LD);
+            float * dst = experts == moe_mode::check ? b->latent_part : b->routed;
+            ref_norm<<<dim3(1,m), WAVE>>>(b->read, dst, D, e.hp.rms_eps, l.pre_exp_norm, LD, LD);
+        }
         if (experts != moe_mode::r1) for (auto & k : e.card) {
             k.on();
             const auto & l = k.layers[i];
@@ -261,10 +344,7 @@ struct prefill_chunk {
         // During validation also exercise the normally skipped dense-prefix
         // index projections. They cannot affect the dense attention mask.
         const bool index = !gdp && (start + m > INDEX_K || panels[0].check);
-        rows([&](engine_card & k, int) {
-            const auto & l = k.layers[i];
-            k.read(l.attn.read, l.attn.norm, e.hp.rms_eps, k.b->xn);
-        });
+        if (!i || !fused) read_norm(i, false);
         dense([&](dense_panel & p, int) {
             const auto & l = p.k.layers[i];
             auto * b = p.k.rows;
@@ -289,9 +369,8 @@ struct prefill_chunk {
                         l.index_proj, b->xn, b->index_weight, 1.f/sqrtf(float(IDX_DIM * IDX_HEADS)), LD);
                     if (p.check) {
                         int * mismatch = p.record(i, "index_weight", IDX_HEADS);
-                        for (int t = 0; t < m; ++t)
-                            ref_f32_project<order::index_proj><<<IDX_HEADS, 32>>>(
-                                l.index_proj, b[t].xn, b[t].index_weight, 1.f/sqrtf(float(IDX_DIM * IDX_HEADS)), 0, mismatch);
+                        ref_f32_project<order::index_proj><<<dim3(IDX_HEADS, m), 32>>>(
+                            l.index_proj, b->xn, b->index_weight, 1.f/sqrtf(float(IDX_DIM * IDX_HEADS)), LD, mismatch);
                     }
                 }
             }
@@ -310,12 +389,12 @@ struct prefill_chunk {
             p.pack(gdp ? p.k.rows->output : p.k.rows->heads, l.out.cols);
             p.project(i, "out", l.out, p.k.exchange->part, XLD);
         });
+        if (tap && gdp) e.mixer_taps(0, i, start + m-1);
         write(i, false);
         if (!gdp && profile_dsa) {
             e.sync();
             mixer_ms += std::chrono::duration<double, std::milli>(clock::now()-mix_begin).count();
         }
-        if (tap && gdp) e.mixer_taps(0, i, start + m-1);
     }
 
     // The exchange still belongs to reduce(). Only local producers and
@@ -399,34 +478,27 @@ struct prefill_chunk {
                     k.on();
                     fast_moe(k, i, e.hp.expert_scale, m);
                 }
-            } else rows([&](engine_card & k, int) {
-                // Count each tie just once when both paths run.
-                ref_route_row(k.b, k.layers[i], e.hp, experts == moe_mode::check ? nullptr : k.ties+i);
-                ref_experts_row<true>(k.b, k.layers[i], k.x);
-            });
+            } else {
+                e.reference_experts(i, m, experts == moe_mode::check, aborted);
+                if (aborted) throw cancelled{};
+            }
             if (profile_moe) {
                 e.sync();
                 core_ms += std::chrono::duration<double, std::milli>(clock::now()-begin).count();
             }
             moe_compare(moe_stage::partial, !fast);
-            reduce(LATENT);
+            reduce(i, false, LATENT);
             moe_compare(moe_stage::reduced, !fast);
             if (tap && (fast || experts == moe_mode::r1)) e.router_taps(0, i);
         }
-        if (fast) {
-            for (auto & k : e.card) {
+        if (!fused) {
+            if (moe) for (auto & k : e.card) {
                 k.on();
-                const auto & l = k.layers[i];
-                auto * b = k.rows;
-                ref_norm<<<dim3(1,m), WAVE>>>(k.exchange->update, b->latent, LATENT, e.hp.rms_eps, l.routed_norm, XLD, LD);
-                ref_read<<<m, 256>>>(b->streams, l.ffn.read, b->read, LD);
-                ref_norm<<<dim3(1,m), WAVE>>>(b->read, b->xn, D, e.hp.rms_eps, l.ffn.norm, LD, LD);
+                ref_norm<<<dim3(1,m), WAVE>>>(k.exchange->update, k.rows->latent, LATENT, e.hp.rms_eps,
+                                               k.layers[i].routed_norm, XLD, LD);
             }
-        } else rows([&](engine_card & k, int) {
-            const auto & l = k.layers[i];
-            if (moe) ref_norm<<<1, WAVE>>>(k.x->update, k.b->latent, LATENT, e.hp.rms_eps, l.routed_norm);
-            k.read(l.ffn.read, l.ffn.norm, e.hp.rms_eps, k.b->xn);
-        });
+            read_norm(i, true);
+        }
         dense([&](dense_panel & p, int c) {
             const auto & l = p.k.layers[i];
             auto * b = p.k.rows;
@@ -436,36 +508,23 @@ struct prefill_chunk {
             }
             p.pack(b->xn, D);
             p.project(i, "ffn_up", l.up, b->ff);
-            if (fast) ref_dense_activation<<<dim3(1,m), 256>>>(b->ff, l.up.rows, LD);
-        });
-        if (!fast) rows([&](engine_card & k, int) {
-            ref_dense_activation<<<1, WAVE>>>(k.b->ff, k.layers[i].up.rows);
+            ref_dense_activation<<<dim3(1,m), 256>>>(b->ff, l.up.rows, LD);
         });
         dense([&](dense_panel & p, int) {
             const auto & l = p.k.layers[i];
             p.pack(p.k.rows->ff, l.down.cols);
             p.project(i, "ffn_down", l.down, p.k.exchange->part, XLD);
-            if (fast) moe_join<<<m, 256>>>(p.k.rows, p.k.exchange);
+            if (moe) moe_join<<<m, 256>>>(p.k.rows, p.k.exchange);
         });
-        if (moe && !fast) rows([](engine_card & k, int) {
-            ref_sum<order::shared_latent><<<1, WAVE>>>(k.x->part, k.b->latent_part, k.x->part, D);
-        });
-        if (fast) {
-            reduce(D);
-            for (auto & k : e.card) {
-                k.on();
-                const auto & hc = k.layers[i].ffn;
-                ref_write<<<m, 256>>>(k.rows->streams, hc.mix, hc.write, k.exchange->update, LD, XLD);
-            }
-        } else write(i, true);
+        write(i, true);
         if (moe) moe_compare(moe_stage::output, !fast);
     }
 
     int head() {
-        rows([&](engine_card & k, int) { k.read(k.head_read, k.head_norm, e.hp.rms_eps, k.b->xn); });
-        // Project every row. Tile vocabulary into the now-dead expert-up
-        // rows so only the last row needs a full vocabulary buffer.
-        dense([&](dense_panel & p, int) {
+        if (!fused) read_norm(NL, false);
+        // Only the last prompt position emits logits. Keep projecting
+        // all rows in the opt-in 04b dense panel comparison.
+        if (panels[0].check) dense([&](dense_panel & p, int) {
             constexpr int tile = 8192;
             static_assert(LOCAL_VOCAB % tile == 0 && tile <= USED * LOCAL_EXP);
             auto & k = p.k;
@@ -481,6 +540,10 @@ struct prefill_chunk {
         for (int c = 0; c < 2; ++c) {
             auto & k = e.card[c];
             k.on();
+            if (!panels[c].check) {
+                k.quantize(k.b->xn, D);
+                k.project(k.head, k.logits);
+            }
             ref_argmax<<<1, WAVE>>>(k.logits, c * LOCAL_VOCAB, &k.winner->local);
         }
         return e.merge_head(0);
@@ -488,42 +551,52 @@ struct prefill_chunk {
 
     int run(const int32_t * prompt) {
         const auto begin = clock::now();
-        rows([&](engine_card & k, int t) { ref_embed<<<1, WAVE>>>(k.embedding, prompt[t], k.b->streams); });
+        for (auto & k : e.card) {
+            k.on();
+            k.b = k.rows + m-1;
+            k.x = k.exchange + m-1;
+            ref_check(hipMemcpyAsync(k.plan->slot, prompt, m*sizeof(int), hipMemcpyHostToDevice), "prompt IDs");
+            prefill_embed<<<m,256>>>(k.embedding, k.plan->slot, k.rows);
+        }
         for (int i = 0; i < NL; ++i) {
+            if (aborted) throw cancelled{};
             if (tap) e.replicated(0, i, "l_in", e.card[0].b->streams, e.card[1].b->streams, HC*D);
             const bool trace = dsa_tap && !e.hp.layers[i].recurrent();
-            if (trace) for (int t = 0; t < m; ++t)
-                e.replicated(t, i, "l_in", e.card[0].rows[t].streams, e.card[1].rows[t].streams, HC*D);
+            if (trace) e.mqa_stream_taps(i, m, false);
             if (e.hp.layers[i].recurrent()) gdp_tap(i, "gdp_in");
             const auto & l = e.hp.layers[i];
             if (l.n_ff_exp) shortcut(i);
             mixer(i);
             if (l.n_ff_exp) routed(i);
             else if (l.n_ff) ffn(i, false, false);
-            if (trace) for (int t = 0; t < m; ++t) {
-                for (auto & k : e.card) k.b = k.rows+t;
-                if (l.n_ff_exp) e.router_taps(t, i);
-                e.replicated(t, i, "l_out", e.card[0].b->streams, e.card[1].b->streams, HC*D);
-            }
+            if (trace) e.mqa_stream_taps(i, m, true);
             if (l.recurrent()) gdp_tap(i, "gdp_out");
             if (tap) e.replicated(0, i, "l_out", e.card[0].b->streams, e.card[1].b->streams, HC*D);
         }
         if (dsa == dsa_mode::check)
             fprintf(stderr, "mistral5: MQA %d blocks/card start=%d rows=%d sparse=%d heads, FP16 caches, scores and ordered IDs bit-exact vs R1\n",
                     MQA_LAYERS, start, m, std::min(m, std::max(0, start+m-INDEX_K)));
-        if (profile_dsa) fprintf(stderr, "mistral5: rows=%d visible=%d MQA+index=%.3f ms full mixers=%.3f ms (%d blocks)\n",
+        if (profile_dsa && !stages) fprintf(stderr, "mistral5: rows=%d visible=%d MQA+index=%.3f ms full mixers=%.3f ms (%d blocks)\n",
                                 m, start+m, dsa_ms, mixer_ms, MQA_LAYERS);
         if (experts == moe_mode::check)
             fprintf(stderr, "mistral5: %d MoE layers/card x %d rows, IDs, weights, latents, updates and residuals bit-exact vs R1\n",
                     moe_layers, m);
-        if (profile_moe)
+        if (profile_moe && !stages)
             fprintf(stderr, "mistral5: %d MoE layers rows=%d visible=%d routed core=%.3f ms full MoE=%.3f ms\n",
                     moe_layers, m, start+m, core_ms, moe_ms);
         int next = head();
+        if (stages) {
+            e.sync();
+            const double total = std::chrono::duration<double, std::milli>(clock::now()-begin).count();
+            fprintf(stderr, "mistral5: rows=%d visible=%d ms dense=%.3f GDP=%.3f MQA=%.3f MoE=%.3f exchange=%.3f "
+                    "(push=%.3f finish=%.3f) other=%.3f total=%.3f\n", m, start+m, dense_ms, gdp_ms, dsa_ms,
+                    core_ms, exchange_ms, send_ms, exchange_ms-send_ms,
+                    total-dense_ms-gdp_ms-dsa_ms-core_ms-exchange_ms, total);
+        }
         if (mode == gdp_path::check)
             fprintf(stderr, "mistral5: %d GDP blocks/card, %d outputs + %d state + %d history per card bit-exact vs R1 chunk\n",
                     GDP_LAYERS, m*VO*GDP_LAYERS, NS*GDP_LAYERS, NH*GDP_LAYERS);
-        if (profile_gdp) fprintf(stderr, "mistral5: rows=%d GDP=%.3f ms (32 blocks)\n", m, gdp_ms);
+        if (profile_gdp && !stages) fprintf(stderr, "mistral5: rows=%d GDP=%.3f ms (32 blocks)\n", m, gdp_ms);
         for (auto & p : panels) p.finish_checks();
         if (profile) {
             const double total = std::chrono::duration<double, std::milli>(clock::now()-begin).count();

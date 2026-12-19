@@ -254,6 +254,49 @@ struct ref_engine : engine {
         replicated(row, i, "ffn_moe_weights_scaled", a->scaled_weight, b->scaled_weight, USED);
     }
 
+    // All-row taps for the last chunk only. Save the joined head output
+    // before the output projection or a subsequent expert can reuse it.
+    void mqa_taps(int i, int start, int first, int n, bool check) {
+        for (int t = first; t < first+n; ++t) {
+            for (auto & k : card) k.b = k.rows+t;
+            mixer_taps(t, i, start+t, t-first, start+first+n);
+            constexpr int width = LOCAL_Q * HD;
+            std::vector<float> data(2*width);
+            for (bool old : {false, true}) {
+                for (int c = 0; c < 2; ++c) {
+                    auto & k = card[c];
+                    k.on();
+                    const float * y = old ? k.b->exp_up : check ? k.b->ff : k.b->heads;
+                    ref_check(hipMemcpy(data.data()+c*width, y, width*sizeof(float), hipMemcpyDeviceToHost), "MQA heads");
+                }
+                save(t, i, old ? "two_pass" : "mqa_heads", data);
+            }
+        }
+    }
+
+    void mqa_stream_taps(int i, int m, bool output) {
+        for (int t = 0; t < m; ++t) {
+            for (auto & k : card) k.b = k.rows+t;
+            if (output && hp.layers[i].n_ff_exp) router_taps(t, i);
+            replicated(t, i, output ? "l_out" : "l_in", card[0].b->streams, card[1].b->streams, HC*D);
+        }
+    }
+
+    // Only explicit sequential and differential checks use the old
+    // one-row oracles. They never schedule work on the fast path.
+    void reference_gdp(engine_card & k, const ref_layer & l, int m) {
+        for (int t = 0; t < m; ++t) ref_gdp_row(k.rows+t, l, hp);
+    }
+
+    void reference_experts(int i, int m, bool check, const std::atomic<bool> & aborted) {
+        for (int t = 0; t < m && !aborted; ++t) for (auto & k : card) {
+            k.on();
+            // Count ties once, on the fast pass during a comparison.
+            ref_route_row(k.rows+t, k.layers[i], hp, check ? nullptr : k.ties+i);
+            ref_experts_row<true>(k.rows+t, k.layers[i], k.exchange+t);
+        }
+    }
+
     int head(int row) {
         for (int c = 0; c < 2; ++c) { card[c].on(); card[c].output(c, hp.rms_eps); }
         return merge_head(row);

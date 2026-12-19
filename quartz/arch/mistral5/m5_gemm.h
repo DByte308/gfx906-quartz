@@ -1,6 +1,6 @@
 // Dense prefill panels. Included inside namespace m5 after the R1 kernels.
 // Use the shared tiles and Qwen4's coalesced FP32 epilogue unmodified.
-// All destinations are local. Peer reads are confined to the R1 exchanges.
+// All projection destinations are local. The TP2 exchange pushes from here.
 #pragma once
 #include "kernels/dev.h"
 #include "kernels/pf_gemm_sm.h"
