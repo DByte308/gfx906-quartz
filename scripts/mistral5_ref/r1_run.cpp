@@ -1,7 +1,7 @@
 // Standalone R1 TP2 probe. From the worktree root:
 // hipcc -O2 -std=c++17 -fno-strict-aliasing --offload-arch=gfx906 -Iquartz \
 //   scripts/mistral5_ref/r1_run.cpp quartz/loader.cpp -o build/r1_run
-// Set QZ_M5_GDP_MODE=r1 for WY prefill followed by sequential decode.
+// Set QZ_M5_GDP_MODE=r1 QZ_M5_DSA_MODE=r1 for reference chunk prefill and sequential decode.
 // QZ_M5_GDP_TAP=1 additionally dumps whole GDP blocks for --gdp replay.
 // QZ_M5_TAP=build/taps build/r1_run model.gguf qa0.i32 [qa0.force | --greedy 21]
 #include "arch/mistral5/m5_prelude.h"
@@ -60,7 +60,8 @@ int main(int argc, char ** argv) {
         engine.load(argv[1], int(tokens));
         engine.reset();
         const auto ready = clock::now();
-        if (m5::prefill_chunk::path() == m5::prefill_chunk::gdp_path::reference) {
+        if (m5::prefill_chunk::path() == m5::prefill_chunk::gdp_path::reference ||
+            m5::dsa_path() != m5::dsa_mode::fast) {
             const std::atomic<bool> aborted{false};
             qz_stats stats{};
             ids[0] = m5::prefill(engine, prompt.data(), int(prompt.size()), m5::CHUNK, aborted, stats);
