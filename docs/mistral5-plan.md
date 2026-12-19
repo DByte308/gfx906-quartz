@@ -70,6 +70,11 @@ General checks run only at the end of a phase (see the test rules).
    fixed before the next stage.
 5. **Record** numbers and the commit here.
 
+## Git
+
+Everything stays local: commits on local branches only. **No `git push`, no PRs, no remote
+branches**, for Claude and Codex alike.
+
 ## Test rules
 
 - **5 minutes at most per test, in the worst case**, including build-free startup and model load.
