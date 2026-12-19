@@ -5,9 +5,10 @@
 
 __global__ void dsa_store(ref_kv cache, int start, const activations * rows) {
     const int t = blockIdx.x, j = threadIdx.x;
-    cache.key[start+t][j] = __float2half_rn(rows[t].key[j]);
-    cache.value[start+t][j] = __float2half_rn(rows[t].value[j]);
-    if (j < IDX_DIM) cache.index[start+t][j] = __float2half_rn(rows[t].read[j]);
+    const int row = cache.phys(start+t);
+    cache.key[row][j] = __float2half_rn(rows[t].key[j]);
+    cache.value[row][j] = __float2half_rn(rows[t].value[j]);
+    if (j < IDX_DIM) cache.index[row][j] = __float2half_rn(rows[t].read[j]);
 }
 
 // Transpose panels in LDS. Each thread holds four heads for each of
@@ -20,6 +21,8 @@ __global__ void dsa_index(ref_kv cache, const activations * rows, int start, int
     __shared__ float q[B][4*M+1], k[B][N+1];
     const int tid = threadIdx.x, base = blockIdx.x*N, first = blockIdx.y*M;
     const int t = first + tid/J, col = tid%J;
+    static_assert(N == PAGE);
+    const int physical = cache.phys(base);
     float acc[P][4] = {};
     for (int d = 0; d < IDX_DIM; d += B) {
         #pragma unroll
@@ -30,7 +33,7 @@ __global__ void dsa_index(ref_kv cache, const activations * rows, int start, int
         #pragma unroll
         for (int i = tid; i < N*B; i += 256) {
             const int r = i/B, j = i%B;
-            k[j][r] = base+r < start+m ? __half2float(cache.index[base+r][d+j]) : 0.f;
+            k[j][r] = base+r < start+m ? __half2float(cache.index[physical+r][d+j]) : 0.f;
         }
         __syncthreads();
         #pragma unroll
@@ -140,7 +143,7 @@ __global__ void dsa_attention(ref_kv cache, activations * rows, const int32_t * 
     float hi = -INFINITY, sum = 0;
     for (int base = 0; base < n; base += 4) {
         const int a = base+group;
-        const int p = a < n ? (ids ? ids[t*INDEX_K+a] : a) : 0;
+        const int p = cache.phys(a < n ? (ids ? ids[t*INDEX_K+a] : a) : 0);
         float dot[2] = {};
         #pragma unroll
         for (int r = 0; r < 8; ++r) {
@@ -177,9 +180,9 @@ __global__ void dsa_attention(ref_kv cache, activations * rows, const int32_t * 
 __global__ void dsa_cache_check(ref_kv cache, int start, const activations * rows, int * error) {
     const int t = blockIdx.x, j = threadIdx.x;
     const auto * copy = (const __half *) rows[t].two_pass;
-    if (__half_as_ushort(cache.key[start+t][j]) != __half_as_ushort(copy[j]) ||
-        __half_as_ushort(cache.value[start+t][j]) != __half_as_ushort(copy[HD+j]) ||
-        (j < IDX_DIM && __half_as_ushort(cache.index[start+t][j]) != __half_as_ushort(copy[2*HD+j])))
+    if (__half_as_ushort(cache.key[cache.phys(start+t)][j]) != __half_as_ushort(copy[j]) ||
+        __half_as_ushort(cache.value[cache.phys(start+t)][j]) != __half_as_ushort(copy[HD+j]) ||
+        (j < IDX_DIM && __half_as_ushort(cache.index[cache.phys(start+t)][j]) != __half_as_ushort(copy[2*HD+j])))
         atomicMin(error, t);
 }
 
@@ -215,7 +218,7 @@ static void dsa_cache(engine_card & k, const ref_layer & l, int start, int m, fl
         auto & b = rows[t];
         ref_layer_norm<<<1, WAVE>>>(b.index_key, b.read, IDX_DIM, eps, l.k_norm, l.k_bias);
         auto * tmp = (__half *) b.two_pass;
-        const ref_kv copy{(__half (*)[HD]) tmp, (__half (*)[HD]) (tmp+HD), (__half (*)[IDX_DIM]) (tmp+2*HD)};
+        const ref_kv copy{(__half (*)[HD]) tmp, (__half (*)[HD]) (tmp+HD), (__half (*)[IDX_DIM]) (tmp+2*HD), nullptr};
         const bool check = mode == dsa_mode::check;
         ref_store_kv<<<1, HD>>>(check ? copy : l.cache, check ? 0 : start+t, b.key, b.value, b.read);
     }

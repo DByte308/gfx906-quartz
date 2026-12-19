@@ -385,14 +385,25 @@ __global__ void ref_sum(const float * a, const float * b, float * y, int n) {
     for (int i = threadIdx.x; i < n; i += blockDim.x) y[i] = a[i] + b[i];
 }
 
+constexpr int PAGE = 64;
+inline int page_count(int n) { return (n + PAGE-1)/PAGE; }
+
+// Scores, masks and radix ties always refer to logical time. Only the
+// final address of a replicated half row uses the local physical page.
 struct ref_kv {
     __half (*key)[HD], (*value)[HD], (*index)[IDX_DIM];
+    const int * pages;
+
+    __device__ __forceinline__ int phys(unsigned t) const {
+        return pages[t / PAGE]*PAGE + int(t % PAGE);
+    }
 };
 
 // The sole KV head is replicated. Round each unrotated component to FP16
 // (nearest even) before this position participates in attention.
 __global__ void ref_store_kv(ref_kv cache, int pos, const float * k, const float * v, const float * index) {
     const int j = threadIdx.x;
+    if (cache.pages) pos = cache.phys(pos); // null only for a one-row diagnostic copy
     cache.key[pos][j] = __float2half_rn(k[j]);
     cache.value[pos][j] = __float2half_rn(v[j]);
     if (j < IDX_DIM) cache.index[pos][j] = __float2half_rn(index[j]);
@@ -460,7 +471,7 @@ __global__ void ref_index_scores(ref_kv cache, const float * q, const float * w,
     for (int h = 0; h < IDX_HEADS; ++h) {
         float dot = 0;
         for (int i = threadIdx.x; i < IDX_DIM; i += 32)
-            dot = fmaf(q[h * IDX_DIM + i], __half2float(cache.index[t][i]), dot);
+            dot = fmaf(q[h * IDX_DIM + i], __half2float(cache.index[cache.phys(t)][i]), dot);
         score += fmaxf(ref_f32_dot_sum(dot), 0.f) * w[h];
     }
     if (!threadIdx.x) scores[t] = score + 0.f;
@@ -517,7 +528,7 @@ __global__ void ref_scores(ref_kv cache, const float * q, const uint8_t * keep, 
     const int t = blockIdx.x, h = blockIdx.y;
     float dot = 0;
     for (int i = threadIdx.x; i < HD; i += 32)
-        dot = fmaf(__half2float(cache.key[t][i]), q[h * HD + i], dot);
+        dot = fmaf(__half2float(cache.key[cache.phys(t)][i]), q[h * HD + i], dot);
     dot = ref_half_dot_sum(dot);
     if (!threadIdx.x) scores[h * n + t] = keep && !keep[t] ? -INFINITY : dot * (1.f / 16.f);
 }
@@ -551,7 +562,7 @@ __global__ void ref_attend(ref_kv cache, const float * prob, int n, float * out)
     const int j = blockIdx.x, h = blockIdx.y;
     float dot = 0;
     for (int t = threadIdx.x; t < n; t += 32)
-        dot = fmaf(__half2float(cache.value[t][j]), prob[h * n + t], dot);
+        dot = fmaf(__half2float(cache.value[cache.phys(t)][j]), prob[h * n + t], dot);
     dot = ref_half_dot_sum(dot);
     if (!threadIdx.x) out[h * HD + j] = dot;
 }

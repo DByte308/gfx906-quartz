@@ -22,6 +22,7 @@
 #include "gguf.h"
 #include "core/cards.h"
 #include "core/nc.h"
+#include "core/seq_rows.h"
 #include "loader.h"
 
 #include "m5_order.h"

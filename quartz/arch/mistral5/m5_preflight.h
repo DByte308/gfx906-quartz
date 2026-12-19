@@ -132,7 +132,7 @@ static int preflight(const card_plan * plans, int requested, int limit, int64_t 
         fprintf(stderr, "mistral5: card %d bytes: Q8_0=%" PRId64 " Low2=%" PRId64 " E8M0=%" PRId64
                 " F32=%" PRId64 " weights=%" PRId64 " host=%" PRId64 " cache=%" PRId64
                 " need=%" PRId64 " free=%zu after=%" PRId64 " dispatch=%" PRId64 "\n",
-                c, p.q8, p.payload, p.e8m0, p.f32, p.weights, p.host, ctx * per_pos,
+                c, p.q8, p.payload, p.e8m0, p.f32, p.weights, p.host, page_count(ctx) * PAGE * per_pos,
                 need, avail[c], int64_t(avail[c])-need, dispatch);
     }
     return ctx;

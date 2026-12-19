@@ -241,9 +241,22 @@ struct ref_engine : engine {
             // and FP16 rounding before using the prefix for attention.
             const auto & a = card[0].layers[i].cache;
             const auto & b = card[1].layers[i].cache;
-            replicated(row, i, "key", a.key[0], b.key[0], (pos + 1) * HD);
-            replicated(row, i, "value", a.value[0], b.value[0], (pos + 1) * HD);
-            replicated(row, i, "indexer_key", a.index[0], b.index[0], (pos + 1) * IDX_DIM);
+            auto gather = [&](const char * name, auto x, auto y, int width) {
+                std::vector<__half> data((pos+1)*width), other(data.size());
+                for (int c : {0,1}) {
+                    card[c].on();
+                    card[c].runs(pos+1, [&](int t, int p, int n) {
+                        M5_HIP(hipMemcpy((c ? other : data).data()+t*width, (c ? y : x)+p,
+                                         n*sizeof(*x), hipMemcpyDeviceToHost));
+                    });
+                }
+                if (memcmp(data.data(), other.data(), data.size()*sizeof(__half)))
+                    throw std::runtime_error(std::string(name) + " differs across cards");
+                if (traced(row) || qz_env_on("QZ_M5_DSA_TAP")) save(row, i, name, data);
+            };
+            gather("key", a.key, b.key, HD);
+            gather("value", a.value, b.value, HD);
+            gather("indexer_key", a.index, b.index, IDX_DIM);
             if (pos + 1 > INDEX_K) {
                 auto scores = [&](engine_card & k) { return stride ? k.dsa_scores+slot*stride : k.index_scores; };
                 auto ids = [&](engine_card & k) { return stride ? k.dsa_ids+slot*INDEX_K : k.index_ids; };
@@ -492,7 +505,7 @@ __global__ void ref_prefill_index(ref_kv cache, const activations * b, int n, fl
     for (int h = 0; h < IDX_HEADS; ++h) {
         float dot = 0;
         for (int i = 0; i < IDX_DIM; ++i)
-            dot = fmaf(b->index_query[h*IDX_DIM+i], __half2float(cache.index[p][i]), dot);
+            dot = fmaf(b->index_query[h*IDX_DIM+i], __half2float(cache.index[cache.phys(p)][i]), dot);
         score += fmaxf(dot, 0.f) * b->index_weight[h];
     }
     scores[p] = score + 0.f;
@@ -514,7 +527,7 @@ __global__ void ref_online(ref_kv cache, const activations * rows, const int32_t
         const int pos = a < n ? (ids ? ids[a] : a) : 0;
         float z = 0;
         for (int i = lane; i < HD; i += 32)
-            z = fmaf(rows[t].query[h*HD+i], __half2float(cache.key[pos][i]), z);
+            z = fmaf(rows[t].query[h*HD+i], __half2float(cache.key[cache.phys(pos)][i]), z);
         for (int step : {1, 16, 8, 4, 2}) z += __shfl_xor(z, step, 32);
         if (!lane) prob[j/32] = a < n ? z*(1.f/16.f) : -INFINITY;
         __syncthreads();
@@ -531,7 +544,7 @@ __global__ void ref_online(ref_kv cache, const activations * rows, const int32_t
             y[d] *= scale;
             for (int r = 0; r < 4 && base+r < n; ++r) {
                 const int p = ids ? ids[base+r] : base+r;
-                y[d] = fmaf(__half2float(cache.value[p][j+128*d]), prob[r], y[d]);
+                y[d] = fmaf(__half2float(cache.value[cache.phys(p)][j+128*d]), prob[r], y[d]);
             }
         }
         __syncthreads();

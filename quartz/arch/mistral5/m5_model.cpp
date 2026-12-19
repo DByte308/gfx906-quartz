@@ -16,6 +16,24 @@ struct context final : qz_ctx {
     int chunk = CHUNK;
     std::atomic<bool> aborted{false};
     bool failed = false;
+    qz_pcache prefix;
+    qz_seq_store seq;
+    qz_seq_swap_hooks swap_hk;
+    qz_seq_resident res;
+    qz_seq_window win;
+    enum blob { gdp_state, conv_history, wy_pending, wy_count, mtp_hidden };
+    static constexpr int decode_claim = 255;
+
+    ~context() override;
+    void store_init();
+    void set_carry(int rows);
+    void map_rows(bool & mapped, int a);
+    int prompt_rows(const int32_t * prompt, int n, int max_new, qz_stats & st);
+    bool supports_yield() const override { return seq.on; }
+    void kv_stats(int & resident, int & total) const override {
+        resident = seq.resident_rows();
+        total = max_ctx();
+    }
 
     int max_ctx() const override { return e.capacity; }
     void info(qz_model_info * out) const override {
@@ -64,28 +82,53 @@ struct context final : qz_ctx {
 
         try {
             start = clock::now();
-            int32_t next = prefill(e, prompt, n_prompt, chunk, aborted, st);
+            if (seq.npg && page_count(n_prompt + max_new) > seq.npg)
+                return fail("prompt and output exceed the KV pool");
+            int32_t next = prompt_rows(prompt, n_prompt, max_new, st);
             decode = clock::now();
             st.prefill_ms = std::chrono::duration<double, std::milli>(decode - start).count();
             if (aborted) return finish(2);
+            if (next < 0) {
+                res.yielded = yield_flag.load();
+                return finish(res.yielded ? 5 : -1);
+            }
+            int why = 0;
+            std::vector<int32_t> tail;
             while (st.n_gen < max_new) {
                 ++st.decode_tok;
-                if (n_stop && std::find(stop, stop + n_stop, next) != stop + n_stop) return finish(1);
+                tail.push_back(next); // includes the stop ID, even when it is zero
+                if (n_stop && std::find(stop, stop + n_stop, next) != stop + n_stop) { why = 1; break; }
                 ++st.n_gen;
                 if (cb && !cb(user, &next, 1)) return finish(3);
                 if (st.n_gen == max_new) break;
                 if (aborted) return finish(2);
-                next = decode_token(e, next, n_prompt + st.n_gen - 1, st.n_gen);
+                if (yield_flag.load()) { why = 5; break; }
+                const int pos = n_prompt + st.n_gen - 1;
+                if (!win.grow(seq, pos, 1)) return fail("out of KV pages");
+                next = decode_token(e, next, pos, st.n_gen);
                 ++st.decode_cycles;
                 if (aborted) return finish(2);
             }
-            return finish(0);
+            if (!prefix.slots.empty() && !tail.empty()) {
+                auto commit_tail = [&] {
+                    prefix.keys.insert(prefix.keys.end(), tail.begin(), tail.end());
+                    const int claim = int(prefix.keys.size()) - 1;
+                    seq.live_rows = claim;
+                    set_carry(decode_claim);
+                    prefix.take(claim);
+                    return true;
+                };
+                if (why == 5) qz_seq_yield(prefix, res, commit_tail);
+                else res.live_ok = commit_tail();
+            }
+            return finish(why);
         } catch (const std::exception & ex) {
             failed = true;  // never reuse a partial after a failed exchange
             return fail(ex.what());
         }
     }
 };
+#include "m5_session.h"
 } // namespace m5
 #endif
 
@@ -101,6 +144,7 @@ qz_ctx * qz_mistral5_create(const char * path, const qz_create_opts & o) {
             std::filesystem::create_directories(dir);
         }
         c->e.load(path, o.max_ctx, c->chunk, qz_env_on("QZ_M5_MTP"));
+        c->store_init();
         return c.release();
     } catch (const std::exception & ex) {
         fprintf(stderr, "mistral5: %s\n", ex.what());

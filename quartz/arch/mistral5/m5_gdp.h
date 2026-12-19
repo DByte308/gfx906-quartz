@@ -41,12 +41,18 @@ __global__ void gdp_conv(const activations * rows, const float * history, const 
     }
 }
 
-__global__ void gdp_history(const activations * rows, int m, float * history) {
+__global__ void gdp_history(const activations * rows, int m, float * history, float * final) {
     const int c = blockIdx.x*blockDim.x + threadIdx.x;
     if (c >= CHANNELS) return;
+    // The fused last chunk leaves the live buffers at P-1 for
+    // pcache.take(). Stage the state after the prediction row separately.
     for (int j = 0; j < CONV-1; ++j) {
         const int t = m + j - (CONV-1);
-        history[j*CHANNELS+c] = t < 0 ? history[(m+j)*CHANNELS+c] : rows[t].qkv[c];
+        const float x = t < 0 ? history[(m+j)*CHANNELS+c] : rows[t].qkv[c];
+        if (final) {
+            final[j*CHANNELS+c] = x;
+            history[j*CHANNELS+c] = t < 1 ? history[(m+j-1)*CHANNELS+c] : rows[t-1].qkv[c];
+        } else history[j*CHANNELS+c] = x;
     }
 }
 
@@ -143,7 +149,7 @@ __global__ void gdp_prepare(const gdp_input (*in)[HEADS], int n, wy_tile<B> (*ti
 // keys once the group has finished the incoming-state multiplication.
 template<int B, int Columns>
 __global__ void gdp_scan(const wy_tile<B> (*tiles)[HEADS], int n, int skip, bool flush,
-                         float * state, activations * rows) {
+                         float * state, activations * rows, float * final) {
     constexpr int L = R*B, T = 4*B;
     __shared__ union alignas(16) { float wq[STATE][4*B]; float kt[L][STATE]; } data;
     __shared__ float s[Columns][STATE], delta[Columns][L+1], qk[L][B];
@@ -178,6 +184,12 @@ __global__ void gdp_scan(const wy_tile<B> (*tiles)[HEADS], int n, int skip, bool
             if (row >= 0) rows[row].output[h*V+v] = y * (1.f / sqrtf(float(STATE)));
         }
         __syncthreads();
+        // The P-1 checkpoint has the complete groups before the last
+        // one, plus that group's prepared inputs except its last row.
+        if (final && b*B+len == n) {
+            #pragma unroll
+            for (int i = 0; i < STATE/T; ++i) state[(h*STATE+i*T+lane)*V+v] = z[i];
+        }
         if (flush || len == B) {
             const float scale = f.prefix[len-1];
             #pragma unroll
@@ -191,21 +203,26 @@ __global__ void gdp_scan(const wy_tile<B> (*tiles)[HEADS], int n, int skip, bool
         }
         __syncthreads();
     }
+    if (final) state = final;
     #pragma unroll
     for (int i = 0; i < STATE/T; ++i) state[(h*STATE+i*T+lane)*V+v] = z[i];
 }
 
-inline void fast_gdp(engine_card & k, const ref_layer & l, const hparams & hp, int m, int skip, bool last) {
+inline void fast_gdp(engine_card & k, const ref_layer & l, const hparams & hp, int m, int skip, bool last,
+                     bool stage = false) {
     const int n = m + skip;
+    const int slot = stage ? int(l.pending - k.tails) : 0;
     if (m) {
         gdp_conv<<<dim3((1+2*R)*HEADS, m), WAVE>>>(k.rows, l.history, l.conv, k.gdp_rows+skip);
-        gdp_history<<<(CHANNELS+255)/256, 256>>>(k.rows, m, l.history);
+        gdp_history<<<(CHANNELS+255)/256, 256>>>(k.rows, m, l.history,
+                                                         stage ? k.final_history[slot] : nullptr);
         gdp_controls<<<(m*HEADS+255)/256, 256>>>(k.rows, m, l.dt, l.a, hp.ssm_decay_min, k.gdp_rows+skip);
     }
     if (!n) return;
     gdp_prepare<WY><<<dim3(HEADS, (n+WY-1)/WY), 256>>>(k.gdp_rows, n, k.wy);
     constexpr int columns = 16, lanes = 4*WY;
-    gdp_scan<WY, columns><<<dim3(HEADS, V/columns), lanes*columns>>>(k.wy, n, skip, last, l.state, k.rows);
+    gdp_scan<WY, columns><<<dim3(HEADS, V/columns), lanes*columns>>>(k.wy, n, skip, last, l.state, k.rows,
+                                                                  stage ? k.final_state[slot] : nullptr);
     if (m) gdp_finish<<<dim3(HEADS, m), V>>>(k.rows, l.norm, hp.rms_eps);
 }
 

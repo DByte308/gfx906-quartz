@@ -19,6 +19,28 @@ int main() {
     const size_t capacity = buffers{}.layout(limit, CHUNK, true);
     // Reserve address space only. No panel contents are needed.
     std::unique_ptr<unsigned char[]> storage(new unsigned char[capacity]);
+    // Each physical plane must include the whole final page. The
+    // loader places the draft index separately, but it is part of that
+    // same page for COW and host transfers.
+    for (bool draft : {false,true}) for (int n : {1,63,64,65,2048,2049,536576,695296}) {
+        size_t planes = 0, entries = 0;
+        buffers b;
+        b.visit(n, draft, [&](auto & p, size_t count, const char * role, bool) {
+            if (!strcmp(role, "kv-pages")) entries = count;
+            if (strstr(role, "-f16")) planes += count*sizeof(*p);
+        });
+        if (entries != (n+63u)/64 || planes != entries*64*(draft ? 11520 : 10240)) return 1;
+    }
+    engine_card k;
+    k.table = {3,4,0,2};
+    int logical = 0, runs = 0;
+    k.runs(197, [&](int t, int p, int n) {
+        if (t != logical || p != k.table.at(t/64)*64 || n != (runs == 0 ? 128 : runs == 1 ? 64 : 5))
+            throw std::logic_error("incorrect paged prefix gather");
+        logical += n;
+        ++runs;
+    });
+    if (runs != 3 || logical != 197) return 1;
     int cases = 0;
     for (bool mtp : {false, true}) for (int ctx : {1, 7, INDEX_K, INDEX_K+1, 65536, limit}) {
         size_t previous = 0;

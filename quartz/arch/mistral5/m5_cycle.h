@@ -386,7 +386,7 @@ struct cycle_grid {
             for (int h = 0; h < IDX_HEADS; ++h) {
                 float dot = 0;
                 for (int j = lane; j < IDX_DIM; j += 32)
-                    dot = fmaf(b.index_query[h*IDX_DIM+j], __half2float(l.cache.index[t][j]), dot);
+                    dot = fmaf(b.index_query[h*IDX_DIM+j], __half2float(l.cache.index[l.cache.phys(t)][j]), dot);
                 score += fmaxf(ref_f32_dot_sum(dot), 0.f)*b.index_weight[h];
             }
             if (!lane) p.index_scores[t] = score+0.f;
@@ -474,9 +474,9 @@ struct cycle_grid {
         if (sparse && blockIdx.x == 1) layer_norm(b.xn, b.read, D, l.q_norm, l.q_bias);
         bar(phase::mqa);
         for (int j = tid(); j < HD; j += size()) {
-            l.cache.key[a.pos][j] = __float2half_rn(b.key[j]);
-            l.cache.value[a.pos][j] = __float2half_rn(b.value[j]);
-            if (j < IDX_DIM) l.cache.index[a.pos][j] = __float2half_rn(b.index_key[j]);
+            l.cache.key[l.cache.phys(a.pos)][j] = __float2half_rn(b.key[j]);
+            l.cache.value[l.cache.phys(a.pos)][j] = __float2half_rn(b.value[j]);
+            if (j < IDX_DIM) l.cache.index[l.cache.phys(a.pos)][j] = __float2half_rn(b.index_key[j]);
         }
         bar(phase::mqa);
         if (sparse) index(l, n);
@@ -487,7 +487,7 @@ struct cycle_grid {
             const int t = sparse ? p.selected[i%INDEX_K] : i%count, h = i/count;
             float dot = 0;
             for (int j = lane; j < HD; j += 32)
-                dot = fmaf(__half2float(l.cache.key[t][j]), b.query[h*HD+j], dot);
+                dot = fmaf(__half2float(l.cache.key[l.cache.phys(t)][j]), b.query[h*HD+j], dot);
             dot = ref_half_dot_sum(dot);
             if (!lane) p.scores[h*n+t] = dot*(1.f/16.f);
         }
@@ -506,7 +506,7 @@ struct cycle_grid {
                 const int t = sparse ? p.stripes[(1+k)*32+lane] : 32*k+lane;
                 const float weight = p.scores[h*n+t];
                 for (int j = 0; j < cols; ++j)
-                    dot[j] = fmaf(__half2float(l.cache.value[t][i%HD+j]), weight, dot[j]);
+                    dot[j] = fmaf(__half2float(l.cache.value[l.cache.phys(t)][i%HD+j]), weight, dot[j]);
             }
             for (int j = 0; j < cols; ++j) {
                 const float value = ref_half_dot_sum(dot[j]);
@@ -746,9 +746,13 @@ struct cycle_check {
     static void restore(void * device, const bytes & data) {
         ref_check(hipMemcpy(device, data.data(), data.size(), hipMemcpyHostToDevice), "MSCHK restore");
     }
-    template<class T> bytes cache(T * rows) const {
-        auto data = read(rows, (pos+1)*sizeof(T));
-        ref_check(hipMemset(rows+pos, 0xff, sizeof(T)), "MSCHK invalidate new KV row");
+    template<class T> bytes cache(const engine_card & k, T * rows) const {
+        bytes data((pos+1)*sizeof(T));
+        k.runs(pos+1, [&](int t, int p, int n) {
+            ref_check(hipMemcpy(data.data()+t*sizeof(T), rows+p, n*sizeof(T), hipMemcpyDeviceToHost), "MSCHK KV");
+        });
+        const int dst = k.table[pos/PAGE]*PAGE + pos%PAGE;
+        ref_check(hipMemset(rows+dst, 0xff, sizeof(T)), "MSCHK invalidate new KV row");
         return data;
     }
     void compare(int i, int c, const char * name, const void * device, const void * ref, size_t n) const {
@@ -789,7 +793,7 @@ struct cycle_check {
             rewind(k.ties, s.ties);
             for (int i = 0; i < NL; ++i) {
                 const auto & kv = k.layers[i].cache;
-                if (kv.key) s.cache[i] = {cache(kv.key), cache(kv.value), cache(kv.index)};
+                if (kv.key) s.cache[i] = {cache(k, kv.key), cache(k, kv.value), cache(k, kv.index)};
             }
             s.logits = read(k.logits, LOCAL_VOCAB*sizeof(float));
             ref_check(hipMemset(k.logits, 0xff, s.logits.size()), "MSCHK invalidate logits");
@@ -814,9 +818,14 @@ struct cycle_check {
                 compare(i, c, "state", l.state, s.state.data()+slot*sizeof(*k.state), sizeof(*k.state));
                 compare(i, c, "history", l.history, s.history.data()+slot*sizeof(*k.history), sizeof(*k.history));
             } else {
-                check("keys", l.cache.key, s.cache[i].key);
-                check("values", l.cache.value, s.cache[i].value);
-                check("index keys", l.cache.index, s.cache[i].index);
+                k.runs(pos+1, [&](int t, int p, int n) {
+                    auto part = [&](const char * name, auto rows, const bytes & data) {
+                        compare(i, c, name, rows+p, data.data()+t*sizeof(*rows), n*sizeof(*rows));
+                    };
+                    part("keys", l.cache.key, s.cache[i].key);
+                    part("values", l.cache.value, s.cache[i].value);
+                    part("index keys", l.cache.index, s.cache[i].index);
+                });
             }
             compare(i, c, "ties", k.ties+i, s.ties.data()+i*sizeof(router_ties), sizeof(router_ties));
         }

@@ -67,6 +67,8 @@ struct prefill_chunk {
     ref_engine & e;
     const std::atomic<bool> & aborted;
     int start, m;
+    int skip = 0;     // unfinished WY rows, relative to the last decode boundary
+    bool stage = false;
     bool last, dsa_tap, tap, profile;
     dense_panel panels[2];
     const bool stages = qz_env_on("QZ_M5_PROFILE");
@@ -199,7 +201,6 @@ struct prefill_chunk {
     }
 
     void recurrent(int i) {
-        const int skip = start % WY;
         if (mode == gdp_path::sequential) {
             for (auto & k : e.card) {
                 k.on();
@@ -232,11 +233,12 @@ struct prefill_chunk {
             if (mode == gdp_path::reference) ref_gdp_chunk(k, l, e.hp, m, skip, last);
             else {
                 if (mode == gdp_path::check || mode == gdp_path::local) gdp_snapshot(k, l);
-                fast_gdp(k, l, e.hp, m, skip, last);
+                fast_gdp(k, l, e.hp, m, skip, last, stage);
             }
-            const int tail = (m+skip)%WY;
-            if (!last && tail)
-                ref_check(hipMemcpyAsync(l.pending->rows, k.gdp_rows+(m+skip-tail), tail*sizeof(*k.gdp_rows),
+            const int saved = m+skip-int(stage);
+            const int tail = saved%WY;
+            if ((!last || stage) && tail)
+                ref_check(hipMemcpyAsync(l.pending->rows, k.gdp_rows+(saved-tail), tail*sizeof(*k.gdp_rows),
                                          hipMemcpyDeviceToDevice), "save WY group");
         }
         if (mode == gdp_path::check || mode == gdp_path::local) {
@@ -618,6 +620,7 @@ static int prefill(ref_engine & e, const int32_t * prompt, int n, int chunk,
             const int m = std::min(chunk, n-start);
             ++st.prefill_cycles;
             prefill_chunk work(e, aborted, start, m, start+m == n, check);
+            work.skip = start%WY;
             next = work.run(prompt + start);
         }
     } catch (const prefill_chunk::cancelled &) {

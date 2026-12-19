@@ -140,6 +140,9 @@ static void contract(qz_ctx * c) {
 
 int main(int argc, char ** argv) {
     assert(argc >= 3);
+    // This gate asserts cold chunk counts, even for prompts which
+    // share a system message and would now restore its snapshot.
+    assert(!setenv("QZ_M5_PREFIX", "0", 1));
     qz_ctx * c = qz_create(argv[1], CTX, 0, 1);
     qz_model_info info;
     assert(c && qz_max_ctx(c) == CTX && !qz_model_info_get(c, &info));

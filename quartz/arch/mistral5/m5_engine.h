@@ -181,6 +181,26 @@ struct engine_card : buffers {
     q8_matrix embedding{}, head{};
     const float * head_read = nullptr, * head_norm = nullptr;
     ref_layer layers[NLA]{};
+    std::vector<int> table; // host mirror for R1 taps and MSCHK
+
+    void bind_pages(const std::vector<int> & map) {
+        on();
+        table = map;
+        M5_HIP(hipMemcpy(pages, table.data(), table.size()*sizeof(int), hipMemcpyHostToDevice));
+    }
+
+    // Diagnostics gather a logical prefix in order, coalescing adjacent
+    // physical pages. Never assume a parked prefix is contiguous.
+    template<class F> void runs(int n, F visit) const {
+        for (int a = 0; a < n;) {
+            const int p = table.at(a/PAGE);
+            if (p < 0) throw std::logic_error("unmapped MQA row");
+            int b = a+PAGE;
+            while (b < n && table[b/PAGE] == p+(b-a)/PAGE) b += PAGE;
+            visit(a, p*PAGE, std::min(b,n)-a);
+            a = b;
+        }
+    }
 
     void on() const { M5_HIP(hipSetDevice(dev)); }
 
@@ -196,6 +216,10 @@ struct engine_card : buffers {
             } else M5_HIP(qz_dmalloc(&ptr, bytes, role));
         });
         allocate_workspace(ctx, chunk, mtp, dev);
+        // Standalone R1 and pool-off sessions start with an identity map.
+        std::vector<int> identity(page_count(ctx));
+        for (int i = 0; i < (int)identity.size(); ++i) identity[i] = i;
+        bind_pages(identity);
         std::string prefix;
         auto tensor = [&](const char * suffix, ggml_type type) -> const qz_dev_tensor & {
             const std::string name = prefix + suffix;
@@ -237,8 +261,8 @@ struct engine_card : buffers {
                 l.a = f("ssm_a.weight"); l.norm = f("ssm_norm.weight");
             } else {
                 if (slot >= MQA_LAYERS + mtp) throw std::runtime_error("too many MQA layers");
-                const size_t offset = size_t(slot++) * ctx;
-                l.cache = {keys + offset, values + offset, i == NL ? draft_index : index_keys + offset};
+                const size_t offset = size_t(slot++) * page_count(ctx)*PAGE;
+                l.cache = {keys + offset, values + offset, i == NL ? draft_index : index_keys + offset, pages};
                 l.index_k = q("indexer.attn_k.weight"); l.index_q = q("indexer.attn_q_b.weight");
                 l.k_norm = f("indexer.k_norm.weight"); l.k_bias = f("indexer.k_norm.bias");
                 l.q_norm = f("indexer.q_norm.weight"); l.q_bias = f("indexer.q_norm.bias");
@@ -280,7 +304,7 @@ struct engine_card : buffers {
 
 struct engine {
     hparams hp{};
-    int capacity = 0, chunk_limit = CHUNK;
+    int capacity = 0, chunk_limit = CHUNK, message_start = -1;
     bool mtp = false;
     weights w;
     engine_card card[QZ_NC];
@@ -310,6 +334,9 @@ struct engine {
         qz_gguf g;
         if (!g.open(path) || !parse(g, hp) || !check_tensors(g, hp))
             throw std::runtime_error("invalid Mistral5 GGUF");
+        const int64_t tok = g.key("tokenizer.ggml.tokens");
+        if (tok >= 0) for (int i = 0; i < VOCAB; ++i)
+            if (!strcmp(gguf_get_arr_str(g.ctx, tok, i), "[INST]")) { message_start = i; break; }
         if (mtp && !hp.has_mtp) throw std::runtime_error("MTP requested without blk.40 weights");
         if (qz_ncard != QZ_NC || qz_nphys != QZ_NC || !qz_peer_enable())
             throw std::runtime_error("requires two physical cards and a working link");
@@ -344,15 +371,17 @@ struct engine {
         qz_mem_report(stderr, QZ_NC);
     }
 
-    // Each request starts at position zero. KV rows are overwritten before
-    // first use and the attention kernels see only the current causal prefix.
-    void reset() {
+    // After a restore the blobs replace the cold reset. Neither case
+    // clears KV, since parked entries can still own any physical page.
+    void reset(bool restored = false) {
         for (auto & k : card) {
             k.on();
             M5_HIP(hipMemset(k.control, 0, sizeof(cycle_control)));
             k.cycle_launches = 0;
-            M5_HIP(hipMemset(k.state, 0, GDP_LAYERS * sizeof(*k.state)));
-            M5_HIP(hipMemset(k.history, 0, GDP_LAYERS * sizeof(*k.history)));
+            if (!restored) {
+                M5_HIP(hipMemset(k.state, 0, GDP_LAYERS * sizeof(*k.state)));
+                M5_HIP(hipMemset(k.history, 0, GDP_LAYERS * sizeof(*k.history)));
+            }
             M5_HIP(hipMemset(k.ties, 0, NL*sizeof(router_ties)));
         }
     }

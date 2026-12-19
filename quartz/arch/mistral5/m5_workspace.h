@@ -58,6 +58,11 @@ struct buffers {
     float (*state)[NS] = nullptr, (*history)[NH] = nullptr;
     __half (*keys)[HD] = nullptr, (*values)[HD] = nullptr;
     __half (*index_keys)[IDX_DIM] = nullptr, (*draft_index)[IDX_DIM] = nullptr;
+    int * pages = nullptr;
+    uint8_t * carry = nullptr;
+    // The fast last chunk computes its prediction and the snapshot
+    // preceding that prediction together. Both fit the weight pool slack.
+    float (*final_state)[NS] = nullptr, (*final_history)[NH] = nullptr;
     router_ties * ties = nullptr;
     unsigned char * arena = nullptr;
 
@@ -172,7 +177,12 @@ struct buffers {
     // limit. Use first-fit explicitly to consume the loader's unused tail.
     template<class F>
     void visit(int ctx, bool mtp, F f) {
-        const size_t positions = size_t(ctx) * (MQA_LAYERS + mtp);
+        const size_t rows = size_t(page_count(ctx))*PAGE;
+        const size_t positions = rows * (MQA_LAYERS + mtp);
+        f(pages, page_count(ctx), "kv-pages", false);
+        f(carry, 1, "gdp-carry", false);
+        f(final_state, GDP_LAYERS, "gdp-final-state", false);
+        f(final_history, GDP_LAYERS, "gdp-final-history", false);
         f(device_layers, NL + mtp, "cycle-layers", false);
         f(control, 1, "cycle-control", false);
         f(state, GDP_LAYERS, "gdp-state", false);
@@ -180,8 +190,8 @@ struct buffers {
         f(ties, NL, "router-ties", false);
         f(keys, positions, "keys-f16", false);
         f(values, positions, "values-f16", false);
-        f(index_keys, size_t(ctx)*MQA_LAYERS, "index-keys-f16", false);
-        if (mtp) f(draft_index, ctx, "mtp-index-keys-f16", ctx*sizeof(*draft_index) <= QZ_ARENA_CHUNK);
+        f(index_keys, rows*MQA_LAYERS, "index-keys-f16", false);
+        if (mtp) f(draft_index, rows, "mtp-index-keys-f16", rows*sizeof(*draft_index) <= QZ_ARENA_CHUNK);
     }
 
     // A small chunk should also shrink the physical allocation. Avoid
