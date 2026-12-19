@@ -23,6 +23,24 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+#include "llamafile/sgemm.h"
+#include "tiled/tiled.h"
+
+// The P0 shared library dispatches batches to different accumulation
+// trees. Decline those three optional paths in this executable only
+// (-rdynamic) so ggml uses its one-token vec_dot and quantization code.
+// The headers above check these hooks against the pinned CPU build.
+extern "C" bool llamafile_sgemm(const ggml_compute_params *, int64_t, int64_t, int64_t,
+                                const void *, int64_t, const void *, int64_t, void *, int64_t,
+                                int, int, int) { return false; }
+extern "C" bool ggml_compute_forward_mul_mat_tiled(const ggml_compute_params *, ggml_tensor *) {
+    return false;
+}
+extern "C" bool ggml_compute_forward_mul_mat_id_tiled(const ggml_compute_params *, ggml_tensor *,
+                                                      int64_t, int64_t, const int32_t *, char *) {
+    return false;
+}
+
 namespace cpu_tp2 {
 namespace order = m5::order;
 using std::string;
@@ -178,6 +196,73 @@ struct tp2 {
     }
 };
 
+// Match the padded GGML gated-delta input and output layouts, including
+// the appended [head][value][key] state. Only the third step's output
+// is read. The CPU independently solves the triangular system row-wise.
+inline void wy_prefill(tensor * dst, int ith, int nth, void *) {
+    static_assert(order::gdp_prefill == order::kind::wy_f32);
+    constexpr int B = order::wy_tokens, L = R*B;
+    const int rows = (dst->ne[1]-K)/R;
+    auto dot = [](const float * a, const float * b) {
+        static_assert(order::wy_chains == 2);
+        float p[order::wy_chains] = {};
+        for (int j = 0; j < K; ++j) p[j%2] = std::fma(a[j], b[j], p[j%2]);
+        return p[0]+p[1];
+    };
+    auto * out = ggml_get_data_f32(dst);
+    for (int h = ith; h < H; h += nth) {
+        float * state = out + rows*R*H*K + h*K*K;
+        std::memcpy(state, ggml_get_data_f32(dst->src[5])+h*K*K, K*K*sizeof(float));
+        for (int base = 0; base < rows; base += B) {
+            const int n = std::min(B, rows-base);
+            auto input = [&](int op, int i) {
+                const auto * p = dst->src[op];
+                return (const float *) ((const char *) p->data + h*p->nb[1] + (base*R+i)*p->nb[2]);
+            };
+            float decay[B], w[L][K], u[L][V], d[L][V];
+            for (int t = 0; t < n; ++t) decay[t] = std::exp(*input(3, t*R));
+            auto product = [&](int begin, int end) {
+                float a = 1.f;
+                for (int t = begin; t <= end; ++t) a *= decay[t];
+                return a;
+            };
+            for (int i = 0; i < n*R; ++i) {
+                const auto * key = input(1, i);
+                const float beta = *input(4, i);
+                const float a = beta * product(0, i/R);
+                for (int k = 0; k < K; ++k) w[i][k] = key[k] * a;
+                for (int v = 0; v < V; ++v) u[i][v] = input(2, i)[v] * beta;
+                for (int j = 0; j < i; ++j) {
+                    const float g = dot(key, input(1, j)) * product(j/R+1, i/R);
+                    const float b = -beta*g;
+                    for (int k = 0; k < K; ++k) w[i][k] = std::fma(b, w[j][k], w[i][k]);
+                    for (int v = 0; v < V; ++v) u[i][v] = std::fma(b, u[j][v], u[i][v]);
+                }
+                for (int v = 0; v < V; ++v) d[i][v] = u[i][v] - dot(w[i], state+v*K);
+            }
+            for (int t = 0; t < n; ++t) {
+                const int step = (t+1)*R-1;
+                auto * y = out + ((base*R+step)*H+h)*K;
+                const float * q = input(0, step);
+                for (int v = 0; v < V; ++v) y[v] = product(0,t) * dot(q, state+v*K);
+                for (int j = 0; j <= step; ++j) {
+                    const float g = dot(q, input(1,j)) * product(j/R+1,t);
+                    for (int v = 0; v < V; ++v) y[v] = std::fma(g, d[j][v], y[v]);
+                }
+                for (int v = 0; v < V; ++v) y[v] *= 1.f/std::sqrt(float(K));
+            }
+            const float scale = product(0, n-1);
+            for (int k = 0; k < V*K; ++k) state[k] *= scale;
+            for (int j = 0; j < n*R; ++j) {
+                const float a = product(j/R+1,n-1);
+                for (int v = 0; v < V; ++v)
+                    for (int k = 0; k < K; ++k)
+                        state[v*K+k] = std::fma(input(1,j)[k]*a, d[j][v], state[v*K+k]);
+            }
+        }
+    }
+}
+
 // One block at a time. The caller supplies the starting GDP state and
 // history, and provides either a saved cache prefix or a causal batch.
 struct block_graph {
@@ -221,7 +306,7 @@ struct block_graph {
 
     struct recurrent { tensor * heads, * history, * state; };
 
-    recurrent gdp(tensor * x, tensor * history, tensor * state) {
+    recurrent gdp(tensor * x, tensor * history, tensor * state, int prefill = 0) {
         static_assert(order::cpu<order::conv, order::state_dot>);
         auto * qkv = ggml_concat(ctx, mm("attn_q.weight", x), mm("attn_k.weight", x), 0);
         qkv = ggml_concat(ctx, qkv, mm("attn_v.weight", x), 0);
@@ -253,9 +338,33 @@ struct block_graph {
         v = ggml_reshape_3d(ctx, v, K, H, R*tokens);
         beta = ggml_reshape_3d(ctx, beta, 1, H, R*tokens);
         g = ggml_reshape_3d(ctx, g, 1, H, R*tokens);
-        auto * out = ggml_gated_delta_net_ext(ctx, q, k, v, g, beta, state, nullptr, nullptr, nullptr, nullptr, false);
-        auto * next = ggml_view_3d(ctx, out, K, V, H, K*sizeof(float), K*K*sizeof(float), R*tokens*H*K*sizeof(float));
-        auto * last = ggml_view_3d(ctx, out, V, H, tokens, K*sizeof(float), R*H*K*sizeof(float), (R - 1)*H*K*sizeof(float));
+        // Chunk only the prompt. Pass its exact final state into the
+        // unchanged sequential GGML recurrence for forced decode rows.
+        auto outputs = [&](tensor * out, int n) {
+            return ggml_view_3d(ctx, out, V, H, n, K*sizeof(float), R*H*K*sizeof(float), (R-1)*H*K*sizeof(float));
+        };
+        auto appended = [&](tensor * out, int n) {
+            return ggml_view_3d(ctx, out, K, K, H, K*sizeof(float), K*K*sizeof(float), R*n*H*K*sizeof(float));
+        };
+        tensor * last = nullptr;
+        if (prefill) {
+            tensor * args[] = {q, k, v, g, beta, state};
+            auto * out = ggml_custom_4d(ctx, GGML_TYPE_F32, K*H, R*prefill+K, 1, 1, args, 6,
+                                        wy_prefill, GGML_N_TASKS_MAX, nullptr);
+            last = outputs(out, prefill);
+            state = appended(out, prefill);
+        }
+        if (tokens > prefill) {
+            const int n = tokens-prefill;
+            auto rest = [&](tensor * t) {
+                return ggml_view_3d(ctx, t, t->ne[0], H, R*n, t->nb[1], t->nb[2], R*prefill*t->nb[2]);
+            };
+            auto * out = ggml_gated_delta_net_ext(ctx, rest(q), rest(k), rest(v), rest(g), rest(beta),
+                                                  state, nullptr, nullptr, nullptr, nullptr, false);
+            last = last ? ggml_concat(ctx, last, outputs(out,n), 2) : outputs(out,n);
+            state = appended(out,n);
+        }
+        auto * next = ggml_view_3d(ctx, state, K, V, H, K*sizeof(float), K*K*sizeof(float), 0);
         auto * gate = ggml_silu(ctx, mm("attn_gate.weight", x));
         auto * gated = ggml_mul(ctx, ggml_cont_2d(ctx, last, V*H, tokens), gate);
         auto * norm = ggml_rms_norm(ctx, ggml_reshape_3d(ctx, gated, V, H, tokens), 1e-5f);

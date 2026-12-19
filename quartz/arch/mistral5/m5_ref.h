@@ -58,14 +58,23 @@ inline void engine_card::mqa(const ref_layer & l, int pos, float eps) {
     quantize(b->heads, LOCAL_Q * HD);
 }
 
-inline void ref_gdp_row(activations * b, const ref_layer & l, const hparams & hp) {
+inline void ref_gdp_prepare(activations * b, const ref_layer & l, const hparams & hp) {
     ref_conv<<<(1 + 2 * R) * HEADS, STATE>>>(b->qkv, l.conv, l.history, b->mixed);
     ref_silu<<<(1 + R) * HEADS, STATE>>>(b->mixed);
     ref_silu<<<R * HEADS, V>>>(b->mixed + QK);
     ref_norm<<<(1 + R) * HEADS, WAVE>>>(b->mixed, b->mixed, STATE, 1e-6f, nullptr);
     ref_beta<<<R, HEADS>>>(b->beta);
     ref_decay<<<1, HEADS>>>(b->alpha, l.dt, l.a, hp.ssm_decay_min);
+}
 
+inline void ref_gdp_finish(activations * b, const ref_layer & l, const hparams & hp) {
+    ref_silu<<<HEADS, V>>>(b->gate);
+    ref_gate<<<HEADS, V>>>(b->output, b->gate);
+    ref_norm<<<HEADS, WAVE>>>(b->output, b->output, V, hp.rms_eps, l.norm);
+}
+
+inline void ref_gdp_row(activations * b, const ref_layer & l, const hparams & hp) {
+    ref_gdp_prepare(b, l, hp);
     // llama.cpp pads V to 128. Its upper 64 columns start at zero and
     // remain zero, so the active state is stored directly in tap order.
     float * state = l.state;
@@ -73,9 +82,7 @@ inline void ref_gdp_row(activations * b, const ref_layer & l, const hparams & hp
     for (int u = 0; u < R; ++u)
         ref_delta<<<HEADS, V>>>(state, b->mixed + (u + 1) * Q, b->mixed + QK + u * VO, b->beta + u * HEADS);
     ref_query<<<HEADS, V>>>(state, b->mixed, b->output);
-    ref_silu<<<HEADS, V>>>(b->gate);
-    ref_gate<<<HEADS, V>>>(b->output, b->gate);
-    ref_norm<<<HEADS, WAVE>>>(b->output, b->output, V, hp.rms_eps, l.norm);
+    ref_gdp_finish(b, l, hp);
 }
 
 inline void engine_card::gdp(const ref_layer & l, const hparams & hp) {
@@ -198,12 +205,12 @@ struct ref_engine : engine {
 
     // Both snapshots use exactly the same joined layout. Capture the old
     // history and state before the mixer overwrites them in place.
-    void recurrent_taps(int row, int i, bool before) {
+    void recurrent_taps(int row, int i, bool before, bool snapshot = false) {
         std::vector<float> state(2 * NS), history(2 * NH), local(NH);
         for (int c = 0; c < 2; ++c) {
             card[c].on();
-            M5_HIP(hipMemcpy(state.data() + c * NS, card[c].layers[i].state, NS * sizeof(float), hipMemcpyDeviceToHost));
-            M5_HIP(hipMemcpy(local.data(), card[c].layers[i].history, NH * sizeof(float), hipMemcpyDeviceToHost));
+            M5_HIP(hipMemcpy(state.data() + c * NS, snapshot ? card[c].gdp_snapshot : card[c].layers[i].state, NS * sizeof(float), hipMemcpyDeviceToHost));
+            M5_HIP(hipMemcpy(local.data(), snapshot ? card[c].gdp_snapshot + NS : card[c].layers[i].history, NH * sizeof(float), hipMemcpyDeviceToHost));
             // Time major, join the two halves of each Q, K0..2, V0..2 separately.
             for (int t = 0; t < CONV - 1; ++t) {
                 int offset = t * CHANNELS;
@@ -320,3 +327,106 @@ struct ref_engine : engine {
 };
 
 #undef M5_HIP
+
+// R1 chunk oracle. Use the original row kernels for convolution, Q/K
+// normalization, scalar controls and gating. Solve one right-hand side
+// per thread, then materialize the state in global memory at every group.
+__global__ void ref_gdp_inputs(const activations * rows, gdp_input (*out)[HEADS]) {
+    const auto & b = rows[blockIdx.y];
+    const int h = blockIdx.x, d = threadIdx.x;
+    auto & a = out[blockIdx.y][h];
+    for (int r = 0; r <= R; ++r)
+        a.x[r][d] = b.mixed[(r == R ? 0 : r+1)*Q + h*STATE+d];
+    if (d < V) for (int r = 0; r < R; ++r) a.v[r][d] = b.mixed[QK+r*VO+h*V+d];
+    if (d < R) a.beta[d] = b.beta[d*HEADS+h];
+    if (!d) a.decay = b.alpha[h];
+}
+
+__device__ inline float ref_wy_dot(const float * x, int sx, const float * y, int sy) {
+    static_assert(order::wy_chains == 2);
+    float even = 0, odd = 0;
+    for (int d = 0; d < STATE; d += 2) {
+        even = fmaf(x[d*sx], y[d*sy], even);
+        odd = fmaf(x[(d+1)*sx], y[(d+1)*sy], odd);
+    }
+    return even+odd;
+}
+
+__global__ void ref_wy_factors(const gdp_input (*x)[HEADS], int n, wy_tile<WY> (*tiles)[HEADS]) {
+    static_assert(order::gdp_prefill == order::kind::wy_f32);
+    constexpr int L = WY*R;
+    __shared__ float lower[L][L];
+    const int h = blockIdx.x, base = blockIdx.y*WY, d = threadIdx.x;
+    const int count = min(n-base, WY);
+    auto & f = tiles[blockIdx.y][h];
+    auto product = [&](int start, int stop) {
+        float z = 1.f;
+        for (int t = start; t < stop; ++t) z *= x[base+t][h].decay;
+        return z;
+    };
+    if (d < count) f.prefix[d] = product(0, d+1);
+    for (int pair = d; pair < count*4*L; pair += blockDim.x) {
+        const int t = pair / (4*L), r = (pair/L)%4, j = pair%L;
+        if (j >= t*R+r) continue;
+        const auto & row = x[base+t][h];
+        const float dot = ref_wy_dot(row.x[r], 1, x[base+j/R][h].x[j%R], 1);
+        const float coeff = dot * product(j/R+1, t+1);
+        if (r == R) f.qk[j][t] = coeff;
+        else lower[t*R+r][j] = -row.beta[r] * coeff;
+    }
+    __syncthreads();
+    if (d >= STATE+V) return;
+    float solved[L];
+    for (int t = 0; t < count; ++t) {
+        const auto & a = x[base+t][h];
+        if (d < STATE) f.wq[d][L+t] = a.x[R][d];
+        for (int r = 0; r < R; ++r) {
+            const int i = t*R+r;
+            float v;
+            if (d < STATE) {
+                f.kt[i][d] = a.x[r][d] * product(t+1, count);
+                v = (a.beta[r] * product(0, t+1)) * a.x[r][d];
+            } else v = a.beta[r] * a.v[r][d-STATE];
+            for (int j = 0; j < i; ++j) v = fmaf(lower[i][j], solved[j], v);
+            solved[i] = v;
+            if (d < STATE) f.wq[d][i] = v;
+            else f.u[d-STATE][i] = v;
+        }
+    }
+}
+
+__global__ void ref_wy_step(const wy_tile<WY> * tile, float * state, activations * rows,
+                            int count, int base, bool commit) {
+    __shared__ float diff[R*WY], incoming[STATE];
+    const int h = blockIdx.x, v = blockIdx.y, i = threadIdx.x;
+    const auto & f = tile[h];
+    float * col = state + h*STATE*V+v;
+    incoming[i] = col[i*V];
+    __syncthreads();
+    if (i < R*count)
+        diff[i] = f.u[v][i] - ref_wy_dot(incoming, 1, &f.wq[0][i], 4*WY);
+    __syncthreads();
+    if (i < count && base+i >= 0) {
+        float y = f.prefix[i] * ref_wy_dot(incoming, 1, &f.wq[0][R*WY+i], 4*WY);
+        for (int j = 0; j < (i+1)*R; ++j) y = fmaf(f.qk[j][i], diff[j], y);
+        rows[base+i].output[h*V+v] = y * (1.f / sqrtf(float(STATE)));
+    }
+    if (commit) {
+        float z = incoming[i] * f.prefix[count-1];
+        for (int j = 0; j < count*R; ++j) z = fmaf(f.kt[j][i], diff[j], z);
+        col[i*V] = z;
+    }
+}
+
+inline void ref_gdp_chunk(engine_card & k, const ref_layer & l, const hparams & hp,
+                          int m, int skip, bool last) {
+    for (int t = 0; t < m; ++t) ref_gdp_prepare(k.rows+t, l, hp);
+    ref_gdp_inputs<<<dim3(HEADS, m), STATE>>>(k.rows, k.gdp_rows+skip);
+    const int n = m+skip;
+    ref_wy_factors<<<dim3(HEADS, (n+WY-1)/WY), 256>>>(k.gdp_rows, n, k.wy);
+    for (int t = 0; t < n; t += WY) {
+        const int len = std::min(n-t, WY);
+        ref_wy_step<<<dim3(HEADS, V), STATE>>>(k.wy[t/WY], l.state, k.rows, len, t-skip, last || len == WY);
+    }
+    for (int t = 0; t < m; ++t) ref_gdp_finish(k.rows+t, l, hp);
+}

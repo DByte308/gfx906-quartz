@@ -6,6 +6,18 @@ static_assert(QZ_NC == 2, "R1 currently implements TP2");
 constexpr int CHUNK = 2048, MQA_LAYERS = 8, GDP_LAYERS = NL - MQA_LAYERS;
 constexpr int NS = HEADS * STATE * V, NH = (CONV - 1) * CHANNELS;
 
+// GDP scan storage is local to each card. Keep the prepared rows of an
+// unfinished WY group per layer. Its state is committed only on completion
+// or at the end of prefill, immediately before sequential decoding.
+struct gdp_input {
+    float x[R + 1][STATE], v[R][V], beta[R], decay;
+};
+template<int B> struct alignas(16) wy_tile {
+    float wq[STATE][4*B], kt[R*B][STATE], u[V][R*B], qk[R*B][B], prefix[B];
+};
+constexpr int WY = order::wy_tokens;
+struct gdp_tail { gdp_input rows[WY-1][HEADS]; };
+
 inline void ref_check(hipError_t error, const char * call) {
     if (error != hipSuccess) throw std::runtime_error(std::string(call) + ": " + hipGetErrorString(error));
 }
@@ -20,6 +32,7 @@ struct ref_layer {
     q8_matrix q, k, v, gate, alpha, beta, out, up, down;
     const float * conv, * dt, * a, * norm;
     float * state, * history;
+    gdp_tail * pending;
     ref_kv cache;
     q8_matrix index_k, index_q;
     const float * k_norm, * k_bias, * q_norm, * q_bias, * index_proj;
@@ -52,6 +65,10 @@ struct buffers {
     int * gemm_checks = nullptr;
     static constexpr int max_checks = 512;
     exchange_row * exchange = nullptr;
+    gdp_input (*gdp_rows)[HEADS] = nullptr;
+    wy_tile<WY> (*wy)[HEADS] = nullptr;
+    gdp_tail * tails = nullptr;
+    float * gdp_snapshot = nullptr;
     float (*state)[NS] = nullptr, (*history)[NH] = nullptr;
     __half (*keys)[HD] = nullptr, (*values)[HD] = nullptr, (*index_keys)[IDX_DIM] = nullptr;
     float * scores = nullptr, * index_scores = nullptr, * logits = nullptr;
@@ -71,6 +88,10 @@ struct buffers {
         f(packed, n, "gemm-q8");
         f(gemm_checks, max_checks, "gemm-checks");
         f(exchange, n, "exchange");
+        f(gdp_rows, n + WY-1, "gdp-input");
+        f(wy, (n + 2*(WY-1)) / WY, "gdp-wy");
+        f(tails, GDP_LAYERS, "gdp-tail");
+        f(gdp_snapshot, NS + NH, "gdp-snapshot");
         f(state, GDP_LAYERS, "gdp-state");
         f(history, GDP_LAYERS, "conv-history");
         f(keys, positions, "keys-f16");
@@ -189,6 +210,7 @@ struct engine_card : buffers {
             const auto & layout = hp.layers[i];
             if (layout.recurrent()) {
                 if (gdp_slot >= GDP_LAYERS) throw std::runtime_error("too many GDP layers");
+                l.pending = tails + gdp_slot;
                 l.state = state[gdp_slot];
                 l.history = history[gdp_slot++];
                 l.gate = q("attn_gate.weight");

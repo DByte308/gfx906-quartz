@@ -1,9 +1,11 @@
 /* Independent block oracle for the P0 llama.cpp CPU build (574eca8).
    p0=$HOME/projects/mxfp4-mi50/build/nemo/model/p0
-   g++ -O2 -std=c++17 -ffp-contract=off -I"$p0/llama/ggml/include" tests/mistral5/r1_replay.cpp \
+   g++ -O2 -std=c++17 -ffp-contract=off -rdynamic -I"$p0/llama/ggml/include" -I"$p0/llama/ggml/src/ggml-cpu" tests/mistral5/r1_replay.cpp \
        -L"$p0/cpu/bin" -Wl,-rpath,"$p0/cpu/bin" -lggml-cpu -lggml-base -o build/r1_replay
-   build/r1_replay model.gguf /path/to/QZ_M5_TAP [--qa0 | --boundary | --whole-block0]
+   build/r1_replay model.gguf /path/to/QZ_M5_TAP [--gdp | --qa0 | --boundary | --whole-block0]
 
+   --gdp checks all 29 rows of every qa0 GDP block using the taps from
+   QZ_M5_GDP_MODE=r1 QZ_M5_GDP_TAP=1 QZ_M5_TAP=dir r1_run model.gguf qa0.i32
    Default: the three short prompts. --qa0 replays qa0 rows 0 through 8.
    With --boundary, replay all nine
    boundary decisions, including the six sparse rows.
@@ -20,8 +22,8 @@ struct replay : block_graph {
     int layer, length;
     vector<std::pair<string, tensor *>> checks;
 
-    replay(const model & file, const string & row, int i, int length, bool control = false)
-        : block_graph(file, i, 1, 32u << 20, control), prefix(row), layer(i), length(length) {}
+    replay(const model & file, const string & row, int i, int length, bool control = false, int n = 1)
+        : block_graph(file, i, n, (n == 1 ? 32u : 192u) << 20, control), prefix(row), layer(i), length(length) {}
 
     string path(const string & name, int i) const {
         return prefix + name + (i < 0 ? "" : "-" + to_string(i));
@@ -129,10 +131,36 @@ struct replay : block_graph {
         auto * graph = ggml_new_graph_custom(ctx, 512, false);
         if (result) ggml_build_forward_expand(graph, result);
         else for (auto & item : checks) ggml_build_forward_expand(graph, item.second);
-        if (ggml_graph_compute_with_ctx(ctx, graph, 1) != GGML_STATUS_SUCCESS)
+        if (ggml_graph_compute_with_ctx(ctx, graph, tokens > 1 ? 10 : 1) != GGML_STATUS_SUCCESS)
             throw std::runtime_error("ggml CPU graph failed");
         if (result) return;
         for (auto & [name, t] : checks) verify(name, t);
+    }
+
+    void chunk() {
+        // Full TP2 input at the start of the prompt. Build every row
+        // independently of the GPU's projections, factors and state.
+        auto * raw = input("gdp_in", D, 3, tokens);
+        auto * streams = ggml_cont_2d(ctx, ggml_permute(ctx, raw, 1, 0, 2, 3), 3, D*tokens);
+        auto * x = read(streams, "hc_attn_read.weight", "attn_norm.weight");
+        auto * history = ggml_set_zero(ggml_new_tensor_2d(ctx, GGML_TYPE_F32, C, 3));
+        auto * state = ggml_set_zero(ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, K, H));
+        auto result = gdp(x, history, state, tokens);
+        check("conv_input", result.history);
+        check("new_state", result.state);
+        check("gdp_heads", result.heads);
+        auto * shortcut = find("hc_moe_read.weight") ?
+            read(streams, "hc_moe_read.weight", "ffn_pre_exp_norm.weight") : nullptr;
+        auto * attn = split.project(w("attn_output.weight"), result.heads, true);
+        streams = write(streams, "hc_attn_mix.weight", "hc_attn_write.weight", attn);
+        if (find("ffn_norm.weight")) {
+            x = read(streams, "hc_ffn_read.weight", "ffn_norm.weight");
+            auto * ff = shortcut ? moe(x, shortcut).update :
+                split.project(w("ffn_down.weight"), activate(mm("ffn_up.weight", x)));
+            streams = write(streams, "hc_ffn_mix.weight", "hc_ffn_write.weight", ff);
+        }
+        check("gdp_out", ggml_permute(ctx, ggml_reshape_3d(ctx, streams, 3, D, tokens), 1, 0, 2, 3));
+        run();
     }
 
     void execute() {
@@ -166,11 +194,12 @@ struct replay : block_graph {
 } // namespace
 
 int main(int argc, char ** argv) {
+    const bool gdp = argc == 4 && !std::strcmp(argv[3], "--gdp");
     const bool qa0 = argc == 4 && !std::strcmp(argv[3], "--qa0");
     const bool control = argc == 4 && !std::strcmp(argv[3], "--whole-block0");
     const bool boundary = argc == 4 && !std::strcmp(argv[3], "--boundary");
-    if (argc < 3 || argc > 4 || (argc == 4 && !control && !boundary && !qa0)) {
-        std::fprintf(stderr, "usage: r1_replay model.gguf tap-dir [--qa0 | --boundary | --whole-block0]\n");
+    if (argc < 3 || argc > 4 || (argc == 4 && !control && !boundary && !qa0 && !gdp)) {
+        std::fprintf(stderr, "usage: r1_replay model.gguf tap-dir [--gdp | --qa0 | --boundary | --whole-block0]\n");
         return 2;
     }
     try {
@@ -178,6 +207,18 @@ int main(int argc, char ** argv) {
         ggml_cpu_init();
         model file(argv[1]);
         int blocks = 0, heads = 0;
+        if (gdp) {
+            for (int i = 0; i < 40; ++i) {
+                replay r(file, string(argv[2]) + "/qa0.0.", i, 29, false, 29);
+                if (!r.find("ssm_conv1d.weight")) continue;
+                r.chunk();
+                ++blocks;
+            }
+            if (blocks != 32) throw mismatch("expected 32 GDP blocks");
+            std::printf("PASS %d GDP blocks, 29 rows, all heads, histories, states and residuals bit-exact in %.3f s\n",
+                        blocks, std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
+            return 0;
+        }
         for (string prompt : {"qa0", "qa1", "code", "boundary"}) {
             if ((prompt == "boundary") != boundary || (qa0 && prompt != "qa0")) continue;
             for (int row = 0; row < 9; ++row) {

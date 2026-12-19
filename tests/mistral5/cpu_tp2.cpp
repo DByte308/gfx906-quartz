@@ -5,29 +5,12 @@
        -L"$p0/cpu/bin" -Wl,-rpath,"$p0/cpu/bin" -lggml-cpu -lggml-base -o build/cpu_tp2
    timeout -k 3s 275s build/cpu_tp2 model.gguf ~/quartz-ref/mistral5/r0 taps boundary
 
+   Use --chunk for a WY prompt followed by sequential decisions.
    One prompt per process. Each block consumes the full causal history
    in one CPU graph, retaining only its output streams for the next block.
    The only inputs to inference are the GGUF and the two ID files.
 */
 #include "cpu_tp2.h"
-#include "llamafile/sgemm.h"
-#include "tiled/tiled.h"
-
-// The P0 shared library dispatches batches to different accumulation
-// trees. Decline those three optional paths in this executable only
-// (-rdynamic) so ggml uses its one-token vec_dot and quantization code.
-// The headers above check these hooks against the pinned CPU build.
-extern "C" bool llamafile_sgemm(const ggml_compute_params *, int64_t, int64_t, int64_t,
-                                const void *, int64_t, const void *, int64_t, void *, int64_t,
-                                int, int, int) { return false; }
-extern "C" bool ggml_compute_forward_mul_mat_tiled(const ggml_compute_params *, ggml_tensor *) {
-    return false;
-}
-extern "C" bool ggml_compute_forward_mul_mat_id_tiled(const ggml_compute_params *, ggml_tensor *,
-                                                      int64_t, int64_t, const int32_t *, char *) {
-    return false;
-}
-
 namespace {
 using namespace cpu_tp2;
 namespace fs = std::filesystem;
@@ -106,7 +89,7 @@ struct forward : block_graph {
         return attention(x, cache(mm("attn_k.weight", x)), cache(mm("attn_v.weight", x)), mask);
     }
 
-    void layer(vector<float> & data, const vector<int32_t> & ids, bool first) {
+    void layer(vector<float> & data, const vector<int32_t> & ids, bool first, int prefill) {
         auto * streams = first ? embed(ids) : ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 3, D*tokens);
         if (!first) std::memcpy(streams->data, data.data(), ggml_nbytes(streams));
         auto * x = read(streams, "hc_attn_read.weight", "attn_norm.weight");
@@ -116,7 +99,7 @@ struct forward : block_graph {
         if (find("ssm_conv1d.weight")) {
             auto * history = ggml_set_zero(ggml_new_tensor_2d(ctx, GGML_TYPE_F32, C, 3));
             auto * state = ggml_set_zero(ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, K, H));
-            heads = gdp(x, history, state).heads;
+            heads = gdp(x, history, state, prefill).heads;
         } else {
             heads = mqa(x);
         }
@@ -143,7 +126,7 @@ struct forward : block_graph {
     }
 };
 
-vector<float> infer(const model & file, const fs::path & root, const prompt & p) {
+vector<float> infer(const model & file, const fs::path & root, const prompt & p, bool chunk) {
     auto ids = load<int32_t>(root / (p.name + ".i32"), p.inputs);
     auto force = load<int32_t>(root / (p.name + ".force"), p.forced);
     // Decision 0 follows the prompt. The last prediction is never an input.
@@ -151,7 +134,7 @@ vector<float> infer(const model & file, const fs::path & root, const prompt & p)
     for (int id : ids) if (id < 0 || id >= VOCAB) throw std::runtime_error("invalid token ID");
     vector<float> data(3*D*ids.size());
     for (int i = 0; i < LAYERS; ++i)
-        forward(file, i, ids.size()).layer(data, ids, i == 0);
+        forward(file, i, ids.size()).layer(data, ids, i == 0, chunk ? p.inputs : 0);
     return forward(file, -1, p.rows).head(data);
 }
 
@@ -186,15 +169,16 @@ bool compare(const vector<float> & logits, const fs::path & taps, const prompt &
 } // namespace
 
 int main(int argc, char ** argv) {
-    if (argc != 5) {
-        std::fprintf(stderr, "usage: cpu_tp2 model.gguf id-dir tap-dir qa0|qa1|code|boundary\n");
+    const bool chunk = argc == 6 && !std::strcmp(argv[5], "--chunk");
+    if (argc != 5 && !chunk) {
+        std::fprintf(stderr, "usage: cpu_tp2 model.gguf id-dir tap-dir qa0|qa1|code|boundary [--chunk]\n");
         return 2;
     }
     try {
         const auto start = std::chrono::steady_clock::now();
         ggml_cpu_init();
         const auto p = lookup(argv[4]);
-        auto logits = infer(model(argv[1]), argv[2], p);
+        auto logits = infer(model(argv[1]), argv[2], p, chunk);
         bool ok = compare(logits, argv[3], p);
         std::printf("Elapsed %.3f s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
         return ok ? 0 : 1;

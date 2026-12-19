@@ -4,7 +4,7 @@
 #pragma once
 
 namespace m5::order {
-enum class kind { llama_cpu, block32_fma };
+enum class kind { llama_cpu, block32_fma, wy_f32 };
 
 // pf_gemm and pf_gemm_sm visit K in ascending 32-element blocks. Sum
 // each signed byte dot exactly, multiply the two widened half scales,
@@ -20,7 +20,13 @@ inline constexpr kind hc_read        = kind::llama_cpu;
 inline constexpr kind hc_write       = kind::llama_cpu;
 inline constexpr kind rms_sum        = kind::llama_cpu;
 inline constexpr kind conv           = kind::llama_cpu;
-inline constexpr kind state_dot      = kind::llama_cpu;  // GDP delta and query
+inline constexpr kind state_dot      = kind::llama_cpu;  // sequential decode
+// Prompt-wide WY groups, including across driver chunk boundaries.
+// FP32 products of decays in time order. Dots add the even and
+// odd FMA chains once. Triangular solves, output and state updates
+// visit the three steps per token in increasing order, one FMA per step.
+inline constexpr kind gdp_prefill    = kind::wy_f32;
+inline constexpr int wy_tokens = 8, wy_chains = 2;
 inline constexpr kind layer_norm     = kind::llama_cpu;
 inline constexpr kind index_proj     = kind::llama_cpu;
 inline constexpr kind index_dot      = kind::llama_cpu;
