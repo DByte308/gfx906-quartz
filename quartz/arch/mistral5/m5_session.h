@@ -33,7 +33,7 @@ inline void context::store_init() {
     // HC streams start afresh at each embedding. GDP history includes
     // every convolved row. Its recurrent plane stops at the last complete
     // WY group, so an unaligned cut also needs the prepared remainder.
-    std::vector<qz_blob> blobs(mtp_hidden); // reserved index, no MTP forward yet
+    std::vector<qz_blob> blobs(mtp_hidden + int(e.mtp));
     hipStream_t streams[QZ_NC]{};
     for (int c = 0; c < QZ_NC; ++c) {
         auto & k = e.card[c];
@@ -46,6 +46,7 @@ inline void context::store_init() {
         add(conv_history, k.history, k.mid_history, GDP_LAYERS);
         add(wy_pending, k.tails, k.mid_tails, GDP_LAYERS);
         add(wy_count, k.carry, k.mid_carry, 1);
+        if (e.mtp) add(mtp_hidden, k.mtp_hidden, k.mtp_hidden+D, D);
     }
     prefix.init(blobs, 6, streams, QZ_NC);
     size_t fixed = 0;
@@ -167,7 +168,7 @@ inline int context::prompt_rows(const int32_t * prompt, int n, int max_new, qz_s
         // Recompute it with the sequential cycle, including when a new
         // user message follows it. The next WY group starts after it.
         if (carry == decode_claim) {
-            next = decode_token(e, prompt[a], a, 0);
+            next = decode_one(e, prompt[a], a, 0);
             ++st.prefill_cycles;
             ++a;
             if (mid >= 0) --mid;
@@ -232,6 +233,7 @@ inline int context::prompt_rows(const int32_t * prompt, int n, int max_new, qz_s
             // pcache queued the P-1 copies first on these same streams.
             for (auto & k : e.card) {
                 k.on();
+                if (e.mtp) copy_hidden(k.mtp_hidden, k.mtp_hidden+2*D);
                 ref_check(hipMemcpyAsync(k.state, k.final_state, GDP_LAYERS*sizeof(*k.state),
                                          hipMemcpyDeviceToDevice), "commit final GDP state");
                 ref_check(hipMemcpyAsync(k.history, k.final_history, GDP_LAYERS*sizeof(*k.history),

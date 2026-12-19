@@ -6,11 +6,11 @@
 constexpr int SMALL_SUM = 4*D;
 struct alignas(128) pair_slot {
     float data[SMALL_SUM];
-    unsigned ready;
+    unsigned ready, draft_ready;
 };
 struct pair_inbox {
     pair_slot slot[2];
-    ref_choice head;
+    ref_choice head, draft_head;
     unsigned fault;
 };
 

@@ -105,6 +105,34 @@ argmax to match (exit 1 for disagreement, 2 for input errors).
 The separate `--gate tp2` comparison with single-device R0 requires
 median cosine ≥ 0.9998. It reports all argmax differences.
 
+## NextN replay
+
+For one cold greedy qa0 request, set `QZ_M5_MTP=1`, `QZ_M5_MSCHK=1` and
+`QZ_M5_MTP_TAP="$taps"`. Request 33 predictions and save the emitted IDs as
+`$taps/qa0.greedy` (33 little-endian int32 values). Use a separate tap
+directory per request. The first eight rounds produce `mtp.0.*` through
+`mtp.7.*`. The two int32s in `token_pos-40` are the token being fed and
+its absolute position. Accepted proposals can leave gaps between rounds.
+
+Build both tools with the commands in their source headers. These checks
+use the P0 CPU library and the unsliced GGUF.
+
+```bash
+timeout -k 3s 275s build/r1_replay "$model" "$taps" --mtp
+timeout -k 3s 275s build/cpu_tp2 "$model" "$r0" "$taps" qa0 --mtp
+```
+
+The block replay starts from R1's previous target hidden and cache
+prefix. The run from IDs recomputes the target, shifts the normalized
+hidden rows by one with a leading zero, and builds the predictor cache
+from position zero. Both check the normalized draft hidden and full
+vocabulary logits bitwise.
+
+For rollback tests, `QZ_M5_TEST_DRAFT=1` supplies the first target winner
+as the proposed token, and `-1` supplies its successor modulo the
+vocabulary size. Both still execute the draft block and verify both
+target rows. Leave the override unset for acceptance measurements.
+
 ## How to interpret a comparison
 
 - In the default strict profile, all 62 target logit files are required.

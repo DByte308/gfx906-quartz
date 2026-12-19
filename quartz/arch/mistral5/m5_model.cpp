@@ -10,10 +10,13 @@ namespace m5 {
 #include "m5_ref.h"
 #include "m5_prefill.h"
 #include "m5_cycle.h"
+#include "m5_mtp.h"
+#include "m5_mtp_check.h"
 
 struct context final : qz_ctx {
     ref_engine e;
     int chunk = CHUNK;
+    int proposals = 0, accepted = 0;
     std::atomic<bool> aborted{false};
     bool failed = false;
     qz_pcache prefix;
@@ -92,7 +95,15 @@ struct context final : qz_ctx {
                 res.yielded = yield_flag.load();
                 return finish(res.yielded ? 5 : -1);
             }
-            int why = 0;
+            // Always expose exactly one committed target row per callback.
+            // Only promote the second row after the first ID survived
+            // stop, length, callback, cancellation and yield checks.
+            proposals = accepted = 0;
+            const bool taps = e.mtp && qz_env_str("QZ_M5_MTP_TAP");
+            const bool check = taps || qz_env_on("QZ_M5_MSCHK");
+            const int force = qz_env_int("QZ_M5_TEST_DRAFT", 0);
+            if (e.mtp) st.dspine = 1;
+            int why = 0, pending = -1;
             std::vector<int32_t> tail;
             while (st.n_gen < max_new) {
                 ++st.decode_tok;
@@ -105,8 +116,24 @@ struct context final : qz_ctx {
                 if (yield_flag.load()) { why = 5; break; }
                 const int pos = n_prompt + st.n_gen - 1;
                 if (!win.grow(seq, pos, 1)) return fail("out of KV pages");
-                next = decode_token(e, next, pos, st.n_gen);
-                ++st.decode_cycles;
+                if (pending >= 0) {
+                    advance_nextn(e, next, pos, true);
+                    next = pending;
+                    pending = -1;
+                    ++accepted;
+                } else if (e.mtp && st.n_gen+2 <= max_new && (!seq.npg || pos+2 <= win.wend)) {
+                    // Never grow or privatize a page just for speculation.
+                    const int tap = taps && proposals < 8 ? proposals : -1;
+                    const auto r = check ? std::make_unique<mtp_check>()->check(e, next, pos, force, tap)
+                                         : launch_mtp(e, next, pos, false, force);
+                    ++proposals;
+                    ++st.decode_cycles;
+                    next = r.first;
+                    if (r.accepted) pending = r.second;
+                } else {
+                    next = decode_one(e, next, pos, st.n_gen);
+                    ++st.decode_cycles;
+                }
                 if (aborted) return finish(2);
             }
             if (!prefix.slots.empty() && !tail.empty()) {

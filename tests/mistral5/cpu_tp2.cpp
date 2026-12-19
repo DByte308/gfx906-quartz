@@ -7,6 +7,8 @@
 
    Use --chunk for WY, online MQA and ordered MXFP4 during prefill.
    Subsequent decisions use the sequential decode orders.
+   --mtp uses the same qa0.greedy and checks eight QZ_M5_MTP_TAP
+   decisions from scratch, including the zero start and predictor K/V.
    --greedy adds the 32 actual decode steps after qa0 prefill. Supply
    qa0.greedy (33 int32 predictions) in tap-dir. Verify every prediction
    against the CPU argmax, including all IDs used as decode inputs.
@@ -154,6 +156,51 @@ vector<float> infer(const model & file, const fs::path & root, const prompt & p,
     return forward(file, -1, p.rows).head(data, chunk);
 }
 
+// Unlike block replay, compute all preceding normalized target rows and
+// every predictor cache entry from token IDs alone. A verifier that
+// accepted a proposal skips one proposal position, never a cache row.
+bool check_nextn(const model & file, const fs::path & root, const fs::path & taps, const prompt & p,
+                 const vector<int32_t> & greedy) {
+    auto ids = load<int32_t>(root/(p.name+".i32"), p.inputs);
+    ids.insert(ids.end(), greedy.begin(), greedy.end()-1);
+    const int n = ids.size();
+    vector<float> data(3*D*n);
+    for (int i = 0; i < LAYERS; ++i) forward(file,i,n).layer(data, ids, i == 0, p.inputs);
+    forward target(file,-1,n);
+    target.split.prefill = p.inputs;
+    auto * streams = ggml_new_tensor_2d(target.ctx, GGML_TYPE_F32, 3, D*n);
+    std::memcpy(streams->data, data.data(), ggml_nbytes(streams));
+    auto * norm = target.read(streams, "hc_head_read.weight", "output_norm.weight");
+    target.run(norm);
+
+    forward draft(file,LAYERS,n);
+    auto * tokens = ggml_new_tensor_1d(draft.ctx, GGML_TYPE_I32, n);
+    std::memcpy(tokens->data, ids.data(), ggml_nbytes(tokens));
+    auto * previous = ggml_set_zero(ggml_new_tensor_2d(draft.ctx, GGML_TYPE_F32, D, n));
+    std::memcpy(ggml_get_data_f32(previous)+D, norm->data, (n-1)*D*sizeof(float));
+    auto * h = draft.nextn(tokens, previous, [&](tensor * x) { return draft.mqa(x, 0); }).hidden;
+    draft.run(h);
+    forward head(file,-1,8);
+    auto * selected = ggml_new_tensor_2d(head.ctx, GGML_TYPE_F32, D, 8);
+    auto path = [&](int t, const char * name) { return taps/("mtp."+to_string(t)+"."+name); };
+    for (int t = 0; t < 8; ++t) {
+        auto meta = load<int32_t>(path(t,"token_pos-40"),2);
+        int pos = meta[1];
+        if (pos < p.inputs || pos >= n || ids[pos] != meta[0]) throw mismatch("NextN input ID");
+        auto * dst = ggml_get_data_f32(selected)+D*t;
+        std::copy_n(ggml_get_data_f32(h)+D*pos, D, dst);
+        if (std::memcmp(dst,load<float>(path(t,"result_norm"),D).data(),D*sizeof(float)))
+            throw mismatch("NextN hidden at "+to_string(pos));
+    }
+    auto * y = head.draft_head(selected);
+    head.run(y);
+    for (int t = 0; t < 8; ++t)
+        if (std::memcmp(ggml_get_data_f32(y)+t*VOCAB,load<float>(path(t,"logits"),VOCAB).data(),VOCAB*sizeof(float)))
+            throw mismatch("NextN logits at round "+to_string(t));
+    std::puts("PASS CPU TP2 from IDs, eight NextN hidden and logit rows bit-exact");
+    return true;
+}
+
 bool compare(const vector<float> & logits, const fs::path & taps, const prompt & p, const vector<int32_t> & greedy) {
     int exact = 0, same_id = 0;
     for (int row = 0; row < p.rows; ++row) {
@@ -187,10 +234,11 @@ bool compare(const vector<float> & logits, const fs::path & taps, const prompt &
 } // namespace
 
 int main(int argc, char ** argv) {
-    const bool generated = argc == 6 && !std::strcmp(argv[5], "--greedy");
+    const bool mtp = argc == 6 && !std::strcmp(argv[5], "--mtp");
+    const bool generated = mtp || (argc == 6 && !std::strcmp(argv[5], "--greedy"));
     const bool chunk = generated || (argc == 6 && !std::strcmp(argv[5], "--chunk"));
     if (argc != 5 && !chunk) {
-        std::fprintf(stderr, "usage: cpu_tp2 model.gguf id-dir tap-dir qa0|qa1|code|boundary [--chunk|--greedy]\n");
+        std::fprintf(stderr, "usage: cpu_tp2 model.gguf id-dir tap-dir qa0|qa1|code|boundary [--chunk|--greedy|--mtp]\n");
         return 2;
     }
     try {
@@ -199,12 +247,13 @@ int main(int argc, char ** argv) {
         auto p = lookup(argv[4]);
         vector<int32_t> greedy;
         if (generated) {
-            if (p.name != "qa0") throw std::runtime_error("--greedy expects qa0");
+            if (p.name != "qa0") throw std::runtime_error("--greedy and --mtp expect qa0");
             p.rows = 33;
             greedy = load<int32_t>(fs::path(argv[3]) / "qa0.greedy", p.rows);
         }
-        auto logits = infer(model(argv[1]), argv[2], p, chunk, greedy);
-        bool ok = compare(logits, argv[3], p, greedy);
+        model file(argv[1]);
+        bool ok = mtp ? check_nextn(file, argv[2], argv[3], p, greedy)
+                      : compare(infer(file, argv[2], p, chunk, greedy), argv[3], p, greedy);
         std::printf("Elapsed %.3f s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
         return ok ? 0 : 1;
     } catch (const std::exception & e) {

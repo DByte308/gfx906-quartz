@@ -5,7 +5,12 @@ constexpr int GEMM_TILE = 128;
 constexpr size_t mx_bytes = USED * LOCAL_EXP / 32 * (32 + sizeof(float));
 constexpr int MOE_SMALL = 256;
 constexpr size_t mx_up_bytes = USED * LATENT / 32 * (32 + sizeof(float));
-constexpr int VERIFY_ROWS = 4; // storage only, up to three drafts plus the target
+constexpr int VERIFY_ROWS = 4; // up to three drafts plus the target
+constexpr int MTP_CONTROLS = 2*VERIFY_ROWS-1; // verifier rows followed by independent draft grids
+struct verify_suffix {
+    router_ties ties[NL];
+    struct kv_row { __half key[HD], value[HD], index[IDX_DIM]; } kv[NL];
+};
 
 // One physical charge in qz_mem. The logical ledger uses offsets, since
 // several roles deliberately have the same base. Count live bytes per
@@ -93,8 +98,9 @@ struct buffers {
     moe_snapshot * snapshots = nullptr;
     int * moe_errors = nullptr;
     head_result * winner = nullptr;
-    float * mtp_hidden = nullptr, * mtp_input = nullptr, * rollback = nullptr;
-    q8_input * mtp_eh = nullptr;
+    float * mtp_hidden = nullptr, * draft_hidden = nullptr, * rollback = nullptr;
+    float * draft_logits = nullptr, * verify_trace = nullptr;
+    verify_suffix * suffix = nullptr;
 
     size_t layout(int ctx, int chunk, bool mtp, int dev = -1) {
         using W = workspace;
@@ -179,10 +185,12 @@ struct buffers {
         w.put(check, moe_errors, 10, "moe-errors", W::mmq | W::moe);
 
         if (mtp) {
-            // No draft forward yet. Keep verification's rollback copies out
-            // of the target's live decode rows, scores and exchange.
-            w.put(at, mtp_input, 2*D, "mtp-input", verify);
-            w.put(at, mtp_eh, 1, "mtp-eh-q8", verify);
+            // The draft output and verification checkpoints must survive
+            // reuse of the cycle activation, score and exchange scratch.
+            w.put(at, draft_hidden, D, "mtp-output", verify);
+            w.put(at, draft_logits, LOCAL_VOCAB, "draft-logits", verify);
+            w.put(at, verify_trace, VERIFY_ROWS*NL*HC*D, "verify-trace", verify);
+            w.put(at, suffix, VERIFY_ROWS-1, "verify-suffix", verify);
             w.put(at, rollback, (VERIFY_ROWS-1)*GDP_LAYERS*(NS+NH), "mtp-rollback", verify);
         }
         return w.finish();
@@ -202,10 +210,10 @@ struct buffers {
         f(mid_tails, GDP_LAYERS, "gdp-stage-tail", false);
         f(final_history, GDP_LAYERS, "gdp-final-history", false);
         f(device_layers, NL + mtp, "cycle-layers", false);
-        f(control, 1, "cycle-control", false);
+        f(control, mtp ? MTP_CONTROLS : 1, "cycle-control", false);
         f(state, GDP_LAYERS, "gdp-state", false);
         f(history, GDP_LAYERS, "conv-history", false);
-        f(ties, NL, "router-ties", false);
+        f(ties, NL + mtp, "router-ties", false);
         f(keys, positions, "keys-f16", false);
         f(values, positions, "values-f16", false);
         f(index_keys, rows*MQA_LAYERS, "index-keys-f16", false);

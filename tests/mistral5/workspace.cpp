@@ -26,6 +26,8 @@ int main() {
         size_t planes = 0, entries = 0;
         buffers b;
         b.visit(n, draft, [&](auto & p, size_t count, const char * role, bool) {
+            if (!strcmp(role, "cycle-control") && count != (draft ? 7 : 1))
+                throw std::logic_error("missing MTP barriers");
             if (!strcmp(role, "kv-pages")) entries = count;
             if (strstr(role, "-f16")) planes += count*sizeof(*p);
         });
@@ -85,7 +87,12 @@ int main() {
                 end(b.moe_errors, 10) > b.arena + size ||
                 bool(b.dsa_ids) != (ctx > INDEX_K) || bool(b.stripes) != (ctx > INDEX_K) ||
                 bool(b.rollback) != mtp ||
-                (mtp && end(b.rollback, 3*GDP_LAYERS*(NS+NH)) > b.arena + size)) {
+                (mtp && (end(b.mtp_hidden, 4*D) > end(b.exchange, 0) ||
+                         end(b.draft_hidden, D) > end(b.draft_logits, 0) ||
+                         end(b.draft_logits, LOCAL_VOCAB) > end(b.verify_trace, 0) ||
+                         end(b.verify_trace, 4*NL*HC*D) > end(b.suffix, 0) ||
+                         end(b.suffix, 3) > end(b.rollback, 0) ||
+                         end(b.rollback, 3*GDP_LAYERS*(NS+NH)) > b.arena + size))) {
                 fprintf(stderr, "invalid workspace ctx=%d chunk=%d mtp=%d\n", ctx, chunk, int(mtp));
                 return 1;
             }

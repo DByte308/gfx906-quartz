@@ -104,7 +104,7 @@ inline void engine_card::gdp(const ref_layer & l, const hparams & hp) {
 
 // Dense FFN and shared expert differ only in intermediate width.
 inline void engine_card::dense(const ref_layer & l, float eps) {
-    read(l.ffn.read, l.ffn.norm, eps, b->xn);
+    if (l.ffn.read) read(l.ffn.read, l.ffn.norm, eps, b->xn); // NextN already has the residual norm
     quantize(b->xn, D);
     decode_project(l.up, b->ff);
     ref_dense_activation<<<1, WAVE>>>(b->ff, l.up.rows);
@@ -194,7 +194,7 @@ struct ref_engine : engine {
     }
 
     bool traced(int row) const {
-        return row == 0 || row == 1 || row == 4 || (prompt == "boundary" && row >= 0) ||
+        return prompt == "mtp" || row == 0 || row == 1 || row == 4 || (prompt == "boundary" && row >= 0) ||
                (prompt == "qa0" && row >= 0 && row < 9);
     }
 
@@ -355,6 +355,8 @@ struct ref_engine : engine {
         }
         return choices[0].id;
     }
+
+    int nextn(int id, int pos, int tap = -1);
 
     // Negative rows are prompt tokens before the first decision.
     int token(int id, int pos, int row, int slot = 0, float * trace = nullptr) {

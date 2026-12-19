@@ -657,5 +657,34 @@ struct block_graph {
         return {y, ids, norm, scaled, latent, projected};
     }
 
+    // build_mtp at 574eca8. The only history is the preceding normalized
+    // target hidden and the predictor's own unshifted attention cache.
+    struct nextn_result { tensor * hidden, * normalized; experts routed; };
+
+    template<class Attention>
+    nextn_result nextn(tensor * ids, tensor * previous, Attention attend) {
+        static_assert(order::mtp_eh == order::dense_decode && order::mtp_dense == order::dense_decode &&
+                      order::mtp_up == order::expert_up && order::mtp_down == order::expert_down);
+        auto norm = [&](tensor * x, const char * name) { return ggml_mul(ctx, rms(x), w(name)); };
+        auto * table = ggml_get_tensor(file.weights.get(), "token_embd.weight");
+        if (!table || split.prefill) throw std::runtime_error("invalid NextN graph");
+        auto * e = norm(ggml_get_rows(ctx, table, ids), "nextn.enorm.weight");
+        auto * h = norm(previous, "nextn.hnorm.weight");
+        auto * x = mm("nextn.eh_proj.weight", ggml_concat(ctx, e, h, 0));
+        auto * xn = norm(x, "attn_norm.weight");
+        auto * attn = split.project(w("attn_output.weight"), attend(xn), true);
+        auto * residual = ggml_add(ctx, x, attn);
+        auto * ff = norm(residual, "ffn_norm.weight");
+        auto routed = moe(ff, find("ffn_pre_exp_norm.weight") ? norm(x, "ffn_pre_exp_norm.weight") : ff);
+        auto * out = ggml_add(ctx, residual, routed.update);
+        return {norm(out, "nextn.shared_head_norm.weight"), xn, routed};
+    }
+
+    tensor * draft_head(tensor * hidden) {
+        static_assert(order::mtp_head == order::dense_decode);
+        auto * output = ggml_get_tensor(file.weights.get(), "output.weight");
+        return project_mm(ctx, output, hidden, 0);
+    }
+
 };
 } // namespace cpu_tp2

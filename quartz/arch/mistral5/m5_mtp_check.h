@@ -1,0 +1,133 @@
+// MSCHK for the fused pair. R1 runs first with separate activations,
+// then all modified inputs are restored, including the previously unused
+// physical KV rows. Verify both candidates even if the draft is rejected.
+#pragma once
+
+struct mtp_check : cycle_check {
+    struct frame {
+        bytes state, history, ties, hidden, logits;
+        verify_suffix::kv_row kv[NLA];
+    } before[2], after[2][2], draft[2];
+    std::vector<float> streams[2];
+
+    static void recurrent(engine_card & k, frame & f, bool load) {
+        auto plane = [&](void * ptr, bytes & data, size_t n) {
+            if (load) restore(ptr, data);
+            else data = read(ptr, n);
+        };
+        plane(k.state, f.state, GDP_LAYERS*sizeof(*k.state));
+        plane(k.history, f.history, GDP_LAYERS*sizeof(*k.history));
+        plane(k.ties, f.ties, NLA*sizeof(*k.ties));
+    }
+
+    static void kv(engine_card & k, int pos, int i, frame & f, bool load) {
+        const auto & cache = k.layers[i].cache;
+        if (!cache.key) return;
+        const int at = k.table.at(pos/PAGE)*PAGE + pos%PAGE;
+        auto transfer = [&](auto * dev, auto & host) {
+            if (load) ref_check(hipMemcpy(dev+at, host, sizeof(host), hipMemcpyHostToDevice), "MSCHK rewind KV");
+            else ref_check(hipMemcpy(host, dev+at, sizeof(host), hipMemcpyDeviceToHost), "MSCHK save KV");
+        };
+        transfer(cache.key, f.kv[i].key);
+        transfer(cache.value, f.kv[i].value);
+        transfer(cache.index, f.kv[i].index);
+    }
+
+    void compare_kv(const engine_card & k, int c, int i, const frame & f) const {
+        const auto & cache = k.layers[i].cache;
+        if (!cache.key) return;
+        const int at = k.table.at(pos/PAGE)*PAGE + pos%PAGE;
+        compare(i,c,"key",cache.key[at],f.kv[i].key,sizeof(cache.key[at]));
+        compare(i,c,"value",cache.value[at],f.kv[i].value,sizeof(cache.value[at]));
+        compare(i,c,"index",cache.index[at],f.kv[i].index,sizeof(cache.index[at]));
+    }
+
+    mtp_round check(ref_engine & e, int id, int start, int force, int tap) {
+        frame unused[2];
+        for (int c : {0,1}) {
+            auto & k = e.card[c];
+            k.on();
+            recurrent(k, before[c], false);
+            for (int i = 0; i < NLA; ++i) {
+                kv(k, start, i, before[c], false);
+                if (i < NL) kv(k, start+1, i, unused[c], false);
+            }
+        }
+        const auto dir = e.tap_dir;
+        const auto name = e.prompt;
+        if (tap >= 0) {
+            e.tap_dir = qz_env_str("QZ_M5_MTP_TAP");
+            std::filesystem::create_directories(e.tap_dir);
+            e.prompt = "mtp";
+        }
+        const int prediction = e.nextn(id, start, tap);
+        e.tap_dir = dir;
+        e.prompt = name;
+        auto output = [](engine_card & k, frame & f) {
+            f.hidden = read(k.b->xn, D*sizeof(float));
+            f.logits = read(k.logits, LOCAL_VOCAB*sizeof(float));
+        };
+        for (int c : {0,1}) {
+            auto & k = e.card[c];
+            k.on();
+            output(k, draft[c]);
+            kv(k, start, NL, draft[c], false);
+        }
+        int target[2];
+        for (int t : {0,1}) {
+            streams[t].resize(2*NL*HC*D);
+            const int token = t ? proposal(prediction, target[0], force) : id;
+            target[t] = e.token(token, start+t, -1, 1, streams[t].data());
+            for (int c : {0,1}) {
+                auto & k = e.card[c];
+                auto & f = after[t][c];
+                k.on();
+                recurrent(k, f, false);
+                output(k, f);
+                for (int i = 0; i < NL; ++i) kv(k, start+t, i, f, false);
+            }
+        }
+        for (int c : {0,1}) {
+            auto & k = e.card[c];
+            k.on();
+            recurrent(k, before[c], true);
+            for (int i = 0; i < NLA; ++i) {
+                kv(k, start, i, before[c], true);
+                if (i < NL) kv(k, start+1, i, unused[c], true);
+            }
+            ref_check(hipMemset(k.logits, 0xff, 2*LOCAL_VOCAB*sizeof(float)), "poison verify");
+            ref_check(hipMemset(k.draft_logits, 0xff, LOCAL_VOCAB*sizeof(float)), "poison draft");
+        }
+        const auto result = launch_mtp(e, id, start, true, force);
+        if (prediction != result.draft || target[0] != result.first || target[1] != result.second)
+            throw std::runtime_error("MTP MSCHK winner mismatch");
+        for (int c : {0,1}) {
+            auto & k = e.card[c];
+            k.on();
+            auto match = [&](const char * label, const void * p, const bytes & b) {
+                compare(NL,c,label,p,b.data(),b.size());
+            };
+            pos = start;
+            match("draft hidden", k.draft_hidden, draft[c].hidden);
+            match("draft logits", k.draft_logits, draft[c].logits);
+            compare_kv(k,c,NL,draft[c]);
+            for (int t : {0,1}) {
+                pos = start+t;
+                auto & f = after[t][c];
+                match("target hidden", k.mtp_hidden+t*D, f.hidden);
+                match("target logits", k.logits+t*LOCAL_VOCAB, f.logits);
+                match("GDP", t ? k.rollback : k.state[0], f.state);
+                match("history", t ? k.rollback+verify_storage::ns : k.history[0], f.history);
+                compare(NL,c,"ties",t ? k.suffix->ties : k.ties,f.ties.data(),NL*sizeof(router_ties));
+                for (int i = 0; i < NL; ++i) {
+                    compare(i,c,"streams",k.verify_trace+(t*NL+i)*HC*D,
+                            streams[t].data()+(i*2+c)*HC*D,HC*D*sizeof(float));
+                    if (!k.layers[i].cache.key) continue;
+                    compare_kv(k,c,i,t ? unused[c] : f);
+                    if (t) compare(i,c,"candidate KV",k.suffix->kv+i,f.kv+i,sizeof(f.kv[i]));
+                }
+            }
+        }
+        return result;
+    }
+};

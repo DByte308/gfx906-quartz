@@ -25,6 +25,13 @@ inline constexpr kind expert_prefill = kind::block32_fma;
 inline constexpr kind dense_decode   = kind::lane64;
 inline constexpr kind expert_up      = kind::lane32;
 inline constexpr kind expert_down    = kind::lane64;
+// One-token NextN (including the prompt cache seed) and every
+// verification row use the same reductions as a standalone decode.
+inline constexpr kind mtp_eh = kind::lane64, mtp_dense = kind::lane64, mtp_head = kind::lane64;
+inline constexpr kind mtp_up = kind::lane32, mtp_down = kind::lane64;
+inline constexpr kind verify_dense = dense_decode;
+static_assert(mtp_eh == dense_decode && mtp_dense == dense_decode && mtp_head == dense_decode &&
+              mtp_up == expert_up && mtp_down == expert_down && verify_dense == dense_decode);
 inline constexpr int lanes(kind k) { return k == kind::lane32 ? 32 : k == kind::lane64 ? 64 : 0; }
 // Decode HC and routed RMS: round squares to FP32, sum in double
 // at stride 256, reduce XOR 32..1 per wave, then (0+2)+(1+3).

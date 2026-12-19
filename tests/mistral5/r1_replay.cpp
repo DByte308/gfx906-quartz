@@ -2,8 +2,9 @@
    p0=$HOME/projects/mxfp4-mi50/build/nemo/model/p0
    g++ -O2 -std=c++17 -ffp-contract=off -rdynamic -I"$p0/llama/ggml/include" -I"$p0/llama/ggml/src/ggml-cpu" tests/mistral5/r1_replay.cpp \
        -L"$p0/cpu/bin" -Wl,-rpath,"$p0/cpu/bin" -lggml-cpu -lggml-base -o build/r1_replay
-   build/r1_replay model.gguf /path/to/QZ_M5_TAP [--decode | --moe | --mqa | --gdp | --qa0 | --boundary | --whole-block0]
+   build/r1_replay model.gguf /path/to/QZ_M5_TAP [--mtp | --decode | --moe | --mqa | --gdp | --qa0 | --boundary | --whole-block0]
 
+   --mtp replays eight rounds from QZ_M5_MTP_TAP=dir with QZ_M5_MTP=1.
    --decode checks the first qa0 decode row and the first sparse
    boundary row. Use QZ_M5_MSCHK=1 QZ_M5_TAP=dir with r1_run on
    qa0.i32 --greedy 33 and boundary.i32 --greedy 15.
@@ -225,6 +226,19 @@ struct replay : block_graph {
         run();
     }
 
+    void draft(int id) {
+        auto * token = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
+        ggml_set_i32_1d(token, 0, id);
+        auto r = nextn(token, input("previous", D, 1), [&](tensor * xn) { return mqa(xn); });
+        check("attn_norm", r.normalized);
+        check("ffn_moe_topk", r.routed.ids);
+        check("ffn_moe_weights_norm", r.routed.norm);
+        check("ffn_moe_weights_scaled", r.routed.scaled);
+        checks.emplace_back(path("result_norm", -1), r.hidden);
+        checks.emplace_back(path("logits", -1), draft_head(r.hidden));
+        run();
+    }
+
     void execute() {
         auto * raw = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D, 3);
         // The head's input is the saved output of the last trunk block.
@@ -256,6 +270,7 @@ struct replay : block_graph {
 } // namespace
 
 int main(int argc, char ** argv) {
+    const bool mtp = argc == 4 && !std::strcmp(argv[3], "--mtp");
     const bool decode = argc == 4 && !std::strcmp(argv[3], "--decode");
     const bool moe = argc == 4 && !std::strcmp(argv[3], "--moe");
     const bool mqa = argc == 4 && !std::strcmp(argv[3], "--mqa");
@@ -263,8 +278,8 @@ int main(int argc, char ** argv) {
     const bool qa0 = argc == 4 && !std::strcmp(argv[3], "--qa0");
     const bool control = argc == 4 && !std::strcmp(argv[3], "--whole-block0");
     const bool boundary = argc == 4 && !std::strcmp(argv[3], "--boundary");
-    if (argc < 3 || argc > 4 || (argc == 4 && !decode && !control && !boundary && !qa0 && !gdp && !mqa && !moe)) {
-        std::fprintf(stderr, "usage: r1_replay model.gguf tap-dir [--decode | --moe | --mqa | --gdp | --qa0 | --boundary | --whole-block0]\n");
+    if (argc < 3 || argc > 4 || (argc == 4 && !mtp && !decode && !control && !boundary && !qa0 && !gdp && !mqa && !moe)) {
+        std::fprintf(stderr, "usage: r1_replay model.gguf tap-dir [--mtp | --decode | --moe | --mqa | --gdp | --qa0 | --boundary | --whole-block0]\n");
         return 2;
     }
     try {
@@ -272,6 +287,19 @@ int main(int argc, char ** argv) {
         ggml_cpu_init();
         model file(argv[1]);
         int blocks = 0, heads = 0;
+        if (mtp) {
+            for (int t = 0; t < 8; ++t) {
+                const string prefix = string(argv[2])+"/mtp."+to_string(t)+".";
+                int row[2];
+                replay::load(prefix+"token_pos-40", row, sizeof(row));
+                if (unsigned(row[0]) >= 262144 || unsigned(row[1]) >= (1u<<20))
+                    throw std::runtime_error("bad NextN token or position");
+                replay(file, prefix, 40, row[1]+1).draft(row[0]);
+            }
+            std::printf("PASS 8 NextN rounds, hidden and logits bit-exact in %.3f s\n",
+                        std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count());
+            return 0;
+        }
         if (mqa) {
             for (bool longer : {false, true}) {
                 const string name = longer ? "boundary" : "qa0";

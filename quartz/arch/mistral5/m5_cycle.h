@@ -84,6 +84,9 @@ struct cycle_grid {
     cycle_input & sm;
     int generation;
     unsigned ticket;
+    int row = 0;
+    bool draft = false;
+    float * trace = nullptr;
 
     __device__ int tid() const { return blockIdx.x*blockDim.x+threadIdx.x; }
     __device__ int size() const { return gridDim.x*blockDim.x; }
@@ -94,7 +97,7 @@ struct cycle_grid {
         __syncthreads();
         if (!threadIdx.x) stamp.arrive[blockIdx.x] = __builtin_amdgcn_s_memrealtime();
 #endif
-        qz_grid_barrier(&a.control->barrier, ++generation);
+        qz_grid_barrier(&a.control[row].barrier, ++generation);
 #ifdef QZ_M5_CYCLE_PROFILE
         if (!tid()) {
             stamp.release = __builtin_amdgcn_s_memrealtime();
@@ -110,7 +113,12 @@ struct cycle_grid {
     // and sent i+1. Tickets span prefill, R1 checks and token boundaries.
     __device__ cycle_flags flags() const {
         const int slot = ticket & 1;
-        return {a.rank, &a.mine->slot[slot].ready, {&a.peer->slot[slot].ready}, a.control->result.error};
+        // The next kernel may start on one card while the other is
+        // still consuming the draft. Keep draft payloads and flags apart.
+        auto & src = a.mine->slot[slot];
+        auto & dst = a.peer->slot[slot];
+        return {a.rank, draft ? &src.draft_ready : &src.ready,
+                {draft ? &dst.draft_ready : &dst.ready}, a.control[row].result.error};
     }
 
     __device__ __forceinline__ void exchange(int n, const ref_hc * hc) {
@@ -120,7 +128,7 @@ struct cycle_grid {
             const int s = ticket&1;
             const auto f = flags();
             for (int j = 4*threadIdx.x; j < n; j += 4*blockDim.x)
-                __builtin_memcpy(a.peer->slot[s].data+j, p.x->part+j, sizeof(float4));
+                __builtin_memcpy(a.peer->slot[s].data+(draft ? D : 0)+j, p.x->part+j, sizeof(float4));
             __threadfence_system();
             __syncthreads();
             if (!threadIdx.x) {
@@ -130,7 +138,7 @@ struct cycle_grid {
             __syncthreads();
             #pragma unroll 4
             for (int j = threadIdx.x; j < n; j += blockDim.x) {
-                const float y = qz_xsum<1>(f, p.x->part[j], a.mine->slot[s].data, j);
+                const float y = qz_xsum<1>(f, p.x->part[j], a.mine->slot[s].data+(draft ? D : 0), j);
                 if (!hc) p.x->update[j] = y;
                 else {
                     float old[HC];
@@ -462,7 +470,7 @@ struct cycle_grid {
     __device__ __forceinline__ void mqa(const ref_layer & l) {
         static_assert(order::cpu<order::attention_dot, order::softmax_sum, order::attention_value>);
         auto & b = *p.b;
-        const int n = a.pos+1, lane = tid()%32;
+        const int n = a.pos+row+1, lane = tid()%32;
         const bool sparse = n > INDEX_K;
         cycle_stage<D>(sm, b.input);
         cycle_project<D>(sm, l.q, b.query);
@@ -474,9 +482,9 @@ struct cycle_grid {
         if (sparse && blockIdx.x == 1) layer_norm(b.xn, b.read, D, l.q_norm, l.q_bias);
         bar(phase::mqa);
         for (int j = tid(); j < HD; j += size()) {
-            l.cache.key[l.cache.phys(a.pos)][j] = __float2half_rn(b.key[j]);
-            l.cache.value[l.cache.phys(a.pos)][j] = __float2half_rn(b.value[j]);
-            if (j < IDX_DIM) l.cache.index[l.cache.phys(a.pos)][j] = __float2half_rn(b.index_key[j]);
+            l.cache.key[l.cache.phys(n-1)][j] = __float2half_rn(b.key[j]);
+            l.cache.value[l.cache.phys(n-1)][j] = __float2half_rn(b.value[j]);
+            if (j < IDX_DIM) l.cache.index[l.cache.phys(n-1)][j] = __float2half_rn(b.index_key[j]);
         }
         bar(phase::mqa);
         if (sparse) index(l, n);
@@ -618,12 +626,23 @@ struct cycle_grid {
         }
         // The arena reserves NL+1 cycle rows. The next HC read has
         // a barrier before any stream can change, even at the head.
-        if (a.trace)
-            for (int j = tid(); j < HC*D; j += size()) p.b[i+1].streams[j] = b.streams[j];
+        if (a.trace) {
+            float * dst = trace ? trace+(row*NL+i)*HC*D : p.b[i+1].streams;
+            for (int j = tid(); j < HC*D; j += size()) dst[j] = b.streams[j];
+        }
+    }
+
+    __device__ __forceinline__ void embed(int id) {
+        for (int j = tid(); j < D; j += size()) {
+            const int at = id*D+j;
+            const float v = __half2float(a.embedding.scales[at/32])*float(a.embedding.values[at]);
+            for (int s = 0; s < HC; ++s) p.b->streams[s*D+j] = v;
+        }
+        bar(phase::embed);
     }
 
     __device__ __forceinline__ void head() {
-        read(a.head_read, a.head_norm, p.b->xn, phase::head);
+        if (!draft) read(a.head_read, a.head_norm, p.b->xn, phase::head);
         pack(p.b->xn, D, false, 1, phase::head);
         // The ID tile is free. Retain one local winner per wave while
         // writing the full logit vector, then merge the wave winners.
@@ -640,12 +659,13 @@ struct cycle_grid {
             for (int d = WAVE/2; d; d /= 2)
                 best = better(best, {__shfl_xor(best.score,d), __shfl_xor(best.id,d)});
             if (!tid()) {
-                auto & result = a.control->result;
+                auto & result = a.control[row].result;
                 const auto f = flags();
-                a.peer->head = best;
+                if (draft) a.peer->draft_head = best;
+                else a.peer->head = best;
                 qz_xflag(f, ticket);
                 qz_xwait(f, ticket);
-                const auto other = a.mine->head;
+                const auto other = draft ? a.mine->draft_head : a.mine->head;
                 result.winner = a.rank ? better(other, best) : better(best, other);
                 result.barriers = generation-a.pos*BARRIER_STRIDE;
                 result.ticket = ticket;
@@ -665,17 +685,20 @@ __global__ void __launch_bounds__(CYCLE_THREADS, 2) m5_cycle(cycle_args a) {
     // token avoids a memset launch between successive resident grids.
     __shared__ cycle_input sm;
     cycle_grid g{a, row, sm, a.pos*BARRIER_STRIDE, a.ticket};
-    for (int i = g.tid(); i < D; i += g.size()) {
-        const int at = a.id*D+i;
-        const float x = __half2float(a.embedding.scales[at/32])*float(a.embedding.values[at]);
-        for (int s = 0; s < HC; ++s) row.b->streams[s*D+i] = x;
-    }
-    g.bar(phase::embed);
+    g.embed(a.id);
     for (int i = 0; i < NL; ++i) g.block(i);
     g.head();
 #ifdef QZ_M5_CYCLE_PROFILE
     if (!g.tid()) cycle_times.end = __builtin_amdgcn_s_memrealtime();
 #endif
+}
+
+inline cycle_args cycle_arguments(ref_engine & e, int c, int id, int pos, bool trace) {
+    auto & k = e.card[c];
+    return {{k.cycle_rows, k.exchange, k.scores, k.index_scores, k.logits, k.keep, k.index_ids, k.stripes, k.ties},
+            k.device_layers, k.embedding, k.head, k.head_read, k.head_norm,
+            e.link.inbox[c], e.link.inbox[c^1], k.control, c, id, pos, e.link.ticket,
+            e.hp.rms_eps, e.hp.ln_eps, e.hp.ssm_decay_min, e.hp.expert_scale, trace};
 }
 
 // No work is enqueued on either card until both grids have been sized.
@@ -698,10 +721,7 @@ inline int launch_cycle(ref_engine & e, int id, int pos, bool trace) {
     for (int c = 0; c < 2; ++c) {
         auto & k = e.card[c];
         k.on();
-        cycle_args args{{k.cycle_rows, k.exchange, k.scores, k.index_scores, k.logits, k.keep, k.index_ids, k.stripes, k.ties},
-                        k.device_layers, k.embedding, k.head, k.head_read, k.head_norm,
-                        e.link.inbox[c], e.link.inbox[c^1], k.control, c, id, pos, e.link.ticket,
-                        e.hp.rms_eps, e.hp.ln_eps, e.hp.ssm_decay_min, e.hp.expert_scale, trace};
+        cycle_args args = cycle_arguments(e,c,id,pos,trace);
         m5_cycle<<<k.cycle_blocks,CYCLE_THREADS>>>(args);
         ref_check(hipGetLastError(), "m5_cycle");
         ++k.cycle_launches;

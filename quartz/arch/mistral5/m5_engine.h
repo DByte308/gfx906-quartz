@@ -28,6 +28,11 @@ struct ref_hc {
     const float * read, * norm, * mix, * write;
 };
 
+struct nextn_weights {
+    q8_matrix eh;
+    const float * enorm, * hnorm, * head_norm;
+};
+
 struct ref_layer {
     ref_hc attn, ffn;
     q8_matrix q, k, v, gate, alpha, beta, out, up, down;
@@ -179,6 +184,8 @@ struct engine_card : buffers {
     activations * b = nullptr;  // selected chunk row
     exchange_row * x = nullptr;
     q8_matrix embedding{}, head{};
+    nextn_weights nextn{};
+    int draft_blocks = 0, verify_blocks = 0;
     const float * head_read = nullptr, * head_norm = nullptr;
     ref_layer layers[NLA]{};
     std::vector<int> table; // host mirror for R1 taps and MSCHK
@@ -245,7 +252,11 @@ struct engine_card : buffers {
         for (int i = 0; i < NL + mtp; ++i) {
             prefix = "blk." + std::to_string(i) + ".";
             auto & l = layers[i];
-            if (i == NL) l.attn.norm = f("attn_norm.weight");
+            if (i == NL) {
+                nextn = {q("nextn.eh_proj.weight"), f("nextn.enorm.weight"),
+                         f("nextn.hnorm.weight"), f("nextn.shared_head_norm.weight")};
+                l.attn.norm = f("attn_norm.weight");
+            }
             else l.attn = {f("hc_attn_read.weight"), f("attn_norm.weight"), f("hc_attn_mix.weight"), f("hc_attn_write.weight")};
             l.q = q("attn_q.weight"); l.k = q("attn_k.weight"); l.v = q("attn_v.weight");
             l.out = q("attn_output.weight");
@@ -376,13 +387,14 @@ struct engine {
     void reset(bool restored = false) {
         for (auto & k : card) {
             k.on();
-            M5_HIP(hipMemset(k.control, 0, sizeof(cycle_control)));
+            M5_HIP(hipMemset(k.control, 0, sizeof(cycle_control)*(mtp ? MTP_CONTROLS : 1)));
             k.cycle_launches = 0;
             if (!restored) {
+                if (mtp) M5_HIP(hipMemset(k.mtp_hidden, 0, D*sizeof(float)));
                 M5_HIP(hipMemset(k.state, 0, GDP_LAYERS * sizeof(*k.state)));
                 M5_HIP(hipMemset(k.history, 0, GDP_LAYERS * sizeof(*k.history)));
             }
-            M5_HIP(hipMemset(k.ties, 0, NL*sizeof(router_ties)));
+            M5_HIP(hipMemset(k.ties, 0, (NL+mtp)*sizeof(router_ties)));
         }
     }
 
