@@ -350,17 +350,23 @@ struct prefill_chunk {
             auto * b = p.k.rows;
             p.pack(b->xn, D);
             if (gdp) {
-                p.project(i, "q", l.q, b->qkv);
-                p.project(i, "k", l.k, b->qkv + Q);
-                p.project(i, "v", l.v, b->qkv + QK);
-                p.project(i, "alpha", l.alpha, b->alpha);
-                p.project(i, "beta", l.beta, b->beta);
-                p.project(i, "gate", l.gate, b->gate);
+                const dense_panel::multi_spec specs[6] = {
+                    {"q", l.q, b->qkv, LD},
+                    {"k", l.k, b->qkv + Q, LD},
+                    {"v", l.v, b->qkv + QK, LD},
+                    {"gate", l.gate, b->gate, LD},
+                    {"beta", l.beta, b->beta, LD},
+                    {"alpha", l.alpha, b->alpha, LD},
+                };
+                p.project_multi(i, specs, 6);
             } else {
-                p.project(i, "q", l.q, b->query);
-                p.project(i, "k", l.k, b->key);
-                p.project(i, "v", l.v, b->value);
-                p.project(i, "index_k", l.index_k, b->index_key);
+                const dense_panel::multi_spec specs[4] = {
+                    {"q", l.q, b->query, LD},
+                    {"k", l.k, b->key, LD},
+                    {"v", l.v, b->value, LD},
+                    {"index_k", l.index_k, b->index_key, LD},
+                };
+                p.project_multi(i, specs, 4);
                 if (index) {
                     ref_layer_norm<<<m, WAVE>>>(b->xn, b->read, D, e.hp.ln_eps, l.q_norm, l.q_bias, LD);
                     p.pack(b->read, D);
@@ -513,8 +519,12 @@ struct prefill_chunk {
         dense([&](dense_panel & p, int) {
             const auto & l = p.k.layers[i];
             p.pack(p.k.rows->ff, l.down.cols);
-            p.project(i, "ffn_down", l.down, p.k.exchange->part, XLD);
-            if (moe) moe_join<<<m, 256>>>(p.k.rows, p.k.exchange);
+            if (moe && !p.check && m > 64 && l.down.cols % 128 == 0) {
+                p.project_add(i, "ffn_down", l.down, p.k.exchange->part, XLD, p.k.rows->latent_part, LD);
+            } else {
+                p.project(i, "ffn_down", l.down, p.k.exchange->part, XLD);
+                if (moe) moe_join<<<m, 256>>>(p.k.rows, p.k.exchange);
+            }
         });
         write(i, true);
         if (moe) moe_compare(moe_stage::output, !fast);
