@@ -41,6 +41,9 @@ struct tok_data {
 const char * const QWEN35_RE =
     "(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
 
+const char * const TEKKEN_NUM3_RE =
+    "[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}\\p{M}])([^a-z]))*((?=[\\p{L}\\p{M}])([^A-Z]))+|[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}\\p{M}])([^a-z]))+((?=[\\p{L}\\p{M}])([^A-Z]))*|\\p{N}{1,3}(?=(?:\\p{N}{3})*(?!\\p{N}))|\\p{N}{1,2}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+
 struct tok_pre {
     const char * name;                       // tokenizer.ggml.pre
     std::initializer_list<const char *> re;  // applied in order
@@ -51,6 +54,7 @@ const tok_pre TOK_PRES[] = {
     { "qwen35",   { QWEN35_RE }, false, false },
     { "qwen4",    { QWEN35_RE }, false, false },   // llama.cpp: LLAMA_VOCAB_PRE_TYPE_QWEN35
     { "inkling2", {}, true, true },
+    { "tekken-num3", { TEKKEN_NUM3_RE }, false, false },
 };
 
 struct tok_vocab {
