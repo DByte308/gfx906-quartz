@@ -41,8 +41,9 @@ The `mistral5` worktree: `m5_dsa.h` (new), `m5_prefill.h`, `m5_order.h`, R1, and
    selected indices (same order) are bit-identical.
 2. **R1 = CPU:** block replay on qa0 and on the boundary rows 2,046–2,054 (MQA blocks), bit
    for bit, with the new orders.
-3. **Online equals two-pass:** R1 online against R1 two-pass on the boundary rows: attention
-   output cosine ≥ 0.999999 per block, same selected indices, same argmax.
+3. **Online equals two-pass**, per block with identical inputs (not across whole forward passes,
+   which drift chaotically: see the 04c log entry): R1 online against R1 two-pass on the boundary
+   rows, attention output cosine ≥ 0.999999 per block, same selected indices.
 4. **Speed:** MQA + indexer time per 2,048-row chunk at 4,096 and at 32,768 visible positions,
    and whole-chunk prefill tokens/s. Peak score scratch per card.
 
