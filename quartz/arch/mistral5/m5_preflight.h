@@ -22,11 +22,17 @@ static int64_t weight_allocation(const qz_loader & L) {
     std::vector<size_t> order(L.ts.size());
     for (size_t i = 0; i < order.size(); ++i) order[i] = i;
     std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return L.ts[a].bytes() > L.ts[b].bytes(); });
+    // On MI50, hipMemGetInfo charges large allocations in 2 MiB units.
+    // In particular, the 64 KiB arena guard takes a 256 MiB chunk to 258 MiB.
+    auto charged = [](size_t size) {
+        constexpr size_t granule = 2u << 20;
+        return (size + granule - 1) / granule * granule;
+    };
     std::vector<size_t> free;
     int64_t direct = 0;
     auto plane = [&](size_t bytes) {
         if (bytes >= QZ_ARENA_BIG) {
-            direct += bytes;  // all direct planes are page multiples
+            direct += charged(bytes);
             return;
         }
         const size_t n = (bytes + QZ_ARENA_ALIGN - 1) / QZ_ARENA_ALIGN * QZ_ARENA_ALIGN;
@@ -47,7 +53,7 @@ static int64_t weight_allocation(const qz_loader & L) {
             plane(t.bytes() - vals);
         }
     }
-    return direct + free.size() * (QZ_ARENA_CHUNK + QZ_ARENA_GUARD);
+    return direct + free.size() * charged(QZ_ARENA_CHUNK + QZ_ARENA_GUARD);
 }
 
 // No HIP calls. The same placement hooks serve plan() and the real load.
@@ -68,7 +74,10 @@ static bool ledger(const qz_gguf & g, qz_loader & L, int card, card_plan & p) {
             default: return false;  // check_tensors has already reported unexpected types
         }
     }
-    p.allocated = weight_allocation(L);
+    // The first HIP upload stream costs 146 MiB per MI50 at startup (step 02).
+    // A probe stream would itself consume another queue during the real load.
+    constexpr int64_t upload_queue = 146LL << 20;
+    p.allocated = weight_allocation(L) + upload_queue;
     return p.weights == p.q8 + p.payload + p.e8m0 + p.f32;
 }
 
