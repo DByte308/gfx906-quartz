@@ -150,12 +150,14 @@ inline mtp_round launch_mtp(ref_engine & e, int id, int pos, bool trace, int tes
         e.resident_boundary(true);
         proposed = draws->pick(e, pos+1, true);
     }
+    const unsigned draft_sends = DRAFT_SENDS + ((QZ_NC == 2 && pos + 1 >= 2 * INDEX_K) ? 1u : 0u);
+    const unsigned target_sends = TARGET_SENDS + ((QZ_NC == 2 && pos + 1 >= 2 * INDEX_K) ? unsigned(MQA_LAYERS) : 0u);
     for (int c = 0; c < QZ_NC; ++c) {
         auto & k = e.card[c];
         if (draws) k.on();
         else draft_on(c);
         auto a = cycle_arguments(e, c, id, pos, trace, draws != nullptr);
-        a.ticket += DRAFT_SENDS;
+        a.ticket += draft_sends;
         m5_verify<2><<<k.verify_blocks,CYCLE_THREADS,0,k.resident>>>(a, verify_buffers(k), proposed);
         ref_check(hipGetLastError(), "MTP verify");
     }
@@ -167,8 +169,8 @@ inline mtp_round launch_mtp(ref_engine & e, int id, int pos, bool trace, int tes
         ref_check(hipMemcpy(result[c], k.control, sizeof(result[c]), hipMemcpyDeviceToHost), "MTP result");
     }
     for (int t : {VERIFY_ROWS, 0, 1}) {
-        if (t == VERIFY_ROWS) e.link.ticket += DRAFT_SENDS;
-        if (t == 0) e.link.ticket += TARGET_SENDS; // one ticket per pair of partials
+        if (t == VERIFY_ROWS) e.link.ticket += draft_sends;
+        if (t == 0) e.link.ticket += target_sends; // one ticket per pair of partials
         for (int c = 0; c < QZ_NC; ++c) {
             const auto & r = result[c][t].result;
             if (r.error[1] || r.ticket != e.link.ticket || r.barriers+VERIFY_ROWS >= BARRIER_STRIDE ||

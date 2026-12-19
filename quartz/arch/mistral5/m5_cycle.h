@@ -159,7 +159,7 @@ struct cycle_grid {
         if (start < n) {
             const int s = ticket&1;
             static_assert(SMALL_SUM >= (T+1)*D);
-            const int offset = draft ? SMALL_SUM-D : 0;
+            const int offset = draft ? SMALL_SUM-2*D : 0;
             #pragma unroll
             for (int t = 0; t < T; ++t)
                 for (int j = start+4*tx; j < start+width; j += 4*CYCLE_THREADS) {
@@ -476,12 +476,13 @@ struct cycle_grid {
 
     // Emit ties in increasing position order. Each segment starts with
     // the exact output offset and tie budget left by earlier segments.
+    template<bool WriteKeep = true>
     __device__ __forceinline__ void emit(int start, int n, const float * scores, int * selected, uint8_t * keep,
-                                         unsigned cutoff, int ties, int count) const {
+                                         unsigned cutoff, int ties, int count, const int * pos_map = nullptr) const {
         const int j = tx;
         __shared__ int hits[4], chosen[4];
         const int lane = j%WAVE, wave = j/WAVE;
-        for (int base = start; base < n; base += blockDim.x) {
+        for (int base = start; base < n; base += CYCLE_THREADS) {
             const int t = base+j;
             const unsigned key = t < n ? ref_index_key(scores[t]) : 0;
             const auto equal = __ballot(t < n && key == cutoff);
@@ -499,8 +500,12 @@ struct cycle_grid {
                 ties -= hits[w];
                 count += chosen[w];
             }
-            if (live) selected[pos] = t;
-            if (t < n) keep[t] = live;
+            if (live) {
+                const int out_t = pos_map ? pos_map[t] : t;
+                selected[pos] = out_t;
+                if constexpr (WriteKeep) if (pos_map) keep[out_t] = 1;
+            }
+            if constexpr (WriteKeep) if (!pos_map && t < n) keep[t] = live;
             __syncthreads();
         }
     }
@@ -512,20 +517,21 @@ struct cycle_grid {
     __device__ uint8_t * mask(int r) const { return r ? reinterpret_cast<uint8_t *>(p.index_scores) : p.keep; }
 
     // At long contexts one block scanning the prefix dominates
-    // verification. Interleave the two queries across the grid. Bin
+    // verification. Interleave the queries across the grid. Bin
     // counts are integers, so each MSB-first digit is independent of
     // block arrival order. The four histograms per query and the small
     // prefix table are dead before attention builds its time stripes.
     static constexpr int bins = 4*T*256;
-    __device__ __forceinline__ void select_pair() {
-        static_assert(T == 2 && bins+2*256 <= 32*(INDEX_K+1));
+    template<bool WriteKeep = true>
+    __device__ __forceinline__ void select_range(int lo, int hi_0, bool split) {
+        static_assert(bins+2*256 <= 32*(INDEX_K+1));
         const int j = tx, lane = j%WAVE, wave = j/WAVE;
         const int r = bx%T, group = bx/T;
         const int groups = (gridDim.x+T-1-r)/T;
-        const int n = a.pos+r+1;
+        const int hi = (a.rank || !split) ? (hi_0 + r) : hi_0;
         const float * scores = p.scores+r*(a.pos+T);
-        const int span = (n+groups-1)/groups;
-        const int start = span*group, end = min(start+span,n);
+        const int span = (hi - lo + groups - 1)/groups;
+        const int start = lo + span*group, end = min(start+span, hi);
         __shared__ unsigned carry[4], digit, remain;
         auto * hist = reinterpret_cast<unsigned *>(scratch());
         unsigned prefix = 0, valid = 0, rank = INDEX_K;
@@ -592,15 +598,20 @@ struct cycle_grid {
             gt += __shfl_xor(gt,d);
             eq += __shfl_xor(eq,d);
         }
-        emit(start, end, scores, selection(r), mask(r), prefix, int(rank)-eq, gt+min(eq,int(rank)));
+        emit<WriteKeep>(start, end, scores, selection(r), mask(r), prefix, int(rank)-eq, gt+min(eq,int(rank)));
     }
 
     __device__ __forceinline__ void index(const ref_layer & l) {
         static_assert(order::cpu<order::index_dot, order::index_sum> && LOCAL_Q >= T);
         const int lane = tid()%32, n = a.pos+T;
-        if constexpr (T == 2)
+        const bool split = (QZ_NC == 2) && (a.pos + 1 >= 2 * INDEX_K);
+        const int mid = (a.pos + 1) / 2;
+        const int lo = split && a.rank ? mid : 0;
+        const int hi_max = split && !a.rank ? mid : n;
+        if (T == 2 || split)
             for (int i = tid(); i < bins; i += size()) p.stripes[i] = 0;
-        for (int t = tid()/32; t < n; t += size()/32) {
+        for (int idx = tid()/32; idx < hi_max - lo; idx += size()/32) {
+            const int t = lo + idx;
             float score[T] = {};
             #pragma unroll
             for (int h = 0; h < IDX_HEADS; ++h) {
@@ -615,11 +626,72 @@ struct cycle_grid {
             if (!lane) for (int r = 0; r < T; ++r) p.scores[r*n+t] = score[r]+0.f;
         }
         bar(phase::mqa);
-        if constexpr (T == 2) select_pair();
-        else if (!bx) {
+        if (!split) {
+            if constexpr (T == 2) select_range<true>(0, a.pos+1, false);
+            else if (!bx) {
+                unsigned rank;
+                const unsigned cutoff = dsa_cutoff(p.scores, n, rank);
+                emit<true>(0, n, p.scores, p.selected, p.keep, cutoff, rank, 0);
+            }
+            bar(phase::mqa);
+            return;
+        }
+        // D1: each card selects its local top-INDEX_K from [lo, hi_r),
+        // swaps the local top-INDEX_K (score, pos) pairs over P2P, and
+        // merges both sorted halves to the bit-identical global top-INDEX_K.
+        select_range<false>(lo, a.rank ? a.pos+1 : mid, true);
+        bar(phase::mqa);
+        ++ticket;
+        const int s = ticket & 1;
+        const auto path = a.links.path[0];
+        const int offset = draft ? SMALL_SUM - 2*D : 0;
+        const int xblocks = draft ? 1 : (INDEX_K / CYCLE_THREADS);
+        static_assert(INDEX_K / CYCLE_THREADS <= D / 256);
+        if (bx < xblocks) {
+            const int span = INDEX_K / xblocks;
+            const int start = bx * span;
+            #pragma unroll
+            for (int r = 0; r < T; ++r) {
+                const int * sel = selection(r);
+                float * dst_s = path.peer->slot[s].data + offset + r * (2 * INDEX_K);
+                int * dst_p = reinterpret_cast<int *>(dst_s + INDEX_K);
+                for (int i = start + tx; i < start + span; i += CYCLE_THREADS) {
+                    const int pos = sel[i];
+                    dst_s[i] = p.scores[r*n + pos];
+                    dst_p[i] = pos;
+                }
+            }
+            __threadfence_system();
+            __syncthreads();
+            if (!tx) signal<1>(bx);
+            __syncthreads();
+        }
+        // Zero keep[] across the full prefix before the merge barrier.
+        for (int i = tid(); i < n; i += size())
+            #pragma unroll
+            for (int r = 0; r < T; ++r)
+                if (i < a.pos + r + 1) mask(r)[i] = 0;
+        bar(phase::mqa);
+        if (bx < T) {
+            const int r = bx;
+            float * cand_s = reinterpret_cast<float *>(p.stripes + r * (4 * INDEX_K));
+            int * cand_p = p.stripes + r * (4 * INDEX_K) + 2 * INDEX_K;
+            const int * sel = selection(r);
+            const float * peer_s = path.mine->slot[s].data + offset + r * (2 * INDEX_K);
+            const int * peer_p = reinterpret_cast<const int *>(peer_s + INDEX_K);
+            const int lo_off = a.rank ? INDEX_K : 0;
+            const int hi_off = a.rank ? 0 : INDEX_K;
+            for (int i = tx; i < INDEX_K; i += CYCLE_THREADS) {
+                const int lpos = sel[i];
+                cand_s[lo_off + i] = p.scores[r*n + lpos];
+                cand_p[lo_off + i] = lpos;
+                cand_s[hi_off + i] = __builtin_nontemporal_load(peer_s + i);
+                cand_p[hi_off + i] = __builtin_nontemporal_load(peer_p + i);
+            }
+            __syncthreads();
             unsigned rank;
-            const unsigned cutoff = dsa_cutoff(p.scores, n, rank);
-            emit(0, n, p.scores, p.selected, p.keep, cutoff, rank, 0);
+            const unsigned cutoff = dsa_cutoff(cand_s, 2 * INDEX_K, rank);
+            emit<true>(0, 2 * INDEX_K, cand_s, selection(r), mask(r), cutoff, rank, 0, cand_p);
         }
         bar(phase::mqa);
     }
@@ -1106,13 +1178,14 @@ inline int launch_cycle(ref_engine & e, int id, int pos, bool trace, sampling * 
     }
     e.resident_boundary(true);
     cycle_result out[QZ_NC];
+    const unsigned expected = 101u + ((QZ_NC == 2 && pos + 1 >= 2 * INDEX_K) ? unsigned(MQA_LAYERS) : 0u);
     for (int c = 0; c < QZ_NC; ++c) {
         auto & k = e.card[c];
         k.on();
         ref_check(hipMemcpy(out+c, &k.control->result, sizeof(cycle_result), hipMemcpyDeviceToHost), "cycle result");
         if (out[c].error[1]) throw std::runtime_error("cycle exchange timeout on rank " + std::to_string(c) +
             " at ticket " + std::to_string(unsigned(out[c].error[3])));
-        if (out[c].barriers >= BARRIER_STRIDE || out[c].ticket != e.link.ticket+101u)
+        if (out[c].barriers >= BARRIER_STRIDE || out[c].ticket != e.link.ticket+expected)
             throw std::runtime_error("unexpected cycle barrier or exchange count");
 #ifdef QZ_M5_CYCLE_PROFILE
         report_cycle(c, pos, k.cycle_blocks, out[c].barriers);

@@ -3,7 +3,7 @@
 // belongs to the reader. Only persistent grids poll between virtual ranks.
 #pragma once
 
-constexpr int SMALL_SUM = 4*D;
+constexpr int SMALL_SUM = 5*D;
 struct alignas(128) pair_slot {
     float data[SMALL_SUM];
     unsigned ready, draft_ready;
