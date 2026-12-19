@@ -18,16 +18,16 @@ __device__ __forceinline__ F * cycle_at(F * p, int t, size_t stride = sizeof(cyc
 // Stage once per group of projections sharing a packed input. Pad just
 // the scale tail for the shared kernel's final (masked) 1024-byte load.
 template<int K, int T>
-__device__ __forceinline__ void cycle_stage(cycle_input (&sm)[T], const cycle_activations * b) {
+__device__ __forceinline__ void cycle_stage(cycle_input (&sm)[T], const cycle_activations * b, int tx = threadIdx.x) {
     static_assert(K <= PACK_COLS && K%32 == 0);
     __syncthreads();
     #pragma unroll
     for (int t = 0; t < T; ++t) {
         const auto & x = b[t].input;
-        for (int i = threadIdx.x; i < K/16; i += blockDim.x)
+        for (int i = tx; i < K/16; i += CYCLE_THREADS)
             __builtin_memcpy(sm[t].q+16*i, x.values+16*i, 16);
-        if (threadIdx.x < (K+1023)/1024*32)
-            sm[t].d[threadIdx.x] = threadIdx.x < K/32 ? x.scales[threadIdx.x] : 0.f;
+        if (tx < (K+1023)/1024*32)
+            sm[t].d[tx] = tx < K/32 ? x.scales[tx] : 0.f;
     }
     __syncthreads();
 }
@@ -58,11 +58,12 @@ __device__ __forceinline__ void cycle_dot(const cycle_input (&sm)[T], q8_matrix 
 
 template<int K, int T>
 __device__ __forceinline__ void cycle_project(const cycle_input (&sm)[T], q8_matrix w, float * dst,
-                                             size_t stride = sizeof(cycle_activations), int * winners = nullptr) {
-    const int lane = threadIdx.x%WAVE;
-    const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x/WAVE);
-    const int first = blockIdx.x*(blockDim.x/WAVE)+wave;
-    const int waves = gridDim.x*(blockDim.x/WAVE);
+                                             size_t stride = sizeof(cycle_activations), int * winners = nullptr,
+                                             int tx = threadIdx.x, int bx = blockIdx.x) {
+    const int lane = tx%WAVE;
+    const int wave = __builtin_amdgcn_readfirstlane(tx/WAVE);
+    const int first = bx*(CYCLE_THREADS/WAVE)+wave;
+    const int waves = gridDim.x*(CYCLE_THREADS/WAVE);
     ref_choice best[T];
     for (auto & b : best) b = {-INFINITY, w.rows};
     for (int i = first; i < w.rows; i += waves) {
@@ -81,9 +82,9 @@ __device__ __forceinline__ void cycle_project(const cycle_input (&sm)[T], q8_mat
 // A single wave compacts the union in router order in the idle index
 // tile. Keep both original ranks for scatter. A singleton may belong
 // to either row, a shared job always starts with row zero.
-__device__ __forceinline__ void cycle_union(int a, int b, int * jobs) {
+__device__ __forceinline__ void cycle_union(int a, int b, int * jobs, int tx = threadIdx.x) {
     static_assert(2*USED <= WAVE && USED < 16 && NE <= 65536);
-    const int lane = threadIdx.x;
+    const int lane = tx;
     const int shifted = __shfl(b, lane%USED);
     const int id = lane < USED ? a : shifted;
     int other = -1;
@@ -111,18 +112,19 @@ __device__ __forceinline__ float cycle_expert_sum(float y) {
 // One workgroup streams S output rows per lane group. Each Low2
 // payload and E8M0 byte is loaded once, including for overlapping IDs.
 template<bool Down, int S, int T>
-__device__ __forceinline__ void cycle_expert(mx_matrix w, cycle_activations * b, const int * jobs) {
+__device__ __forceinline__ void cycle_expert(mx_matrix w, cycle_activations * b, const int * jobs,
+                                             int tx = threadIdx.x, int bx = blockIdx.x) {
     constexpr int N = Down ? LATENT : LOCAL_EXP;
     constexpr int G = (Down ? LOCAL_EXP : LATENT)/32;
     constexpr int width = order::lanes(Down ? order::expert_down : order::expert_up);
     static_assert(G <= width && N%S == 0 && (width == 64 || width == 32));
-    const int lane = threadIdx.x%width, g = min(lane,G-1);
+    const int lane = tx%width, g = min(lane,G-1);
     constexpr int groups = CYCLE_THREADS/width, tiles = N/(groups*S);
     static_assert(N%(groups*S) == 0 && (T == 1 || T == 2));
     const int count = T == 1 ? USED : jobs[0];
-    for (int tile = blockIdx.x; tile < count*tiles; tile += gridDim.x) {
+    for (int tile = bx; tile < count*tiles; tile += gridDim.x) {
         const int job = T == 1 ? tile%USED : tile/tiles;
-        const int row = ((T == 1 ? tile/USED : tile%tiles)*groups+threadIdx.x/width)*S;
+        const int row = ((T == 1 ? tile/USED : tile%tiles)*groups+tx/width)*S;
         const int code = T == 1 ? 0 : __builtin_amdgcn_readfirstlane(jobs[1+job]);
         const int first = T == 1 ? job : (code>>16)&255;
         const int expert = T == 1 ? __builtin_amdgcn_readfirstlane(b->ids[job]) : code&65535;

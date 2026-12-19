@@ -105,9 +105,10 @@ struct cycle_grid {
     unsigned ticket;
     bool draft = false;
     verify_storage verify = {};
+    int tx = threadIdx.x, bx = blockIdx.x;
 
-    __device__ int tid() const { return blockIdx.x*blockDim.x+threadIdx.x; }
-    __device__ int size() const { return gridDim.x*blockDim.x; }
+    __device__ int tid() const { return bx*CYCLE_THREADS+tx; }
+    __device__ int size() const { return gridDim.x*CYCLE_THREADS; }
     __device__ __forceinline__ void bar([[maybe_unused]] phase kind = phase::dense) {
 #ifdef QZ_M5_CYCLE_PROFILE
         auto & stamp = (draft ? draft_times : cycle_times).points[generation-a.pos*BARRIER_STRIDE];
@@ -155,24 +156,24 @@ struct cycle_grid {
         static_assert(CYCLE_THREADS == 256 && D%256 == 0 && LATENT%256 == 0);
         const auto path = a.links.path[Hop-1];
         const int width = T == 2 ? CYCLE_THREADS : n;
-        const int start = blockIdx.x*width;
+        const int start = bx*width;
         if (start < n) {
             const int s = ticket&1;
             static_assert(SMALL_SUM >= (T+1)*D);
             const int offset = draft ? SMALL_SUM-D : 0;
             #pragma unroll
             for (int t = 0; t < T; ++t)
-                for (int j = start+4*threadIdx.x; j < start+width; j += 4*blockDim.x) {
+                for (int j = start+4*tx; j < start+width; j += 4*CYCLE_THREADS) {
                     QZ_XCK(qz_xck_store(a.rank, peer_k(a.rank,Hop), Hop == 1 ? XS_PUSH : XS_HOP2));
                     __builtin_memcpy(path.peer->slot[s].data+offset+t*D+j, p.x[t].part+j, sizeof(float4));
                 }
             __threadfence_system();
             QZ_XCK(qz_xck_end(a.rank));
             __syncthreads();
-            if (!threadIdx.x) signal<Hop>(blockIdx.x);
+            if (!tx) signal<Hop>(bx);
             __syncthreads();
             #pragma unroll 4
-            for (int j = start+threadIdx.x; j < start+width; j += blockDim.x) {
+            for (int j = start+tx; j < start+width; j += CYCLE_THREADS) {
                 #pragma unroll
                 for (int t = 0; t < T; ++t) {
                     const float x = p.x[t].part[j];
@@ -206,7 +207,7 @@ struct cycle_grid {
     // FP32 squares, including L2's epsilon and the final 1/sqrt(n).
     __device__ __forceinline__ void norm(float * x, int n, float eps, float gain, bool weighted) const {
         static_assert(order::cpu<order::rms_sum>);
-        const int lane = threadIdx.x%WAVE;
+        const int lane = tx%WAVE;
         double sum = 0;
         for (int j = lane; j < n; j += WAVE) {
             const float sq = x[j]*x[j];
@@ -222,7 +223,7 @@ struct cycle_grid {
         static_assert(CYCLE_THREADS == order::decode_rms_threads && CYCLE_THREADS == 4*WAVE);
         __shared__ double part[4];
         for (int d = WAVE/2; d; d /= 2) sum += __shfl_xor(sum,d,WAVE);
-        if (!(threadIdx.x%WAVE)) part[threadIdx.x/WAVE] = sum;
+        if (!(tx%WAVE)) part[tx/WAVE] = sum;
         __syncthreads();
         const double ss = (part[0]+part[2])+(part[1]+part[3]);
         return 1.f/sqrtf(float(ss/n)+a.rms);
@@ -234,7 +235,7 @@ struct cycle_grid {
         double sum[T] = {};
         #pragma unroll
         for (int i = 0; i < D/CYCLE_THREADS; ++i) {
-            const int j = i*CYCLE_THREADS+threadIdx.x;
+            const int j = i*CYCLE_THREADS+tx;
             #pragma unroll
             for (int t = 0; t < T; ++t) {
                 float x = 0;
@@ -250,14 +251,14 @@ struct cycle_grid {
         }
         #pragma unroll
         for (int i = 0; i < D/CYCLE_THREADS; ++i) {
-            const int j = i*CYCLE_THREADS+threadIdx.x;
+            const int j = i*CYCLE_THREADS+tx;
             const float wj = gain[j];
             for (int t = 0; t < T; ++t) cycle_at(dst,t)[j] = (value[t][i]*inv[t])*wj;
         }
     }
 
     __device__ __forceinline__ void read(const float * w, const float * gain, float * dst, phase kind = phase::dense) {
-        if (!blockIdx.x) hc_read(w, gain, dst);
+        if (!bx) hc_read(w, gain, dst);
         bar(kind);
     }
 
@@ -284,8 +285,8 @@ struct cycle_grid {
 
     template<int K>
     __device__ __forceinline__ void project(q8_matrix w, float * out, size_t stride = sizeof(cycle_activations)) {
-        cycle_stage<K>(sm, p.b);
-        cycle_project<K>(sm, w, out, stride);
+        cycle_stage<K>(sm, p.b, tx);
+        cycle_project<K>(sm, w, out, stride, nullptr, tx, bx);
     }
 
     __device__ __forceinline__ void f32(const float * w, const float * x, float * out, int rows, float scale) const {
@@ -410,7 +411,7 @@ struct cycle_grid {
     __device__ __forceinline__ void layer_norm(const float * x, float * y, int n,
                                                const float * weight, const float * bias) const {
         static_assert(order::cpu<order::layer_norm>);
-        const int j = threadIdx.x;
+        const int j = tx;
         float * tile = scratch();
         __shared__ float mean, scale;
         for (int i = j; i < n; i += CYCLE_THREADS) tile[i] = x[i];
@@ -456,7 +457,7 @@ struct cycle_grid {
     // the exact output offset and tie budget left by earlier segments.
     __device__ __forceinline__ void emit(int start, int n, const float * scores, int * selected, uint8_t * keep,
                                          unsigned cutoff, int ties, int count) const {
-        const int j = threadIdx.x;
+        const int j = tx;
         __shared__ int hits[4], chosen[4];
         const int lane = j%WAVE, wave = j/WAVE;
         for (int base = start; base < n; base += blockDim.x) {
@@ -497,8 +498,8 @@ struct cycle_grid {
     static constexpr int bins = 4*T*256;
     __device__ __forceinline__ void select_pair() {
         static_assert(T == 2 && bins+2*256 <= 32*(INDEX_K+1));
-        const int j = threadIdx.x, lane = j%WAVE, wave = j/WAVE;
-        const int r = blockIdx.x%T, group = blockIdx.x/T;
+        const int j = tx, lane = j%WAVE, wave = j/WAVE;
+        const int r = bx%T, group = bx/T;
         const int groups = (gridDim.x+T-1-r)/T;
         const int n = a.pos+r+1;
         const float * scores = p.scores+r*(a.pos+T);
@@ -558,7 +559,7 @@ struct cycle_grid {
         if (j < 2) {
             int sum = 0;
             for (int w = 0; w < 4; ++w) sum += hist[4*j+w];
-            counts[blockIdx.x*2+j] = sum;
+            counts[bx*2+j] = sum;
         }
         bar(phase::mqa);
         gt = eq = 0;
@@ -594,7 +595,7 @@ struct cycle_grid {
         }
         bar(phase::mqa);
         if constexpr (T == 2) select_pair();
-        else if (!blockIdx.x) {
+        else if (!bx) {
             unsigned rank;
             const unsigned cutoff = dsa_cutoff(p.scores, n, rank);
             emit(0, n, p.scores, p.selected, p.keep, cutoff, rank, 0);
@@ -625,8 +626,8 @@ struct cycle_grid {
     __device__ __forceinline__ void softmax(int n, int count, bool sparse, const int * selected, const uint8_t * keep) const {
         __shared__ float maxima[4], inv;
         float * totals = scratch();
-        const int j = threadIdx.x;
-        float * row = p.scores+blockIdx.x*n;
+        const int j = tx;
+        float * row = p.scores+bx*n;
         float hi = -INFINITY;
         for (int i = j; i < count; i += CYCLE_THREADS)
             hi = fmaxf(hi, row[sparse ? selected[i] : i]);
@@ -682,7 +683,7 @@ struct cycle_grid {
             if (!lane) p.scores[h*n+t] = dot*(1.f/16.f);
         }
         bar(phase::mqa);
-        if (blockIdx.x < LOCAL_Q) softmax(n,count,sparse,selected,mask(r));
+        if (bx < LOCAL_Q) softmax(n,count,sparse,selected,mask(r));
         bar(phase::mqa);
         const int len = sparse ? p.stripes[lane] : (n+31-lane)/32;
         // Reuse each probability for adjacent V columns. Each column
@@ -736,17 +737,17 @@ struct cycle_grid {
     __device__ __forceinline__ void mqa(const ref_layer & l, int layer) {
         auto & b = *p.b;
         const bool sparse = a.pos+T > INDEX_K;
-        cycle_stage<D>(sm, p.b);
-        cycle_project<D>(sm, l.q, b.query);
-        cycle_project<D>(sm, l.k, b.key);
-        cycle_project<D>(sm, l.v, b.value);
-        cycle_project<D>(sm, l.index_k, b.index_key);
+        cycle_stage<D>(sm, p.b, tx);
+        cycle_project<D>(sm, l.q, b.query, sizeof(cycle_activations), nullptr, tx, bx);
+        cycle_project<D>(sm, l.k, b.key, sizeof(cycle_activations), nullptr, tx, bx);
+        cycle_project<D>(sm, l.v, b.value, sizeof(cycle_activations), nullptr, tx, bx);
+        cycle_project<D>(sm, l.index_k, b.index_key, sizeof(cycle_activations), nullptr, tx, bx);
         bar(phase::mqa);
-        if (blockIdx.x < T) {
-            auto & r = p.b[blockIdx.x];
+        if (bx < T) {
+            auto & r = p.b[bx];
             layer_norm(r.index_key, r.index_key, IDX_DIM, l.k_norm, l.k_bias);
-        } else if (sparse && blockIdx.x < 2*T) {
-            auto & r = p.b[blockIdx.x-T];
+        } else if (sparse && bx < 2*T) {
+            auto & r = p.b[bx-T];
             layer_norm(r.xn, r.read, D, l.q_norm, l.q_bias);
         }
         bar(phase::mqa);
@@ -780,7 +781,7 @@ struct cycle_grid {
     // correction bias, and a tie always takes the lower expert ID.
     __device__ __forceinline__ int route(cycle_activations & b, const float * bias, router_ties & ties) const {
         static_assert(order::cpu<order::router_sum>);
-        const int lane = threadIdx.x%WAVE;
+        const int lane = tx%WAVE;
         int id = -1;
         float scores[NE/WAVE];
         for (int j = 0; j < NE/WAVE; ++j) {
@@ -860,14 +861,14 @@ struct cycle_grid {
                     sum.inside = p.ties[layer].inside+delta.inside;
                     sum.cutoff = p.ties[layer].cutoff+delta.cutoff;
                 }
-                cycle_union(id, lane < USED ? second[lane] : -1, p.selected);
+                cycle_union(id, lane < USED ? second[lane] : -1, p.selected, tx);
             }
         }
         pack(b.latent, LATENT, false, 1, phase::route);
-        cycle_expert<false,4,T>(l.exp_up,p.b,p.selected);
+        cycle_expert<false,4,T>(l.exp_up,p.b,p.selected,tx,bx);
         bar(phase::up);
         pack(b.exp_up, LOCAL_EXP, true, USED, phase::route);
-        cycle_expert<true,4,T>(l.exp_down,p.b,p.selected);
+        cycle_expert<true,4,T>(l.exp_down,p.b,p.selected,tx,bx);
         bar(phase::down);
         for (int j = tid(); j < LATENT; j += size()) {
             for (int t = 0; t < T; ++t) {
@@ -879,16 +880,16 @@ struct cycle_grid {
         }
         bar(phase::route);
         exchange(LATENT, nullptr);
-        if (!blockIdx.x) {
+        if (!bx) {
             float inv[T];
             for (int t = 0; t < T; ++t) {
                 double sum = 0;
-                for (int i = threadIdx.x; i < LATENT; i += CYCLE_THREADS)
+                for (int i = tx; i < LATENT; i += CYCLE_THREADS)
                     sum += p.x[t].update[i]*p.x[t].update[i];
                 if (t) __syncthreads();
                 inv[t] = rms(sum, LATENT);
             }
-            for (int i = threadIdx.x; i < LATENT; i += CYCLE_THREADS) {
+            for (int i = tx; i < LATENT; i += CYCLE_THREADS) {
                 const float gain = l.routed_norm[i];
                 for (int t = 0; t < T; ++t)
                     p.b[t].latent[i] = (p.x[t].update[i]*inv[t])*gain;
@@ -901,11 +902,14 @@ struct cycle_grid {
     }
 
     __device__ __forceinline__ void block(int i) {
+        tx = threadIdx.x;
+        bx = blockIdx.x;
+        asm volatile("" : "+v"(tx), "+s"(bx));
         const auto & l = a.layers[i];
         auto & b = *p.b;
         if constexpr (T == 2) {
             // Both consume the pre-mixer streams, with independent norms.
-            if (l.shortcut && blockIdx.x == 1) hc_read(l.shortcut, l.pre_exp_norm, b.routed);
+            if (l.shortcut && bx == 1) hc_read(l.shortcut, l.pre_exp_norm, b.routed);
         } else if (l.shortcut) read(l.shortcut, l.pre_exp_norm, b.routed, phase::route);
         read(l.attn.read, l.attn.norm, b.xn);
         pack(b.xn, D);
