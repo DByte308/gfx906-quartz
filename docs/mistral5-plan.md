@@ -234,3 +234,5 @@ Sub-stages, each gated bitwise against R1:
 | 2026-12-19 | all | Tests ≤ 5 min worst case, scoped to the step | maintainer | — |
 | 2026-12-19 | 0 | R0 prompt set = P0's (qa0, qa1, code, boundary 2,046–2,050) | maintainer | — |
 | 2026-12-19 | 0 | Strict tolerance: median logit cosine ≥ 0.99995; argmax equal except R0 top-2 gap < 0.1 | maintainer | — |
+| 2026-12-19 | 1 | Tokenizer: PR #48 regex row, kept only if IDs equal llama.cpp and 32K text < 1 s; else iterative splitter | maintainer | — |
+| 2026-12-19 | 1 | Strict tensor check, refuse unknown tensors; `blk.40` optional (MTP off without it) | maintainer | — |
