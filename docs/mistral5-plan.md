@@ -97,8 +97,20 @@ Correctness ladder, used by every gate:
   - **Block replay, exact:** each block, fed R1's own inputs, is recomputed with llama.cpp's CPU
     primitives in llama.cpp's graph order, with only the TP2 split contractions emulated (two
     halves summed card 0 + card 1). The output must be bit-identical to R1's.
-  - **End to end, close:** same argmax as R0 except where the R0 top-2 gap < 0.1, and median
-    logit cosine ≥ 0.9998. A TP2 engine cannot reach the earlier 0.99995: the split sums change
+  - **Order follows speed:** the summation order of each contraction is chosen by its fast
+    kernel (the fastest on gfx906: SYNC's lane trees for decode, ordered MMQ for prefill). R1 then
+    adopts that order for that operation, and the replay emulates it. R1 copies llama.cpp's CPU
+    order only until a fast kernel replaces it. Where batch-size invariance matters, the
+    order must not depend on the row count (ordered MMQ); each such choice is logged with its
+    cost.
+  - **End to end, exact (decided after step 03c):** R1's logits equal, bit for bit, an
+    independent llama.cpp CPU run from the token IDs with the same TP2 split sums. The comparison
+    with R0 (single-device llama.cpp) is reported, with a sanity floor of median logit cosine
+    ≥ 0.9998. Argmax against R0 is no longer gated: on the 2,046-token prompt the split-sum
+    rounding alone flips two decisions (gaps 0.24 and 0.40), and the CPU TP2 run flips the same
+    two.
+  - Earlier rule, kept for the record: same argmax as R0 except where the R0 top-2 gap < 0.1, and
+    median logit cosine ≥ 0.9998. A TP2 engine cannot reach the earlier 0.99995: the split sums change
     rounding at block 0 (≈1e−6), and 40 layers and router flips amplify it (step 03b: 0.99985,
     53/53 argmax, 2,481/2,520 router picks equal).
 - **R2 lab ordered library** (`native-ordered`, `mtp`): performance targets only. Not a bitwise
@@ -255,3 +267,6 @@ Sub-stages, each gated bitwise against R1:
 | 2026-12-19 | 4.1 | Note for the int8-vs-FP16 prefill decision: the reference (llama.cpp CPU) multiplies Q8_0 weights with Q8-quantized activations, so int8 `pf_gemm` matches its arithmetic class | step-03a | — |
 | 2026-12-19 | 3b | Step 03b: kernels bit-exact vs llama.cpp CPU, logits 0.99985 (53/53 argmax) — drift from TP2 split sums, not a bug. **R1 gate = per-block replay bit-exact (TP2 split emulated) + argmax except near-ties + median cosine ≥ 0.9998** (replaces 0.99995) | maintainer | `5c58c1d` (mistral5) |
 | 2026-12-19 | 3b2 | **Step 03b2 passed**: block replay 360/360 blocks + 9/9 heads bit-identical (13 s); deliberate split error caught (2,291 values at block 0); `--gate tp2` 53/53, median 0.9998826. Replay found and fixed scalar rounding in R1's sigmoid, decay and tanh | step-03b2 report | `0174905`, `cd331b9` (mistral5) |
+| 2026-12-19 | B | No speed sacrificed for exactness: fast kernels choose their order, R1 and the replay follow it | maintainer question, Claude | — |
+| 2026-12-19 | 3c | Step 03c: sparse path exact (720 blocks, 18 heads replay; 99.9817% indexer overlap; deterministic). R0 argmax 59/62: the 2,046/2,047 misses are reproduced bit for bit by CPU TP2 from token IDs. **End-to-end gate = R1 bitwise = llama.cpp CPU with TP2 sums; R0 reported, floor 0.9998** | maintainer | `8c8c7cb`, `4583eb6` (mistral5) |
+| 2026-12-19 | 3d | Find the cause of the old R1 exchange's intermittent card disagreement before phase B (short amplified test) | maintainer | — |
