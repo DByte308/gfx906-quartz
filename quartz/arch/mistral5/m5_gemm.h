@@ -293,10 +293,23 @@ router_gemm(const float * __restrict__ w, const float * __restrict__ x, float * 
     for (int j = 0; j < 4; ++j) {
         const int row = m0 + tm0 + j;
         if (row >= m) break;
+        // Only lane zero of each half-wave stores a result. After XOR 16
+        // the lower eight lanes need their +8 partners, then the lower
+        // four need +4. The final two quad permutations are XOR 1, 2.
         #pragma unroll
-        for (int l = 0; l < 8; ++l) {
-            const float dot = ref_f32_dot_sum(sum[j][l]);
-            if (!lane) y[size_t(row) * LD + n0 + tn0 + l] = dot;
+        for (int l = 0; l < 8; l += 4) {
+            float dot[4];
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                float v = sum[j][l+i];
+                v += __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(v), 0x401f));
+                v += qz_dpp<0x108>(v);
+                v += qz_dpp<0x104>(v);
+                v += qz_dpp<0xb1>(v);
+                v += qz_dpp<0x4e>(v);
+                dot[i] = v;
+            }
+            if (!lane) __builtin_memcpy(y + size_t(row)*LD + n0 + tn0 + l, dot, sizeof(dot));
         }
     }
 }
