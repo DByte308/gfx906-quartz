@@ -1,7 +1,8 @@
-// Layer-major prefill. Only the dense projections span tokens. R1's state,
-// history, causal attention and routed experts still advance one row at a time.
+// Layer-major prefill. Dense projections and GDP span tokens. Causal
+// attention and routed experts still advance one row at a time.
 #pragma once
 #include "m5_gemm.h"
+#include "m5_gdp.h"
 
 struct prefill_chunk {
     ref_engine & e;
@@ -9,7 +10,8 @@ struct prefill_chunk {
     int start, m;
     bool last, tap, profile;
     dense_panel panels[2];
-    double dense_ms = 0;
+    bool profile_gdp = qz_env_on("QZ_M5_GDP_PROFILE");
+    double dense_ms = 0, gdp_ms = 0;
     struct cancelled {};
     using clock = std::chrono::steady_clock;
 
@@ -67,6 +69,108 @@ struct prefill_chunk {
         });
     }
 
+    enum class gdp_path { fast, reference, sequential, check, local };
+    static gdp_path path() {
+        const char * mode = qz_env_str("QZ_M5_GDP_MODE");
+        if (!mode || !strcmp(mode, "fast")) return gdp_path::fast;
+        if (!strcmp(mode, "r1")) return gdp_path::reference;
+        if (!strcmp(mode, "seq")) return gdp_path::sequential;
+        if (!strcmp(mode, "check")) return gdp_path::check;
+        if (!strcmp(mode, "local")) return gdp_path::local;
+        throw std::runtime_error("unknown GDP mode");
+    }
+
+    const gdp_path mode = path();
+
+    // Full block inputs/outputs for the short, single-chunk CPU replay.
+    void gdp_tap(int i, const char * name, bool heads = false) {
+        // In the matched-input diagnostic retain the first pair of
+        // head panels to locate the first Q8 rounding changes.
+        const bool pair = mode == gdp_path::local && i == 0 && heads;
+        if (!tap || start || (!pair && !qz_env_on("QZ_M5_GDP_TAP"))) return;
+        const int width = heads ? VO : HC*D, stride = heads ? 2*VO : width;
+        std::vector<float> data(m*stride);
+        for (int c = 0; c < (heads ? 2 : 1); ++c) {
+            auto & k = e.card[c];
+            k.on();
+            ref_check(hipMemcpy2D(data.data()+c*width, stride*sizeof(float),
+                      heads ? k.rows->output : k.rows->streams, sizeof(activations),
+                      width*sizeof(float), m, hipMemcpyDeviceToHost), "GDP replay rows");
+        }
+        e.save(0, i, name, data);
+    }
+
+    void recurrent(int i) {
+        const int skip = start % WY;
+        if (mode == gdp_path::sequential) {
+            rows([&](engine_card & k, int) { ref_gdp_row(k.b, k.layers[i], e.hp); }, i);
+            return;
+        }
+        if (mode == gdp_path::local && (start || !tap))
+            throw std::runtime_error("GDP local diagnostic needs one tapped chunk");
+        for (auto & k : e.card) {
+            k.on();
+            const auto & l = k.layers[i];
+            if (skip) ref_check(hipMemcpyAsync(k.gdp_rows, l.pending->rows, skip*sizeof(*k.gdp_rows),
+                                                hipMemcpyDeviceToDevice), "resume WY group");
+            // A diagnostic snapshot is the state as if prefill ended one
+            // token earlier. It never alters the live state or pending rows.
+            if (tap) fast_gdp(k, gdp_snapshot(k, l), e.hp, m-1, skip, true);
+        }
+        if (tap) e.recurrent_taps(0, i, true, true);
+        for (auto & k : e.card) {
+            k.on();
+            const auto & l = k.layers[i];
+            if (mode == gdp_path::reference) ref_gdp_chunk(k, l, e.hp, m, skip, last);
+            else {
+                if (mode == gdp_path::check || mode == gdp_path::local) gdp_snapshot(k, l);
+                fast_gdp(k, l, e.hp, m, skip, last);
+            }
+            const int tail = (m+skip)%WY;
+            if (!last && tail)
+                ref_check(hipMemcpyAsync(l.pending->rows, k.gdp_rows+(m+skip-tail), tail*sizeof(*k.gdp_rows),
+                                         hipMemcpyDeviceToDevice), "save WY group");
+        }
+        if (mode == gdp_path::check || mode == gdp_path::local) {
+            std::vector<float> local(mode == gdp_path::local ? 2*NS : 0);
+            for (int c = 0; c < 2; ++c) {
+                auto & k = e.card[c];
+                k.on();
+                auto l = k.layers[i];
+                l.state = k.gdp_snapshot;
+                l.history = l.state+NS;
+                gdp_copy_outputs<<<dim3(HEADS,m), V>>>(k.rows, false);
+                if (mode == gdp_path::check) {
+                    ref_gdp_chunk(k, l, e.hp, m, skip, last);
+                    int * status = k.rows->ids; // before the router runs
+                    ref_check(hipMemsetAsync(status, 0x7f, sizeof(int)), "GDP check reset");
+                    gdp_compare<<<(m*VO+NS+NH+255)/256, 256>>>(k.rows, m, k.layers[i].state,
+                                                               k.layers[i].history, l.state, status);
+                    int error;
+                    ref_check(hipMemcpy(&error, status, sizeof(int), hipMemcpyDeviceToHost), "GDP check");
+                    if (error != 0x7f7f7f7f)
+                        throw std::runtime_error("GDP mismatch card " + std::to_string(c) + " block " +
+                            std::to_string(i) + " output/state/history index " + std::to_string(error));
+                } else {
+                    // Isolate a single scan's error from all preceding
+                    // layers' rounding, quantization and router decisions.
+                    for (int t = 0; t < m; ++t) ref_gdp_row(k.rows+t, l, e.hp);
+                    ref_check(hipMemcpy(local.data()+c*NS, l.state, NS*sizeof(float), hipMemcpyDeviceToHost),
+                              "sequential state on same inputs");
+                }
+            }
+            if (!local.empty()) {
+                e.save(0, i, "same_input_seq", local);
+                if (!i) gdp_tap(i, "seq_heads", true);
+            }
+            for (auto & k : e.card) {
+                k.on();
+                gdp_copy_outputs<<<dim3(HEADS,m), V>>>(k.rows, true);
+            }
+        }
+        gdp_tap(i, "gdp_heads", true);
+    }
+
     void mixer(int i) {
         const bool gdp = e.hp.layers[i].recurrent();
         // During validation also exercise the normally skipped dense-prefix
@@ -109,16 +213,20 @@ struct prefill_chunk {
                 }
             }
         });
-        rows([&](engine_card & k, int t) {
+        if (gdp && profile_gdp) e.sync();
+        const auto begin = gdp && profile_gdp ? clock::now() : clock::time_point{};
+        if (gdp) recurrent(i);
+        else rows([&](engine_card & k, int t) {
             auto * b = k.b;
             const auto & l = k.layers[i];
-            if (gdp) ref_gdp_row(b, l, e.hp);
-            else {
-                ref_layer_norm<<<1, WAVE>>>(b->index_key, b->index_key, IDX_DIM, e.hp.ln_eps, l.k_norm, l.k_bias);
-                ref_store_kv<<<1, HD>>>(l.cache, start+t, b->key, b->value, b->index_key);
-                ref_attend_row(k, b, l.cache, start+t);
-            }
-        }, gdp ? i : -1);
+            ref_layer_norm<<<1, WAVE>>>(b->index_key, b->index_key, IDX_DIM, e.hp.ln_eps, l.k_norm, l.k_bias);
+            ref_store_kv<<<1, HD>>>(l.cache, start+t, b->key, b->value, b->index_key);
+            ref_attend_row(k, b, l.cache, start+t);
+        });
+        if (gdp && profile_gdp) {
+            e.sync();
+            gdp_ms += std::chrono::duration<double, std::milli>(clock::now()-begin).count();
+        }
         dense([&](dense_panel & p, int) {
             const auto & l = p.k.layers[i];
             p.pack(gdp ? p.k.rows->output : p.k.rows->heads, l.out.cols);
@@ -201,12 +309,18 @@ struct prefill_chunk {
         rows([&](engine_card & k, int t) { ref_embed<<<1, WAVE>>>(k.embedding, prompt[t], k.b->streams); });
         for (int i = 0; i < NL; ++i) {
             if (tap) e.replicated(0, i, "l_in", e.card[0].b->streams, e.card[1].b->streams, HC*D);
+            if (e.hp.layers[i].recurrent()) gdp_tap(i, "gdp_in");
             mixer(i);
             const auto & l = e.hp.layers[i];
             if (l.n_ff || l.n_ff_exp) ffn(i, l.n_ff_exp != 0);
+            if (l.recurrent()) gdp_tap(i, "gdp_out");
             if (tap) e.replicated(0, i, "l_out", e.card[0].b->streams, e.card[1].b->streams, HC*D);
         }
         int next = head();
+        if (mode == gdp_path::check)
+            fprintf(stderr, "mistral5: %d GDP blocks/card, %d outputs + %d state + %d history per card bit-exact vs R1 chunk\n",
+                    GDP_LAYERS, m*VO*GDP_LAYERS, NS*GDP_LAYERS, NH*GDP_LAYERS);
+        if (profile_gdp) fprintf(stderr, "mistral5: rows=%d GDP=%.3f ms (32 blocks)\n", m, gdp_ms);
         for (auto & p : panels) p.finish_checks();
         if (profile) {
             const double total = std::chrono::duration<double, std::milli>(clock::now()-begin).count();

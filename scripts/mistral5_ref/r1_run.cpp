@@ -1,6 +1,8 @@
 // Standalone R1 TP2 probe. From the worktree root:
 // hipcc -O2 -std=c++17 -fno-strict-aliasing --offload-arch=gfx906 -Iquartz \
 //   scripts/mistral5_ref/r1_run.cpp quartz/loader.cpp -o build/r1_run
+// Set QZ_M5_GDP_MODE=r1 for WY prefill followed by sequential decode.
+// QZ_M5_GDP_TAP=1 additionally dumps whole GDP blocks for --gdp replay.
 // QZ_M5_TAP=build/taps build/r1_run model.gguf qa0.i32 [qa0.force | --greedy 21]
 #include "arch/mistral5/m5_prelude.h"
 
@@ -10,6 +12,7 @@ namespace m5 {
 #include "arch/mistral5/m5_ref_kernels.h"
 #include "arch/mistral5/m5_engine.h"
 #include "arch/mistral5/m5_ref.h"
+#include "arch/mistral5/m5_prefill.h"
 constexpr int REF_CTX = 2054;  // standalone probe limit
 }
 
@@ -57,8 +60,14 @@ int main(int argc, char ** argv) {
         engine.load(argv[1], int(tokens));
         engine.reset();
         const auto ready = clock::now();
-        for (size_t i = 0; i < prompt.size(); ++i)
-            ids[0] = engine.token(prompt[i], int(i), int(i) + 1 - int(prompt.size()));
+        if (m5::prefill_chunk::path() == m5::prefill_chunk::gdp_path::reference) {
+            const std::atomic<bool> aborted{false};
+            qz_stats stats{};
+            ids[0] = m5::prefill(engine, prompt.data(), int(prompt.size()), m5::CHUNK, aborted, stats);
+        } else {
+            for (size_t i = 0; i < prompt.size(); ++i)
+                ids[0] = engine.token(prompt[i], int(i), int(i) + 1 - int(prompt.size()));
+        }
         for (size_t row = 1; row < rows; ++row) {
             const int input = force.empty() ? ids[row - 1] : force[row - 1];
             const auto before = clock::now();
