@@ -2,23 +2,15 @@
 // hipcc -O2 -std=c++17 -fno-strict-aliasing --offload-arch=gfx906 -Iquartz \
 //   scripts/mistral5_ref/r1_run.cpp quartz/loader.cpp -o build/r1_run
 // QZ_M5_TAP=build/taps build/r1_run model.gguf qa0.i32 [qa0.force | --greedy 21]
-#include <hip/hip_fp16.h>
-#include <algorithm>
-#include <chrono>
-#include <filesystem>
-#include <fstream>
-#include <stdexcept>
-
 #include "arch/mistral5/m5_prelude.h"
-#include "core/cards.h"
-#include "core/nc.h"
-#include "loader.h"
 
 namespace m5 {
 #include "arch/mistral5/m5_hparams.h"
 #include "arch/mistral5/m5_tp.h"
 #include "arch/mistral5/m5_ref_kernels.h"
+#include "arch/mistral5/m5_engine.h"
 #include "arch/mistral5/m5_ref.h"
+constexpr int REF_CTX = 2054;  // standalone probe limit
 }
 
 static std::vector<int32_t> read_ids(const char * path) {
@@ -61,7 +53,9 @@ int main(int argc, char ** argv) {
         std::vector<int> ids(rows);
         using clock = std::chrono::steady_clock;
         const auto start = clock::now();
-        engine.load(argv[1]);
+        if (qz_dev_select()) throw std::runtime_error("cannot select R1 devices");
+        engine.load(argv[1], int(tokens));
+        engine.reset();
         const auto ready = clock::now();
         for (size_t i = 0; i < prompt.size(); ++i)
             ids[0] = engine.token(prompt[i], int(i), int(i) + 1 - int(prompt.size()));

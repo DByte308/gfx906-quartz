@@ -10,7 +10,7 @@ constexpr int Q = HEADS * STATE, VO = HEADS * V;
 constexpr int QK = (1 + R) * Q, CHANNELS = QK + R * VO;
 constexpr int LOCAL_FF = FF / 2, WAVE = 64;
 constexpr int LOCAL_EXP = FF_EXP / 2, USED = 10, LOCAL_Q = HQ / 2;
-constexpr int INDEX_K = 2048, REF_CTX = 2054, LOCAL_VOCAB = VOCAB / 2;
+constexpr int INDEX_K = 2048, LOCAL_VOCAB = VOCAB / 2;
 
 struct q8_matrix {
     const int8_t * values;
@@ -334,16 +334,16 @@ __global__ void ref_sum(const float * a, const float * b, float * y, int n) {
 }
 
 struct ref_kv {
-    __half key[REF_CTX][HD], value[REF_CTX][HD], index[REF_CTX][IDX_DIM];
+    __half (*key)[HD], (*value)[HD], (*index)[IDX_DIM];
 };
 
 // The sole KV head is replicated. Round each unrotated component to FP16
 // (nearest even) before this position participates in attention.
-__global__ void ref_store_kv(ref_kv * cache, int pos, const float * k, const float * v, const float * index) {
+__global__ void ref_store_kv(ref_kv cache, int pos, const float * k, const float * v, const float * index) {
     const int j = threadIdx.x;
-    cache->key[pos][j] = __float2half_rn(k[j]);
-    cache->value[pos][j] = __float2half_rn(v[j]);
-    if (j < IDX_DIM) cache->index[pos][j] = __float2half_rn(index[j]);
+    cache.key[pos][j] = __float2half_rn(k[j]);
+    cache.value[pos][j] = __float2half_rn(v[j]);
+    if (j < IDX_DIM) cache.index[pos][j] = __float2half_rn(index[j]);
 }
 
 // Indexer LayerNorm. ggml_vec_sum_f32 sums in double, then rounds before
@@ -392,14 +392,14 @@ __global__ void ref_f32_project(const float * w, const float * x, float * y, flo
 // One group per visible position. As in ggml_lightning_indexer, apply
 // ReLU, multiply by the prescaled weight, then add in ascending head
 // order without contraction. All visible positions have a zero mask.
-__global__ void ref_index_scores(const ref_kv * cache, const float * q, const float * w, float * scores) {
+__global__ void ref_index_scores(ref_kv cache, const float * q, const float * w, float * scores) {
     static_assert(order::cpu<order::index_dot, order::index_sum>);
     const int t = blockIdx.x;
     float score = 0;
     for (int h = 0; h < IDX_HEADS; ++h) {
         float dot = 0;
         for (int i = threadIdx.x; i < IDX_DIM; i += 32)
-            dot = fmaf(q[h * IDX_DIM + i], __half2float(cache->index[t][i]), dot);
+            dot = fmaf(q[h * IDX_DIM + i], __half2float(cache.index[t][i]), dot);
         score += fmaxf(ref_f32_dot_sum(dot), 0.f) * w[h];
     }
     if (!threadIdx.x) scores[t] = score + 0.f;
@@ -451,14 +451,14 @@ __device__ inline float ref_half_dot_sum(float x) {
 
 // One block per query head and visible position. FMA FP32 Q with widened
 // FP16 K in increasing dimension, stride 32. Apply 1/sqrt(256) after reduction.
-__global__ void ref_scores(const ref_kv * cache, const float * q, const uint8_t * keep, float * scores) {
+__global__ void ref_scores(ref_kv cache, const float * q, const uint8_t * keep, float * scores, int n) {
     static_assert(order::cpu<order::attention_dot>);
     const int t = blockIdx.x, h = blockIdx.y;
     float dot = 0;
     for (int i = threadIdx.x; i < HD; i += 32)
-        dot = fmaf(__half2float(cache->key[t][i]), q[h * HD + i], dot);
+        dot = fmaf(__half2float(cache.key[t][i]), q[h * HD + i], dot);
     dot = ref_half_dot_sum(dot);
-    if (!threadIdx.x) scores[h * REF_CTX + t] = keep && !keep[t] ? -INFINITY : dot * (1.f / 16.f);
+    if (!threadIdx.x) scores[h * n + t] = keep && !keep[t] ? -INFINITY : dot * (1.f / 16.f);
 }
 
 // One block per head. Subtract the row maximum. Sum exponentials in groups
@@ -466,7 +466,7 @@ __global__ void ref_scores(const ref_kv * cache, const float * q, const uint8_t 
 // multiply by the FP32 reciprocal. Masked positions contribute zero.
 __global__ void ref_softmax(float * scores, int n) {
     static_assert(order::cpu<order::softmax_sum>);
-    float * row = scores + blockIdx.x * REF_CTX;
+    float * row = scores + blockIdx.x * n;
     float hi = -INFINITY;
     for (int t = threadIdx.x; t < n; t += 8) hi = fmaxf(hi, row[t]);
     for (int step = 4; step; step /= 2) hi = fmaxf(hi, __shfl_xor(hi, step, 8));
@@ -485,12 +485,12 @@ __global__ void ref_softmax(float * scores, int n) {
 // One block per head and value dimension. FMA the widened FP16 values
 // with FP32 probabilities in increasing time, stride 32. Missing lanes
 // contribute zero, equivalent to ggml's masked KV padding.
-__global__ void ref_attend(const ref_kv * cache, const float * prob, int n, float * out) {
+__global__ void ref_attend(ref_kv cache, const float * prob, int n, float * out) {
     static_assert(order::cpu<order::attention_value>);
     const int j = blockIdx.x, h = blockIdx.y;
     float dot = 0;
     for (int t = threadIdx.x; t < n; t += 32)
-        dot = fmaf(__half2float(cache->value[t][j]), prob[h * REF_CTX + t], dot);
+        dot = fmaf(__half2float(cache.value[t][j]), prob[h * n + t], dot);
     dot = ref_half_dot_sum(dot);
     if (!threadIdx.x) out[h * HD + j] = dot;
 }
