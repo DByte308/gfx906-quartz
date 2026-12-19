@@ -273,7 +273,7 @@ struct prefill_chunk {
     int moe_layers = 0;
     double core_ms = 0, moe_ms = 0;
     const dsa_mode dsa = dsa_path();
-    bool packed_xn = false, packed_latent = false;
+    bool packed_xn = false, packed_latent = false, packed_gdp = false;
     const bool profile_dsa = stages || qz_env_on("QZ_M5_DSA_PROFILE");
     double dsa_ms = 0, mixer_ms = 0;
     double dense_ms = 0, gdp_ms = 0;
@@ -451,13 +451,19 @@ struct prefill_chunk {
             if (tap) fast_gdp(k, gdp_snapshot(k, l), e.hp, m-1, skip, true);
         }
         if (tap) e.recurrent_taps(0, i, true, true);
-        for (auto & k : e.card) {
+        const int saved = m+skip-int(stage);
+        const int tail = saved%WY;
+        const bool need_gdp_rows_after = (mid >= 0) || ((!last || stage) && tail);
+        const bool pack_gdp = (mode == gdp_path::fast) && !panels[0].check && !need_gdp_rows_after;
+        for (int c = 0; c < QZ_NC; ++c) {
+            auto & k = e.card[c];
             k.on();
             const auto & l = k.layers[i];
             if (mode == gdp_path::reference) ref_gdp_chunk(k, l, e.hp, m, skip, last, mid);
             else {
                 if (mode == gdp_path::check || mode == gdp_path::local) gdp_snapshot(k, l);
-                fast_gdp(k, l, e.hp, m, skip, last, stage, mid);
+                if (pack_gdp) fast_gdp(k, l, e.hp, m, skip, last, stage, mid, panels[c].mp, panels[c].q, panels[c].scales);
+                else          fast_gdp(k, l, e.hp, m, skip, last, stage, mid);
             }
             // The layer scratch starts with any rows carried in from a
             // previous chunk. Preserve just the checkpoint group's prefix
@@ -467,12 +473,11 @@ struct prefill_chunk {
                 if (count) ref_check(hipMemcpyAsync(k.mid_tails[l.pending-k.tails].rows, k.gdp_rows+(past-count),
                                                      count*sizeof(*k.gdp_rows), hipMemcpyDeviceToDevice), "stage WY group");
             }
-            const int saved = m+skip-int(stage);
-            const int tail = saved%WY;
             if ((!last || stage) && tail)
                 ref_check(hipMemcpyAsync(l.pending->rows, k.gdp_rows+(saved-tail), tail*sizeof(*k.gdp_rows),
                                          hipMemcpyDeviceToDevice), "save WY group");
         }
+        packed_gdp = pack_gdp;
         if (mode == gdp_path::check || mode == gdp_path::local) {
             std::vector<float> local(mode == gdp_path::local ? QZ_NC*NS : 0);
             for (int c = 0; c < QZ_NC; ++c) {
@@ -630,11 +635,18 @@ struct prefill_chunk {
             e.sync();
             (gdp ? gdp_ms : dsa_ms) += std::chrono::duration<double, std::milli>(clock::now()-begin).count();
         }
+        const bool have_out_pack = gdp && packed_gdp;
+        packed_gdp = false;
         const bool push_out = can_peer_push(D);
+        if (!have_out_pack) {
+            dense([&](dense_panel & p, int) {
+                const auto & l = p.k.layers[i];
+                p.pack(gdp ? p.k.rows->output : p.k.rows->heads, l.out.cols);
+            });
+        }
         if (push_out) e.link.barrier(e.link.available);
         dense([&](dense_panel & p, int c) {
             const auto & l = p.k.layers[i];
-            p.pack(gdp ? p.k.rows->output : p.k.rows->heads, l.out.cols);
             float * peer_dst = push_out ? e.card[c ^ 1].exchange->update : nullptr;
             p.project(i, "out", l.out, p.k.exchange->part, XLD, 0, peer_dst);
         });
@@ -774,11 +786,14 @@ struct prefill_chunk {
             if (p.check) ref_dense_activation<<<dim3(1,m), 256>>>(b->ff, l.up.rows, LD);
         });
         const bool push_dn = can_peer_push(D) && (e.card[0].layers[i].down.cols % 128 == 0);
-        if (push_dn) e.link.barrier(e.link.available);
-        dense([&](dense_panel & p, int c) {
+        dense([&](dense_panel & p, int) {
             const auto & l = p.k.layers[i];
             if (!p.check) p.pack_act(p.k.rows->ff, l.down.cols);
             else p.pack(p.k.rows->ff, l.down.cols);
+        });
+        if (push_dn) e.link.barrier(e.link.available);
+        dense([&](dense_panel & p, int c) {
+            const auto & l = p.k.layers[i];
             float * peer_dst = push_dn ? e.card[c ^ 1].exchange->update : nullptr;
             if (moe && !p.check && m > 64 && l.down.cols % 128 == 0) {
                 p.project_add(l.down, p.k.exchange->part, XLD, p.k.rows->latent_part, LD, peer_dst);

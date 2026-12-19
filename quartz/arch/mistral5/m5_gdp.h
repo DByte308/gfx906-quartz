@@ -142,19 +142,24 @@ __global__ void gdp_controls(const activations * rows, int m, const float * dt, 
 }
 
 // Batched BT=16 tokens per 256-thread WG (4.4 KB LDS, 0 scratch, exact c=0..63 FP64 sum).
+// Optional fused Q8_0 packing (PackQ8=true) directly into dense_panel (V=64 = 2 Q8 blocks
+// of 32 floats per head, matching 8-lane groups 0..7 and 8..15 one-for-one).
+template<bool PackQ8 = false>
 __global__ void __launch_bounds__(256)
-gdp_finish(activations * __restrict__ rows, const float * __restrict__ norm, float eps, int m) {
+gdp_finish(activations * __restrict__ rows, const float * __restrict__ norm, float eps, int m,
+           int mp = 0, int8_t * __restrict__ pack_q = nullptr, float * __restrict__ pack_s = nullptr) {
+    static_assert(V == 64);
     constexpr int BT = 16;
     __shared__ float s_sq[BT][V + 4];
     __shared__ float s_scale[BT];
     const int tid = threadIdx.x;
     const int h = blockIdx.x;
     const int t0 = blockIdx.y * BT;
-    const int len = min(BT, m - t0);
+    const int len = max(0, min(BT, m - t0));
     const int lt = tid >> 4;
     const int c4 = (tid & 15) << 2;
 
-    float4 v4;
+    float4 v4 = make_float4(0.f, 0.f, 0.f, 0.f);
     if (lt < len) {
         auto & b = rows[t0 + lt];
         const float4 o4 = *(const float4 *)(b.output + h * V + c4);
@@ -176,11 +181,40 @@ gdp_finish(activations * __restrict__ rows, const float * __restrict__ norm, flo
         s_scale[tid] = 1.f / sqrtf(float(ss / V) + eps);
     }
     __syncthreads();
-    if (lt < len) {
-        const float sc = s_scale[lt];
-        const float4 n4 = *(const float4 *)(norm + h * V + c4);
-        *(float4 *)(rows[t0 + lt].output + h * V + c4) =
-            make_float4((v4.x * sc) * n4.x, (v4.y * sc) * n4.y, (v4.z * sc) * n4.z, (v4.w * sc) * n4.w);
+    if constexpr (!PackQ8) {
+        if (lt < len) {
+            const float sc = s_scale[lt];
+            const float4 n4 = *(const float4 *)(norm + h * V + c4);
+            *(float4 *)(rows[t0 + lt].output + h * V + c4) =
+                make_float4((v4.x * sc) * n4.x, (v4.y * sc) * n4.y, (v4.z * sc) * n4.z, (v4.w * sc) * n4.w);
+        }
+    } else {
+        const int row = t0 + lt;
+        if (row >= mp) return;
+        const int lane8 = tid & 7;
+        const int g = h * 2 + (c4 >> 5);
+        const int blk = (g >> 2) * mp + row;
+        const int sub = g & 3;
+        if (lt < len) {
+            const float sc = s_scale[lt];
+            const float4 n4 = *(const float4 *)(norm + h * V + c4);
+            const float4 y = make_float4((v4.x * sc) * n4.x, (v4.y * sc) * n4.y, (v4.z * sc) * n4.z, (v4.w * sc) * n4.w);
+            *(float4 *)(rows[row].output + h * V + c4) = y;
+            float mx = fmaxf(fmaxf(fabsf(y.x), fabsf(y.y)), fmaxf(fabsf(y.z), fabsf(y.w)));
+            mx = fmaxf(mx, __shfl_xor(mx, 4, 8));
+            mx = fmaxf(mx, __shfl_xor(mx, 2, 8));
+            mx = fmaxf(mx, __shfl_xor(mx, 1, 8));
+            if (!lane8) pack_s[blk * 4 + sub] = __half2float(__float2half_rn(mx / 127.f));
+            const float inv = mx ? 127.f / mx : 0.f;
+            const unsigned bits = (unsigned(int(nearbyintf(y.x * inv))) & 255u)
+                                | ((unsigned(int(nearbyintf(y.y * inv))) & 255u) << 8)
+                                | ((unsigned(int(nearbyintf(y.z * inv))) & 255u) << 16)
+                                | ((unsigned(int(nearbyintf(y.w * inv))) & 255u) << 24);
+            *(unsigned *)(pack_q + size_t(blk) * 128 + sub * 32 + lane8 * 4) = bits;
+        } else {
+            if (!lane8) pack_s[blk * 4 + sub] = 0.f;
+            *(unsigned *)(pack_q + size_t(blk) * 128 + sub * 32 + lane8 * 4) = 0u;
+        }
     }
 }
 
@@ -564,7 +598,8 @@ gdp_scan(const wy_tile<B> (* __restrict__ tiles)[HEADS], int n, int skip, bool f
 }
 
 inline void fast_gdp(engine_card & k, const ref_layer & l, const hparams & hp, int m, int skip, bool last,
-                     bool stage = false, int mid = -1) {
+                     bool stage = false, int mid = -1,
+                     int pack_mp = 0, int8_t * pack_q = nullptr, float * pack_s = nullptr) {
     const int n = m + skip;
     const int slot = int(l.pending - k.tails);
     if (m) {
@@ -579,7 +614,10 @@ inline void fast_gdp(engine_card & k, const ref_layer & l, const hparams & hp, i
     gdp_scan<WY, columns><<<dim3(V/columns, HEADS), lanes*columns>>>(
         k.wy, n, skip, last, l.state, k.rows, stage ? k.final_state[slot] : nullptr,
         mid >= 0 ? (skip+mid)/WY : -1, mid >= 0 ? k.mid_state[slot] : nullptr);
-    if (m) gdp_finish<<<dim3(HEADS, (m+15)/16), 256>>>(k.rows, l.norm, hp.rms_eps, m);
+    if (m) {
+        if (pack_q) gdp_finish<true><<<dim3(HEADS, (pack_mp+15)/16), 256>>>(k.rows, l.norm, hp.rms_eps, m, pack_mp, pack_q, pack_s);
+        else        gdp_finish<false><<<dim3(HEADS, (m+15)/16), 256>>>(k.rows, l.norm, hp.rms_eps, m);
+    }
 }
 
 // Preserve only the scan output across replay. The reference has its
