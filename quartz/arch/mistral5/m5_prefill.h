@@ -43,6 +43,8 @@ __device__ __forceinline__ void rms_add(double & sum, const hc_vec * squares) {
 
 // One wave per row for the HC mix, read and scaling. Hold the read
 // vector in registers and pass only 512 squares per row through LDS.
+// The pre-mixer MoE shortcut reads the same streams without updating them.
+template<bool Shortcut = false>
 __global__ void __launch_bounds__(256, 3)
 finish_sum_3072(activations * __restrict__ rows, exchange_row * x, incoming in, int rank,
                 ref_hc hc, const float * __restrict__ read, const float * __restrict__ norm, float eps, bool tap, int m) {
@@ -57,16 +59,18 @@ finish_sum_3072(activations * __restrict__ rows, exchange_row * x, incoming in, 
     // Keep tail waves participating in every barrier. Their descriptors
     // have zero range, so they neither read nor write the first row.
     const int row = valid ? t : 0, bytes = valid ? D * 4 : 0;
-    const auto part = m5_buf_rsrc(x[row].part, bytes);
-    const auto peer = m5_buf_rsrc(in.data + size_t(row) * in.stride, bytes);
+    const auto part = m5_buf_rsrc(Shortcut ? nullptr : x[row].part, bytes);
+    const auto peer = m5_buf_rsrc(Shortcut ? nullptr : in.data + size_t(row) * in.stride, bytes);
     const auto streams = m5_buf_rsrc(rows[row].streams, HC * bytes);
-    const auto out = m5_buf_rsrc(rows[row].xn, bytes);
+    const auto out = m5_buf_rsrc(Shortcut ? rows[row].routed : rows[row].xn, bytes);
     const auto weight = m5_buf_rsrc(norm, D * 4);
 
     // Fetch the wave-uniform coefficients before the in-place stores.
     float mix_w[HC*HC], write_w[HC], read_w[HC];
-    __builtin_memcpy(mix_w, hc.mix, sizeof(mix_w));
-    __builtin_memcpy(write_w, hc.write, sizeof(write_w));
+    if constexpr (!Shortcut) {
+        __builtin_memcpy(mix_w, hc.mix, sizeof(mix_w));
+        __builtin_memcpy(write_w, hc.write, sizeof(write_w));
+    }
     __builtin_memcpy(read_w, read, sizeof(read_w));
     hc_vec v[D / (4 * WAVE)];
     double sum = 0;
@@ -75,25 +79,37 @@ finish_sum_3072(activations * __restrict__ rows, exchange_row * x, incoming in, 
         #pragma unroll
         for (int i = 0; i < n / WAVE; ++i) {
             const int j = i * WAVE + lane, off = (ph * n + j) * 16;
-            const hc_vec a = hc_load(part, off), b = hc_load(peer, off);
-            const hc_vec update = rank ? b + a : a + b;
+            hc_vec update;
+            if constexpr (!Shortcut) {
+                const hc_vec a = hc_load(part, off), b = hc_load(peer, off);
+                update = rank ? b + a : a + b;
+            }
             const hc_vec s0 = hc_load(streams, off);
             const hc_vec s1 = hc_load(streams, off + D*4);
             const hc_vec s2 = hc_load(streams, off + D*8);
-            if (tap && valid) __builtin_memcpy(x[row].update + off/4, &update, 16);
             hc_vec value = {};
-            #pragma unroll
-            for (int s = 0; s < HC; ++s) {
-                hc_vec next;
+            if constexpr (Shortcut) {
                 #pragma unroll
                 for (int k = 0; k < 4; ++k) {
-                    float mix = fmaf(mix_w[s*HC], s0[k], 0.f);
-                    mix = fmaf(mix_w[s*HC+1], s1[k], mix);
-                    mix = fmaf(mix_w[s*HC+2], s2[k], mix);
-                    next[k] = mix + write_w[s]*update[k];
-                    value[k] = fmaf(read_w[s], next[k], value[k]);
+                    value[k] = fmaf(read_w[0], s0[k], 0.f);
+                    value[k] = fmaf(read_w[1], s1[k], value[k]);
+                    value[k] = fmaf(read_w[2], s2[k], value[k]);
                 }
-                hc_store(streams, off + s*D*4, next);
+            } else {
+                if (tap && valid) __builtin_memcpy(x[row].update + off/4, &update, 16);
+                #pragma unroll
+                for (int s = 0; s < HC; ++s) {
+                    hc_vec next;
+                    #pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        float mix = fmaf(mix_w[s*HC], s0[k], 0.f);
+                        mix = fmaf(mix_w[s*HC+1], s1[k], mix);
+                        mix = fmaf(mix_w[s*HC+2], s2[k], mix);
+                        next[k] = mix + write_w[s]*update[k];
+                        value[k] = fmaf(read_w[s], next[k], value[k]);
+                    }
+                    hc_store(streams, off + s*D*4, next);
+                }
             }
             v[ph * (n/WAVE) + i] = value;
             squares[r][j] = value * value;
@@ -430,9 +446,8 @@ struct prefill_chunk {
         if (experts != moe_mode::r1) for (auto & k : e.card) {
             k.on();
             const auto & l = k.layers[i];
-            auto * b = k.rows;
-            ref_read<<<m, 256>>>(b->streams, l.shortcut, b->read, LD);
-            ref_norm<<<dim3(1,m), WAVE>>>(b->read, b->routed, D, e.hp.rms_eps, l.pre_exp_norm, LD, LD);
+            finish_sum_3072<true><<<(m+3)/4,256>>>(k.rows, nullptr, {}, 0, {}, l.shortcut,
+                                                      l.pre_exp_norm, e.hp.rms_eps, false, m);
         }
         if (profile_moe) {
             e.sync();
