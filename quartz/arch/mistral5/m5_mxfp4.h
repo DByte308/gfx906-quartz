@@ -190,7 +190,7 @@ moe_mmq(mx_matrix w, const moe_plan plan, mx_panel x, activations * rows) {
     constexpr int X = BM/TM, Y = BN/TN, NT = X*Y, depth = 4;
     constexpr int NW = (BN*4+NT-1)/NT, NX = (BM*4+NT-1)/NT;
     static_assert(N%BN == 0 && G%4 == 0 && NT%64 == 0);
-    if (blockIdx.y >= *plan.count) return;
+    if (int(blockIdx.y) >= *plan.count) return;
     const auto job = plan.jobs[blockIdx.y];
     const int id = threadIdx.x, lm = id/Y, ln = id%Y, n0 = blockIdx.x*BN;
     const int offset = (job.expert*N + n0)*G;

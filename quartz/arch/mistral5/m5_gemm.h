@@ -803,7 +803,7 @@ struct dense_panel {
                 w, &k.rows->input, dst, sizeof(activations), ldc, record(layer, name, n, offset));
     }
 
-    void project_add(int layer, const char * name, q8_matrix w, float * dst, int ldc,
+    void project_add(q8_matrix w, float * dst, int ldc,
                      const float * add_src, int add_ld) {
         const int n = w.rows, cols = w.cols;
         const int nt = mp / PF_MT;

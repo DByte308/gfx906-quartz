@@ -15,7 +15,6 @@ namespace m5 {
 struct context final : qz_ctx {
     ref_engine e;
     int chunk = CHUNK;
-    int proposals = 0, accepted = 0;
     std::atomic<bool> aborted{false};
     bool failed = false;
     qz_pcache prefix;
@@ -107,8 +106,8 @@ struct context final : qz_ctx {
             // Always expose exactly one committed target row per callback.
             // Only promote the second row after the first ID survived
             // stop, length, callback, cancellation and yield checks.
-            proposals = accepted = 0;
             const bool taps = e.mtp && qz_env_str("QZ_M5_MTP_TAP");
+            int tap_count = 0;
             const bool check = taps || qz_env_on("QZ_M5_MSCHK");
             const int force = smp ? 0 : qz_env_int("QZ_M5_TEST_DRAFT", 0);
             if (e.mtp) st.dspine = 1;
@@ -129,14 +128,12 @@ struct context final : qz_ctx {
                     advance_nextn(e, next, pos, true);
                     next = pending;
                     pending = -1;
-                    ++accepted;
                 } else if (e.mtp && st.n_gen+2 <= max_new && (!seq.npg || pos+2 <= win.wend)) {
                     // Never grow or privatize a page just for speculation.
-                    const int tap = taps && proposals < 8 ? proposals : -1;
+                    const int tap = taps && tap_count < 8 ? tap_count++ : -1;
                     const auto r = (check || force)
                         ? std::make_unique<mtp_check>()->check(e, next, pos, force, tap, draws.get())
                         : launch_mtp(e, next, pos, false, -1, draws.get());
-                    ++proposals;
                     ++st.decode_cycles;
                     next = r.first;
                     if (r.accepted) pending = r.second;

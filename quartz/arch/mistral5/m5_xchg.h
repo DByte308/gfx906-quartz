@@ -49,7 +49,7 @@ __global__ void pair_small(const exchange_row * src, int width, int n, unsigned 
     __syncthreads();
     if (!j) {
         __hip_atomic_store(&peer->slot[s].ready, ticket, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
-        const auto start = clock64();
+        const unsigned long long start = clock64();
         while (__hip_atomic_load(&mine->slot[s].ready, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != ticket) {
             if (clock64()-start > 500000000ull) {
                 mine->fault = 1;
@@ -93,7 +93,8 @@ __global__ void push_hop(exchange_row * src, exchange_row * dst, int rank, int w
 }
 #endif
 
-__global__ void pair_head(const ref_choice * src, pair_inbox * peer, int rank, int hop) {
+__global__ void pair_head(const ref_choice * src, pair_inbox * peer,
+                          [[maybe_unused]] int rank, [[maybe_unused]] int hop) {
     QZ_XCK(qz_xck_store(rank, peer_k(rank, hop), XS_HM_CYC));
     peer->head = *src;
     __threadfence_system();

@@ -108,7 +108,7 @@ struct cycle_grid {
 
     __device__ int tid() const { return blockIdx.x*blockDim.x+threadIdx.x; }
     __device__ int size() const { return gridDim.x*blockDim.x; }
-    __device__ __forceinline__ void bar(phase kind = phase::dense) {
+    __device__ __forceinline__ void bar([[maybe_unused]] phase kind = phase::dense) {
 #ifdef QZ_M5_CYCLE_PROFILE
         auto & stamp = (draft ? draft_times : cycle_times).points[generation-a.pos*BARRIER_STRIDE];
         asm volatile("s_waitcnt vmcnt(0) lgkmcnt(0)" ::: "memory");

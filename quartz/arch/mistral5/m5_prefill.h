@@ -647,7 +647,7 @@ struct prefill_chunk {
             if (!p.check) p.pack_act(p.k.rows->ff, l.down.cols);
             else p.pack(p.k.rows->ff, l.down.cols);
             if (moe && !p.check && m > 64 && l.down.cols % 128 == 0) {
-                p.project_add(i, "ffn_down", l.down, p.k.exchange->part, XLD, p.k.rows->latent_part, LD);
+                p.project_add(l.down, p.k.exchange->part, XLD, p.k.rows->latent_part, LD);
             } else {
                 p.project(i, "ffn_down", l.down, p.k.exchange->part, XLD);
                 if (moe) moe_join<<<m, 256>>>(p.k.rows, p.k.exchange);
