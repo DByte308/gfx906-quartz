@@ -13,6 +13,7 @@ directory and a few table entries and leaves the others alone.
 | `qwen35` | `quartz/arch/qwen35/` | Qwen3.8-27B Q8_0 or a fine-tune, with the nextn block | TP2 (TP4 with `make tp4`), MTP and DSpine, prefix cache, `qwen3vl` images |
 | `inkling2_loop` | `quartz/arch/inkling2/` | Inkling-2-Mini Q8_0 | TP2 (TP4 with `make tp4`), DSpark, prefix cache, `inkling2v` images |
 | `qwen4exp` | `quartz/arch/qwen4/` | Qwen4-35B-A3B Q8_0 (unsloth, model + engram table as a 2-file split GGUF) | TP2 serving, greedy and seeded sampling, QSA in prefill and decode (up to 1M context as VRAM allows, default 262,144), prefix cache, MTP speculative decode (2-row verify, on by default; `QZ_QWEN4_MTP=0` off, `=3` 3 rows, experimental), DFlash2 speculative decode (`--drafter`, up to 8-row verify), `qwen3vl` images (`--mmproj`), continuous batching of up to 8 requests |
+| `nemochonk` | `quartz/arch/mistral5/` | NemoChonk-Nano-95B-A7B-Preview (Mistral 5), Q8_0 dense + MXFP4 experts with the MTP block (sh0wie GGUF) | TP2 serving (TP4 with `make tp4`, checked on virtual cards only), greedy and seeded sampling, sparse MQA with the indexer (default context 499,712 with MTP, 640,000 without; up to 536,576 / 695,296), prefix cache and sequence store, MTP speculative decode (2-row verify, on by default; `QZ_M5_MTP=0` off), `[THINK]` reasoning and `[TOOL_CALLS]` tools. No images, no batching yet |
 
 ## Layout
 

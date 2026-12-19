@@ -20,7 +20,7 @@
 </p>
 
 quartz is a small inference engine for gfx906 (MI50/MI60 32 GB) systems.<br>
-It runs a short list of models as **Q8_0** GGUF files only (other quantisations are not supported).<br>
+It runs a short list of models as **Q8_0** GGUF files (NemoChonk: Q8_0 with **MXFP4** experts); other quantisations are not supported.<br>
 It needs **two cards** (a 4-card mode, `make tp4` and `--tp 4`, is experimental).
 
 </div>
@@ -139,6 +139,39 @@ The forward pass is described in [docs/architecture.md](docs/architecture.md#qwe
 
 </details>
 
+<br>
+
+<details>
+<summary><b>NemoChonk-Nano-95B-A7B-Preview · Q8_0 + MXFP4</b></summary>
+
+<br>
+
+| Role | Model |
+|:---|:---|
+| **Target** | [NemoChonk-Nano-95B-A7B-Preview Q8_0/MXFP4/MTP](https://huggingface.co/sh0wie/NemoChonk-Nano-95B-A7B-Preview-Q8_0-MXFP4-MTP-GGUF) (`nemochonk`, 55.2 GB): dense weights Q8_0, the 512 experts per layer MXFP4, with the MTP block |
+
+| Feature | Details |
+|:---|:---|
+| **Speculative decode** | **MTP** is on by default (`QZ_M5_MTP=0` turns it off): the model's MTP block drafts one token per round and the target verifies it with the anchor in one 2-row pass that reads each weight once. Greedy output is bit-identical to plain decoding; sampling is keyed by seed and position (`QZ_M5_KEYED`), so a seeded request gives the same tokens with or without MTP |
+| **Persistent decode** | One kernel per card runs all 40 blocks and the head per token; the expert GEMVs use the Low2 MXFP4 layout |
+| **Batched prefill** | 2048-token chunks: int8 GEMMs for the dense weights, grouped MXFP4 expert GEMMs, a chunked delta-product scan for the 32 recurrent layers |
+| **Long context** | The 8 attention layers have one K/V head and an indexer: attention is dense up to 2048 keys, then over the 2048 the indexer selects. Default context 499,712 positions with MTP, 640,000 without; the most that fits on 32 GB cards is 536,576 / 695,296 |
+| **Prefix cache and sessions** | Recurrent-state checkpoints at chunk ends, message starts and answer ends in pinned host memory; K/V in 64-row pages; a displaced conversation parks and resumes exactly |
+| **Chat** | The GGUF's template, `[THINK]` reasoning (`reasoning_effort` low / high / max) and `[TOOL_CALLS]` tool calls |
+| **Not yet** | Images (the GGUF has no vision tensors), continuous batching. Four cards (`make tp4`) are checked on emulated cards only |
+
+On 2x MI50 at 110 W, one request:
+
+| | MTP off | MTP on |
+|:---|---:|---:|
+| Prefill, cold 2,048 / 4,096 / 54,588 tokens | 2,112 / 1,968 / 1,689 tok/s | 1,925 / 1,809 / 1,567 tok/s |
+| Decode, short code prompt | 81 tok/s | 103 tok/s |
+| Decode after a 54,588-token prompt | 45 tok/s | 60 tok/s |
+
+The forward pass is described in [docs/mistral5.md](docs/mistral5.md).
+
+</details>
+
 ## Install
 
 ### Requirements
@@ -246,6 +279,7 @@ endpoints and request fields.
 - [Testing](docs/testing.md): checking a change
 - [Adding a model](docs/adding-a-model.md): the per-architecture layout
 - [Inkling-2-Mini](docs/inkling2.md): the forward pass quartz implements
+- [NemoChonk-Nano-95B-A7B](docs/mistral5.md): the forward pass quartz implements, and how it was checked
 - [HIP graphs](docs/hip-graphs.md): the start-up graph check and the captured drafter rounds
 
 ## Credits
