@@ -14,7 +14,7 @@ __global__ void dsa_store(ref_kv cache, int start, const activations * rows) {
 // Tiled + prefetched + uint4-vectorized indexer GEMM (32 queries x 128 keys, B=16).
 // 256 threads = 16 (M/2) x 16 (N/8). Causal upper-triangle tiles exit early.
 // Exact d=0..127 ascending FMA chain, bit-identical to dsa_index<16,64,16>.
-template<int BM, int BN>
+template<int BM, int BN, bool SwapXY = false>
 __global__ void __launch_bounds__(256, 2)
 dsa_index_fast(ref_kv cache, const activations * __restrict__ rows, int start, int m, float * __restrict__ scores) {
     static_assert(order::index_prefill == order::kind::serial_fma && order::cpu<order::index_sum>);
@@ -22,8 +22,8 @@ dsa_index_fast(ref_kv cache, const activations * __restrict__ rows, int start, i
     constexpr int B = 16, TM = 2, TN = 8;
     using u32x4 = unsigned int __attribute__((ext_vector_type(4)));
 
-    const int first = blockIdx.y * BM;
-    const int base = blockIdx.x * BN;
+    const int first = (SwapXY ? blockIdx.x : blockIdx.y) * BM;
+    const int base  = (SwapXY ? blockIdx.y : blockIdx.x) * BN;
     if (base > start + min(m - 1, first + BM - 1)) return;
 
     __shared__ float sq[B][BM * 4 + 4]; // 8448 B
@@ -1013,9 +1013,13 @@ static void dsa_run(engine_card & k, ref_kv cache, int first, int start, int m, 
                 const int cur = std::min(sub_m, m - off);
                 const int cur_start = start + off;
                 const int cur_stride = cur_start + cur;
-                dsa_index_fast<32, 128><<<dim3((cur_stride + 127) / 128, (cur + 31) / 32), 256>>>(
-                    cache, b + off, cur_start, cur, k.dsa_scores);
-                if (cur_stride > 8192)
+                if (cur_stride > 32768)
+                    dsa_index_fast<32, 128, true><<<dim3((cur + 31) / 32, (cur_stride + 127) / 128), 256>>>(
+                        cache, b + off, cur_start, cur, k.dsa_scores);
+                else
+                    dsa_index_fast<32, 128, false><<<dim3((cur_stride + 127) / 128, (cur + 31) / 32), 256>>>(
+                        cache, b + off, cur_start, cur, k.dsa_scores);
+                if (cur_stride > 3072)
                     dsa_select_wide<<<cur, 512>>>(k.dsa_scores, k.dsa_ids + size_t(off) * INDEX_K, cur_start, cur_stride);
                 else
                     dsa_select<<<cur, 256>>>(k.dsa_scores, k.dsa_ids + size_t(off) * INDEX_K, cur_start, cur_stride);
