@@ -304,8 +304,15 @@ struct ref_engine : engine {
 
     // Only explicit sequential and differential checks use the old
     // one-row oracles. They never schedule work on the fast path.
-    void reference_gdp(engine_card & k, const ref_layer & l, int m) {
-        for (int t = 0; t < m; ++t) ref_gdp_row(k.rows+t, l, hp);
+    void reference_gdp(engine_card & k, const ref_layer & l, int m, int mid = -1) {
+        for (int t = 0; t < m; ++t) {
+            if (t == mid) {
+                const int slot = int(l.pending - k.tails);
+                M5_HIP(hipMemcpyAsync(k.mid_history[slot], l.history, NH*sizeof(float), hipMemcpyDeviceToDevice));
+                M5_HIP(hipMemcpyAsync(k.mid_state[slot], l.state, NS*sizeof(float), hipMemcpyDeviceToDevice));
+            }
+            ref_gdp_row(k.rows+t, l, hp);
+        }
     }
 
     void reference_experts(int i, int m, bool check, const std::atomic<bool> & aborted) {
@@ -483,12 +490,21 @@ __global__ void ref_wy_step(const wy_tile<WY> * tile, float * state, activations
 }
 
 inline void ref_gdp_chunk(engine_card & k, const ref_layer & l, const hparams & hp,
-                          int m, int skip, bool last) {
-    for (int t = 0; t < m; ++t) ref_gdp_prepare(k.rows+t, l, hp);
+                          int m, int skip, bool last, int mid = -1) {
+    const int slot = int(l.pending - k.tails);
+    for (int t = 0; t < m; ++t) {
+        if (t == mid)
+            ref_check(hipMemcpyAsync(k.mid_history[slot], l.history, NH*sizeof(float), hipMemcpyDeviceToDevice),
+                      "stage R1 history");
+        ref_gdp_prepare(k.rows+t, l, hp);
+    }
     ref_gdp_inputs<<<dim3(HEADS, m), STATE>>>(k.rows, k.gdp_rows+skip);
     const int n = m+skip;
     ref_wy_factors<<<dim3(HEADS, (n+WY-1)/WY), 256>>>(k.gdp_rows, n, k.wy);
     for (int t = 0; t < n; t += WY) {
+        if (mid >= 0 && t/WY == (mid+skip)/WY)
+            ref_check(hipMemcpyAsync(k.mid_state[slot], l.state, NS*sizeof(float), hipMemcpyDeviceToDevice),
+                      "stage R1 state");
         const int len = std::min(n-t, WY);
         ref_wy_step<<<dim3(HEADS, V), STATE>>>(k.wy[t/WY], l.state, k.rows, len, t-skip, last || len == WY);
     }

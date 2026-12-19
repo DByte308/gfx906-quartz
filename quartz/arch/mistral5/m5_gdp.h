@@ -41,9 +41,16 @@ __global__ void gdp_conv(const activations * rows, const float * history, const 
     }
 }
 
-__global__ void gdp_history(const activations * rows, int m, float * history, float * final) {
+__global__ void gdp_history(const activations * rows, int m, float * history, float * final,
+                            int mid, float * checkpoint) {
     const int c = blockIdx.x*blockDim.x + threadIdx.x;
     if (c >= CHANNELS) return;
+    // For a checkpoint close to the chunk start some taps still come
+    // from the incoming history. Read them before advancing it.
+    if (checkpoint) for (int j = 0; j < CONV-1; ++j) {
+        const int t = mid + j - (CONV-1);
+        checkpoint[j*CHANNELS+c] = t < 0 ? history[(mid+j)*CHANNELS+c] : rows[t].qkv[c];
+    }
     // The fused last chunk leaves the live buffers at P-1 for
     // pcache.take(). Stage the state after the prediction row separately.
     for (int j = 0; j < CONV-1; ++j) {
@@ -149,7 +156,7 @@ __global__ void gdp_prepare(const gdp_input (*in)[HEADS], int n, wy_tile<B> (*ti
 // keys once the group has finished the incoming-state multiplication.
 template<int B, int Columns>
 __global__ void gdp_scan(const wy_tile<B> (*tiles)[HEADS], int n, int skip, bool flush,
-                         float * state, activations * rows, float * final) {
+                         float * state, activations * rows, float * final, int group, float * checkpoint) {
     constexpr int L = R*B, T = 4*B;
     __shared__ union alignas(16) { float wq[STATE][4*B]; float kt[L][STATE]; } data;
     __shared__ float s[Columns][STATE], delta[Columns][L+1], qk[L][B];
@@ -160,6 +167,13 @@ __global__ void gdp_scan(const wy_tile<B> (*tiles)[HEADS], int n, int skip, bool
     #pragma unroll
     for (int i = 0; i < STATE/T; ++i) z[i] = state[(h*STATE+i*T+lane)*V+v];
     for (int b = 0; b*B < n; ++b) {
+        // Save the incoming state even for a cut partway through this
+        // group. On restore its prepared prefix is replayed with the
+        // new suffix, in the original WY order.
+        if (b == group) {
+            #pragma unroll
+            for (int i = 0; i < STATE/T; ++i) checkpoint[(h*STATE+i*T+lane)*V+v] = z[i];
+        }
         const auto & f = tiles[b][h];
         const int len = min(B, n-b*B), steps = R*len;
         for (int i = tid; i < STATE*B; i += T*Columns)
@@ -209,20 +223,21 @@ __global__ void gdp_scan(const wy_tile<B> (*tiles)[HEADS], int n, int skip, bool
 }
 
 inline void fast_gdp(engine_card & k, const ref_layer & l, const hparams & hp, int m, int skip, bool last,
-                     bool stage = false) {
+                     bool stage = false, int mid = -1) {
     const int n = m + skip;
-    const int slot = stage ? int(l.pending - k.tails) : 0;
+    const int slot = int(l.pending - k.tails);
     if (m) {
         gdp_conv<<<dim3((1+2*R)*HEADS, m), WAVE>>>(k.rows, l.history, l.conv, k.gdp_rows+skip);
-        gdp_history<<<(CHANNELS+255)/256, 256>>>(k.rows, m, l.history,
-                                                         stage ? k.final_history[slot] : nullptr);
+        gdp_history<<<(CHANNELS+255)/256, 256>>>(k.rows, m, l.history, stage ? k.final_history[slot] : nullptr,
+                                                mid, mid >= 0 ? k.mid_history[slot] : nullptr);
         gdp_controls<<<(m*HEADS+255)/256, 256>>>(k.rows, m, l.dt, l.a, hp.ssm_decay_min, k.gdp_rows+skip);
     }
     if (!n) return;
     gdp_prepare<WY><<<dim3(HEADS, (n+WY-1)/WY), 256>>>(k.gdp_rows, n, k.wy);
     constexpr int columns = 16, lanes = 4*WY;
-    gdp_scan<WY, columns><<<dim3(HEADS, V/columns), lanes*columns>>>(k.wy, n, skip, last, l.state, k.rows,
-                                                                  stage ? k.final_state[slot] : nullptr);
+    gdp_scan<WY, columns><<<dim3(HEADS, V/columns), lanes*columns>>>(
+        k.wy, n, skip, last, l.state, k.rows, stage ? k.final_state[slot] : nullptr,
+        mid >= 0 ? (skip+mid)/WY : -1, mid >= 0 ? k.mid_state[slot] : nullptr);
     if (m) gdp_finish<<<dim3(HEADS, m), V>>>(k.rows, l.norm, hp.rms_eps);
 }
 

@@ -68,7 +68,8 @@ struct prefill_chunk {
     const std::atomic<bool> & aborted;
     int start, m;
     int skip = 0;     // unfinished WY rows, relative to the last decode boundary
-    bool stage = false;
+    int mid = -1;     // stage the prefix before this chunk row
+    bool stage = false; // also compute the prediction past the live P-1 snapshot
     bool last, dsa_tap, tap, profile;
     dense_panel panels[2];
     const bool stages = qz_env_on("QZ_M5_PROFILE");
@@ -204,7 +205,7 @@ struct prefill_chunk {
         if (mode == gdp_path::sequential) {
             for (auto & k : e.card) {
                 k.on();
-                e.reference_gdp(k, k.layers[i], m-int(tap));
+                e.reference_gdp(k, k.layers[i], m-int(tap), mid);
             }
             if (tap) {
                 e.recurrent_taps(0, i, true);
@@ -230,10 +231,18 @@ struct prefill_chunk {
         for (auto & k : e.card) {
             k.on();
             const auto & l = k.layers[i];
-            if (mode == gdp_path::reference) ref_gdp_chunk(k, l, e.hp, m, skip, last);
+            if (mode == gdp_path::reference) ref_gdp_chunk(k, l, e.hp, m, skip, last, mid);
             else {
                 if (mode == gdp_path::check || mode == gdp_path::local) gdp_snapshot(k, l);
-                fast_gdp(k, l, e.hp, m, skip, last, stage);
+                fast_gdp(k, l, e.hp, m, skip, last, stage, mid);
+            }
+            // The layer scratch starts with any rows carried in from a
+            // previous chunk. Preserve just the checkpoint group's prefix
+            // before the output projection reuses this storage.
+            if (mid >= 0) {
+                const int past = skip+mid, count = past%WY;
+                if (count) ref_check(hipMemcpyAsync(k.mid_tails[l.pending-k.tails].rows, k.gdp_rows+(past-count),
+                                                     count*sizeof(*k.gdp_rows), hipMemcpyDeviceToDevice), "stage WY group");
             }
             const int saved = m+skip-int(stage);
             const int tail = saved%WY;

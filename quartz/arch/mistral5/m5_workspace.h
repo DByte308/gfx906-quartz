@@ -60,9 +60,12 @@ struct buffers {
     __half (*index_keys)[IDX_DIM] = nullptr, (*draft_index)[IDX_DIM] = nullptr;
     int * pages = nullptr;
     uint8_t * carry = nullptr;
-    // The fast last chunk computes its prediction and the snapshot
-    // preceding that prediction together. Both fit the weight pool slack.
-    float (*final_state)[NS] = nullptr, (*final_history)[NH] = nullptr;
+    // The prefix cache can save a message start as well as the chunk
+    // end. These stage planes fit in the loader's unused pool space.
+    float (*mid_state)[NS] = nullptr, (*mid_history)[NH] = nullptr;
+    gdp_tail * mid_tails = nullptr;
+    uint8_t * mid_carry = nullptr;
+    float (*final_history)[NH] = nullptr;
     router_ties * ties = nullptr;
     unsigned char * arena = nullptr;
 
@@ -76,6 +79,7 @@ struct buffers {
     gdp_input (*gdp_rows)[HEADS] = nullptr;
     wy_tile<WY> (*wy)[HEADS] = nullptr;
     gdp_tail * tails = nullptr;
+    float (*final_state)[NS] = nullptr;
     float * gdp_snapshot = nullptr;
     float * scores = nullptr, * index_scores = nullptr, * logits = nullptr;
     float * dsa_scores = nullptr;
@@ -142,12 +146,6 @@ struct buffers {
         w.put(at, exp_input, USED, "expert-q8", W::moe);
         size_t gemm = at;
         w.put(gemm, packed, mp, "gemm-q8", W::dense | W::moe | W::head);
-        // A differential run retains both the original streams and R1's
-        // answer across MMQ, the two reductions and the shared dense FFN.
-        size_t check = std::max(group, gemm);
-        w.put(check, snapshots, n, "moe-snapshot", W::mmq | W::moe);
-        w.put(check, moe_errors, 10, "moe-errors", W::mmq | W::moe);
-
         // Q/K/V and index projections precede attention. The next pack is
         // after the last tile and any taps. Separate stripes from scores,
         // since decode reads both, but share them with prefill's tile.
@@ -163,6 +161,19 @@ struct buffers {
                   "dsa-score-tile", W::mqa);
             w.put(at, stripes, 32*(INDEX_K+1), "decode-stripes", token);
         }
+        // Only the fused prediction needs the state after the last
+        // row while the live state still holds P-1. It lives across
+        // all subsequent prefill work, but never a differential MoE
+        // replay (prompt_rows runs that diagnostic unfused).
+        size_t prediction = w.bytes;
+        w.put(prediction, final_state, GDP_LAYERS, "gdp-final-state", W::gdp | W::mqa | W::dense | W::head);
+
+        // A differential run retains both the original streams and R1's
+        // answer across MMQ, the two reductions and the shared dense FFN.
+        size_t check = std::max(group, gemm);
+        w.put(check, snapshots, n, "moe-snapshot", W::mmq | W::moe);
+        w.put(check, moe_errors, 10, "moe-errors", W::mmq | W::moe);
+
         if (mtp) {
             // No draft forward yet. Keep verification's rollback copies out
             // of the target's live decode rows, scores and exchange.
@@ -181,7 +192,10 @@ struct buffers {
         const size_t positions = rows * (MQA_LAYERS + mtp);
         f(pages, page_count(ctx), "kv-pages", false);
         f(carry, 1, "gdp-carry", false);
-        f(final_state, GDP_LAYERS, "gdp-final-state", false);
+        f(mid_carry, 1, "gdp-stage-carry", false);
+        f(mid_state, GDP_LAYERS, "gdp-stage-state", false);
+        f(mid_history, GDP_LAYERS, "gdp-stage-history", false);
+        f(mid_tails, GDP_LAYERS, "gdp-stage-tail", false);
         f(final_history, GDP_LAYERS, "gdp-final-history", false);
         f(device_layers, NL + mtp, "cycle-layers", false);
         f(control, 1, "cycle-control", false);

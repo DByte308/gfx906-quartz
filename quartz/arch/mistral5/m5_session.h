@@ -37,14 +37,15 @@ inline void context::store_init() {
     hipStream_t streams[QZ_NC]{};
     for (int c = 0; c < QZ_NC; ++c) {
         auto & k = e.card[c];
-        auto add = [&](int index, auto ptr, int count) {
+        auto add = [&](int index, auto ptr, auto stage, int count) {
             blobs[index].live[c] = ptr;
+            blobs[index].stage[c] = stage;
             blobs[index].bytes = count*sizeof(*ptr);
         };
-        add(gdp_state, k.state, GDP_LAYERS);
-        add(conv_history, k.history, GDP_LAYERS);
-        add(wy_pending, k.tails, GDP_LAYERS);
-        add(wy_count, k.carry, 1);
+        add(gdp_state, k.state, k.mid_state, GDP_LAYERS);
+        add(conv_history, k.history, k.mid_history, GDP_LAYERS);
+        add(wy_pending, k.tails, k.mid_tails, GDP_LAYERS);
+        add(wy_count, k.carry, k.mid_carry, 1);
     }
     prefix.init(blobs, 6, streams, QZ_NC);
     size_t fixed = 0;
@@ -160,7 +161,7 @@ inline int context::prompt_rows(const int32_t * prompt, int n, int max_new, qz_s
     bool mapped = false, staged = false;
     int carry = 0, next = -1;
     auto interrupted = [&] { return aborted || yield_flag.load(); };
-    auto run = [&](int a, int b, bool last, bool stage) {
+    auto run = [&](int a, int b, bool last, bool stage, int mid) {
         map_rows(mapped, a);
         // A decode-end claim is the emitted token that was never fed.
         // Recompute it with the sequential cycle, including when a new
@@ -169,15 +170,22 @@ inline int context::prompt_rows(const int32_t * prompt, int n, int max_new, qz_s
             next = decode_token(e, prompt[a], a, 0);
             ++st.prefill_cycles;
             ++a;
+            if (mid >= 0) --mid;
             carry = 0;
         }
         if (b > a) {
             prefill_chunk work(e, aborted, a, b-a, last, qz_env_on("QZ_M5_GEMM_CHECK"));
             work.skip = carry;
             work.stage = stage;
+            work.mid = mid;
             ++st.prefill_cycles;
             next = work.run(prompt+a);
-            carry = (carry+b-a-int(stage))%WY;
+            const bool sequential = work.mode == prefill_chunk::gdp_path::sequential;
+            if (mid >= 0) for (auto & k : e.card) {
+                k.on();
+                ref_check(hipMemsetAsync(k.mid_carry, sequential ? 0 : (carry+mid)%WY, 1), "stage GDP carry");
+            }
+            carry = sequential ? 0 : (carry+b-a-int(stage))%WY;
         }
         if (!last || stage) set_carry(carry);
     };
@@ -193,27 +201,33 @@ inline int context::prompt_rows(const int32_t * prompt, int n, int max_new, qz_s
     h.aborted = interrupted;
     h.sync = [&] { e.sync(); };
     h.prog = [](int, int, double, double) {};
-    // Keep absolute chunk cuts across restores. An initial [INST] right
-    // after BOS starts the first message, there is no earlier message.
-    h.shrink = [&](int a, int b) {
-        const int limit = std::min(b, (a/chunk+1)*chunk);
-        const int first = std::min(limit, std::max(a+1, 2));
-        return int(std::find(prompt+first, prompt+limit, e.message_start)-prompt);
-    };
-    h.chunk = [&](int a, int b, int) {
+    // Keep absolute chunk ends across restores. Passing [INST] as the
+    // core boundary would also force a chunk end at the first message.
+    // Request its position via the staged tail instead. Skip BOS [INST].
+    const auto first = std::find(prompt+std::min(n,2), prompt+n, e.message_start);
+    const int head = first == prompt+n ? -1 : int(first-prompt);
+    int cut = head;
+    if (cut <= st.n_cached) {
+        // The system prefix is already covered. Prefer the newest turn.
+        for (int q = n-2; q > st.n_cached && q >= 2; --q)
+            if (prompt[q] == e.message_start) { cut = q; break; }
+    }
+    h.shrink = [&](int a, int b) { return std::min(b, (a/chunk+1)*chunk); };
+    h.chunk = [&](int a, int b, int mid) {
         if (interrupted()) return -1;
+        if (head <= b) prefix.head = head; // protect the slot once reached
         // Run the last row in its own chunk only on an exact hit, at
-        // a full chunk cut, or in the unfused GDP diagnostics.
-        staged = b == n-1 && b-a < chunk && prefill_chunk::path() == prefill_chunk::gdp_path::fast;
-        run(a, b+int(staged), staged, staged);
+        // a full chunk cut, or in the unfused diagnostics.
+        staged = b == n-1 && b-a < chunk && prefill_chunk::path() == prefill_chunk::gdp_path::fast
+                 && moe_path() != moe_mode::check;
+        run(a, b+int(staged), staged, staged, mid);
         return 0;
     };
     try {
-        const int start = prefix.prefill(prompt, n, keys, -1, chunk, n-1, h);
+        const int start = prefix.prefill(prompt, n, keys, -1, chunk, n-1-cut, h);
         if (start < 0) return -1;
         st.n_cached = start;
-        auto head = std::find(prompt+std::min(n,2), prompt+n, e.message_start);
-        prefix.head = head == prompt+n ? -1 : int(head-prompt);
+        prefix.head = head;
         if (staged) {
             // pcache queued the P-1 copies first on these same streams.
             for (auto & k : e.card) {
@@ -224,7 +238,7 @@ inline int context::prompt_rows(const int32_t * prompt, int n, int max_new, qz_s
                                          hipMemcpyDeviceToDevice), "commit final history");
             }
             e.sync();
-        } else run(n-1, n, true, false);
+        } else run(n-1, n, true, false, -1);
         seq.live_rows = n;
         return next;
     } catch (const prefill_chunk::cancelled &) {

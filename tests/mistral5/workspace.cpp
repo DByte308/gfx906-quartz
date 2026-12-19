@@ -55,6 +55,7 @@ int main() {
             const int n = std::min(ctx, chunk);
             const int tile = n <= 8 ? 8 : n <= 16 ? 16 : n <= 32 ? 32 : 128;
             const int stores = (n + tile-1)/tile*tile;
+            const int tile_rows = std::min(n, DSA_ROWS);
             auto end = [](auto * p, size_t count) {
                 return reinterpret_cast<unsigned char *>(p) + count*sizeof(*p);
             };
@@ -62,6 +63,15 @@ int main() {
                 end(b.exchange, stores) > end(b.exp_input, 0) ||
                 end(b.cycle_rows, NL+1) > end(b.logits, 0) ||
                 end(b.packed, (n+127)/128*128) > end(b.snapshots, 0) ||
+                // The prediction may overlap only the diagnostic replay
+                // and future verification, never a live prefill panel.
+                end(b.gdp_snapshot, NS+NH) > end(b.final_state, 0) ||
+                end(b.plan.jobs, n*USED/4+NE) > end(b.final_state, 0) ||
+                end(b.packed, (n+127)/128*128) > end(b.final_state, 0) ||
+                end(b.index_ids, INDEX_K) > end(b.final_state, 0) ||
+                (b.dsa_scores && end(b.dsa_scores, std::min<int64_t>(int64_t(tile_rows)*ctx, std::max(ctx, DSA_FLOATS)))
+                                    > end(b.final_state, 0)) ||
+                end(b.final_state, GDP_LAYERS) > b.arena + size ||
                 end(b.snapshots, n) > end(b.moe_errors, 0) ||
                 end(b.moe_errors, 10) > b.arena + size ||
                 bool(b.dsa_ids) != (ctx > INDEX_K) || bool(b.stripes) != (ctx > INDEX_K) ||
