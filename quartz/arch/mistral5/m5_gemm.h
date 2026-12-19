@@ -11,20 +11,6 @@ static_assert(sizeof(activations) % 16 == 0 && sizeof(exchange_row) % 16 == 0);
 constexpr int LD = sizeof(activations) / sizeof(float);
 constexpr int XLD = sizeof(exchange_row) / sizeof(float);
 
-// [K/128][Mp][128] and [K/128][Mp][4]. pf_quant_unit uses the inverse
-// of max/127. R1 divides 127 by the original maximum before rounding.
-__global__ void pack_q8(const float * src, int k, int m, int mp, int8_t * q, float * scales) {
-    const int row = blockIdx.x;
-    for (int j = threadIdx.x; j < k; j += blockDim.x) {
-        const float v = row < m ? src[row * LD + j] : 0.f;
-        float mx = fabsf(v);
-        for (int d = 16; d; d /= 2) mx = fmaxf(mx, __shfl_xor(mx, d, 32));
-        const int off = (j / 128 * mp + row) * 128 + j % 128;
-        if (!(j % 32)) scales[off / 32] = __half2float(__float2half_rn(mx / 127.f));
-        q[off] = (int8_t) nearbyintf(v * (mx ? 127.f / mx : 0.f));
-    }
-}
-
 __device__ __forceinline__ __amdgpu_buffer_rsrc_t m5_buf_rsrc(const void * p, uint32_t bytes) {
     const uint64_t a = reinterpret_cast<uintptr_t>(p);
     const uint32_t lo = __builtin_amdgcn_readfirstlane(uint32_t(a));
@@ -32,6 +18,204 @@ __device__ __forceinline__ __amdgpu_buffer_rsrc_t m5_buf_rsrc(const void * p, ui
     const uint32_t nb = __builtin_amdgcn_readfirstlane(bytes);
     const uintptr_t u = (uint64_t(hi) << 32) | lo;
     return __builtin_amdgcn_make_buffer_rsrc(reinterpret_cast<void *>(u), (short)0, nb, 0x00027000);
+}
+
+// [K/128][Mp][128] and [K/128][Mp][4]. Vectorized 8-lane-per-32-element packer:
+// float4 loads, 8-lane XOR max, uint32 packed byte stores. Optional fused
+// dense FFN activation (16 * relu_tanh(x / 16))^2. Bit-identical to pack_q8.
+template<bool Act = false>
+__global__ void __launch_bounds__(256)
+pack_q8_vec4(const float * __restrict__ src, int k, int m, int mp,
+             int8_t * __restrict__ q, float * __restrict__ scales) {
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int lane = tid & 7;
+    const bool valid = row < m;
+    const float * srow = src + size_t(row) * LD;
+    for (int g = tid >> 3; g < (k >> 5); g += 32) {
+        float a[4] = {0.f, 0.f, 0.f, 0.f};
+        float mx = 0.f;
+        if (valid) {
+            const float4 v = *(const float4 *)(srow + g * 32 + lane * 4);
+            a[0] = v.x; a[1] = v.y; a[2] = v.z; a[3] = v.w;
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                if constexpr (Act) {
+                    const float t = 16.f * ref_relu_tanh(a[j] / 16.f);
+                    a[j] = t * t;
+                }
+                mx = fmaxf(mx, fabsf(a[j]));
+            }
+        }
+        mx = fmaxf(mx, __shfl_xor(mx, 4, 8));
+        mx = fmaxf(mx, __shfl_xor(mx, 2, 8));
+        mx = fmaxf(mx, __shfl_xor(mx, 1, 8));
+        const int blk = (g >> 2) * mp + row;
+        const int sub = g & 3;
+        if (!lane) scales[blk * 4 + sub] = __half2float(__float2half_rn(mx / 127.f));
+        const float inv = mx ? 127.f / mx : 0.f;
+        unsigned bits = 0;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j)
+            bits |= (unsigned(int(nearbyintf(a[j] * inv))) & 255u) << (8 * j);
+        *(unsigned *)(q + size_t(blk) * 128 + sub * 32 + lane * 4) = bits;
+    }
+}
+
+// Fused LayerNorm(D=3072) + pack_q8_vec4 for sparse MQA index_q input.
+// Single HBM read of x into 12 KB LDS; exact order::layer_norm mean and
+// 8-element butterfly variance reduction in double, then direct Q8 packing.
+__global__ void __launch_bounds__(256)
+layer_norm_pack_q8(const float * __restrict__ x, float eps,
+                   const float * __restrict__ weight, const float * __restrict__ bias,
+                   int m, int mp, int8_t * __restrict__ q, float * __restrict__ scales) {
+    static_assert(order::cpu<order::layer_norm>);
+    static_assert(D == 3072);
+    __shared__ float sx[D];
+    __shared__ float sgrp[D / 8];
+    __shared__ float smean, sscale;
+
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int lane = tid & 7;
+    const bool valid = row < m;
+
+    if (valid) {
+        const float * srow = x + size_t(row) * LD;
+        #pragma unroll
+        for (int it = 0; it < 3; ++it) {
+            const int j4 = (tid + it * 256) * 4;
+            *(float4 *)&sx[j4] = *(const float4 *)(srow + j4);
+        }
+        __syncthreads();
+        if (tid == 0) {
+            double sum = 0;
+            for (int i = 0; i < D; ++i) sum += sx[i];
+            smean = float(sum) / D;
+        }
+        __syncthreads();
+        const float mean = smean;
+        // 384 groups of 8 floats: replicate ref_layer_norm's {4,2,1} XOR tree per 8-group.
+        for (int g = tid; g < D / 8; g += 256) {
+            const float4 a = *(const float4 *)&sx[g * 8];
+            const float4 b = *(const float4 *)&sx[g * 8 + 4];
+            const float d0 = a.x - mean, d1 = a.y - mean, d2 = a.z - mean, d3 = a.w - mean;
+            const float d4 = b.x - mean, d5 = b.y - mean, d6 = b.z - mean, d7 = b.w - mean;
+            const float s04 = d0 * d0 + d4 * d4;
+            const float s26 = d2 * d2 + d6 * d6;
+            const float s15 = d1 * d1 + d5 * d5;
+            const float s37 = d3 * d3 + d7 * d7;
+            sgrp[g] = (s04 + s26) + (s15 + s37);
+        }
+        __syncthreads();
+        if (tid == 0) {
+            double ss = 0;
+            for (int g = 0; g < D / 8; ++g) ss += sgrp[g];
+            sscale = 1.f / sqrtf(float(ss / D) + eps);
+        }
+        __syncthreads();
+    }
+
+    const float mean = valid ? smean : 0.f;
+    const float scale = valid ? sscale : 0.f;
+    #pragma unroll
+    for (int it = 0; it < 3; ++it) {
+        const int g = (tid >> 3) + it * 32;
+        float a[4] = {0.f, 0.f, 0.f, 0.f};
+        float mx = 0.f;
+        if (valid) {
+            const int base = g * 32 + lane * 4;
+            const float4 xv = *(const float4 *)&sx[base];
+            const float4 wv = *(const float4 *)(weight + base);
+            const float4 bv = *(const float4 *)(bias + base);
+            a[0] = ((xv.x - mean) * scale) * wv.x + bv.x;
+            a[1] = ((xv.y - mean) * scale) * wv.y + bv.y;
+            a[2] = ((xv.z - mean) * scale) * wv.z + bv.z;
+            a[3] = ((xv.w - mean) * scale) * wv.w + bv.w;
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) mx = fmaxf(mx, fabsf(a[j]));
+        }
+        mx = fmaxf(mx, __shfl_xor(mx, 4, 8));
+        mx = fmaxf(mx, __shfl_xor(mx, 2, 8));
+        mx = fmaxf(mx, __shfl_xor(mx, 1, 8));
+        const int blk = (g >> 2) * mp + row;
+        const int sub = g & 3;
+        if (!lane) scales[blk * 4 + sub] = __half2float(__float2half_rn(mx / 127.f));
+        const float inv = mx ? 127.f / mx : 0.f;
+        unsigned bits = 0;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j)
+            bits |= (unsigned(int(nearbyintf(a[j] * inv))) & 255u) << (8 * j);
+        *(unsigned *)(q + size_t(blk) * 128 + sub * 32 + lane * 4) = bits;
+    }
+}
+
+// 16-token x 4-head FP32 index_weight GEMM (256 threads = 8 sub-waves of 32 lanes,
+// 2x4 output microtile per sub-wave, BK=64 in 5 KB LDS). Preserves ref_f32_project
+// stride-32 FMA chains and ref_f32_dot_sum shuffle order bit-identically.
+__global__ void __launch_bounds__(256)
+index_weight_gemm(const float * __restrict__ w, const float * __restrict__ x,
+                  float * __restrict__ y, float scale, int m) {
+    static_assert(order::cpu<order::index_proj>);
+    static_assert(IDX_HEADS == 4 && D % 64 == 0);
+    constexpr int BK = 64;
+    __shared__ float sX[16][BK];
+    __shared__ float sW[4][BK];
+
+    const int tid = threadIdx.x;
+    __builtin_assume((unsigned)tid < 256);
+    const int lane = tid & 31;
+    const int sw = tid >> 5;
+    const int tm0 = sw * 2;
+    const int m0 = blockIdx.x * 16;
+
+    const int lr = tid >> 4;
+    const int lc4 = (tid & 15) << 2;
+    const bool x_ok = (m0 + lr) < m;
+    const bool load_w = __builtin_amdgcn_readfirstlane(tid) < 64;
+
+    const auto rX = m5_buf_rsrc(x + size_t(m0) * LD, uint32_t(min(16, max(0, m - m0)) * LD * 4));
+    const auto rW = m5_buf_rsrc(w, uint32_t(4 * D * 4));
+    const unsigned x_voff = x_ok ? unsigned(lr * LD + lc4) * 4u : 0xffffffffu;
+    const unsigned w_voff = unsigned(lr * D + lc4) * 4u;
+
+    using u32x4 = unsigned int __attribute__((ext_vector_type(4)));
+    u32x4 px = __builtin_amdgcn_raw_buffer_load_b128(rX, x_voff, 0u, 0);
+    u32x4 pw = load_w ? __builtin_amdgcn_raw_buffer_load_b128(rW, w_voff, 0u, 0) : u32x4{0, 0, 0, 0};
+
+    float sum[2][4] = {};
+    #pragma unroll 1
+    for (int k0 = 0; k0 < D; k0 += BK) {
+        *(u32x4 *)&sX[lr][lc4] = px;
+        if (load_w) *(u32x4 *)&sW[lr][lc4] = pw;
+        __syncthreads();
+        if (k0 + BK < D) {
+            px = __builtin_amdgcn_raw_buffer_load_b128(rX, x_voff, unsigned(k0 + BK) * 4u, 0);
+            if (load_w) pw = __builtin_amdgcn_raw_buffer_load_b128(rW, w_voff, unsigned(k0 + BK) * 4u, 0);
+        }
+        #pragma unroll
+        for (int ks = 0; ks < BK; ks += 32) {
+            const float a0 = sX[tm0][ks + lane], a1 = sX[tm0 + 1][ks + lane];
+            #pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                const float b = sW[l][ks + lane];
+                sum[0][l] = fmaf(a0, b, sum[0][l]);
+                sum[1][l] = fmaf(a1, b, sum[1][l]);
+            }
+        }
+        __syncthreads();
+    }
+
+    #pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        const int row = m0 + tm0 + j;
+        if (row >= m) break;
+        #pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const float dot = ref_f32_dot_sum(sum[j][l]);
+            if (!lane) y[size_t(row) * LD + l] = dot * scale;
+        }
+    }
 }
 
 // 32x32 FP32 router tile, 1024 threads (16 waves = 32 sub-waves of 32 lanes,
@@ -516,9 +700,17 @@ struct dense_panel {
     // The reference consumes the original FP32 input through its own Q8
     // conversion. Compare in stream order before any activation or reuse.
     void pack(const float * src, int cols) {
-        pack_q8<<<mp, 256>>>(src, cols, m, mp, q, scales);
+        pack_q8_vec4<false><<<mp, 256>>>(src, cols, m, mp, q, scales);
         if (check)
             ref_quantize<<<dim3(cols / 32, m), 32>>>(src, &k.rows->input, LD, sizeof(activations));
+    }
+
+    void pack_act(const float * src, int cols) {
+        pack_q8_vec4<true><<<mp, 256>>>(src, cols, m, mp, q, scales);
+    }
+
+    void pack_layer_norm(const float * src, float eps, const float * w, const float * b) {
+        layer_norm_pack_q8<<<mp, 256>>>(src, eps, w, b, m, mp, q, scales);
     }
 
     int * record(int layer, const char * name, int cols, int offset = 0) {
