@@ -137,8 +137,7 @@ struct cycle_grid {
         const auto path = a.links.path[Hop-1];
         auto flag = [&](pair_inbox * side) {
             auto & s = side->slot[ticket&1];
-            if constexpr (T == 2) return &s.verify_ready[0];
-            return draft ? &s.draft_ready : &s.ready;
+            return draft ? &s.draft_ready : &s.verify_ready[0];
         };
         // Point directly to this peer's receiving slot. Each hop has its
         // own payload and flags, so the same ticket can serve both.
@@ -151,11 +150,11 @@ struct cycle_grid {
     }
 
     template<int Hop>
-    __device__ __forceinline__ void exchange_hop(int n, const ref_hc * hc) {
+    __device__ __forceinline__ void exchange_hop(int n, const ref_hc * hc, bool add_latent = false) {
         static_assert(order::cpu<order::cross_card, order::hc_write>);
         static_assert(CYCLE_THREADS == 256 && D%256 == 0 && LATENT%256 == 0);
         const auto path = a.links.path[Hop-1];
-        const int width = T == 2 ? CYCLE_THREADS : n;
+        const int width = draft ? n : CYCLE_THREADS;
         const int start = bx*width;
         if (start < n) {
             const int s = ticket&1;
@@ -165,7 +164,16 @@ struct cycle_grid {
             for (int t = 0; t < T; ++t)
                 for (int j = start+4*tx; j < start+width; j += 4*CYCLE_THREADS) {
                     QZ_XCK(qz_xck_store(a.rank, peer_k(a.rank,Hop), Hop == 1 ? XS_PUSH : XS_HOP2));
-                    __builtin_memcpy(path.peer->slot[s].data+offset+t*D+j, p.x[t].part+j, sizeof(float4));
+                    if (Hop == 1 && add_latent) {
+                        float4 a4, b4;
+                        __builtin_memcpy(&a4, p.x[t].part+j, sizeof(float4));
+                        __builtin_memcpy(&b4, p.b[t].latent_part+j, sizeof(float4));
+                        float4 sum4{a4.x+b4.x, a4.y+b4.y, a4.z+b4.z, a4.w+b4.w};
+                        __builtin_memcpy(p.x[t].part+j, &sum4, sizeof(float4));
+                        __builtin_memcpy(path.peer->slot[s].data+offset+t*D+j, &sum4, sizeof(float4));
+                    } else {
+                        __builtin_memcpy(path.peer->slot[s].data+offset+t*D+j, p.x[t].part+j, sizeof(float4));
+                    }
                 }
             __threadfence_system();
             QZ_XCK(qz_xck_end(a.rank));
@@ -197,10 +205,10 @@ struct cycle_grid {
         bar(phase::exchange);
     }
 
-    __device__ __forceinline__ void exchange(int n, const ref_hc * hc) {
+    __device__ __forceinline__ void exchange(int n, const ref_hc * hc, bool add_latent = false) {
         ++ticket;
-        exchange_hop<1>(n, hc);
-        if constexpr (QZ_NC == 4) exchange_hop<2>(n, hc);
+        exchange_hop<1>(n, hc, add_latent);
+        if constexpr (QZ_NC == 4) exchange_hop<2>(n, hc, false);
     }
 
     // One wave owns one norm. Keep R1's ordered double sum of rounded
@@ -289,15 +297,28 @@ struct cycle_grid {
         cycle_project<K>(sm, w, out, stride, nullptr, tx, bx);
     }
 
-    __device__ __forceinline__ void f32(const float * w, const float * x, float * out, int rows, float scale) const {
+    __device__ __forceinline__ void f32(const float * __restrict__ w, const float * __restrict__ x, float * __restrict__ out, int rows, float scale) const {
         static_assert(order::cpu<order::router_dot, order::index_proj>);
+        static_assert(D % 128 == 0);
         const int lane = tid()%32;
         for (int row = tid()/32; row < rows; row += size()/32) {
+            const float * __restrict__ wr = w + size_t(row)*D;
             float sum[T] = {};
-            #pragma unroll 8
-            for (int i = lane; i < D; i += 32) {
-                const float weight = w[row*D+i];
-                for (int t = 0; t < T; ++t) sum[t] = fmaf(weight, cycle_at(x,t)[i], sum[t]);
+            #pragma unroll 1
+            for (int base = 0; base < D; base += 128) {
+                float ww[4];
+                float xx[T][4];
+                #pragma unroll
+                for (int u = 0; u < 4; ++u) {
+                    const int i = base + u*32 + lane;
+                    ww[u] = wr[i];
+                    #pragma unroll
+                    for (int t = 0; t < T; ++t) xx[t][u] = cycle_at(x,t)[i];
+                }
+                #pragma unroll
+                for (int u = 0; u < 4; ++u)
+                    #pragma unroll
+                    for (int t = 0; t < T; ++t) sum[t] = fmaf(ww[u], xx[t][u], sum[t]);
             }
             for (int t = 0; t < T; ++t) {
                 sum[t] = ref_f32_dot_sum(sum[t]);
@@ -824,22 +845,23 @@ struct cycle_grid {
             }
         project<D>(l.latent_down, b.latent);
         bar(phase::route);
+        const int route_blk = gridDim.x > 3 ? 3 : 0;
         if constexpr (T == 1) {
-            if (tid() < WAVE) {
+            if (bx == route_blk && tx < WAVE) {
                 float bias[NE/WAVE];
-                for (int j = 0; j < NE/WAVE; ++j) bias[j] = l.bias[j*WAVE+tid()];
+                for (int j = 0; j < NE/WAVE; ++j) bias[j] = l.bias[j*WAVE+tx];
                 route(b, bias, p.ties[layer]);
             }
-        } else if (!blockIdx.x) {
+        } else if (bx == route_blk) {
             // One bias read, two independent selections. Build the union
             // only after both rank lists and tie counts are available.
             float * bias = scratch();
-            for (int i = tid(); i < NE; i += CYCLE_THREADS) bias[i] = l.bias[i];
+            for (int i = tx; i < NE; i += CYCLE_THREADS) bias[i] = l.bias[i];
             __syncthreads();
             __shared__ int second[USED];
             __shared__ router_ties delta;
             int id = -1;
-            const int lane = tid()%WAVE, t = tid()/WAVE;
+            const int lane = tx%WAVE, t = tx/WAVE;
             if (t < T) {
                 float values[NE/WAVE];
                 for (int j = 0; j < NE/WAVE; ++j) values[j] = bias[j*WAVE+lane];
@@ -880,8 +902,12 @@ struct cycle_grid {
         }
         bar(phase::route);
         exchange(LATENT, nullptr);
-        if (!bx) {
+        // Compute latent RMS redundantly in every block and quantize this card's
+        // LOCAL_LATENT slice straight into LDS, removing two grid barriers per layer.
+        {
+            static_assert(LOCAL_LATENT % 32 == 0 && LOCAL_LATENT <= 2*CYCLE_THREADS);
             float inv[T];
+            #pragma unroll
             for (int t = 0; t < T; ++t) {
                 double sum = 0;
                 for (int i = tx; i < LATENT; i += CYCLE_THREADS)
@@ -889,16 +915,25 @@ struct cycle_grid {
                 if (t) __syncthreads();
                 inv[t] = rms(sum, LATENT);
             }
-            for (int i = tx; i < LATENT; i += CYCLE_THREADS) {
-                const float gain = l.routed_norm[i];
-                for (int t = 0; t < T; ++t)
-                    p.b[t].latent[i] = (p.x[t].update[i]*inv[t])*gain;
+            __syncthreads();
+            const int base = a.rank * LOCAL_LATENT;
+            for (int j = tx; j < LOCAL_LATENT; j += CYCLE_THREADS) {
+                const float gain = l.routed_norm[base + j];
+                #pragma unroll
+                for (int t = 0; t < T; ++t) {
+                    const float v = (p.x[t].update[base + j]*inv[t])*gain;
+                    const float hi = qz_amax32(fabsf(v));
+                    if (!(j%32)) sm[t].d[j/32] = __half2float(__float2half_rn(hi/127.f));
+                    sm[t].q[j] = (unsigned char)int8_t(nearbyintf(v*(hi ? 127.f/hi : 0.f)));
+                }
             }
+            if (tx >= LOCAL_LATENT/32 && tx < (LOCAL_LATENT+1023)/1024*32)
+                #pragma unroll
+                for (int t = 0; t < T; ++t) sm[t].d[tx] = 0.f;
+            __syncthreads();
+            cycle_project<LOCAL_LATENT>(sm, l.latent_up, b.latent_part, sizeof(cycle_activations), nullptr, tx, bx);
+            bar(phase::route);
         }
-        bar(phase::route);
-        pack(b.latent+a.rank*(LOCAL_LATENT), LOCAL_LATENT, false, 1, phase::route);
-        project<LOCAL_LATENT>(l.latent_up, b.latent_part);
-        bar(phase::route);
     }
 
     __device__ __forceinline__ void block(int i) {
@@ -907,10 +942,8 @@ struct cycle_grid {
         asm volatile("" : "+v"(tx), "+s"(bx));
         const auto & l = a.layers[i];
         auto & b = *p.b;
-        if constexpr (T == 2) {
-            // Both consume the pre-mixer streams, with independent norms.
-            if (l.shortcut && bx == 1) hc_read(l.shortcut, l.pre_exp_norm, b.routed);
-        } else if (l.shortcut) read(l.shortcut, l.pre_exp_norm, b.routed, phase::route);
+        // Both consume the pre-mixer streams, with independent norms.
+        if (l.shortcut && bx == 1) hc_read(l.shortcut, l.pre_exp_norm, b.routed);
         read(l.attn.read, l.attn.norm, b.xn);
         pack(b.xn, D);
         if (l.state) gdp(l);
@@ -930,13 +963,8 @@ struct cycle_grid {
             if (l.shortcut) project<LOCAL_EXP>(l.down, p.x->part, sizeof(exchange_row));
             else project<LOCAL_FF>(l.down, p.x->part, sizeof(exchange_row));
             bar();
-            if (l.shortcut) {
-                static_assert(order::cpu<order::shared_latent>);
-                for (int j = tid(); j < D; j += size())
-                    for (int t = 0; t < T; ++t) p.x[t].part[j] += p.b[t].latent_part[j];
-                bar();
-            }
-            exchange(D, &l.ffn);
+            static_assert(order::cpu<order::shared_latent>);
+            exchange(D, &l.ffn, l.shortcut != nullptr);
         }
         // The arena reserves NL+1 cycle rows. The next HC read has
         // a barrier before any stream can change, even at the head.
@@ -1060,7 +1088,7 @@ inline int launch_cycle(ref_engine & e, int id, int pos, bool trace, sampling * 
         int active;
         const int cu = qz_card_ncu(k.rank);
         ref_check(hipOccupancyMaxActiveBlocksPerMultiprocessor(&active, m5_cycle, CYCLE_THREADS, 0), "cycle residency");
-        if (active < 1 || cu < 1) throw std::runtime_error("no resident Mistral5 decode grid");
+        if (active < 1 || cu < std::max(LOCAL_Q, D/CYCLE_THREADS)) throw std::runtime_error("no resident Mistral5 decode grid");
         // One winning ID per wave in the idle indexer buffer.
         k.cycle_blocks = std::min(cu*std::min(active,2), INDEX_K/(CYCLE_THREADS/WAVE));
 #ifdef QZ_M5_CYCLE_PROFILE

@@ -50,9 +50,7 @@ m5_draft(cycle_args a, nextn_weights w, const float * previous, float * hidden) 
     g.pack(b.ff, LOCAL_EXP, true);
     g.project<LOCAL_EXP>(l.down, row.x->part);
     g.bar();
-    for (int j = g.tid(); j < D; j += g.size()) row.x->part[j] += b.latent_part[j];
-    g.bar();
-    g.exchange(D, nullptr);
+    g.exchange(D, nullptr, true);
     for (int j = g.tid(); j < D; j += g.size()) b.streams[j] += row.x->update[j];
     g.bar();
     nextn_norm(g, b.streams, b.xn, w.head_norm);
