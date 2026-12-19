@@ -1,6 +1,7 @@
 /* Standalone MI50 TP2 lifetime test. From the worktree root:
    hipcc -O2 -std=c++17 --offload-arch=gfx906 -Iquartz tests/mistral5/exchange_race.cpp -o build/exchange_race
-   QZ_TP=2 QZ_DEVICES=0,1 QZ_LINK=p2p build/exchange_race model.gguf old|new|copy-wait|read-no-wait
+   QZ_TP=2 QZ_DEVICES=0,1 QZ_LINK=p2p build/exchange_race model.gguf push|old|new|copy-wait|read-no-wait
+   Use push for 04f. Historical 03d controls require peer reads.
    Set ROCR_VISIBLE_DEVICES to the two MI50s. Exit 0 means agreement,
    1 the exact next-generation overwrite, 2 an error or other signature.
 */
@@ -14,7 +15,11 @@
 
 namespace m5 {
 #include "arch/mistral5/m5_hparams.h"
+#include "arch/mistral5/m5_tp.h"
 #include "arch/mistral5/m5_ref_kernels.h"
+#include "arch/mistral5/m5_engine.h"
+#include "arch/mistral5/m5_ref.h"
+#include "arch/mistral5/m5_prefill.h"
 }
 
 namespace {
@@ -56,6 +61,38 @@ __global__ void prepare(buffers * b, int rank) {
 // latent. This keeps the final sum test independent of the HC streams.
 __global__ void ffn_partial(buffers * b, int rank) {
     for (int i = threadIdx.x; i < D; i += WAVE) b->part[i] = b->update[i % LATENT] + rank;
+}
+
+// 04f pushes to the reader. Delay consumption of the first message
+// until after its sender can reuse the local partial for generation 2.
+// Validate every column on device without serializing the three sends.
+__global__ void tag_rows(activations * rows, exchange_row * x, int rank) {
+    const int t = blockIdx.x;
+    for (int j = threadIdx.x; j < D; j += blockDim.x) {
+        x[t].part[j] = 1+rank;
+        for (int s = 0; s < HC; ++s) rows[t].streams[s*D+j] = 1;
+    }
+}
+
+__global__ void reuse_partial(exchange_row * x, int rank, int phase, int * errors) {
+    auto & row = x[blockIdx.x];
+    const int n = phase == 1 ? LATENT : D;
+    for (int j = threadIdx.x; j < D; j += blockDim.x) {
+        if (j < n && row.update[j] != (phase == 0 ? 3.f : phase == 1 ? 23.f : 47.f))
+            atomicAdd(errors+phase, 1);
+        if (phase == 0 && j < LATENT) row.part[j] = 11+rank;
+        if (phase == 1) row.part[j] = row.update[j%LATENT]+rank;
+    }
+}
+
+__global__ void verify_hc(const activations * rows, const float * want, int * errors) {
+    for (int j = threadIdx.x; j < HC*D; j += blockDim.x)
+        if (__float_as_uint(rows[blockIdx.x].streams[j]) != __float_as_uint(want[j]))
+            atomicAdd(errors+3, 1);
+}
+
+__global__ void expected_sum(buffers * b, float sum) {
+    for (int j = threadIdx.x; j < D; j += WAVE) b->update[j] = sum;
 }
 
 struct exchange {
@@ -127,6 +164,61 @@ struct exchange {
         load("hc_ffn_write", &buffers::ffn_write);
     }
 
+    // Both small slots, a small/large transition, and a full chunk.
+    // Use the actual layer weights and the production send and finish.
+    void push_trial(int layer, int m, int delayed) {
+        engine pair;
+        pair.capacity = m;
+        for (int c : {0,1}) {
+            on(c);
+            auto & k = pair.card[c];
+            k.dev = dev[c];
+            HIP(qz_dmalloc(&k.rows, m*sizeof(activations), "test-rows"));
+            HIP(qz_dmalloc(&k.exchange, m*sizeof(exchange_row), "test-exchange"));
+            HIP(qz_dmalloc(&k.gemm_checks, 4*sizeof(int), "test-errors"));
+            HIP(hipMemset(k.gemm_checks, 0, 4*sizeof(int)));
+            auto * p = b[c];
+            prepare<<<1,WAVE>>>(p,c);
+            // All rows have the same expected streams. Compute one
+            // independent R1 row with known mixer and FFN sums.
+            tag_rows<<<m,256>>>(k.rows,k.exchange,c);
+        }
+        pair.link.init(pair.card, m);
+        pair.sync();
+        for (int phase : {0,1,2}) {
+            const int width = phase == 1 ? LATENT : D;
+            incoming in[2];
+            pair.link.send(m, width, in);
+            for (int c : {0,1}) {
+                on(c);
+                auto & k = pair.card[c];
+                auto * p = b[c];
+                if (!phase && c == delayed) delay_reader<<<1,1>>>();
+                if (phase == 1) pair_add<<<m,256>>>(k.exchange, in[c], width, c);
+                else {
+                    ref_hc hc{nullptr, nullptr, phase ? p->ffn_mix : p->attn_mix,
+                              phase ? p->ffn_write : p->attn_write};
+                    finish_sum<D><<<m,WAVE>>>(k.rows, k.exchange, in[c], c, hc, hc.write, p->peer, 1e-5f, true);
+                    // Constant sums are generated without a host round trip.
+                    expected_sum<<<1,WAVE>>>(p, phase ? 47.f : 3.f);
+                    ref_write<<<1,WAVE>>>(p->streams, hc.mix, hc.write, p->update);
+                }
+                reuse_partial<<<m,256>>>(k.exchange, c, phase, k.gemm_checks);
+                if (phase == 2) verify_hc<<<m,256>>>(k.rows, p->streams, k.gemm_checks);
+            }
+        }
+        pair.sync();
+        for (int c : {0,1}) {
+            on(c);
+            pair.link.check(c);
+            int err[4];
+            HIP(hipMemcpy(err, pair.card[c].gemm_checks, sizeof(err), hipMemcpyDeviceToHost));
+            std::printf("block %d rows %d delayed %d rank %d differences mixer=%d latent=%d FFN=%d HC=%d\n",
+                        layer,m,delayed,c,err[0],err[1],err[2],err[3]);
+            if (err[0] || err[1] || err[2] || err[3]) throw std::runtime_error("prefill overwrite");
+        }
+    }
+
     bool trial(int layer) {
         for (int c : {0, 1}) {
             on(c);
@@ -189,8 +281,8 @@ struct exchange {
 
 int main(int argc, char ** argv) {
     const std::string mode = argc == 3 ? argv[2] : "";
-    if (mode != "old" && mode != "new" && mode != "copy-wait" && mode != "read-no-wait") {
-        std::fprintf(stderr, "usage: exchange_race model.gguf old|new|copy-wait|read-no-wait\n");
+    if (mode != "push" && mode != "old" && mode != "new" && mode != "copy-wait" && mode != "read-no-wait") {
+        std::fprintf(stderr, "usage: exchange_race model.gguf push|old|new|copy-wait|read-no-wait\n");
         return 2;
     }
     try {
@@ -205,6 +297,13 @@ int main(int argc, char ** argv) {
         int hits = 0, trials = 0;
         for (int layer : {7, 22}) {
             test.weights(g, file, layer);
+            if (mode == "push") {
+                for (int m : {4,7,CHUNK}) for (int delayed : {0,1}) {
+                    test.push_trial(layer, m, delayed);
+                    ++trials;
+                }
+                continue;
+            }
             for (int i = 0; i < 3; ++i) {
                 hits += test.trial(layer);
                 ++trials;
