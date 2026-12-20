@@ -1,0 +1,1190 @@
+{
+  "_ZL12qz_topk_rowsPKfiiP15HIP_vector_typeIfLj2EE": {
+    "lds": 1040,
+    "name": "qz_topk_rows(float const*, int, int, HIP_vector_type<float, 2u>*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 43,
+    "spills": 0,
+    "vgpr": 13
+  },
+  "_ZL16qz_topk_rows_tab11qz_topk_tabiiP15HIP_vector_typeIfLj2EE": {
+    "lds": 1040,
+    "name": "qz_topk_rows_tab(qz_topk_tab, int, int, HIP_vector_type<float, 2u>*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 43,
+    "spills": 0,
+    "vgpr": 13
+  },
+  "_ZN2m510dsa_selectEPKfPiii": {
+    "lds": 4152,
+    "name": "m5::dsa_select(float const*, int*, int, int)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 61,
+    "spills": 0,
+    "vgpr": 29
+  },
+  "_ZN2m510gdp_finishILb0EEEvPNS_11activationsEPKffiiPaPf": {
+    "lds": 4416,
+    "name": "void m5::gdp_finish<false>(m5::activations*, float const*, float, int, int, signed char*, float*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 18,
+    "spills": 0,
+    "vgpr": 29
+  },
+  "_ZN2m510gdp_finishILb1EEEvPNS_11activationsEPKffiiPaPf": {
+    "lds": 4416,
+    "name": "void m5::gdp_finish<true>(m5::activations*, float const*, float, int, int, signed char*, float*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 22,
+    "spills": 0,
+    "vgpr": 28
+  },
+  "_ZN2m510moe_expandEPKNS_11activationsENS_8moe_planENS_8mx_panelE": {
+    "lds": 0,
+    "name": "m5::moe_expand(m5::activations const*, m5::moe_plan, m5::mx_panel)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 12,
+    "spills": 0,
+    "vgpr": 12
+  },
+  "_ZN2m510pair_smallEPKNS_12exchange_rowEiijPNS_10pair_inboxES4_": {
+    "lds": 0,
+    "name": "m5::pair_small(m5::exchange_row const*, int, int, unsigned int, m5::pair_inbox*, m5::pair_inbox*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 22,
+    "spills": 0,
+    "vgpr": 13
+  },
+  "_ZN2m510pf_gemm_smILi0ELi16ELi16ELi4EEEvPKaPKfiPKcPK6__halfiiPfiiiiPtS6_S9_PaSA_": {
+    "lds": 4736,
+    "name": "void m5::pf_gemm_sm<0, 16, 16, 4>(signed char const*, float const*, int, char const*, __half const*, int, int, float*, int, int, int, int, unsigned short*, char const*, __half const*, signed char*, float*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 23,
+    "spills": 0,
+    "vgpr": 57
+  },
+  "_ZN2m510pf_gemm_smILi0ELi32ELi16ELi4EEEvPKaPKfiPKcPK6__halfiiPfiiiiPtS6_S9_PaSA_": {
+    "lds": 8448,
+    "name": "void m5::pf_gemm_sm<0, 32, 16, 4>(signed char const*, float const*, int, char const*, __half const*, int, int, float*, int, int, int, int, unsigned short*, char const*, __half const*, signed char*, float*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 77,
+    "spills": 0,
+    "vgpr": 65
+  },
+  "_ZN2m510pf_gemm_smILi0ELi32ELi16ELi8EEEvPKaPKfiPKcPK6__halfiiPfiiiiPtS6_S9_PaSA_": {
+    "lds": 14080,
+    "name": "void m5::pf_gemm_sm<0, 32, 16, 8>(signed char const*, float const*, int, char const*, __half const*, int, int, float*, int, int, int, int, unsigned short*, char const*, __half const*, signed char*, float*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 98,
+    "spills": 0,
+    "vgpr": 66
+  },
+  "_ZN2m510pf_gemm_smILi0ELi32ELi64ELi4EEEvPKaPKfiPKcPK6__halfiiPfiiiiPtS6_S9_PaSA_": {
+    "lds": 13824,
+    "name": "void m5::pf_gemm_sm<0, 32, 64, 4>(signed char const*, float const*, int, char const*, __half const*, int, int, float*, int, int, int, int, unsigned short*, char const*, __half const*, signed char*, float*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 98,
+    "spills": 0,
+    "vgpr": 78
+  },
+  "_ZN2m510pf_gemm_smILi0ELi32ELi64ELi8EEEvPKaPKfiPKcPK6__halfiiPfiiiiPtS6_S9_PaSA_": {
+    "lds": 27136,
+    "name": "void m5::pf_gemm_sm<0, 32, 64, 8>(signed char const*, float const*, int, char const*, __half const*, int, int, float*, int, int, int, int, unsigned short*, char const*, __half const*, signed char*, float*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 98,
+    "spills": 0,
+    "vgpr": 90
+  },
+  "_ZN2m510pf_gemm_smILi0ELi8ELi32ELi8EEEvPKaPKfiPKcPK6__halfiiPfiiiiPtS6_S9_PaSA_": {
+    "lds": 11136,
+    "name": "void m5::pf_gemm_sm<0, 8, 32, 8>(signed char const*, float const*, int, char const*, __half const*, int, int, float*, int, int, int, int, unsigned short*, char const*, __half const*, signed char*, float*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 98,
+    "spills": 0,
+    "vgpr": 58
+  },
+  "_ZN2m510pf_gemm_smILi0ELi8ELi64ELi4EEEvPKaPKfiPKcPK6__halfiiPfiiiiPtS6_S9_PaSA_": {
+    "lds": 9984,
+    "name": "void m5::pf_gemm_sm<0, 8, 64, 4>(signed char const*, float const*, int, char const*, __half const*, int, int, float*, int, int, int, int, unsigned short*, char const*, __half const*, signed char*, float*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 93,
+    "spills": 0,
+    "vgpr": 68
+  },
+  "_ZN2m510pf_gemm_smILi0ELi8ELi64ELi8EEEvPKaPKfiPKcPK6__halfiiPfiiiiPtS6_S9_PaSA_": {
+    "lds": 19840,
+    "name": "void m5::pf_gemm_sm<0, 8, 64, 8>(signed char const*, float const*, int, char const*, __half const*, int, int, float*, int, int, int, int, unsigned short*, char const*, __half const*, signed char*, float*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 98,
+    "spills": 0,
+    "vgpr": 79
+  },
+  "_ZN2m510ref_argmaxEPKfiPNS_10ref_choiceE": {
+    "lds": 0,
+    "name": "m5::ref_argmax(float const*, int, m5::ref_choice*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 13,
+    "spills": 0,
+    "vgpr": 9
+  },
+  "_ZN2m510ref_attendENS_6ref_kvEPKfiPf": {
+    "lds": 0,
+    "name": "m5::ref_attend(m5::ref_kv, float const*, int, float*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 17,
+    "spills": 0,
+    "vgpr": 9
+  },
+  "_ZN2m510ref_expertILb0ELNS_5order4kindE1EEEvNS_9mx_matrixEPKiPKNS_8q8_inputEPf": {
+    "lds": 0,
+    "name": "void m5::ref_expert<false, (m5::order::kind)1>(m5::mx_matrix, int const*, m5::q8_input const*, float*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 20,
+    "spills": 0,
+    "vgpr": 23
+  },
+  "_ZN2m510ref_expertILb0ELNS_5order4kindE5EEEvNS_9mx_matrixEPKiPKNS_8q8_inputEPf": {
+    "lds": 0,
+    "name": "void m5::ref_expert<false, (m5::order::kind)5>(m5::mx_matrix, int const*, m5::q8_input const*, float*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 22,
+    "spills": 0,
+    "vgpr": 23
+  },
+  "_ZN2m510ref_expertILb1ELNS_5order4kindE1EEEvNS_9mx_matrixEPKiPKNS_8q8_inputEPf": {
+    "lds": 0,
+    "name": "void m5::ref_expert<true, (m5::order::kind)1>(m5::mx_matrix, int const*, m5::q8_input const*, float*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 18,
+    "spills": 0,
+    "vgpr": 23
+  },
+  "_ZN2m510ref_expertILb1ELNS_5order4kindE6EEEvNS_9mx_matrixEPKiPKNS_8q8_inputEPf": {
+    "lds": 0,
+    "name": "void m5::ref_expert<true, (m5::order::kind)6>(m5::mx_matrix, int const*, m5::q8_input const*, float*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 22,
+    "spills": 0,
+    "vgpr": 23
+  },
+  "_ZN2m510ref_matvecILNS_5order4kindE1ELb0EEEvNS_9q8_matrixEPKNS_8q8_inputEPfiiPi": {
+    "lds": 0,
+    "name": "void m5::ref_matvec<(m5::order::kind)1, false>(m5::q8_matrix, m5::q8_input const*, float*, int, int, int*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 18,
+    "spills": 0,
+    "vgpr": 16
+  },
+  "_ZN2m510ref_matvecILNS_5order4kindE1ELb1EEEvNS_9q8_matrixEPKNS_8q8_inputEPfiiPi": {
+    "lds": 0,
+    "name": "void m5::ref_matvec<(m5::order::kind)1, true>(m5::q8_matrix, m5::q8_input const*, float*, int, int, int*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 20,
+    "spills": 0,
+    "vgpr": 16
+  },
+  "_ZN2m510ref_onlineENS_6ref_kvEPKNS_11activationsEPKiiPf": {
+    "lds": 24,
+    "name": "m5::ref_online(m5::ref_kv, m5::activations const*, int const*, int, float*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 30,
+    "spills": 0,
+    "vgpr": 32
+  },
+  "_ZN2m510ref_scoresENS_6ref_kvEPKfPKhPfi": {
+    "lds": 0,
+    "name": "m5::ref_scores(m5::ref_kv, float const*, unsigned char const*, float*, int)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 17,
+    "spills": 0,
+    "vgpr": 9
+  },
+  "_ZN2m510ref_selectEPKfS1_PiPNS_11router_tiesE": {
+    "lds": 0,
+    "name": "m5::ref_select(float const*, float const*, int*, m5::router_ties*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 32,
+    "spills": 0,
+    "vgpr": 13
+  },
+  "_ZN2m511dsa_compareEPKfPKiS1_S3_iiPi": {
+    "lds": 0,
+    "name": "m5::dsa_compare(float const*, int const*, float const*, int const*, int, int, int*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 16,
+    "spills": 0,
+    "vgpr": 6
+  },
+  "_ZN2m511gdp_compareEPNS_11activationsEiPKfS3_S3_Pi": {
+    "lds": 0,
+    "name": "m5::gdp_compare(m5::activations*, int, float const*, float const*, float const*, int*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 16,
+    "spills": 0,
+    "vgpr": 7
+  },
+  "_ZN2m511gdp_historyEPKNS_11activationsEiPfS3_iS3_": {
+    "lds": 0,
+    "name": "m5::gdp_history(m5::activations const*, int, float*, float*, int, float*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 16,
+    "spills": 0,
+    "vgpr": 11
+  },
+  "_ZN2m511gdp_prepareILi8EEEvPA12_KNS_9gdp_inputEiPA12_NS_7wy_tileIXT_EEE": {
+    "lds": 21792,
+    "name": "void m5::gdp_prepare<8>(m5::gdp_input const (*) [12], int, m5::wy_tile<8> (*) [12])",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 98,
+    "spills": 0,
+    "vgpr": 65
+  },
+  "_ZN2m511moe_mmq_128ILb0ELi32EEEvNS_9mx_matrixENS_8moe_planEPKNS_7moe_jobEPKiNS_8mx_panelES8_PNS_11activationsE": {
+    "lds": 24192,
+    "name": "void m5::moe_mmq_128<false, 32>(m5::mx_matrix, m5::moe_plan, m5::moe_job const*, int const*, m5::mx_panel, m5::mx_panel, m5::activations*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 98,
+    "spills": 0,
+    "vgpr": 113
+  },
+  "_ZN2m511moe_mmq_128ILb0ELi48EEEvNS_9mx_matrixENS_8moe_planEPKNS_7moe_jobEPKiNS_8mx_panelES8_PNS_11activationsE": {
+    "lds": 26496,
+    "name": "void m5::moe_mmq_128<false, 48>(m5::mx_matrix, m5::moe_plan, m5::moe_job const*, int const*, m5::mx_panel, m5::mx_panel, m5::activations*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 98,
+    "spills": 0,
+    "vgpr": 121
+  },
+  "_ZN2m511moe_mmq_128ILb0ELi64EEEvNS_9mx_matrixENS_8moe_planEPKNS_7moe_jobEPKiNS_8mx_panelES8_PNS_11activationsE": {
+    "lds": 28800,
+    "name": "void m5::moe_mmq_128<false, 64>(m5::mx_matrix, m5::moe_plan, m5::moe_job const*, int const*, m5::mx_panel, m5::mx_panel, m5::activations*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 98,
+    "spills": 0,
+    "vgpr": 128
+  },
+  "_ZN2m511moe_mmq_128ILb1ELi32EEEvNS_9mx_matrixENS_8moe_planEPKNS_7moe_jobEPKiNS_8mx_panelES8_PNS_11activationsE": {
+    "lds": 24192,
+    "name": "void m5::moe_mmq_128<true, 32>(m5::mx_matrix, m5::moe_plan, m5::moe_job const*, int const*, m5::mx_panel, m5::mx_panel, m5::activations*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 98,
+    "spills": 0,
+    "vgpr": 113
+  },
+  "_ZN2m511moe_mmq_128ILb1ELi48EEEvNS_9mx_matrixENS_8moe_planEPKNS_7moe_jobEPKiNS_8mx_panelES8_PNS_11activationsE": {
+    "lds": 26496,
+    "name": "void m5::moe_mmq_128<true, 48>(m5::mx_matrix, m5::moe_plan, m5::moe_job const*, int const*, m5::mx_panel, m5::mx_panel, m5::activations*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 98,
+    "spills": 0,
+    "vgpr": 121
+  },
+  "_ZN2m511moe_mmq_128ILb1ELi64EEEvNS_9mx_matrixENS_8moe_planEPKNS_7moe_jobEPKiNS_8mx_panelES8_PNS_11activationsE": {
+    "lds": 28800,
+    "name": "void m5::moe_mmq_128<true, 64>(m5::mx_matrix, m5::moe_plan, m5::moe_job const*, int const*, m5::mx_panel, m5::mx_panel, m5::activations*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 98,
+    "spills": 0,
+    "vgpr": 128
+  },
+  "_ZN2m511moe_scan_4bENS_8moe_planEiPNS_7moe_jobES2_S2_S2_": {
+    "lds": 160,
+    "name": "m5::moe_scan_4b(m5::moe_plan, int, m5::moe_job*, m5::moe_job*, m5::moe_job*, m5::moe_job*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 26,
+    "spills": 0,
+    "vgpr": 25
+  },
+  "_ZN2m511moe_scatterEPKNS_11activationsEiNS_8moe_planE": {
+    "lds": 16384,
+    "name": "m5::moe_scatter(m5::activations const*, int, m5::moe_plan)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 61,
+    "spills": 0,
+    "vgpr": 29
+  },
+  "_ZN2m511promote_rowENS_14verify_storageEPKNS_9ref_layerEPNS_11router_tiesEiPf": {
+    "lds": 0,
+    "name": "m5::promote_row(m5::verify_storage, m5::ref_layer const*, m5::router_ties*, int, float*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 20,
+    "spills": 0,
+    "vgpr": 19
+  },
+  "_ZN2m511ref_sigmoidEPf": {
+    "lds": 0,
+    "name": "m5::ref_sigmoid(float*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 8,
+    "spills": 0,
+    "vgpr": 11
+  },
+  "_ZN2m511ref_softmaxEPfi": {
+    "lds": 0,
+    "name": "m5::ref_softmax(float*, int)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 21,
+    "spills": 0,
+    "vgpr": 16
+  },
+  "_ZN2m511ref_weightsEPKfPKifPfS4_": {
+    "lds": 0,
+    "name": "m5::ref_weights(float const*, int const*, float, float*, float*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 31,
+    "spills": 0,
+    "vgpr": 9
+  },
+  "_ZN2m511ref_wy_stepEPKNS_7wy_tileILi8EEEPfPNS_11activationsEiib": {
+    "lds": 608,
+    "name": "m5::ref_wy_step(m5::wy_tile<8> const*, float*, m5::activations*, int, int, bool)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 22,
+    "spills": 0,
+    "vgpr": 45
+  },
+  "_ZN2m511router_gemmEPKtPKfPfi": {
+    "lds": 32768,
+    "name": "m5::router_gemm(unsigned short const*, float const*, float*, int)",
+    "reloads": 3,
+    "scratch": 16,
+    "sgpr": 61,
+    "spills": 3,
+    "vgpr": 64
+  },
+  "_ZN2m512dsa_push_idsEPKiPii": {
+    "lds": 0,
+    "name": "m5::dsa_push_ids(int const*, int*, int)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 13,
+    "spills": 0,
+    "vgpr": 9
+  },
+  "_ZN2m512gdp_controlsEPKNS_11activationsEiPKfS4_fPA12_NS_9gdp_inputE": {
+    "lds": 0,
+    "name": "m5::gdp_controls(m5::activations const*, int, float const*, float const*, float, m5::gdp_input (*) [12])",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 14,
+    "spills": 0,
+    "vgpr": 15
+  },
+  "_ZN2m512moe_weightedEPKNS_11activationsEPNS_12exchange_rowEPf": {
+    "lds": 0,
+    "name": "m5::moe_weighted(m5::activations const*, m5::exchange_row*, float*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 18,
+    "spills": 0,
+    "vgpr": 22
+  },
+  "_ZN2m512nextn_inputsENS_9q8_matrixEPKiPKfPNS_11activationsE": {
+    "lds": 0,
+    "name": "m5::nextn_inputs(m5::q8_matrix, int const*, float const*, m5::activations*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 17,
+    "spills": 0,
+    "vgpr": 12
+  },
+  "_ZN2m512pack_q8_vec4ILb0EEEvPKfiiiPaPf": {
+    "lds": 0,
+    "name": "void m5::pack_q8_vec4<false>(float const*, int, int, int, signed char*, float*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 18,
+    "spills": 0,
+    "vgpr": 20
+  },
+  "_ZN2m512pack_q8_vec4ILb1EEEvPKfiiiPaPf": {
+    "lds": 0,
+    "name": "void m5::pack_q8_vec4<true>(float const*, int, int, int, signed char*, float*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 36,
+    "spills": 0,
+    "vgpr": 26
+  },
+  "_ZN2m512ref_quantizeEPKfPNS_8q8_inputEii": {
+    "lds": 0,
+    "name": "m5::ref_quantize(float const*, m5::q8_input*, int, int)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 12,
+    "spills": 0,
+    "vgpr": 8
+  },
+  "_ZN2m512ref_store_kvENS_6ref_kvEiPKfS2_S2_": {
+    "lds": 0,
+    "name": "m5::ref_store_kv(m5::ref_kv, int, float const*, float const*, float const*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 20,
+    "spills": 0,
+    "vgpr": 4
+  },
+  "_ZN2m513finish_latentILb0EEEvPNS_11activationsEPKNS_12exchange_rowENS_8incomingEiPKffiiPaPf": {
+    "lds": 12368,
+    "name": "void m5::finish_latent<false>(m5::activations*, m5::exchange_row const*, m5::incoming, int, float const*, float, int, int, signed char*, float*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 98,
+    "spills": 0,
+    "vgpr": 65
+  },
+  "_ZN2m513finish_latentILb1EEEvPNS_11activationsEPKNS_12exchange_rowENS_8incomingEiPKffiiPaPf": {
+    "lds": 12368,
+    "name": "void m5::finish_latent<true>(m5::activations*, m5::exchange_row const*, m5::incoming, int, float const*, float, int, int, signed char*, float*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 98,
+    "spills": 0,
+    "vgpr": 65
+  },
+  "_ZN2m513moe_mmq_16x64ILb1EEEvNS_9mx_matrixENS_8moe_planEPKNS_7moe_jobEPKiNS_8mx_panelES8_PNS_11activationsE": {
+    "lds": 12160,
+    "name": "void m5::moe_mmq_16x64<true>(m5::mx_matrix, m5::moe_plan, m5::moe_job const*, int const*, m5::mx_panel, m5::mx_panel, m5::activations*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 98,
+    "spills": 0,
+    "vgpr": 59
+  },
+  "_ZN2m513prefill_embedENS_9q8_matrixEPKiPNS_11activationsE": {
+    "lds": 0,
+    "name": "m5::prefill_embed(m5::q8_matrix, int const*, m5::activations*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 13,
+    "spills": 0,
+    "vgpr": 13
+  },
+  "_ZN2m513ref_decode_q8ENS_9q8_matrixEPKNS_8q8_inputEPfi": {
+    "lds": 0,
+    "name": "m5::ref_decode_q8(m5::q8_matrix, m5::q8_input const*, float*, int)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 22,
+    "spills": 0,
+    "vgpr": 33
+  },
+  "_ZN2m514dsa_attn_denseENS_6ref_kvEPNS_11activationsEiii": {
+    "lds": 55296,
+    "name": "m5::dsa_attn_dense(m5::ref_kv, m5::activations*, int, int, int)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 98,
+    "spills": 0,
+    "vgpr": 122
+  },
+  "_ZN2m514dsa_index_fastILi32ELi128ELb0EEEvNS_6ref_kvEPKNS_11activationsEiiPf": {
+    "lds": 16896,
+    "name": "void m5::dsa_index_fast<32, 128, false>(m5::ref_kv, m5::activations const*, int, int, float*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 98,
+    "spills": 0,
+    "vgpr": 108
+  },
+  "_ZN2m514dsa_index_fastILi32ELi128ELb1EEEvNS_6ref_kvEPKNS_11activationsEiiPf": {
+    "lds": 16896,
+    "name": "void m5::dsa_index_fast<32, 128, true>(m5::ref_kv, m5::activations const*, int, int, float*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 98,
+    "spills": 0,
+    "vgpr": 108
+  },
+  "_ZN2m514m5_gemm_128x64ILi4ELb0ELb0EEEvPKaPKfiPKcPK6__halfiPfiiiS4_iSA_": {
+    "lds": 28544,
+    "name": "void m5::m5_gemm_128x64<4, false, false>(signed char const*, float const*, int, char const*, __half const*, int, float*, int, int, int, float const*, int, float*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 98,
+    "spills": 0,
+    "vgpr": 127
+  },
+  "_ZN2m514m5_gemm_128x64ILi4ELb0ELb1EEEvPKaPKfiPKcPK6__halfiPfiiiS4_iSA_": {
+    "lds": 28544,
+    "name": "void m5::m5_gemm_128x64<4, false, true>(signed char const*, float const*, int, char const*, __half const*, int, float*, int, int, int, float const*, int, float*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 98,
+    "spills": 0,
+    "vgpr": 127
+  },
+  "_ZN2m514m5_gemm_128x64ILi4ELb1ELb0EEEvPKaPKfiPKcPK6__halfiPfiiiS4_iSA_": {
+    "lds": 28544,
+    "name": "void m5::m5_gemm_128x64<4, true, false>(signed char const*, float const*, int, char const*, __half const*, int, float*, int, int, int, float const*, int, float*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 98,
+    "spills": 0,
+    "vgpr": 127
+  },
+  "_ZN2m514m5_gemm_128x64ILi4ELb1ELb1EEEvPKaPKfiPKcPK6__halfiPfiiiS4_iSA_": {
+    "lds": 28544,
+    "name": "void m5::m5_gemm_128x64<4, true, true>(signed char const*, float const*, int, char const*, __half const*, int, float*, int, int, int, float const*, int, float*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 98,
+    "spills": 0,
+    "vgpr": 127
+  },
+  "_ZN2m514ref_expert_sumEPKfS1_Pf": {
+    "lds": 0,
+    "name": "m5::ref_expert_sum(float const*, float const*, float*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 17,
+    "spills": 0,
+    "vgpr": 21
+  },
+  "_ZN2m514ref_gdp_inputsEPKNS_11activationsEPA12_NS_9gdp_inputE": {
+    "lds": 0,
+    "name": "m5::ref_gdp_inputs(m5::activations const*, m5::gdp_input (*) [12])",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 10,
+    "spills": 0,
+    "vgpr": 7
+  },
+  "_ZN2m514ref_layer_normEPKfPfifS1_S1_i": {
+    "lds": 0,
+    "name": "m5::ref_layer_norm(float const*, float*, int, float, float const*, float const*, int)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 20,
+    "spills": 0,
+    "vgpr": 22
+  },
+  "_ZN2m514ref_wy_factorsEPA12_KNS_9gdp_inputEiPA12_NS_7wy_tileILi8EEE": {
+    "lds": 2304,
+    "name": "m5::ref_wy_factors(m5::gdp_input const (*) [12], int, m5::wy_tile<8> (*) [12])",
+    "reloads": 0,
+    "scratch": 112,
+    "sgpr": 61,
+    "spills": 0,
+    "vgpr": 40
+  },
+  "_ZN2m515dsa_attn_sparseENS_6ref_kvEPNS_11activationsEPKii": {
+    "lds": 27328,
+    "name": "m5::dsa_attn_sparse(m5::ref_kv, m5::activations*, int const*, int)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 98,
+    "spills": 0,
+    "vgpr": 109
+  },
+  "_ZN2m515dsa_cache_checkENS_6ref_kvEiPKNS_11activationsEPi": {
+    "lds": 0,
+    "name": "m5::dsa_cache_check(m5::ref_kv, int, m5::activations const*, int*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 18,
+    "spills": 0,
+    "vgpr": 8
+  },
+  "_ZN2m515dsa_heads_checkEPKNS_11activationsEPi": {
+    "lds": 0,
+    "name": "m5::dsa_heads_check(m5::activations const*, int*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 8,
+    "spills": 0,
+    "vgpr": 6
+  },
+  "_ZN2m515dsa_select_wideEPKfPiii": {
+    "lds": 25708,
+    "name": "m5::dsa_select_wide(float const*, int*, int, int)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 98,
+    "spills": 0,
+    "vgpr": 50
+  },
+  "_ZN2m515finish_sum_3072ILb0ELb0EEEvPNS_11activationsEPNS_12exchange_rowENS_8incomingEiNS_6ref_hcEPKfS8_fbiiPaPf": {
+    "lds": 8272,
+    "name": "void m5::finish_sum_3072<false, false>(m5::activations*, m5::exchange_row*, m5::incoming, int, m5::ref_hc, float const*, float const*, float, bool, int, int, signed char*, float*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 77,
+    "spills": 0,
+    "vgpr": 83
+  },
+  "_ZN2m515finish_sum_3072ILb0ELb1EEEvPNS_11activationsEPNS_12exchange_rowENS_8incomingEiNS_6ref_hcEPKfS8_fbiiPaPf": {
+    "lds": 8272,
+    "name": "void m5::finish_sum_3072<false, true>(m5::activations*, m5::exchange_row*, m5::incoming, int, m5::ref_hc, float const*, float const*, float, bool, int, int, signed char*, float*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 77,
+    "spills": 0,
+    "vgpr": 82
+  },
+  "_ZN2m515finish_sum_3072ILb1ELb0EEEvPNS_11activationsEPNS_12exchange_rowENS_8incomingEiNS_6ref_hcEPKfS8_fbiiPaPf": {
+    "lds": 8272,
+    "name": "void m5::finish_sum_3072<true, false>(m5::activations*, m5::exchange_row*, m5::incoming, int, m5::ref_hc, float const*, float const*, float, bool, int, int, signed char*, float*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 77,
+    "spills": 0,
+    "vgpr": 81
+  },
+  "_ZN2m515ref_decay_stateEPfPKf": {
+    "lds": 0,
+    "name": "m5::ref_decay_state(float*, float const*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 8,
+    "spills": 0,
+    "vgpr": 8
+  },
+  "_ZN2m515ref_decode_normEPKfPfifS1_i": {
+    "lds": 0,
+    "name": "m5::ref_decode_norm(float const*, float*, int, float, float const*, int)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 18,
+    "spills": 0,
+    "vgpr": 21
+  },
+  "_ZN2m515ref_f32_projectILNS_5order4kindE0EPKfEEvT0_S4_PffiPi": {
+    "lds": 0,
+    "name": "void m5::ref_f32_project<(m5::order::kind)0, float const*>(float const*, float const*, float*, float, int, int*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 16,
+    "spills": 0,
+    "vgpr": 10
+  },
+  "_ZN2m515ref_f32_projectILNS_5order4kindE0EPKtEEvT0_PKfPffiPi": {
+    "lds": 0,
+    "name": "void m5::ref_f32_project<(m5::order::kind)0, unsigned short const*>(unsigned short const*, float const*, float*, float, int, int*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 16,
+    "spills": 0,
+    "vgpr": 12
+  },
+  "_ZN2m516gdp_copy_outputsEPNS_11activationsEb": {
+    "lds": 0,
+    "name": "m5::gdp_copy_outputs(m5::activations*, bool)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 8,
+    "spills": 0,
+    "vgpr": 4
+  },
+  "_ZN2m516pf_gemm_sm_multiILi16ELi16ELi4EEEvPKaPKfiNS_7pf_segsEiii": {
+    "lds": 4736,
+    "name": "void m5::pf_gemm_sm_multi<16, 16, 4>(signed char const*, float const*, int, m5::pf_segs, int, int, int)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 24,
+    "spills": 0,
+    "vgpr": 57
+  },
+  "_ZN2m516pf_gemm_sm_multiILi32ELi64ELi4EEEvPKaPKfiNS_7pf_segsEiii": {
+    "lds": 13824,
+    "name": "void m5::pf_gemm_sm_multi<32, 64, 4>(signed char const*, float const*, int, m5::pf_segs, int, int, int)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 98,
+    "spills": 0,
+    "vgpr": 78
+  },
+  "_ZN2m516pf_gemm_sm_multiILi32ELi64ELi8EEEvPKaPKfiNS_7pf_segsEiii": {
+    "lds": 27136,
+    "name": "void m5::pf_gemm_sm_multi<32, 64, 8>(signed char const*, float const*, int, m5::pf_segs, int, int, int)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 98,
+    "spills": 0,
+    "vgpr": 90
+  },
+  "_ZN2m516pf_gemm_sm_multiILi8ELi64ELi8EEEvPKaPKfiNS_7pf_segsEiii": {
+    "lds": 19840,
+    "name": "void m5::pf_gemm_sm_multi<8, 64, 8>(signed char const*, float const*, int, m5::pf_segs, int, int, int)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 98,
+    "spills": 0,
+    "vgpr": 79
+  },
+  "_ZN2m516ref_index_scoresENS_6ref_kvEPKfS2_Pf": {
+    "lds": 0,
+    "name": "m5::ref_index_scores(m5::ref_kv, float const*, float const*, float*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 21,
+    "spills": 0,
+    "vgpr": 21
+  },
+  "_ZN2m516ref_index_selectEPKfiPiPh": {
+    "lds": 1024,
+    "name": "m5::ref_index_select(float const*, int, int*, unsigned char*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 22,
+    "spills": 0,
+    "vgpr": 6
+  },
+  "_ZN2m517index_weight_gemmEPKfS1_Pffi": {
+    "lds": 5120,
+    "name": "m5::index_weight_gemm(float const*, float const*, float*, float, int)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 19,
+    "spills": 0,
+    "vgpr": 32
+  },
+  "_ZN2m517moe_mmq_16x128_upENS_9mx_matrixENS_8moe_planEPKNS_7moe_jobEPKiNS_8mx_panelES7_PNS_11activationsE": {
+    "lds": 21376,
+    "name": "m5::moe_mmq_16x128_up(m5::mx_matrix, m5::moe_plan, m5::moe_job const*, int const*, m5::mx_panel, m5::mx_panel, m5::activations*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 98,
+    "spills": 0,
+    "vgpr": 83
+  },
+  "_ZN2m517ref_prefill_indexENS_6ref_kvEPKNS_11activationsEiPf": {
+    "lds": 0,
+    "name": "m5::ref_prefill_index(m5::ref_kv, m5::activations const*, int, float*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 28,
+    "spills": 0,
+    "vgpr": 16
+  },
+  "_ZN2m518layer_norm_pack_q8EPKffS1_S1_iiPaPf": {
+    "lds": 13832,
+    "name": "m5::layer_norm_pack_q8(float const*, float, float const*, float const*, int, int, signed char*, float*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 98,
+    "spills": 0,
+    "vgpr": 49
+  },
+  "_ZN2m520m5_gemm_128x64_multiILi4EEEvPKaPKfiNS_10m5_q8_segsEii": {
+    "lds": 28544,
+    "name": "void m5::m5_gemm_128x64_multi<4>(signed char const*, float const*, int, m5::m5_q8_segs, int, int)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 98,
+    "spills": 0,
+    "vgpr": 127
+  },
+  "_ZN2m520ref_dense_activationEPfii": {
+    "lds": 0,
+    "name": "m5::ref_dense_activation(float*, int, int)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 26,
+    "spills": 0,
+    "vgpr": 16
+  },
+  "_ZN2m57moe_mmqILb0ELi4ELi64ELi1ELi2EEEvNS_9mx_matrixENS_8moe_planENS_8mx_panelEPNS_11activationsE": {
+    "lds": 9792,
+    "name": "void m5::moe_mmq<false, 4, 64, 1, 2>(m5::mx_matrix, m5::moe_plan, m5::mx_panel, m5::activations*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 98,
+    "spills": 0,
+    "vgpr": 79
+  },
+  "_ZN2m57moe_mmqILb1ELi4ELi64ELi1ELi2EEEvNS_9mx_matrixENS_8moe_planENS_8mx_panelEPNS_11activationsE": {
+    "lds": 9792,
+    "name": "void m5::moe_mmq<true, 4, 64, 1, 2>(m5::mx_matrix, m5::moe_plan, m5::mx_panel, m5::activations*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 98,
+    "spills": 0,
+    "vgpr": 71
+  },
+  "_ZN2m57p4_gemmILi1ELi4ELi32EEEvPKaPKfiPKcPK6__halfiiPfiiiPtiiPS7_SC_": {
+    "lds": 25344,
+    "name": "void m5::p4_gemm<1, 4, 32>(signed char const*, float const*, int, char const*, __half const*, int, int, float*, int, int, int, unsigned short*, int, int, __half*, __half*)",
+    "reloads": 1,
+    "scratch": 8,
+    "sgpr": 98,
+    "spills": 1,
+    "vgpr": 128
+  },
+  "_ZN2m57p4_gemmILi1ELi4ELi64EEEvPKaPKfiPKcPK6__halfiiPfiiiPtiiPS7_SC_": {
+    "lds": 29696,
+    "name": "void m5::p4_gemm<1, 4, 64>(signed char const*, float const*, int, char const*, __half const*, int, int, float*, int, int, int, unsigned short*, int, int, __half*, __half*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 98,
+    "spills": 0,
+    "vgpr": 88
+  },
+  "_ZN2m57p4_gemmILi2ELi2ELi64EEEvPKaPKfiPKcPK6__halfiiPfiiiPtiiPS7_SC_": {
+    "lds": 29696,
+    "name": "void m5::p4_gemm<2, 2, 64>(signed char const*, float const*, int, char const*, __half const*, int, int, float*, int, int, int, unsigned short*, int, int, __half*, __half*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 98,
+    "spills": 0,
+    "vgpr": 127
+  },
+  "_ZN2m57p4_gemmILi2ELi4ELi32EEEvPKaPKfiPKcPK6__halfiiPfiiiPtiiPS7_SC_": {
+    "lds": 25344,
+    "name": "void m5::p4_gemm<2, 4, 32>(signed char const*, float const*, int, char const*, __half const*, int, int, float*, int, int, int, unsigned short*, int, int, __half*, __half*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 98,
+    "spills": 0,
+    "vgpr": 110
+  },
+  "_ZN2m57p4_gemmILi2ELi4ELi64EEEvPKaPKfiPKcPK6__halfiiPfiiiPtiiPS7_SC_": {
+    "lds": 29696,
+    "name": "void m5::p4_gemm<2, 4, 64>(signed char const*, float const*, int, char const*, __half const*, int, int, float*, int, int, int, unsigned short*, int, int, __half*, __half*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 98,
+    "spills": 0,
+    "vgpr": 127
+  },
+  "_ZN2m57pf_gemmILi0ELi1EEEvPKaPKfiPKcPK6__halfiiPfiiiiPtS6_S9_PaSA_": {
+    "lds": 29696,
+    "name": "void m5::pf_gemm<0, 1>(signed char const*, float const*, int, char const*, __half const*, int, int, float*, int, int, int, int, unsigned short*, char const*, __half const*, signed char*, float*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 98,
+    "spills": 0,
+    "vgpr": 88
+  },
+  "_ZN2m57pf_gemmILi0ELi2EEEvPKaPKfiPKcPK6__halfiiPfiiiiPtS6_S9_PaSA_": {
+    "lds": 29696,
+    "name": "void m5::pf_gemm<0, 2>(signed char const*, float const*, int, char const*, __half const*, int, int, float*, int, int, int, int, unsigned short*, char const*, __half const*, signed char*, float*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 98,
+    "spills": 0,
+    "vgpr": 128
+  },
+  "_ZN2m57ref_sumILNS_5order4kindE0EEEvPKfS4_Pfi": {
+    "lds": 0,
+    "name": "void m5::ref_sum<(m5::order::kind)0>(float const*, float const*, float*, int)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 12,
+    "spills": 0,
+    "vgpr": 9
+  },
+  "_ZN2m58gdp_convEPKNS_11activationsEPKfS4_PA12_NS_9gdp_inputEi": {
+    "lds": 11840,
+    "name": "m5::gdp_conv(m5::activations const*, float const*, float const*, m5::gdp_input (*) [12], int)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 98,
+    "spills": 0,
+    "vgpr": 41
+  },
+  "_ZN2m58gdp_scanILi8ELi16EEEvPA12_KNS_7wy_tileIXT_EEEiibPfPNS_11activationsES6_iS6_": {
+    "lds": 26912,
+    "name": "void m5::gdp_scan<8, 16>(m5::wy_tile<8> const (*) [12], int, int, bool, float*, m5::activations*, float*, int, float*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 98,
+    "spills": 0,
+    "vgpr": 76
+  },
+  "_ZN2m58m5_cycleENS_10cycle_argsE": {
+    "lds": 23512,
+    "name": "m5::m5_cycle(m5::cycle_args)",
+    "reloads": 0,
+    "scratch": 40,
+    "sgpr": 98,
+    "spills": 0,
+    "vgpr": 126
+  },
+  "_ZN2m58m5_draftENS_10cycle_argsENS_13nextn_weightsEPKfPf": {
+    "lds": 23512,
+    "name": "m5::m5_draft(m5::cycle_args, m5::nextn_weights, float const*, float*)",
+    "reloads": 0,
+    "scratch": 40,
+    "sgpr": 100,
+    "spills": 0,
+    "vgpr": 85
+  },
+  "_ZN2m58moe_act4EPKNS_11activationsENS_8moe_planENS_8mx_panelE": {
+    "lds": 0,
+    "name": "m5::moe_act4(m5::activations const*, m5::moe_plan, m5::mx_panel)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 20,
+    "spills": 0,
+    "vgpr": 19
+  },
+  "_ZN2m58moe_histEPKNS_11activationsEiNS_8moe_planE": {
+    "lds": 2048,
+    "name": "m5::moe_hist(m5::activations const*, int, m5::moe_plan)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 61,
+    "spills": 0,
+    "vgpr": 29
+  },
+  "_ZN2m58moe_joinEPKNS_11activationsEPNS_12exchange_rowE": {
+    "lds": 0,
+    "name": "m5::moe_join(m5::activations const*, m5::exchange_row*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 12,
+    "spills": 0,
+    "vgpr": 7
+  },
+  "_ZN2m58moe_onceEPNS_11activationsE": {
+    "lds": 0,
+    "name": "m5::moe_once(m5::activations*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 7,
+    "spills": 0,
+    "vgpr": 13
+  },
+  "_ZN2m58moe_scanILi4EEEvNS_8moe_planEi": {
+    "lds": 64,
+    "name": "void m5::moe_scan<4>(m5::moe_plan, int)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 17,
+    "spills": 0,
+    "vgpr": 25
+  },
+  "_ZN2m58pair_addEPNS_12exchange_rowENS_8incomingEii": {
+    "lds": 0,
+    "name": "m5::pair_add(m5::exchange_row*, m5::incoming, int, int)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 12,
+    "spills": 0,
+    "vgpr": 8
+  },
+  "_ZN2m58ref_betaEPf": {
+    "lds": 0,
+    "name": "m5::ref_beta(float*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 8,
+    "spills": 0,
+    "vgpr": 11
+  },
+  "_ZN2m58ref_convEPKfS1_PfS2_": {
+    "lds": 0,
+    "name": "m5::ref_conv(float const*, float const*, float*, float*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 16,
+    "spills": 0,
+    "vgpr": 19
+  },
+  "_ZN2m58ref_gateEPfPKf": {
+    "lds": 0,
+    "name": "m5::ref_gate(float*, float const*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 7,
+    "spills": 0,
+    "vgpr": 4
+  },
+  "_ZN2m58ref_normEPKfPfifS1_ii": {
+    "lds": 0,
+    "name": "m5::ref_norm(float const*, float*, int, float, float const*, int, int)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 22,
+    "spills": 0,
+    "vgpr": 62
+  },
+  "_ZN2m58ref_readEPKfS1_Pfi": {
+    "lds": 0,
+    "name": "m5::ref_read(float const*, float const*, float*, int)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 11,
+    "spills": 0,
+    "vgpr": 16
+  },
+  "_ZN2m58ref_siluEPf": {
+    "lds": 0,
+    "name": "m5::ref_silu(float*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 7,
+    "spills": 0,
+    "vgpr": 9
+  },
+  "_ZN2m59dsa_storeENS_6ref_kvEiPKNS_11activationsE": {
+    "lds": 0,
+    "name": "m5::dsa_store(m5::ref_kv, int, m5::activations const*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 16,
+    "spills": 0,
+    "vgpr": 7
+  },
+  "_ZN2m59m5_verifyILi2EEEvNS_10cycle_argsENS_14verify_storageEi": {
+    "lds": 30472,
+    "name": "void m5::m5_verify<2>(m5::cycle_args, m5::verify_storage, int)",
+    "reloads": 8,
+    "scratch": 40,
+    "sgpr": 98,
+    "spills": 1,
+    "vgpr": 128
+  },
+  "_ZN2m59moe_checkEPNS_12moe_snapshotEPNS_11activationsEPKNS_12exchange_rowENS_9moe_stageEbPi": {
+    "lds": 0,
+    "name": "m5::moe_check(m5::moe_snapshot*, m5::activations*, m5::exchange_row const*, m5::moe_stage, bool, int*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 36,
+    "spills": 0,
+    "vgpr": 9
+  },
+  "_ZN2m59moe_routeEPNS_11activationsEPKffPNS_11router_tiesE": {
+    "lds": 2048,
+    "name": "m5::moe_route(m5::activations*, float const*, float, m5::router_ties*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 61,
+    "spills": 0,
+    "vgpr": 35
+  },
+  "_ZN2m59pair_headEPKNS_10ref_choiceEPNS_10pair_inboxEii": {
+    "lds": 0,
+    "name": "m5::pair_head(m5::ref_choice const*, m5::pair_inbox*, int, int)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 6,
+    "spills": 0,
+    "vgpr": 3
+  },
+  "_ZN2m59pair_pushEPKNS_12exchange_rowEPfii": {
+    "lds": 0,
+    "name": "m5::pair_push(m5::exchange_row const*, float*, int, int)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 14,
+    "spills": 0,
+    "vgpr": 10
+  },
+  "_ZN2m59ref_decayEPfPKfS2_f": {
+    "lds": 0,
+    "name": "m5::ref_decay(float*, float const*, float const*, float)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 14,
+    "spills": 0,
+    "vgpr": 12
+  },
+  "_ZN2m59ref_deltaEPfPKfS2_S2_": {
+    "lds": 0,
+    "name": "m5::ref_delta(float*, float const*, float const*, float const*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 28,
+    "spills": 0,
+    "vgpr": 43
+  },
+  "_ZN2m59ref_embedENS_9q8_matrixEiPf": {
+    "lds": 0,
+    "name": "m5::ref_embed(m5::q8_matrix, int, float*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 11,
+    "spills": 0,
+    "vgpr": 12
+  },
+  "_ZN2m59ref_mergeEPKNS_10ref_choiceES2_PS0_": {
+    "lds": 0,
+    "name": "m5::ref_merge(m5::ref_choice const*, m5::ref_choice const*, m5::ref_choice*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 10,
+    "spills": 0,
+    "vgpr": 3
+  },
+  "_ZN2m59ref_queryEPKfS1_Pf": {
+    "lds": 0,
+    "name": "m5::ref_query(float const*, float const*, float*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 24,
+    "spills": 0,
+    "vgpr": 40
+  },
+  "_ZN2m59ref_writeEPfPKfS2_S2_ii": {
+    "lds": 0,
+    "name": "m5::ref_write(float*, float const*, float const*, float const*, int, int)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 16,
+    "spills": 0,
+    "vgpr": 22
+  },
+  "_ZN2m5L13pf_norm_quantEPKfiS1_fiPaPfiS3_i": {
+    "lds": 32,
+    "name": "m5::pf_norm_quant(float const*, int, float const*, float, int, signed char*, float*, int, float*, int)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 25,
+    "spills": 0,
+    "vgpr": 24
+  },
+  "_ZN2m5L8pf_quantEPKfiiPaPfii": {
+    "lds": 0,
+    "name": "m5::pf_quant(float const*, int, int, signed char*, float*, int, int)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 16,
+    "spills": 0,
+    "vgpr": 20
+  }
+}
