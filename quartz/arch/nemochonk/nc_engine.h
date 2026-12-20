@@ -341,6 +341,11 @@ struct nc_layer {
     float  * w_qkvgab_rs = nullptr, * wo_rs = nullptr, * w_rtr_lat_rs = nullptr;
     float  * sh_up_rs = nullptr, * sh_dn_rs = nullptr, * ffn_up_rs = nullptr, * ffn_dn_rs = nullptr;
     float  * idx_q_b_rs = nullptr;
+    // Hybrid Q4_0 decode trunk shadows for 1.89x less HBM2 BW on plain decode (QZ_NC_Q4_DEC=1, ~0.62 GB/card on TP4)
+    uint8_t * w_qkvgab_q4v = nullptr, * wo_q4v = nullptr, * sh_up_q4v = nullptr, * sh_dn_q4v = nullptr;
+    uint8_t * ffn_up_q4v = nullptr, * ffn_dn_q4v = nullptr;
+    __half  * w_qkvgab_q4s = nullptr, * wo_q4s = nullptr, * sh_up_q4s = nullptr, * sh_dn_q4s = nullptr;
+    __half  * ffn_up_q4s = nullptr, * ffn_dn_q4s = nullptr;
 };
 
 struct nc_card {
@@ -501,7 +506,10 @@ struct nc_engine {
                                  l.w_qkvgab_r8, l.w_qkvgab_rs, l.wo_r8, l.wo_rs,
                                  l.w_rtr_lat_r8, l.w_rtr_lat_rs, l.sh_up_r8, l.sh_up_rs,
                                  l.sh_dn_r8, l.sh_dn_rs, l.ffn_up_r8, l.ffn_up_rs,
-                                 l.ffn_dn_r8, l.ffn_dn_rs, l.idx_q_b_r8, l.idx_q_b_rs };
+                                 l.ffn_dn_r8, l.ffn_dn_rs, l.idx_q_b_r8, l.idx_q_b_rs,
+                                 l.w_qkvgab_q4v, l.w_qkvgab_q4s, l.wo_q4v, l.wo_q4s,
+                                 l.sh_up_q4v, l.sh_up_q4s, l.sh_dn_q4v, l.sh_dn_q4s,
+                                 l.ffn_up_q4v, l.ffn_up_q4s, l.ffn_dn_q4v, l.ffn_dn_q4s };
                 for (void * p : q8p) if (p) (void) qz_dfree(p);
             }
             if (K.out_qv) (void) qz_dfree(K.out_qv);
@@ -1133,6 +1141,8 @@ struct nc_engine {
             const bool use_q8_trunk = q8e ? (atoi(q8e) != 0) : (TP == 4);
             const char * w8e = getenv("QZ_NC_W8A8");
             const bool use_w8a8 = (!w8e || atoi(w8e) != 0);
+            const char * q4de = getenv("QZ_NC_Q4_DEC");
+            const bool use_q4_dec = (TP == 4) && (!q4de || atoi(q4de) != 0);
             if constexpr (TP == 4 || TP == 2) {
                 if (use_q8_trunk) {
                     auto make_q8 = [&](const __half * src, int N, int K_dim, int8_t *& qv, __half *& qs) {
@@ -1142,6 +1152,14 @@ struct nc_engine {
                         NC_CHECK(qz_dmalloc(&qv, n_el * sizeof(int8_t), "nc q8v"));
                         NC_CHECK(qz_dmalloc(&qs, (size_t) n_blk * sizeof(__half), "nc q8s"));
                         k_nc_quant_f16_to_q8<<<(n_blk + 7) / 8, 256, 0, K.st>>>(src, qv, qs, n_blk);
+                    };
+                    auto make_q4 = [&](const __half * src, int N, int K_dim, uint8_t *& q4v, __half *& q4s) {
+                        if (!use_q4_dec || !src || N <= 0 || K_dim <= 0 || (K_dim & 31) != 0) return;
+                        const size_t n_el = (size_t) N * K_dim;
+                        const int n_blk = (int) (n_el >> 5);
+                        NC_CHECK(qz_dmalloc(&q4v, (n_el >> 1) * sizeof(uint8_t), "nc q4v"));
+                        NC_CHECK(qz_dmalloc(&q4s, (size_t) n_blk * sizeof(__half), "nc q4s"));
+                        k_nc_quant_f16_to_q4<<<(n_blk + 7) / 8, 256, 0, K.st>>>(src, q4v, q4s, n_blk);
                     };
                     auto make_r8 = [&](const __half * src, int N, int K_dim, int8_t *& r8, float *& rs) {
                         if (!use_w8a8 || !src || N <= 0 || K_dim <= 0 || (K_dim & 63) != 0 || (N & 3) != 0) return;
@@ -1158,10 +1176,16 @@ struct nc_engine {
                         if (l.is_recr && l.w_qkvgab) {
                             const int n_raw = l.wq.N + l.wk.N + l.wv.N + l.wg.N + l.ssm_alpha.N + l.ssm_beta.N;
                             make_q8(l.w_qkvgab, n_raw, D, l.w_qkvgab_qv, l.w_qkvgab_qs);
-                            if (il < hp.n_layer) make_r8(l.w_qkvgab, n_raw, D, l.w_qkvgab_r8, l.w_qkvgab_rs);
+                            if (il < hp.n_layer) {
+                                make_r8(l.w_qkvgab, n_raw, D, l.w_qkvgab_r8, l.w_qkvgab_rs);
+                                make_q4(l.w_qkvgab, n_raw, D, l.w_qkvgab_q4v, l.w_qkvgab_q4s);
+                            }
                             if (l.wo.type == GGML_TYPE_F16) {
                                 make_q8((const __half *) l.wo.v, l.wo.N, l.wo.K, l.wo_qv, l.wo_qs);
-                                if (il < hp.n_layer) make_r8((const __half *) l.wo.v, l.wo.N, l.wo.K, l.wo_r8, l.wo_rs);
+                                if (il < hp.n_layer) {
+                                    make_r8((const __half *) l.wo.v, l.wo.N, l.wo.K, l.wo_r8, l.wo_rs);
+                                    make_q4((const __half *) l.wo.v, l.wo.N, l.wo.K, l.wo_q4v, l.wo_q4s);
+                                }
                             }
                         } else if (!l.is_recr) {
                             if (l.wq.type == GGML_TYPE_F16)    make_q8((const __half *) l.wq.v, l.wq.N, l.wq.K, l.wq_qv, l.wq_qs);
@@ -1174,17 +1198,26 @@ struct nc_engine {
                             }
                             if (l.wo.type == GGML_TYPE_F16) {
                                 make_q8((const __half *) l.wo.v, l.wo.N, l.wo.K, l.wo_qv, l.wo_qs);
-                                if (il < hp.n_layer) make_r8((const __half *) l.wo.v, l.wo.N, l.wo.K, l.wo_r8, l.wo_rs);
+                                if (il < hp.n_layer) {
+                                    make_r8((const __half *) l.wo.v, l.wo.N, l.wo.K, l.wo_r8, l.wo_rs);
+                                    make_q4((const __half *) l.wo.v, l.wo.N, l.wo.K, l.wo_q4v, l.wo_q4s);
+                                }
                             }
                         }
                         if (l.has_ffn && !l.is_moe) {
                             if (l.ffn_up.type == GGML_TYPE_F16) {
                                 make_q8((const __half *) l.ffn_up.v, l.ffn_up.N, l.ffn_up.K, l.ffn_up_qv, l.ffn_up_qs);
-                                if (il < hp.n_layer) make_r8((const __half *) l.ffn_up.v, l.ffn_up.N, l.ffn_up.K, l.ffn_up_r8, l.ffn_up_rs);
+                                if (il < hp.n_layer) {
+                                    make_r8((const __half *) l.ffn_up.v, l.ffn_up.N, l.ffn_up.K, l.ffn_up_r8, l.ffn_up_rs);
+                                    make_q4((const __half *) l.ffn_up.v, l.ffn_up.N, l.ffn_up.K, l.ffn_up_q4v, l.ffn_up_q4s);
+                                }
                             }
                             if (l.ffn_down.type == GGML_TYPE_F16) {
                                 make_q8((const __half *) l.ffn_down.v, l.ffn_down.N, l.ffn_down.K, l.ffn_dn_qv, l.ffn_dn_qs);
-                                if (il < hp.n_layer) make_r8((const __half *) l.ffn_down.v, l.ffn_down.N, l.ffn_down.K, l.ffn_dn_r8, l.ffn_dn_rs);
+                                if (il < hp.n_layer) {
+                                    make_r8((const __half *) l.ffn_down.v, l.ffn_down.N, l.ffn_down.K, l.ffn_dn_r8, l.ffn_dn_rs);
+                                    make_q4((const __half *) l.ffn_down.v, l.ffn_down.N, l.ffn_down.K, l.ffn_dn_q4v, l.ffn_dn_q4s);
+                                }
                             }
                         }
                         if (l.has_ffn && l.is_moe) {
@@ -1200,11 +1233,17 @@ struct nc_engine {
                                 make_q8((const __half *) l.ffn_latent_up.v, l.ffn_latent_up.N, l.ffn_latent_up.K, l.lat_up_qv, l.lat_up_qs);
                             if (l.ffn_up_shexp.type == GGML_TYPE_F16) {
                                 make_q8((const __half *) l.ffn_up_shexp.v, l.ffn_up_shexp.N, l.ffn_up_shexp.K, l.sh_up_qv, l.sh_up_qs);
-                                if (il < hp.n_layer) make_r8((const __half *) l.ffn_up_shexp.v, l.ffn_up_shexp.N, l.ffn_up_shexp.K, l.sh_up_r8, l.sh_up_rs);
+                                if (il < hp.n_layer) {
+                                    make_r8((const __half *) l.ffn_up_shexp.v, l.ffn_up_shexp.N, l.ffn_up_shexp.K, l.sh_up_r8, l.sh_up_rs);
+                                    make_q4((const __half *) l.ffn_up_shexp.v, l.ffn_up_shexp.N, l.ffn_up_shexp.K, l.sh_up_q4v, l.sh_up_q4s);
+                                }
                             }
                             if (l.ffn_down_shexp.type == GGML_TYPE_F16) {
                                 make_q8((const __half *) l.ffn_down_shexp.v, l.ffn_down_shexp.N, l.ffn_down_shexp.K, l.sh_dn_qv, l.sh_dn_qs);
-                                if (il < hp.n_layer) make_r8((const __half *) l.ffn_down_shexp.v, l.ffn_down_shexp.N, l.ffn_down_shexp.K, l.sh_dn_r8, l.sh_dn_rs);
+                                if (il < hp.n_layer) {
+                                    make_r8((const __half *) l.ffn_down_shexp.v, l.ffn_down_shexp.N, l.ffn_down_shexp.K, l.sh_dn_r8, l.sh_dn_rs);
+                                    make_q4((const __half *) l.ffn_down_shexp.v, l.ffn_down_shexp.N, l.ffn_down_shexp.K, l.sh_dn_q4v, l.sh_dn_q4s);
+                                }
                             }
                         }
                     }
@@ -1733,10 +1772,17 @@ struct nc_engine {
                 if (l.is_recr) {
                     const int n_raw = l.wq.N + l.wk.N + l.wv.N + l.wg.N + l.ssm_alpha.N + l.ssm_beta.N;
                     if (use_q8 && l.w_qkvgab_qv && l.wo_qv) {
-                        k_nc_dec_gdp_in_q8_rpb4<<<(n_raw + 3) / 4, 256, 0, K.st>>>(
-                            K.aq_cur, K.as_cur, l.w_qkvgab_qv, l.w_qkvgab_qs, D,
-                            K.q_buf, l.wq.N, K.k_buf, l.wk.N, K.v_buf, l.wv.N,
-                            K.g_buf, l.wg.N, K.ssm_g, l.ssm_alpha.N, K.ssm_b, l.ssm_beta.N);
+                        if (l.w_qkvgab_q4v) {
+                            k_nc_dec_gdp_in_q4_rpb8<<<(n_raw + 7) / 8, 256, 0, K.st>>>(
+                                K.aq_cur, K.as_cur, l.w_qkvgab_q4v, l.w_qkvgab_q4s, D,
+                                K.q_buf, l.wq.N, K.k_buf, l.wk.N, K.v_buf, l.wv.N,
+                                K.g_buf, l.wg.N, K.ssm_g, l.ssm_alpha.N, K.ssm_b, l.ssm_beta.N);
+                        } else {
+                            k_nc_dec_gdp_in_q8_rpb4<<<(n_raw + 3) / 4, 256, 0, K.st>>>(
+                                K.aq_cur, K.as_cur, l.w_qkvgab_qv, l.w_qkvgab_qs, D,
+                                K.q_buf, l.wq.N, K.k_buf, l.wk.N, K.v_buf, l.wv.N,
+                                K.g_buf, l.wg.N, K.ssm_g, l.ssm_alpha.N, K.ssm_b, l.ssm_beta.N);
+                        }
                         if (l.lora_wq) l.lora_wq.apply_q8(K.aq_cur, K.as_cur, K.q_buf, K.lora_h, 1, K.st);
                         if (l.lora_wk) l.lora_wk.apply_q8(K.aq_cur, K.as_cur, K.k_buf, K.lora_h, 1, K.st);
                         if (l.lora_wv) l.lora_wv.apply_q8(K.aq_cur, K.as_cur, K.v_buf, K.lora_h, 1, K.st);
@@ -1744,8 +1790,13 @@ struct nc_engine {
                             K.q_buf, K.k_buf, K.v_buf, K.g_buf, l.ssm_conv1d, K.conv_hist[il],
                             l.ssm_dt_b, l.ssm_a, l.ssm_norm, K.ssm_g, K.ssm_b, K.ssm_st[il],
                             K.aq_sh_mid, K.as_sh_mid, h_ssm_loc, hp.ssm_decay_min, hp.rms_eps);
-                        k_nc_dec_gemv_q8_k32_rpb8<false><<<(D + 7) / 8, 256, 0, K.st>>>(
-                            K.aq_sh_mid, K.as_sh_mid, l.wo_qv, l.wo_qs, K.upd, h_ssm_loc * 64, D);
+                        if (l.wo_q4v) {
+                            k_nc_dec_gemv_q4_rpb8<false><<<(D + 7) / 8, 256, 0, K.st>>>(
+                                K.aq_sh_mid, K.as_sh_mid, l.wo_q4v, l.wo_q4s, K.upd, h_ssm_loc * 64, D);
+                        } else {
+                            k_nc_dec_gemv_q8_k32_rpb8<false><<<(D + 7) / 8, 256, 0, K.st>>>(
+                                K.aq_sh_mid, K.as_sh_mid, l.wo_qv, l.wo_qs, K.upd, h_ssm_loc * 64, D);
+                        }
                         if (l.lora_wo) l.lora_wo.apply_q8(K.aq_sh_mid, K.as_sh_mid, K.upd, K.lora_h, 1, K.st);
                     } else {
                         k_nc_dec_gdp_in_f16<<<(n_raw + 15) / 16, 256, 0, K.st>>>(
@@ -1854,8 +1905,13 @@ struct nc_engine {
                                     nullptr, hp.idx_top_k, K.ikc_q8[il], K.ikc_qs[il], K.kc_q8[il], K.kc_qs[il], K.vc_q8[il], K.vc_qs[il]);
                             }
                         }
-                        k_nc_dec_gemv_q8_rpb4<false><<<(D + 3) / 4, 256, 0, K.st>>>(
-                            K.aq_sh_mid, K.as_sh_mid, l.wo_qv, l.wo_qs, K.upd, l.wo.K, D);
+                        if (l.wo_q4v) {
+                            k_nc_dec_gemv_q4_rpb8<false><<<(D + 7) / 8, 256, 0, K.st>>>(
+                                K.aq_sh_mid, K.as_sh_mid, l.wo_q4v, l.wo_q4s, K.upd, l.wo.K, D);
+                        } else {
+                            k_nc_dec_gemv_q8_rpb4<false><<<(D + 3) / 4, 256, 0, K.st>>>(
+                                K.aq_sh_mid, K.as_sh_mid, l.wo_qv, l.wo_qs, K.upd, l.wo.K, D);
+                        }
                         if (l.lora_wo) l.lora_wo.apply_q8(K.aq_sh_mid, K.as_sh_mid, K.upd, K.lora_h, 1, K.st);
                     } else {
                         const int n_att = l.wq.N + l.wk.N + l.wv.N + l.idx_k.N + l.idx_proj.N;
@@ -1880,7 +1936,14 @@ struct nc_engine {
             if (!C[0].ly[il].is_recr && kv_sharded && use_q8) ar_idx += 2;
             const bool next_is_att = (il + 1 < hp.n_layer && !C[0].ly[il + 1].is_recr);
             const bool write_f32 = (!use_q8 || !use_q8_rtr) || (sparse && next_is_att);
-            all_reduce_hc_write(il, false, ar_idx, use_q8, write_f32);
+            const bool q8_moe = (C[0].ly[il].has_ffn && C[0].ly[il].is_moe && use_q8 &&
+                                 C[0].ly[il].rtr_qv && C[0].ly[il].lat_dn_qv &&
+                                 C[0].ly[il].sh_up_qv && C[0].ly[il].sh_dn_qv && C[0].ly[il].lat_up_qv);
+            const bool fuse_mix_rtr = (TP == 4 && qz_link == QZ_LINK_P2P && q8_moe && use_q8_rtr && D <= 3072 &&
+                                       !C[0].ly[il].lora_lat_dn && !C[0].ly[il].lora_sh_up &&
+                                       C[0].ly[il].hc_ffn_read && C[0].ly[il].ffn_norm);
+            if (!fuse_mix_rtr)
+                all_reduce_hc_write(il, false, ar_idx, use_q8, write_f32);
             if (!C[0].ly[il].has_ffn) continue;
             if (!C[0].ly[il].is_moe) {
                 for (int c = 0; c < TP; ++c) {
@@ -1893,13 +1956,21 @@ struct nc_engine {
                                 K.aq_cur, K.as_cur, l.ffn_up_qv, l.ffn_up_qs, K.ffn_mid, D, l.ffn_up.N);
                             l.lora_ffn_up.apply_q8(K.aq_cur, K.as_cur, K.ffn_mid, K.lora_h, 1, K.st);
                             k_nc_act_relu_sqr_clamp16<<<(l.ffn_up.N + 255) / 256, 256, 0, K.st>>>(K.ffn_mid, l.ffn_up.N);
+                        } else if (l.ffn_up_q4v) {
+                            k_nc_dec_gemv_q4_rpb8<true><<<(l.ffn_up.N + 7) / 8, 256, 0, K.st>>>(
+                                K.aq_cur, K.as_cur, l.ffn_up_q4v, l.ffn_up_q4s, K.ffn_mid, D, l.ffn_up.N);
                         } else {
                             k_nc_dec_gemv_q8_act_rpb4<false, true><<<(l.ffn_up.N + 3) / 4, 256, 0, K.st>>>(
                                 K.aq_cur, K.as_cur, l.ffn_up_qv, l.ffn_up_qs, K.ffn_mid, D, l.ffn_up.N);
                         }
                         k_nc_quant_q8<<<((l.ffn_up.N / 32) + 7) / 8, 256, 0, K.st>>>(K.ffn_mid, K.aq_sh_mid, K.as_sh_mid, l.ffn_up.N, 1);
-                        k_nc_dec_gemv_q8_rpb4<false><<<(D + 3) / 4, 256, 0, K.st>>>(
-                            K.aq_sh_mid, K.as_sh_mid, l.ffn_dn_qv, l.ffn_dn_qs, K.upd, l.ffn_down.K, D);
+                        if (l.ffn_dn_q4v) {
+                            k_nc_dec_gemv_q4_rpb8<false><<<(D + 7) / 8, 256, 0, K.st>>>(
+                                K.aq_sh_mid, K.as_sh_mid, l.ffn_dn_q4v, l.ffn_dn_q4s, K.upd, l.ffn_down.K, D);
+                        } else {
+                            k_nc_dec_gemv_q8_rpb4<false><<<(D + 3) / 4, 256, 0, K.st>>>(
+                                K.aq_sh_mid, K.as_sh_mid, l.ffn_dn_qv, l.ffn_dn_qs, K.upd, l.ffn_down.K, D);
+                        }
                         if (l.lora_ffn_dn) l.lora_ffn_dn.apply_q8(K.aq_sh_mid, K.as_sh_mid, K.upd, K.lora_h, 1, K.st);
                     } else {
                         k_nc_dec_gemv_f16_lds<false, true><<<(l.ffn_up.N + 15) / 16, 256, 0, K.st>>>(
@@ -1912,8 +1983,49 @@ struct nc_engine {
             } else {
                 const int fl = hp.n_ff_exp[il] / TP;
                 const int dl = hp.moe_latent / TP;
-                const bool q8_moe = (use_q8 && C[0].ly[il].rtr_qv && C[0].ly[il].lat_dn_qv &&
-                                     C[0].ly[il].sh_up_qv && C[0].ly[il].sh_dn_qv && C[0].ly[il].lat_up_qv);
+                if (fuse_mix_rtr) {
+                    const uint32_t mix_seq = (uint32_t) (++ar_idx);
+                    const int mix_sl = (int) (mix_seq & 1u);
+                    for (int c = 0; c < TP; ++c) {
+                        on(c);
+                        auto & K = C[c];
+                        const auto & l = K.ly[il];
+                        if constexpr (TP == 4) {
+                            k_nc_dec_ar_mix_rtr_lat_q8<<<1 + (hp.n_expert + hp.moe_latent + 3) / 4, 256, 0, K.st>>>(
+                                K.upd, K.streams, l.hc_attn_mix, l.hc_attn_write,
+                                K.ar_in[0][mix_sl], K.ar_in[1][mix_sl], K.ar_flag[0][mix_sl], K.ar_flag[1][mix_sl],
+                                C[c ^ 1].ar_in[0][mix_sl], C[c ^ 1].ar_flag[0][mix_sl],
+                                C[c ^ 3].ar_in[1][mix_sl], C[c ^ 3].ar_flag[1][mix_sl],
+                                D, (const uint32_t *) (K.meta_d + 2), mix_seq,
+                                l.hc_ffn_read, l.ffn_norm, hp.rms_eps, K.aq_cur, K.as_cur,
+                                K.aq_sh, K.as_sh, l.rtr_qv, l.rtr_qs, l.lat_dn_qv, l.lat_dn_qs,
+                                K.router_lg, K.latent, hp.n_expert, hp.moe_latent);
+                            if (l.sh_up_q4v) {
+                                k_nc_dec_shup_rtr_q4<<<1 + fl / 32, 256, 0, K.st>>>(
+                                    K.router_lg, l.ffn_exp_probs_b, K.latent,
+                                    K.exp_ids, K.exp_wts, K.aq, K.as, K.routed,
+                                    hp.n_expert, hp.n_expert_used, hp.moe_latent,
+                                    hp.expert_scale, hp.expert_norm ? 1 : 0, hp.router_bias_on_logits ? 1 : 0,
+                                    K.aq_cur, K.as_cur, l.sh_up_q4v, l.sh_up_q4s, K.aq_sh_mid, K.as_sh_mid, D, fl);
+                            } else {
+                                k_nc_dec_shup_rtr_q8<<<1 + fl / 32, 256, 0, K.st>>>(
+                                    K.router_lg, l.ffn_exp_probs_b, K.latent,
+                                    K.exp_ids, K.exp_wts, K.aq, K.as, K.routed,
+                                    hp.n_expert, hp.n_expert_used, hp.moe_latent,
+                                    hp.expert_scale, hp.expert_norm ? 1 : 0, hp.router_bias_on_logits ? 1 : 0,
+                                    K.aq_cur, K.as_cur, l.sh_up_qv, l.sh_up_qs, K.aq_sh_mid, K.as_sh_mid, D, fl);
+                            }
+                        }
+                        k_nc_dec_moe_up_mxfp4<<<(fl / 32) * hp.n_expert_used, 256, 0, K.st>>>(
+                            K.aq, K.as,
+                            (const uint8_t *) l.ffn_up_exps.v, (const uint8_t *) l.ffn_up_exps.s,
+                            K.exp_ids, K.aq + lat_q_off, K.as + lat_s_off, hp.moe_latent, fl);
+                        k_nc_dec_moe_dn_mxfp4_v2<2><<<(hp.moe_latent / 8) * 2, 256, 0, K.st>>>(
+                            K.aq + lat_q_off, K.as + lat_s_off,
+                            (const uint8_t *) l.ffn_down_exps.v, (const uint8_t *) l.ffn_down_exps.s,
+                            K.exp_ids, K.exp_wts, K.routed, fl, hp.moe_latent, hp.n_expert_used);
+                    }
+                } else {
                 for (int c = 0; c < TP; ++c) {
                     on(c);
                     auto & K = C[c];
@@ -1958,6 +2070,7 @@ struct nc_engine {
                             K.ffn_mid, (const uint16_t *) l.ffn_down_shexp.v, K.upd, fl, D);
                     }
                 }
+                }
                 const uint32_t seq_off = (uint32_t) (++ar_idx);
                 const int sl = (int) (seq_off & 1u);
                 for (int c = 0; c < TP; ++c) {
@@ -1965,14 +2078,24 @@ struct nc_engine {
                     auto & K = C[c];
                     const auto & l = K.ly[il];
                     if (q8_moe) {
-                        // Single-stream fused ar_r (bid==0) || shexp_dn Q8_0 (bid=1..D/4) — 0 cross-stream events!
-                        k_nc_dec_ar_r_shexp_dn_q8<<<1 + (D + 3) / 4, 256, 0, K.st>>>(
-                            K.routed, l.ffn_routed_norm, K.latent,
-                            K.ar_in[0][sl], K.ar_in[1][sl], K.ar_flag[0][sl], K.ar_flag[1][sl],
-                            C[c ^ 1].ar_in[0][sl], C[c ^ 1].ar_flag[0][sl],
-                            C[c ^ 3].ar_in[1][sl], C[c ^ 3].ar_flag[1][sl],
-                            hp.moe_latent, hp.rms_eps, (const uint32_t *) (K.meta_d + 2), seq_off, K.aq, K.as,
-                            K.aq_sh_mid, K.as_sh_mid, l.sh_dn_qv, l.sh_dn_qs, K.upd, fl, D);
+                        // Single-stream fused ar_r (bid==0) || shexp_dn Q4_0 RPB=8 / Q8_0 RPB=4 — 0 cross-stream events!
+                        if (l.sh_dn_q4v) {
+                            k_nc_dec_ar_r_shexp_dn_q4<<<1 + (D + 7) / 8, 256, 0, K.st>>>(
+                                K.routed, l.ffn_routed_norm, K.latent,
+                                K.ar_in[0][sl], K.ar_in[1][sl], K.ar_flag[0][sl], K.ar_flag[1][sl],
+                                C[c ^ 1].ar_in[0][sl], C[c ^ 1].ar_flag[0][sl],
+                                C[c ^ 3].ar_in[1][sl], C[c ^ 3].ar_flag[1][sl],
+                                hp.moe_latent, hp.rms_eps, (const uint32_t *) (K.meta_d + 2), seq_off, K.aq, K.as,
+                                K.aq_sh_mid, K.as_sh_mid, l.sh_dn_q4v, l.sh_dn_q4s, K.upd, fl, D);
+                        } else {
+                            k_nc_dec_ar_r_shexp_dn_q8<<<1 + (D + 3) / 4, 256, 0, K.st>>>(
+                                K.routed, l.ffn_routed_norm, K.latent,
+                                K.ar_in[0][sl], K.ar_in[1][sl], K.ar_flag[0][sl], K.ar_flag[1][sl],
+                                C[c ^ 1].ar_in[0][sl], C[c ^ 1].ar_flag[0][sl],
+                                C[c ^ 3].ar_in[1][sl], C[c ^ 3].ar_flag[1][sl],
+                                hp.moe_latent, hp.rms_eps, (const uint32_t *) (K.meta_d + 2), seq_off, K.aq, K.as,
+                                K.aq_sh_mid, K.as_sh_mid, l.sh_dn_qv, l.sh_dn_qs, K.upd, fl, D);
+                        }
                         k_nc_dec_gemv_q8_k32_rpb8<true><<<(D + 7) / 8, 256, 0, K.st>>>(
                             K.aq + c * dl, K.as + c * (dl / 32), l.lat_up_qv, l.lat_up_qs, K.upd, dl, D);
                         if (l.lora_sh_dn)  l.lora_sh_dn.apply_q8(K.aq_sh_mid, K.as_sh_mid, K.upd, K.lora_h, 1, K.st);
