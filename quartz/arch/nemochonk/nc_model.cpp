@@ -69,6 +69,10 @@ struct nc_ctx final : qz_ctx {
         }
     }
 
+    int lora_attach(const char * path, float scale) override {
+        return engine.attach_lora(path, scale) ? 0 : -1;
+    }
+
     int vision_attach(const char * mmproj) override {
         if (vis) return -1;
         if (!pixtral::qz_vision_is(mmproj)) {

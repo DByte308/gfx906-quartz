@@ -41,6 +41,7 @@ static __global__ void __launch_bounds__(64) k_nc_gdp_out_norm_pf_q8(
 
 #include "core/devices.h"
 #include "core/link.h"
+#include "core/lora.h"
 #include "core/nc.h"
 #include "loader.h"
 #include "mem.h"
@@ -122,6 +123,10 @@ struct nc_layer {
     __half * ffn_gate_inp_f16 = nullptr; // FP16 shadow for fast prefill router GEMM!
     nc_w ffn_up_exps, ffn_down_exps;
     nc_w ffn_up_shexp, ffn_down_shexp;
+    // Runtime LoRA adapters (all nullptr when no --lora is attached; zero overhead)
+    qz_lora::lora_pair lora_wq, lora_wk, lora_wv, lora_wo;
+    qz_lora::lora_pair lora_ffn_up, lora_ffn_dn;
+    qz_lora::lora_pair lora_lat_dn, lora_lat_up, lora_sh_up, lora_sh_dn;
 };
 
 struct nc_card {
@@ -130,6 +135,9 @@ struct nc_card {
     qz_loader L;
 
     nc_w tok_embd, output;
+    qz_lora::lora_pair lora_out;
+    float * lora_h = nullptr;
+    std::vector<void *> lora_allocs;
     int8_t * out_qv = nullptr;
     __half * out_qs = nullptr;
     const float * output_norm = nullptr;
@@ -308,6 +316,8 @@ struct nc_engine {
                 if (K.ver_exec[t]) (void) hipGraphExecDestroy(K.ver_exec[t]);
                 if (K.ver_exec_sparse[t]) (void) hipGraphExecDestroy(K.ver_exec_sparse[t]);
             }
+            for (void * p : K.lora_allocs) if (p) (void) qz_dfree(p);
+            if (K.lora_h) (void) qz_dfree(K.lora_h);
             if (K.toks_h)    (void) hipHostFree(K.toks_h);
             if (K.irow_h)    (void) hipHostFree(K.irow_h);
             if (K.meta_h)    (void) hipHostFree(K.meta_h);
@@ -1422,12 +1432,16 @@ struct nc_engine {
                             K.aq_cur, K.as_cur, l.w_qkvgab_qv, l.w_qkvgab_qs, D,
                             K.q_buf, l.wq.N, K.k_buf, l.wk.N, K.v_buf, l.wv.N,
                             K.g_buf, l.wg.N, K.ssm_g, l.ssm_alpha.N, K.ssm_b, l.ssm_beta.N);
+                        if (l.lora_wq) l.lora_wq.apply_q8(K.aq_cur, K.as_cur, K.q_buf, K.lora_h, 1, K.st);
+                        if (l.lora_wk) l.lora_wk.apply_q8(K.aq_cur, K.as_cur, K.k_buf, K.lora_h, 1, K.st);
+                        if (l.lora_wv) l.lora_wv.apply_q8(K.aq_cur, K.as_cur, K.v_buf, K.lora_h, 1, K.st);
                         k_nc_dec_gdp_conv_scan6<<<h_ssm_loc, 512, 0, K.st>>>(
                             K.q_buf, K.k_buf, K.v_buf, K.g_buf, l.ssm_conv1d, K.conv_hist[il],
                             l.ssm_dt_b, l.ssm_a, l.ssm_norm, K.ssm_g, K.ssm_b, K.ssm_st[il],
                             K.aq_sh_mid, K.as_sh_mid, h_ssm_loc, hp.ssm_decay_min, hp.rms_eps);
                         k_nc_dec_gemv_q8_k32_rpb8<false><<<(D + 7) / 8, 256, 0, K.st>>>(
                             K.aq_sh_mid, K.as_sh_mid, l.wo_qv, l.wo_qs, K.upd, h_ssm_loc * 64, D);
+                        if (l.lora_wo) l.lora_wo.apply_q8(K.aq_sh_mid, K.as_sh_mid, K.upd, K.lora_h, 1, K.st);
                     } else {
                         k_nc_dec_gdp_in_f16<<<(n_raw + 15) / 16, 256, 0, K.st>>>(
                             K.cur, (const uint16_t *) l.w_qkvgab, D,
@@ -1451,6 +1465,9 @@ struct nc_engine {
                             l.wk_qv, l.wk_qs, K.k_buf, l.wk.N,
                             l.wv_qv, l.wv_qs, K.v_buf, l.wv.N,
                             l.ik_qv, l.ik_qs, K.idx_k, l.idx_k.N);
+                        if (l.lora_wq) l.lora_wq.apply_q8(K.aq_cur, K.as_cur, K.q_buf, K.lora_h, 1, K.st);
+                        if (l.lora_wk) l.lora_wk.apply_q8(K.aq_cur, K.as_cur, K.k_buf, K.lora_h, 1, K.st);
+                        if (l.lora_wv) l.lora_wv.apply_q8(K.aq_cur, K.as_cur, K.v_buf, K.lora_h, 1, K.st);
                         if (sparse) {
                             const float idx_scale = 1.0f / std::sqrt((float) (hp.idx_n_head * hp.idx_head_dim));
                             k_nc_layernorm<<<1, 256, 0, K.st>>>(K.cur, l.idx_q_norm, l.idx_q_norm_b, K.idx_tmp, D, hp.ln_eps, 1);
@@ -1487,6 +1504,7 @@ struct nc_engine {
                         }
                         k_nc_dec_gemv_q8_rpb4<false><<<(D + 3) / 4, 256, 0, K.st>>>(
                             K.aq_sh_mid, K.as_sh_mid, l.wo_qv, l.wo_qs, K.upd, l.wo.K, D);
+                        if (l.lora_wo) l.lora_wo.apply_q8(K.aq_sh_mid, K.as_sh_mid, K.upd, K.lora_h, 1, K.st);
                     } else {
                         const int n_att = l.wq.N + l.wk.N + l.wv.N + l.idx_k.N + l.idx_proj.N;
                         const float idx_scale = 1.0f / std::sqrt((float) (hp.idx_n_head * hp.idx_head_dim));
@@ -1517,11 +1535,19 @@ struct nc_engine {
                     auto & K = C[c];
                     const auto & l = K.ly[il];
                     if (use_q8 && l.ffn_up_qv && l.ffn_dn_qv) {
-                        k_nc_dec_gemv_q8_act_rpb4<false, true><<<(l.ffn_up.N + 3) / 4, 256, 0, K.st>>>(
-                            K.aq_cur, K.as_cur, l.ffn_up_qv, l.ffn_up_qs, K.ffn_mid, D, l.ffn_up.N);
+                        if (l.lora_ffn_up) {
+                            k_nc_dec_gemv_q8_act_rpb4<false, false><<<(l.ffn_up.N + 3) / 4, 256, 0, K.st>>>(
+                                K.aq_cur, K.as_cur, l.ffn_up_qv, l.ffn_up_qs, K.ffn_mid, D, l.ffn_up.N);
+                            l.lora_ffn_up.apply_q8(K.aq_cur, K.as_cur, K.ffn_mid, K.lora_h, 1, K.st);
+                            k_nc_act_relu_sqr_clamp16<<<(l.ffn_up.N + 255) / 256, 256, 0, K.st>>>(K.ffn_mid, l.ffn_up.N);
+                        } else {
+                            k_nc_dec_gemv_q8_act_rpb4<false, true><<<(l.ffn_up.N + 3) / 4, 256, 0, K.st>>>(
+                                K.aq_cur, K.as_cur, l.ffn_up_qv, l.ffn_up_qs, K.ffn_mid, D, l.ffn_up.N);
+                        }
                         k_nc_quant_q8<<<((l.ffn_up.N / 32) + 7) / 8, 256, 0, K.st>>>(K.ffn_mid, K.aq_sh_mid, K.as_sh_mid, l.ffn_up.N, 1);
                         k_nc_dec_gemv_q8_rpb4<false><<<(D + 3) / 4, 256, 0, K.st>>>(
                             K.aq_sh_mid, K.as_sh_mid, l.ffn_dn_qv, l.ffn_dn_qs, K.upd, l.ffn_down.K, D);
+                        if (l.lora_ffn_dn) l.lora_ffn_dn.apply_q8(K.aq_sh_mid, K.as_sh_mid, K.upd, K.lora_h, 1, K.st);
                     } else {
                         k_nc_dec_gemv_f16_lds<false, true><<<(l.ffn_up.N + 15) / 16, 256, 0, K.st>>>(
                             K.cur, (const uint16_t *) l.ffn_up.v, K.ffn_mid, D, l.ffn_up.N);
@@ -1544,6 +1570,8 @@ struct nc_engine {
                             K.aq_sh, K.as_sh, K.aq_cur, K.as_cur,
                             l.rtr_qv, l.rtr_qs, l.lat_dn_qv, l.lat_dn_qs, l.sh_up_qv, l.sh_up_qs,
                             K.router_lg, K.latent, K.ffn_mid, D, hp.n_expert, hp.moe_latent, fl);
+                        if (l.lora_lat_dn) l.lora_lat_dn.apply_q8(K.aq_sh, K.as_sh, K.latent, K.lora_h, 1, K.st);
+                        if (l.lora_sh_up)  l.lora_sh_up.apply_q8(K.aq_cur, K.as_cur, K.ffn_mid, K.lora_h, 1, K.st);
                     } else if (q8_moe) {
                         k_nc_dec_moe_p1_q8<<<(hp.n_expert + hp.moe_latent + fl + 15) / 16, 256, 0, K.st>>>(
                             K.shortcut, K.cur,
@@ -1594,6 +1622,8 @@ struct nc_engine {
                             K.aq_sh_mid, K.as_sh_mid, l.sh_dn_qv, l.sh_dn_qs, K.upd, fl, D);
                         k_nc_dec_gemv_q8_k32_rpb8<true><<<(D + 7) / 8, 256, 0, K.st>>>(
                             K.aq + c * dl, K.as + c * (dl / 32), l.lat_up_qv, l.lat_up_qs, K.upd, dl, D);
+                        if (l.lora_sh_dn)  l.lora_sh_dn.apply_q8(K.aq_sh_mid, K.as_sh_mid, K.upd, K.lora_h, 1, K.st);
+                        if (l.lora_lat_up) l.lora_lat_up.apply_q8(K.aq + c * dl, K.as + c * (dl / 32), K.upd, K.lora_h, 1, K.st);
                     } else {
                         k_nc_dec_p2p_ar_rmsnorm<<<1, 256, 0, K.st>>>(
                             K.routed, l.ffn_routed_norm, K.latent,
@@ -1689,6 +1719,56 @@ struct nc_engine {
             }
         }
         return C[win].argmax_ih[0];
+    }
+
+    bool has_lora = false;
+
+    bool attach_lora(const char * path, float scale) {
+        qz_lora::lora_file lf;
+        if (!lf.open(path, scale)) return false;
+        int n_loaded_c0 = 0;
+        for (int c = 0; c < TP; ++c) {
+            on(c);
+            auto & K = C[c];
+            if (!K.lora_h) {
+                qz_mem_scope mem("lora");
+                NC_CHECK(qz_dmalloc(&K.lora_h, (size_t) M_MAX * qz_lora::MAX_RANK * sizeof(float), "lora_h"));
+            }
+            int cnt = 0;
+            for (int il = 0; il < hp.n_layer; ++il) {
+                auto & l = K.ly[il];
+                const std::string p = "blk." + std::to_string(il) + ".";
+                cnt += lf.load_pair(p + "attn_q.weight", qz_lora::SLICE_COL, c * l.wq.N, l.wq.N, l.wq.K, l.wq.N, l.lora_wq, K.lora_allocs);
+                cnt += lf.load_pair(p + "attn_k.weight", l.is_recr ? qz_lora::SLICE_COL : qz_lora::SLICE_NONE,
+                                    l.is_recr ? c * l.wk.N : 0, l.wk.N, l.wk.K, l.wk.N, l.lora_wk, K.lora_allocs);
+                cnt += lf.load_pair(p + "attn_v.weight", l.is_recr ? qz_lora::SLICE_COL : qz_lora::SLICE_NONE,
+                                    l.is_recr ? c * l.wv.N : 0, l.wv.N, l.wv.K, l.wv.N, l.lora_wv, K.lora_allocs);
+                cnt += lf.load_pair(p + "attn_output.weight", qz_lora::SLICE_ROW, c * l.wo.K, l.wo.K, l.wo.K, l.wo.N, l.lora_wo, K.lora_allocs);
+                if (l.has_ffn && !l.is_moe) {
+                    cnt += lf.load_pair(p + "ffn_up.weight",   qz_lora::SLICE_COL, c * l.ffn_up.N,   l.ffn_up.N,   l.ffn_up.K,   l.ffn_up.N,   l.lora_ffn_up, K.lora_allocs);
+                    cnt += lf.load_pair(p + "ffn_down.weight", qz_lora::SLICE_ROW, c * l.ffn_down.K, l.ffn_down.K, l.ffn_down.K, l.ffn_down.N, l.lora_ffn_dn, K.lora_allocs);
+                } else if (l.has_ffn && l.is_moe) {
+                    cnt += lf.load_pair(p + "ffn_latent_down.weight", qz_lora::SLICE_NONE, 0, l.ffn_latent_down.N, l.ffn_latent_down.K, l.ffn_latent_down.N, l.lora_lat_dn, K.lora_allocs);
+                    cnt += lf.load_pair(p + "ffn_latent_up.weight",   qz_lora::SLICE_ROW,  c * l.ffn_latent_up.K, l.ffn_latent_up.K, l.ffn_latent_up.K, l.ffn_latent_up.N, l.lora_lat_up, K.lora_allocs);
+                    cnt += lf.load_pair(p + "ffn_up_shexp.weight",    qz_lora::SLICE_COL,  c * l.ffn_up_shexp.N,  l.ffn_up_shexp.N,  l.ffn_up_shexp.K,  l.ffn_up_shexp.N,  l.lora_sh_up,  K.lora_allocs);
+                    cnt += lf.load_pair(p + "ffn_down_shexp.weight",  qz_lora::SLICE_ROW,  c * l.ffn_down_shexp.K, l.ffn_down_shexp.K, l.ffn_down_shexp.K, l.ffn_down_shexp.N, l.lora_sh_dn, K.lora_allocs);
+                }
+            }
+            cnt += lf.load_pair("output.weight", qz_lora::SLICE_COL, c * K.output.N, K.output.N, K.output.K, K.output.N, K.lora_out, K.lora_allocs);
+            if (c == 0) n_loaded_c0 = cnt;
+            if (K.dec_exec) { (void) hipGraphExecDestroy(K.dec_exec); K.dec_exec = nullptr; }
+            for (int t = 0; t <= NC_MTP_MAX_T; ++t) {
+                if (K.ver_exec[t]) { (void) hipGraphExecDestroy(K.ver_exec[t]); K.ver_exec[t] = nullptr; }
+                if (K.ver_exec_sparse[t]) { (void) hipGraphExecDestroy(K.ver_exec_sparse[t]); K.ver_exec_sparse[t] = nullptr; }
+            }
+        }
+        if (n_loaded_c0 == 0) {
+            fprintf(stderr, "nemochonk: LoRA %s matched 0 projections\n", path);
+            return false;
+        }
+        has_lora = true;
+        fprintf(stderr, "nemochonk: attached LoRA %s (scale=%.3f, %d projections/card)\n", path, scale, n_loaded_c0);
+        return true;
     }
 
     bool has_mtp() const {
@@ -1937,18 +2017,25 @@ struct nc_engine {
                             K.aq_cur, K.as_cur, l.w_qkvgab_qv, l.w_qkvgab_qs, D,
                             K.q_buf, l.wq.N, K.k_buf, l.wk.N, K.v_buf, l.wv.N,
                             K.g_buf, l.wg.N, K.ssm_g, l.ssm_alpha.N, K.ssm_b, l.ssm_beta.N);
+                        if (l.lora_wq) l.lora_wq.apply_q8(K.aq_cur, K.as_cur, K.q_buf, K.lora_h, T, K.st);
+                        if (l.lora_wk) l.lora_wk.apply_q8(K.aq_cur, K.as_cur, K.k_buf, K.lora_h, T, K.st);
+                        if (l.lora_wv) l.lora_wv.apply_q8(K.aq_cur, K.as_cur, K.v_buf, K.lora_h, T, K.st);
                         k_nc_ver_gdp_conv_scan6<T><<<h_ssm_loc, 512, 0, K.st>>>(
                             K.q_buf, K.k_buf, K.v_buf, K.g_buf, l.ssm_conv1d, K.conv_hist[il],
                             l.ssm_dt_b, l.ssm_a, l.ssm_norm, K.ssm_g, K.ssm_b, K.ssm_st[il],
                             K.snap_ch[il], K.snap_st[il], K.aq_sh_mid, K.as_sh_mid, h_ssm_loc, hp.ssm_decay_min, hp.rms_eps);
                         k_nc_ver_gemv_q8_k32_rpb8<T, false><<<(D + 7) / 8, 256, 0, K.st>>>(
                             K.aq_sh_mid, K.as_sh_mid, l.wo_qv, l.wo_qs, K.upd, h_ssm_loc * 64, D, h_ssm_loc * 64, 0);
+                        if (l.lora_wo) l.lora_wo.apply_q8(K.aq_sh_mid, K.as_sh_mid, K.upd, K.lora_h, T, K.st);
                     } else {
                         const int n_att = l.wq.N + l.wk.N + l.wv.N + l.idx_k.N;
                         k_nc_ver_att_qkv_q8_rpb4<T><<<(n_att + 3) / 4, 256, 0, K.st>>>(
                             K.aq_cur, K.as_cur, D, l.wq_qv, l.wq_qs, K.q_buf, l.wq.N,
                             l.wk_qv, l.wk_qs, K.k_buf, l.wk.N, l.wv_qv, l.wv_qs, K.v_buf, l.wv.N,
                             l.ik_qv, l.ik_qs, K.idx_k, l.idx_k.N);
+                        if (l.lora_wq) l.lora_wq.apply_q8(K.aq_cur, K.as_cur, K.q_buf, K.lora_h, T, K.st);
+                        if (l.lora_wk) l.lora_wk.apply_q8(K.aq_cur, K.as_cur, K.k_buf, K.lora_h, T, K.st);
+                        if (l.lora_wv) l.lora_wv.apply_q8(K.aq_cur, K.as_cur, K.v_buf, K.lora_h, T, K.st);
                         if constexpr (SPARSE) {
                             const float idx_scale = 1.0f / std::sqrt((float) (hp.idx_n_head * hp.idx_head_dim));
                             k_nc_layernorm<<<T, 256, 0, K.st>>>(K.cur, l.idx_q_norm, l.idx_q_norm_b, K.idx_tmp, D, hp.ln_eps, T);
@@ -1982,6 +2069,7 @@ struct nc_engine {
                         }
                         k_nc_ver_gemv_q8_rpb4<T, false, false><<<(D + 3) / 4, 256, 0, K.st>>>(
                             K.aq_sh_mid, K.as_sh_mid, l.wo_qv, l.wo_qs, K.upd, l.wo.K, D);
+                        if (l.lora_wo) l.lora_wo.apply_q8(K.aq_sh_mid, K.as_sh_mid, K.upd, K.lora_h, T, K.st);
                     }
                 }
                 ar_hc(il, false);
@@ -1989,11 +2077,19 @@ struct nc_engine {
                 if (!C[0].ly[il].is_moe) {
                     for (int c = 0; c < TP; ++c) {
                         on(c); auto & K = C[c]; const auto & l = K.ly[il];
-                        k_nc_ver_gemv_q8_rpb4<T, false, true><<<(l.ffn_up.N + 3) / 4, 256, 0, K.st>>>(
-                            K.aq_cur, K.as_cur, l.ffn_up_qv, l.ffn_up_qs, K.ffn_mid, D, l.ffn_up.N);
+                        if (l.lora_ffn_up) {
+                            k_nc_ver_gemv_q8_rpb4<T, false, false><<<(l.ffn_up.N + 3) / 4, 256, 0, K.st>>>(
+                                K.aq_cur, K.as_cur, l.ffn_up_qv, l.ffn_up_qs, K.ffn_mid, D, l.ffn_up.N);
+                            l.lora_ffn_up.apply_q8(K.aq_cur, K.as_cur, K.ffn_mid, K.lora_h, T, K.st);
+                            k_nc_act_relu_sqr_clamp16<<<(T * l.ffn_up.N + 255) / 256, 256, 0, K.st>>>(K.ffn_mid, T * l.ffn_up.N);
+                        } else {
+                            k_nc_ver_gemv_q8_rpb4<T, false, true><<<(l.ffn_up.N + 3) / 4, 256, 0, K.st>>>(
+                                K.aq_cur, K.as_cur, l.ffn_up_qv, l.ffn_up_qs, K.ffn_mid, D, l.ffn_up.N);
+                        }
                         k_nc_quant_q8<<<dim3(((l.ffn_up.N / 32) + 7) / 8, T), 256, 0, K.st>>>(K.ffn_mid, K.aq_sh_mid, K.as_sh_mid, l.ffn_up.N, T);
                         k_nc_ver_gemv_q8_rpb4<T, false, false><<<(D + 3) / 4, 256, 0, K.st>>>(
                             K.aq_sh_mid, K.as_sh_mid, l.ffn_dn_qv, l.ffn_dn_qs, K.upd, l.ffn_down.K, D);
+                        if (l.lora_ffn_dn) l.lora_ffn_dn.apply_q8(K.aq_sh_mid, K.as_sh_mid, K.upd, K.lora_h, T, K.st);
                     }
                     ar_hc(il, true);
                 } else {
@@ -2004,6 +2100,8 @@ struct nc_engine {
                             K.aq_sh, K.as_sh, K.aq_cur, K.as_cur,
                             l.rtr_qv, l.rtr_qs, l.lat_dn_qv, l.lat_dn_qs, l.sh_up_qv, l.sh_up_qs,
                             K.router_lg, K.latent, K.ffn_mid, D, hp.n_expert, hp.moe_latent, fl);
+                        if (l.lora_lat_dn) l.lora_lat_dn.apply_q8(K.aq_sh, K.as_sh, K.latent, K.lora_h, T, K.st);
+                        if (l.lora_sh_up)  l.lora_sh_up.apply_q8(K.aq_cur, K.as_cur, K.ffn_mid, K.lora_h, T, K.st);
                         k_nc_ver_moe_router_quant<<<T, 256, 0, K.st>>>(
                             K.router_lg, l.ffn_exp_probs_b, K.latent, K.exp_ids, K.exp_wts, K.aq, K.as, K.routed,
                             hp.n_expert, hp.n_expert_used, hp.moe_latent, hp.expert_scale, hp.expert_norm ? 1 : 0, hp.router_bias_on_logits ? 1 : 0,
@@ -2027,6 +2125,8 @@ struct nc_engine {
                             K.aq_sh_mid, K.as_sh_mid, l.sh_dn_qv, l.sh_dn_qs, K.upd, fl, D);
                         k_nc_ver_gemv_q8_k32_rpb8<T, true><<<(D + 7) / 8, 256, 0, K.st>>>(
                             K.aq, K.as, l.lat_up_qv, l.lat_up_qs, K.upd, dl, D, hp.moe_latent, c * dl);
+                        if (l.lora_sh_dn)  l.lora_sh_dn.apply_q8(K.aq_sh_mid, K.as_sh_mid, K.upd, K.lora_h, T, K.st);
+                        if (l.lora_lat_up) l.lora_lat_up.apply_q8(K.aq, K.as, K.upd, K.lora_h, T, K.st, hp.moe_latent, c * dl);
                     }
                     ar_hc(il, true);
                 }
@@ -2374,7 +2474,8 @@ struct nc_engine {
 
                 if (l.is_recr) {
                     const int conv_c = h_ssm_loc * (128 + 3 * 128 + 3 * 64);
-                    if (len >= 128 && l.w_qkvgab_qv && l.n_qkvgab <= 4864 && (D % 128) == 0) {
+                    const bool has_qkv_lora = (bool) l.lora_wq || (bool) l.lora_wk || (bool) l.lora_wv;
+                    if (!has_qkv_lora && len >= 128 && l.w_qkvgab_qv && l.n_qkvgab <= 4864 && (D % 128) == 0) {
                         gemm_q8_pf(c, cur_mb, l.w_qkvgab_qv, l.w_qkvgab_qs, (float *) K.c_f16, len, D, l.n_qkvgab, false);
                         if (c == 0) P.mark(2);
                         const int tot_ch = conv_c + h_ssm_loc * 64 + h_ssm_loc + 3 * h_ssm_loc;
@@ -2383,7 +2484,7 @@ struct nc_engine {
                             K.conv_out, K.g_buf, K.ssm_g, K.ssm_b, h_ssm_loc, hp.ssm_decay_min, len);
                         k_nc_gdp_conv_commit_f16<float><<<(conv_c + 255) / 256, 256, 0, K.st>>>(
                             (const float *) K.c_f16, l.n_qkvgab, K.conv_hist[il], conv_c, len);
-                    } else if (len >= 16 && K.rb && l.w_qkvgab && l.n_qkvgab <= 4864) {
+                    } else if (!has_qkv_lora && len >= 16 && K.rb && l.w_qkvgab && l.n_qkvgab <= 4864) {
                         const int n_a = len * D;
                         k_nc_f32_to_f16<<<((n_a >> 2) + 255) / 256, 256, 0, K.st>>>(cur_mb, (__half *) K.a_bf16, n_a);
                         const __half ah = __float2half(1.0f), bh = __float2half(0.0f);
@@ -2404,8 +2505,11 @@ struct nc_engine {
                             K.c_f16, l.n_qkvgab, K.conv_hist[il], conv_c, len);
                     } else {
                         gemm(c, cur_mb, l.wq, K.q_buf, len, 1.0f, false);
+                        if (l.lora_wq) l.lora_wq.apply_f32(cur_mb, K.q_buf, K.lora_h, len, K.st);
                         gemm(c, cur_mb, l.wk, K.k_buf, len, 1.0f, true);
+                        if (l.lora_wk) l.lora_wk.apply_f32(cur_mb, K.k_buf, K.lora_h, len, K.st);
                         gemm(c, cur_mb, l.wv, K.v_buf, len, 1.0f, true);
+                        if (l.lora_wv) l.lora_wv.apply_f32(cur_mb, K.v_buf, K.lora_h, len, K.st);
                         gemm(c, cur_mb, l.wg, K.g_buf, len, 1.0f, true);
                         gemm(c, cur_mb, l.ssm_alpha, K.ssm_g, len, 1.0f, true);
                         gemm(c, cur_mb, l.ssm_beta,  K.ssm_b, len, 1.0f, true);
@@ -2448,6 +2552,7 @@ struct nc_engine {
                         gemm_q8_pf(c, K.attn_out, l.wo_qv, l.wo_qs, upd_mb, len, l.wo.K, D, wo_preq);
                     else
                         gemm(c, K.attn_out, l.wo, upd_mb, len);
+                    if (l.lora_wo) l.lora_wo.apply_f32(K.attn_out, upd_mb, K.lora_h, len, K.st);
                     if (c == 0) P.mark(2);
                 } else {
                     const bool need_sparse = (p0_mb + len > hp.idx_top_k);
@@ -2476,6 +2581,9 @@ struct nc_engine {
                         gemm(c, cur_mb, l.idx_k, K.idx_k, len, 1.0f, true);
                         if (need_sparse) gemm(c, cur_mb, l.idx_proj, K.idx_w, len, idx_scale, true);
                     }
+                    if (l.lora_wq) l.lora_wq.apply_f32(cur_mb, K.q_buf, K.lora_h, len, K.st);
+                    if (l.lora_wk) l.lora_wk.apply_f32(cur_mb, K.k_buf, K.lora_h, len, K.st);
+                    if (l.lora_wv) l.lora_wv.apply_f32(cur_mb, K.v_buf, K.lora_h, len, K.st);
                     if (need_sparse) {
                         k_nc_layernorm<<<len, 256, 0, K.st>>>(cur_mb, l.idx_q_norm, l.idx_q_norm_b, K.idx_tmp, D, hp.ln_eps, len);
                         if (len >= 128 && l.idx_q_b_qv && (D % 128) == 0 && (l.idx_q_b.N % 64) == 0)
@@ -2536,6 +2644,7 @@ struct nc_engine {
                         gemm_q8_pf(c, K.attn_out, l.wo_qv, l.wo_qs, upd_mb, len, l.wo.K, D, false);
                     else
                         gemm(c, K.attn_out, l.wo, upd_mb, len);
+                    if (l.lora_wo) l.lora_wo.apply_f32(K.attn_out, upd_mb, K.lora_h, len, K.st);
                     if (c == 0) P.mark(4);
                 }
             }
@@ -2570,14 +2679,16 @@ struct nc_engine {
                     const auto & l = K.ly[il];
                     float * cur_mb = K.cur + (size_t) off * D;
                     float * upd_mb = K.upd + (size_t) off * D;
-                    if (len >= 128 && l.ffn_up_qv && l.ffn_dn_qv && (D % 128) == 0 && (l.ffn_up.N % 128) == 0) {
+                    if (!l.lora_ffn_up && !l.lora_ffn_dn && len >= 128 && l.ffn_up_qv && l.ffn_dn_qv && (D % 128) == 0 && (l.ffn_up.N % 128) == 0) {
                         gemm_q8_pf(c, cur_mb, l.ffn_up_qv, l.ffn_up_qs, K.ffn_mid, len, D, l.ffn_up.N, false);
                         gemm_q8_pf<true>(c, K.ffn_mid, l.ffn_dn_qv, l.ffn_dn_qs, upd_mb, len, l.ffn_down.K, D, false);
                     } else {
                         gemm(c, cur_mb, l.ffn_up, K.ffn_mid, len);
+                        if (l.lora_ffn_up) l.lora_ffn_up.apply_f32(cur_mb, K.ffn_mid, K.lora_h, len, K.st);
                         const int nf = len * l.ffn_up.N;
                         k_nc_act_relu_sqr_clamp16<<<(nf + 255) / 256, 256, 0, K.st>>>(K.ffn_mid, nf);
                         gemm(c, K.ffn_mid, l.ffn_down, upd_mb, len);
+                        if (l.lora_ffn_dn) l.lora_ffn_dn.apply_f32(K.ffn_mid, upd_mb, K.lora_h, len, K.st);
                     }
                     if (c == 0) P.mark(11);
                 }
@@ -2589,7 +2700,7 @@ struct nc_engine {
                     auto & K = C[c];
                     const auto & l = K.ly[il];
                     float * shortcut_mb = K.shortcut + (size_t) off * D;
-                    if (len >= 128 && l.w_rtr_lat_qv && (D % 128) == 0 && (l.n_rtr_lat % 64) == 0) {
+                    if (!l.lora_lat_dn && len >= 128 && l.w_rtr_lat_qv && (D % 128) == 0 && (l.n_rtr_lat % 64) == 0) {
                         gemm_q8_pf(c, shortcut_mb, l.w_rtr_lat_qv, l.w_rtr_lat_qs, (float *) K.c_f16, len, D, l.n_rtr_lat, false);
                         k_nc_rtr_lat_unpack_f32_q8<<<len, 256, 0, K.st>>>(
                             (const float *) K.c_f16, hp.n_expert, hp.moe_latent, K.router_lg, K.aq, K.as, len);
@@ -2608,7 +2719,7 @@ struct nc_engine {
                                                              hp.n_expert, hp.n_expert_used, hp.expert_scale,
                                                              hp.expert_norm, hp.router_bias_on_logits, len);
                         if (c == 0) P.mark(7);
-                    } else if (len >= 16 && K.rb && l.w_rtr_lat && l.n_rtr_lat <= 4864) {
+                    } else if (!l.lora_lat_dn && len >= 16 && K.rb && l.w_rtr_lat && l.n_rtr_lat <= 4864) {
                         const int n_a = len * D;
                         k_nc_f32_to_f16<<<((n_a >> 2) + 255) / 256, 256, 0, K.st>>>(shortcut_mb, (__half *) K.a_bf16, n_a);
                         const __half ah = __float2half(1.0f), bh = __float2half(0.0f);
@@ -2641,6 +2752,7 @@ struct nc_engine {
                                                              hp.expert_norm, hp.router_bias_on_logits, len);
                         if (c == 0) P.mark(7);
                         gemm(c, shortcut_mb, l.ffn_latent_down, K.latent, len, 1.0f, true);
+                        if (l.lora_lat_dn) l.lora_lat_dn.apply_f32(shortcut_mb, K.latent, K.lora_h, len, K.st);
                         const int nblk_lat = hp.moe_latent / 32;
                         k_nc_quant_q8<<<dim3((nblk_lat + 7) / 8, len), 256, 0, K.st>>>(K.latent, K.aq, K.as, hp.moe_latent, len);
                         if (c == 0) P.mark(8);
@@ -2714,10 +2826,10 @@ struct nc_engine {
                     float * cur_mb = K.cur + (size_t) off * D;
                     float * upd_mb = K.upd + (size_t) off * D;
                     const int fl = hp.n_ff_exp[il] / TP;
-                    if (len >= 128 && l.sh_up_qv && l.sh_dn_qv && (D % 128) == 0 && (fl % 128) == 0) {
+                    if (!l.lora_sh_up && !l.lora_sh_dn && len >= 128 && l.sh_up_qv && l.sh_dn_qv && (D % 128) == 0 && (fl % 128) == 0) {
                         gemm_q8_pf(c, cur_mb, l.sh_up_qv, l.sh_up_qs, K.ffn_mid, len, D, fl, false);
                         gemm_q8_pf<true>(c, K.ffn_mid, l.sh_dn_qv, l.sh_dn_qs, upd_mb, len, fl, D, false);
-                    } else if (len >= 16 && K.rb && l.ffn_up_shexp.type == GGML_TYPE_F16 && l.ffn_down_shexp.type == GGML_TYPE_F16 &&
+                    } else if (!l.lora_sh_up && !l.lora_sh_dn && len >= 16 && K.rb && l.ffn_up_shexp.type == GGML_TYPE_F16 && l.ffn_down_shexp.type == GGML_TYPE_F16 &&
                         fl <= 4096 && D <= 4096) {
                         const int n_a = len * D;
                         k_nc_f32_to_f16<<<((n_a >> 2) + 255) / 256, 256, 0, K.st>>>(cur_mb, (__half *) K.a_bf16, n_a);
@@ -2743,9 +2855,11 @@ struct nc_engine {
                         k_nc_f16_to_f32<false><<<((n_a >> 2) + 255) / 256, 256, 0, K.st>>>((const __half *) K.a_bf16, upd_mb, n_a);
                     } else {
                         gemm(c, cur_mb, l.ffn_up_shexp, K.ffn_mid, len);
+                        if (l.lora_sh_up) l.lora_sh_up.apply_f32(cur_mb, K.ffn_mid, K.lora_h, len, K.st);
                         const int nsf = len * fl;
                         k_nc_act_relu_sqr_clamp16<<<(nsf + 255) / 256, 256, 0, K.st>>>(K.ffn_mid, nsf);
                         gemm(c, K.ffn_mid, l.ffn_down_shexp, upd_mb, len);
+                        if (l.lora_sh_dn) l.lora_sh_dn.apply_f32(K.ffn_mid, upd_mb, K.lora_h, len, K.st);
                     }
                     if (c == 0) P.mark(11);
                 }
@@ -2764,7 +2878,7 @@ struct nc_engine {
                     auto & K = C[c];
                     const auto & l = K.ly[il];
                     float * upd_mb = K.upd + (size_t) off * D;
-                    if (len >= 16 && K.rb && l.ffn_latent_up.type == GGML_TYPE_F16) {
+                    if (!l.lora_lat_up && len >= 16 && K.rb && l.ffn_latent_up.type == GGML_TYPE_F16) {
                         k_nc_rmsnorm_slice_f16<<<len, 256, 0, K.st>>>(
                             K.routed, l.ffn_routed_norm, (__half *) K.a_bf16,
                             hp.moe_latent, c * dl, dl, hp.rms_eps, len);
@@ -2772,12 +2886,14 @@ struct nc_engine {
                     } else if (len == 1) {
                         k_nc_rmsnorm<<<1, 256, 0, K.st>>>(K.routed, l.ffn_routed_norm, K.latent, hp.moe_latent, hp.rms_eps, 1);
                         gemm<true>(c, K.latent + c * dl, l.ffn_latent_up, upd_mb, 1);
+                        if (l.lora_lat_up) l.lora_lat_up.apply_f32(K.latent + c * dl, upd_mb, K.lora_h, 1, K.st);
                     } else {
                         k_nc_rmsnorm<<<len, 256, 0, K.st>>>(K.routed, l.ffn_routed_norm, K.latent, hp.moe_latent, hp.rms_eps, len);
                         NC_CHECK(hipMemcpy2DAsync(K.routed, dl * sizeof(float),
                                                   K.latent + c * dl, hp.moe_latent * sizeof(float),
                                                   dl * sizeof(float), len, hipMemcpyDeviceToDevice, K.st));
                         gemm<true>(c, K.routed, l.ffn_latent_up, upd_mb, len);
+                        if (l.lora_lat_up) l.lora_lat_up.apply_f32(K.routed, upd_mb, K.lora_h, len, K.st);
                     }
                     if (c == 0) P.mark(13);
                 }

@@ -176,6 +176,13 @@ int qz_vision_attach(qz_ctx * c, const char * mmproj) {
     return rc;
 }
 
+int qz_lora_attach(qz_ctx * c, const char * lora_path, float scale) {
+    if (!c || !lora_path) return -1;
+    int rc = -1;
+    c->sched.exclusive([&] { rc = c->lora_attach(lora_path, scale); });
+    return rc;
+}
+
 int qz_image_add(qz_ctx * c, const void * bytes, size_t n, int * nx, int * ny) {
     if (!c || !bytes || !n) return -1;
     int rc = -1;

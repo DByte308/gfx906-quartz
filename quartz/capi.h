@@ -92,6 +92,8 @@ int      qz_model_info_get(const qz_ctx * c, qz_model_info * out);   // 0 ok
 
 // images (projector GGUF: qwen3vl_merger for qwen35 and qwen4, inkling2v, pixtral for mistral5)
 int      qz_vision_attach(qz_ctx * c, const char * mmproj);   // 0 ok
+// runtime LoRA / low-rank skill adapter GGUF (standard llama.cpp .lora_a/.lora_b format)
+int      qz_lora_attach(qz_ctx * c, const char * lora_path, float scale);   // 0 ok
 // encodes an image (jpg / png / bmp / gif) into the LRU cache (QZ_IMG_CACHE entries,
 // default 128: qz_model_info.img_cache) and returns
 // its id, or -1. nx * ny is the number of img_pad tokens the prompt needs.

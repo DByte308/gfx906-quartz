@@ -287,6 +287,8 @@ class Engine:
         L.qz_max_ctx.argtypes = [ctypes.c_void_p]
         L.qz_model_info_get.argtypes = [ctypes.c_void_p, ctypes.POINTER(QzInfo)]
         L.qz_vision_attach.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+        L.qz_lora_attach.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_float]
+        L.qz_lora_attach.restype = ctypes.c_int
         L.qz_image_add.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_size_t,
                                    ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int)]
         L.qz_image_last_ms.restype = ctypes.c_double
@@ -383,6 +385,10 @@ class Engine:
         if self.L.qz_vision_attach(self.ctx, mmproj.encode()) != 0:
             raise RuntimeError("projector load failed: %s" % mmproj)
         self.vision = True
+
+    def attach_lora(self, lora_path, scale=1.0):
+        if self.L.qz_lora_attach(self.ctx, lora_path.encode(), float(scale)) != 0:
+            raise RuntimeError("lora adapter load failed: %s" % lora_path)
 
     def add_images(self, blobs):
         """Encode image files into [(id, nx, ny)], cached by content in libquartz."""
@@ -2055,7 +2061,7 @@ def preflight(args):
         sys.exit(2)
     if not os.path.isfile(args.lib):
         die("%s not found: run `%s` first (or pass --lib)" % (args.lib, "make" if args.tp == 2 else "make tp4"))
-    for flag, path in (("--model", args.model), ("--drafter", args.drafter), ("--mmproj", args.mmproj)):
+    for flag, path in (("--model", args.model), ("--drafter", args.drafter), ("--mmproj", args.mmproj), ("--lora", args.lora)):
         if not path:
             continue
         try:
@@ -2226,6 +2232,8 @@ def main():
                     help="default top-p; Inkling: 1.0, anything else: 0.95")
     ap.add_argument("--min-p", type=float, default=0.0, help="default min-p")
     ap.add_argument("--mmproj", default=None, help="vision projector GGUF (Qwen: qwen3vl_merger, Inkling: inkling2v, NemoChonk: pixtral): image input in chat")
+    ap.add_argument("--lora", default=None, help="runtime LoRA / skill adapter GGUF (.lora_a/.lora_b)")
+    ap.add_argument("--lora-scale", type=float, default=1.0, help="LoRA adapter multiplier (default 1.0)")
     ap.add_argument("--drafter", default=None, help="draft GGUF (Qwen3.8: DSpine, Inkling: DSpark, Qwen4: experimental DFlash2)")
     ap.add_argument("--check-drafter", action="store_true", help="validate the Qwen4 DFlash2 GGUF and exit before GPU setup")
     ap.add_argument("--dspine", dest="drafter", help=argparse.SUPPRESS)   # the old name, kept for scripts
@@ -2287,6 +2295,8 @@ def main():
         stop_watch()
     if args.mmproj:
         Handler.eng.attach_vision(args.mmproj)
+    if args.lora:
+        Handler.eng.attach_lora(args.lora, args.lora_scale)
     # Inkling's recommended sampling, applied when the request names nothing. An explicit
     # --temp/--top-p (or a per-request value) always wins.
     if args.temp is None:
