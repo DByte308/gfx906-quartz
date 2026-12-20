@@ -32,6 +32,9 @@ struct nc_ctx final : qz_ctx {
     float * img_dev[nc::nc_engine::TP] = {};
     size_t img_cap = 0;
 
+    int sys_end_tok = -1;
+    int inst_tok = -1;
+
     void init_prefix() {
         if (engine.C[0].recr_slab_bytes == 0) return;
         qz_blob recr{};
@@ -236,6 +239,17 @@ struct nc_ctx final : qz_ctx {
             if (n_images > 0 && !image_rows(prompt, n_prompt, images, n_images, irow, pkeys))
                 return finish(-1);
 
+            const int cfg_mtp_k = []() {
+                const char * e = getenv("QZ_NC_MTP");
+                if (!e) return -1; // default: adaptive depth 1..3 (T = 2..4)
+                int v = atoi(e);
+                return v < 0 ? 0 : (v > 3 ? 3 : v);
+            }();
+            const bool mtp_auto = (cfg_mtp_k < 0);
+            const bool mtp_enabled = ((mtp_auto || cfg_mtp_k > 0) && engine.has_mtp());
+            const bool can_mtp = (mtp_enabled && n_prompt >= 2);
+            const bool need_mtp = mtp_enabled;
+
             int p_start = 0;
             if (!prefix.slots.empty()) {
                 int common = 0;
@@ -260,32 +274,50 @@ struct nc_ctx final : qz_ctx {
                 engine.reset();
             }
 
+            // Pin a snapshot right after the system prompt / before the first user turn
+            // so multi-turn chats and agent loops reuse the shared system prefix.
+            int head_cut = -1;
+            if (!prefix.slots.empty()) {
+                if (sys_end_tok >= 0) {
+                    for (int i = 0; i < n_prompt - 1; ++i) {
+                        if (prompt[i] == sys_end_tok) { head_cut = i + 1; break; }
+                    }
+                }
+                if (head_cut < 64 && inst_tok >= 0) {
+                    for (int i = 64; i < n_prompt - 1; ++i) {
+                        if (prompt[i] == inst_tok) { head_cut = i; break; }
+                    }
+                }
+                if (head_cut < 64) head_cut = -1;
+                if (head_cut >= 64 && head_cut < n_prompt) prefix.head = head_cut;
+            }
+
             int next_tok = 0;
             const float * const * img_ptrs = n_images > 0 ? img_dev : nullptr;
-            for (int p0 = p_start; p0 < n_prompt; p0 += nc::nc_engine::M_MAX) {
-                if (aborted.load()) { prefix.drop(); return finish(2); }
-                const int m = std::min(nc::nc_engine::M_MAX, n_prompt - p0);
+            for (int p0 = p_start; p0 < n_prompt; ) {
+                if (aborted.load()) {
+                    if (!prefix.slots.empty() && p0 > 0) {
+                        prefix.forget_past(p0);
+                        prefix.keys.assign(pkeys.begin(), pkeys.begin() + p0);
+                    } else {
+                        prefix.drop();
+                    }
+                    return finish(2);
+                }
+                int m = std::min(nc::nc_engine::M_MAX, n_prompt - p0);
+                if (head_cut > p0 && head_cut < p0 + m) m = head_cut - p0;
                 const bool last = (p0 + m == n_prompt);
                 next_tok = engine.forward_chunk(prompt + p0, m, p0, last, img_ptrs,
-                                                n_images > 0 ? (irow.data() + p0) : nullptr);
+                                                n_images > 0 ? (irow.data() + p0) : nullptr, need_mtp);
                 ++st.prefill_cycles;
+                p0 += m;
+                if (!prefix.slots.empty()) prefix.take(p0);
             }
-            if (!prefix.slots.empty()) {
-                prefix.keys = pkeys;
-                prefix.take(n_prompt);
-            }
+            if (!prefix.slots.empty()) prefix.keys = pkeys;
             const auto t1 = std::chrono::steady_clock::now();
             st.prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
 
             int why = 0;
-            const int cfg_mtp_k = []() {
-                const char * e = getenv("QZ_NC_MTP");
-                if (!e) return -1; // default: adaptive depth 1..3 (T = 2..4)
-                int v = atoi(e);
-                return v < 0 ? 0 : (v > 3 ? 3 : v);
-            }();
-            const bool mtp_auto = (cfg_mtp_k < 0);
-            const bool can_mtp = ((mtp_auto || cfg_mtp_k > 0) && n_prompt >= 2 && engine.has_mtp());
             int cur_mtp_k = mtp_auto ? 1 : cfg_mtp_k;
 
             if (max_new > 0) {
@@ -373,7 +405,19 @@ qz_ctx * qz_nemochonk_create(const char * path, const qz_create_opts & o) {
     auto ctx = std::make_unique<nc_ctx>();
     {
         qz_gguf g;
-        if (g.open(path)) ctx->model_name = g.str("general.name");
+        if (g.open(path)) {
+            ctx->model_name = g.str("general.name");
+            if (const int64_t key = g.key("tokenizer.ggml.tokens"); key >= 0) {
+                const size_t count = gguf_get_arr_n(g.ctx, key);
+                for (size_t id = 0; id < count; ++id) {
+                    const char * piece = gguf_get_arr_str(g.ctx, key, id);
+                    if (!piece) continue;
+                    if (ctx->sys_end_tok < 0 && strcmp(piece, "[/SYSTEM_PROMPT]") == 0) ctx->sys_end_tok = (int) id;
+                    else if (ctx->inst_tok < 0 && strcmp(piece, "[INST]") == 0) ctx->inst_tok = (int) id;
+                    if (ctx->sys_end_tok >= 0 && ctx->inst_tok >= 0) break;
+                }
+            }
+        }
     }
     try {
         if (!ctx->engine.init(path, o.max_ctx)) return nullptr;

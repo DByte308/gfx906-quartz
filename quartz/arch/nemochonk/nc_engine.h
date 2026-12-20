@@ -9,15 +9,6 @@
 #include "kernels/pf_gemm.h"
 
 namespace nc {
-static __global__ void __launch_bounds__(256) k_nc_pf_quant_relu_sqr(
-        const float * __restrict__ y, int K, int8_t * Ag, float * sag, int Mp) {
-    const int m = blockIdx.x;
-    for (int k = threadIdx.x; k < K; k += 256) {
-        const float v = nc_relu_sqr_clamp16(y[(size_t) m * K + k]);
-        pf_quant_unit(v, k, m, Mp, Ag, sag, threadIdx.x & 31);
-    }
-}
-
 // Fused GDP output gate*SiLU + per-head RMSNorm(v=64) + pf_quant directly into (Ag, sag)!
 static __global__ void __launch_bounds__(64) k_nc_gdp_out_norm_pf_q8(
         const float * __restrict__ out,
@@ -36,6 +27,153 @@ static __global__ void __launch_bounds__(64) k_nc_gdp_out_norm_pf_q8(
     const float inv = rsqrtf(ss / 64.0f + eps);
     const float y = v * inv * ssm_norm[k];
     pf_quant_unit(y, k, row, Mp, Ag, sag, lane & 31);
+}
+
+// NemoChonk-isolated Q8 sdot4 prefill GEMM (BM=64 x BN=128, 0 register spills):
+// - LDS-transposed 256B coalesced FP32 epilogue (fixes pf_gemm's 12KB-strided uncoalesced stores)
+// - Optional FUSED_RELU_Q8 epilogue: ReLU^2-clamp16 + Q8_0 quant directly into (Qo, Qs) (eliminates ffn_mid round-trip!)
+template <bool FUSED_RELU_Q8 = false, int NN = 2>
+static __global__ void __launch_bounds__(256, 2) k_nc_pf_gemm_q8(
+        const int8_t * __restrict__ Ag, const float * __restrict__ sag, int Mp, int m_valid,
+        const char * __restrict__ W, const __half * __restrict__ sw, int ldw, int K,
+        float * __restrict__ C, int ldc, int N,
+        int8_t * __restrict__ Qo = nullptr, float * __restrict__ Qs = nullptr) {
+    __shared__ pf_u32x4 sWlo[64][4], sWhi[64][4];
+    __shared__ unsigned short sWd[4][64];
+    __shared__ pf_xrow sX[128];
+    __shared__ float sXd[128][5];
+    const int t = threadIdx.x, tx = t & 63, ty = t >> 6;
+    int bx, by;
+    {
+        const int gx = gridDim.x, lin = blockIdx.y * gx + blockIdx.x, per = PF_GG * gx, fy = lin / per * PF_GG;
+        const int gs = min((int) gridDim.y - fy, PF_GG), r = lin - (fy / PF_GG) * per;
+        bx = r / gs; by = fy + r % gs;
+    }
+    const int row0 = bx * 64, tok0 = by * 128;
+    const int nkb = K / 32;
+    float acc[16][2] = {};
+    pf_u32x4 pwlo, pwhi, pxlo[2], pxhi[2];
+    unsigned short pwd;
+    float pxd[2];
+    const unsigned wrow = (unsigned) min(row0 + t / 4, N - 1);
+    const unsigned w_off = wrow * (unsigned) ldw + (t % 4) * 32u;
+    const unsigned wd_off = wrow * (unsigned) nkb + t % 4;
+    unsigned x_off[2], xd_off[2];
+#pragma unroll
+    for (int i = 0; i < 2; i++) {
+        const int e = t + 256 * i;
+        x_off[i] = (unsigned) (tok0 + e / 4) * 128u + (e % 4) * 32u;
+        xd_off[i] = (unsigned) (tok0 + e / 4) * 4u + e % 4;
+    }
+    auto prefetch = [&](int sb0) {
+        const pf_u32x4 * ws = (const pf_u32x4 *) (W + w_off + (unsigned) sb0 * 32u);
+        pwlo = ws[0]; pwhi = ws[1];
+        pwd = ((const unsigned short *) sw)[wd_off + (unsigned) sb0];
+        const unsigned grp = (unsigned) (sb0 / 4) * (unsigned) Mp;
+#pragma unroll
+        for (int i = 0; i < NN; i++) {
+            const pf_u32x4 * xs = (const pf_u32x4 *) (Ag + grp * 128u + x_off[i]);
+            pxlo[i] = xs[0]; pxhi[i] = xs[1];
+            pxd[i] = sag[grp * 4u + xd_off[i]];
+        }
+    };
+    auto store = [&]() {
+        sWlo[t / 4][t % 4] = pwlo; sWhi[t / 4][t % 4] = pwhi; sWd[t % 4][t / 4] = pwd;
+#pragma unroll
+        for (int i = 0; i < NN; i++) {
+            const int e = t + 256 * i;
+            sX[e / 4].q[e % 4][0] = pxlo[i]; sX[e / 4].q[e % 4][1] = pxhi[i]; sXd[e / 4][e % 4] = pxd[i];
+        }
+    };
+    prefetch(0);
+    for (int sb0 = 0; sb0 < nkb; sb0 += 4) {
+        store();
+        __syncthreads();
+        if (sb0 + 4 < nkb) prefetch(sb0 + 4);
+#pragma unroll 1
+        for (int kk = 0; kk < 4; kk++) {
+            int xq[2][8];
+            float dx[2];
+#pragma unroll
+            for (int n = 0; n < NN; n++) {
+                const pf_u32x4 q0 = sX[tx + 64 * n].q[kk][0], q1 = sX[tx + 64 * n].q[kk][1];
+                xq[n][0] = q0.x; xq[n][1] = q0.y; xq[n][2] = q0.z; xq[n][3] = q0.w;
+                xq[n][4] = q1.x; xq[n][5] = q1.y; xq[n][6] = q1.z; xq[n][7] = q1.w;
+                dx[n] = sXd[tx + 64 * n][kk];
+            }
+            const int rb = ty * 16;
+            pf_u32x4 wlo = sWlo[rb][kk], whi = sWhi[rb][kk];
+#pragma unroll
+            for (int g = 0; g < 16; g += 8) {
+                const pf_u32x4 dh4 = *(const pf_u32x4 *) &sWd[kk][rb + g];
+#pragma unroll
+                for (int rr = 0; rr < 8; rr++) {
+                    const int r = g + rr;
+                    const pf_u32x4 lo = wlo, hi = whi;
+                    if (r + 1 < 16) { wlo = sWlo[rb + r + 1][kk]; whi = sWhi[rb + r + 1][kk]; }
+                    const unsigned dw32 = rr < 2 ? dh4.x : rr < 4 ? dh4.y : rr < 6 ? dh4.z : dh4.w;
+                    const float d = __half2float(__ushort_as_half((unsigned short) ((rr & 1) ? dw32 >> 16 : dw32 & 0xffffu)));
+#pragma unroll
+                    for (int n = 0; n < NN; n++) {
+                        int isum = 0;
+                        isum = __builtin_amdgcn_sdot4(xq[n][0], (int) lo.x, isum, false);
+                        isum = __builtin_amdgcn_sdot4(xq[n][1], (int) lo.y, isum, false);
+                        isum = __builtin_amdgcn_sdot4(xq[n][2], (int) lo.z, isum, false);
+                        isum = __builtin_amdgcn_sdot4(xq[n][3], (int) lo.w, isum, false);
+                        isum = __builtin_amdgcn_sdot4(xq[n][4], (int) hi.x, isum, false);
+                        isum = __builtin_amdgcn_sdot4(xq[n][5], (int) hi.y, isum, false);
+                        isum = __builtin_amdgcn_sdot4(xq[n][6], (int) hi.z, isum, false);
+                        isum = __builtin_amdgcn_sdot4(xq[n][7], (int) hi.w, isum, false);
+                        acc[r][n] = __builtin_fmaf((float) isum, dx[n] * d, acc[r][n]);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    // Reuse sX (18.4 KB) as sAcc[64][65] (16.6 KB) for 100%-coalesced stores or fused ReLU^2+Q8 quant!
+    float (*sAcc)[65] = (float (*)[65]) &sX[0];
+    static_assert(sizeof(sX) >= 64 * 65 * sizeof(float), "nc pf_gemm epilogue tile");
+#pragma unroll
+    for (int n = 0; n < NN; n++) {
+        __syncthreads();
+#pragma unroll
+        for (int g = 0; g < 16; g++) sAcc[tx][ty * 16 + g] = acc[g][n];
+        __syncthreads();
+        if constexpr (FUSED_RELU_Q8) {
+            const int sub_w = t >> 5, lane32 = t & 31;
+            for (int rr = sub_w; rr < 64; rr += 8) {
+                const int tok = tok0 + 64 * n + rr;
+                if (tok < m_valid) {
+#pragma unroll
+                    for (int blk = 0; blk < 2; ++blk) {
+                        const int col = row0 + blk * 32 + lane32;
+                        if (col < N) {
+                            const float v = nc_relu_sqr_clamp16(sAcc[rr][blk * 32 + lane32]);
+                            pf_quant_unit(v, col, tok, Mp, Qo, Qs, lane32);
+                        }
+                    }
+                }
+            }
+        } else {
+            const int r0 = t >> 4, c4 = (t & 15) * 4;
+#pragma unroll
+            for (int dr = 0; dr < 64; dr += 16) {
+                const int rr = r0 + dr;
+                const int tok = tok0 + 64 * n + rr;
+                if (tok < m_valid) {
+                    float * dst = C + (size_t) tok * ldc + row0 + c4;
+                    if (row0 + c4 + 4 <= N) {
+                        *(float4 *) dst = make_float4(sAcc[rr][c4], sAcc[rr][c4 + 1], sAcc[rr][c4 + 2], sAcc[rr][c4 + 3]);
+                    } else {
+                        for (int j = 0; j < 4; ++j)
+                            if (row0 + c4 + j < N) dst[j] = sAcc[rr][c4 + j];
+                    }
+                }
+            }
+        }
+    }
 }
 } // namespace nc
 
@@ -221,6 +359,7 @@ struct nc_card {
     hipStream_t st_ar = nullptr;
     hipEvent_t ev_r_ready = nullptr, ev_r_done = nullptr;
     hipEvent_t ev_mb_ready[2] = {}, ev_mb_done[2] = {};
+    hipEvent_t ev_dsa_done = nullptr, ev_dsa_ag = nullptr;
 
     // Persistent megakernel & rocBLAS prefill state
     rocblas_handle rb = nullptr;
@@ -344,6 +483,8 @@ struct nc_engine {
                 if (K.ev_mb_ready[b]) (void) hipEventDestroy(K.ev_mb_ready[b]);
                 if (K.ev_mb_done[b])  (void) hipEventDestroy(K.ev_mb_done[b]);
             }
+            if (K.ev_dsa_done) (void) hipEventDestroy(K.ev_dsa_done);
+            if (K.ev_dsa_ag)   (void) hipEventDestroy(K.ev_dsa_ag);
             if (K.st_ar)      (void) hipStreamDestroy(K.st_ar);
             if (K.st) (void) hipStreamDestroy(K.st);
         }
@@ -403,6 +544,8 @@ struct nc_engine {
                 NC_CHECK(hipEventCreateWithFlags(&C[c].ev_mb_ready[b], hipEventDisableTiming));
                 NC_CHECK(hipEventCreateWithFlags(&C[c].ev_mb_done[b], hipEventDisableTiming));
             }
+            NC_CHECK(hipEventCreateWithFlags(&C[c].ev_dsa_done, hipEventDisableTiming));
+            NC_CHECK(hipEventCreateWithFlags(&C[c].ev_dsa_ag, hipEventDisableTiming));
         }
         if (qz_link == QZ_LINK_P2P) {
             for (int c = 0; c < TP; ++c) {
@@ -1073,21 +1216,40 @@ struct nc_engine {
         }
     }
 
-    // Native gfx906 sdot4 Q8_0 prefill GEMM (1.21-1.44x faster than FP16 rocBLAS on MI50!).
-    template <bool RELU_SQR_A = false>
+    // Native gfx906 sdot4 Q8_0 prefill GEMM (isolated to NemoChonk, coalesced 256B stores + optional fused ReLU^2+Q8!).
     void gemm_q8_pf(int c, const float * A, const int8_t * qv, const __half * qs, float * dst,
-                    int m, int K_dim, int N_dim, bool reuse_a = false) {
+                    int m, int K_dim, int N_dim, bool reuse_a = false,
+                    const int8_t * ext_Ag = nullptr, const float * ext_sag = nullptr) {
         auto & K = C[c];
         const int Mp = (m + PF_MT - 1) & ~(PF_MT - 1);
         const int ntiles = Mp / PF_MT;
-        if (!reuse_a) {
-            if constexpr (RELU_SQR_A)
-                k_nc_pf_quant_relu_sqr<<<m, 256, 0, K.st>>>(A, K_dim, K.pf_Ag, K.pf_sag, Mp);
-            else
-                pf_quant<<<m, 256, 0, K.st>>>(A, K_dim, K_dim, K.pf_Ag, K.pf_sag, Mp);
-        }
-        pf_gemm_go<0>(ntiles, m, dim3((N_dim + 63) / 64, ntiles), K.st,
-                      K.pf_Ag, K.pf_sag, Mp, (const char *) qv, qs, K_dim, K_dim, dst, N_dim, N_dim, 0, 0);
+        const int8_t * Ag = ext_Ag ? ext_Ag : K.pf_Ag;
+        const float * sag = ext_sag ? ext_sag : K.pf_sag;
+        if (!reuse_a && !ext_Ag)
+            pf_quant<<<m, 256, 0, K.st>>>(A, K_dim, K_dim, K.pf_Ag, K.pf_sag, Mp);
+        const dim3 grid((N_dim + 63) / 64, ntiles);
+        if (ntiles == 1 && m <= 64)
+            k_nc_pf_gemm_q8<false, 1><<<grid, 256, 0, K.st>>>(
+                Ag, sag, Mp, m, (const char *) qv, qs, K_dim, K_dim, dst, N_dim, N_dim);
+        else
+            k_nc_pf_gemm_q8<false, 2><<<grid, 256, 0, K.st>>>(
+                Ag, sag, Mp, m, (const char *) qv, qs, K_dim, K_dim, dst, N_dim, N_dim);
+    }
+
+    // Fused Up+ReLU^2+Q8_0 quant -> Down Q8_0 GEMM (eliminates ffn_mid FP32 HBM round-trip!)
+    void gemm_q8_pf_relu_q8(int c, const float * A, const int8_t * qv, const __half * qs,
+                            int8_t * Qo, float * Qs, int m, int K_dim, int N_dim, bool reuse_a = false) {
+        auto & K = C[c];
+        const int Mp = (m + PF_MT - 1) & ~(PF_MT - 1);
+        const int ntiles = Mp / PF_MT;
+        if (!reuse_a) pf_quant<<<m, 256, 0, K.st>>>(A, K_dim, K_dim, K.pf_Ag, K.pf_sag, Mp);
+        const dim3 grid((N_dim + 63) / 64, ntiles);
+        if (ntiles == 1 && m <= 64)
+            k_nc_pf_gemm_q8<true, 1><<<grid, 256, 0, K.st>>>(
+                K.pf_Ag, K.pf_sag, Mp, m, (const char *) qv, qs, K_dim, K_dim, nullptr, N_dim, N_dim, Qo, Qs);
+        else
+            k_nc_pf_gemm_q8<true, 2><<<grid, 256, 0, K.st>>>(
+                K.pf_Ag, K.pf_sag, Mp, m, (const char *) qv, qs, K_dim, K_dim, nullptr, N_dim, N_dim, Qo, Qs);
     }
 
     template <bool ACC = false, bool ACT = false>
@@ -2370,7 +2532,8 @@ struct nc_engine {
 
     // Forward pass for m tokens (1 <= m <= M_MAX) starting at position p0; returns greedy argmax of last token if want_logits.
     int forward_chunk(const int32_t * toks, int m, int p0, bool want_logits,
-                      const float * const * img_embd = nullptr, const int32_t * irow_host = nullptr) {
+                      const float * const * img_embd = nullptr, const int32_t * irow_host = nullptr,
+                      bool need_mtp = true) {
         const int D = hp.n_embd;
         const bool has_img = (img_embd != nullptr && irow_host != nullptr);
         const bool do_prof = (m == 1 && want_logits && prof_left > 0 && p0 >= 40) ||
@@ -2556,6 +2719,7 @@ struct nc_engine {
                     if (c == 0) P.mark(2);
                 } else {
                     const bool need_sparse = (p0_mb + len > hp.idx_top_k);
+                    const bool shard_dsa = (need_sparse && p0_mb + len > 65536 && TP == 4 && qz_link == QZ_LINK_P2P && len >= 64 && K.rb != nullptr);
                     const float idx_scale = 1.0f / std::sqrt((float) (hp.idx_n_head * hp.idx_head_dim));
                     if (len >= 16 && K.rb && l.w_att_qkv && l.n_att_qkv <= 4864) {
                         const int n_a = len * D;
@@ -2584,30 +2748,36 @@ struct nc_engine {
                     if (l.lora_wq) l.lora_wq.apply_f32(cur_mb, K.q_buf, K.lora_h, len, K.st);
                     if (l.lora_wk) l.lora_wk.apply_f32(cur_mb, K.k_buf, K.lora_h, len, K.st);
                     if (l.lora_wv) l.lora_wv.apply_f32(cur_mb, K.v_buf, K.lora_h, len, K.st);
-                    if (need_sparse) {
-                        k_nc_layernorm<<<len, 256, 0, K.st>>>(cur_mb, l.idx_q_norm, l.idx_q_norm_b, K.idx_tmp, D, hp.ln_eps, len);
-                        if (len >= 128 && l.idx_q_b_qv && (D % 128) == 0 && (l.idx_q_b.N % 64) == 0)
-                            gemm_q8_pf(c, K.idx_tmp, l.idx_q_b_qv, l.idx_q_b_qs, K.idx_q, len, D, l.idx_q_b.N, false);
+                    const int dsa_r_beg = shard_dsa ? (len * c) / TP : 0;
+                    const int dsa_r_end = shard_dsa ? (len * (c + 1)) / TP : len;
+                    const int dsa_r_len = dsa_r_end - dsa_r_beg;
+                    if (need_sparse && dsa_r_len > 0) {
+                        k_nc_layernorm<<<dsa_r_len, 256, 0, K.st>>>(
+                            cur_mb + (size_t) dsa_r_beg * D, l.idx_q_norm, l.idx_q_norm_b, K.idx_tmp, D, hp.ln_eps, dsa_r_len);
+                        if (dsa_r_len >= 128 && l.idx_q_b_qv && (D % 128) == 0 && (l.idx_q_b.N % 64) == 0)
+                            gemm_q8_pf(c, K.idx_tmp, l.idx_q_b_qv, l.idx_q_b_qs, K.idx_q, dsa_r_len, D, l.idx_q_b.N, false);
                         else
-                            gemm(c, K.idx_tmp, l.idx_q_b, K.idx_q, len);
+                            gemm(c, K.idx_tmp, l.idx_q_b, K.idx_q, dsa_r_len);
                     }
                     k_nc_layernorm<<<len, 256, 0, K.st>>>(K.idx_k, l.idx_k_norm, l.idx_k_norm_b, K.idx_k, hp.idx_head_dim, hp.ln_eps, len);
                     if (c == 0) P.mark(4);
                     k_nc_kv_store<<<len, 256, 0, K.st>>>(K.k_buf, K.v_buf, K.idx_k, K.kc[il], K.vc[il], K.ikc[il], p0_mb, nullptr, hp.head_dim, hp.idx_head_dim, len, K.ikc_q8[il], K.ikc_qs[il], K.kc_q8[il], K.kc_qs[il], K.vc_q8[il], K.vc_qs[il]);
-                    if (need_sparse) {
+                    if (need_sparse && dsa_r_len > 0) {
                         if (K.rb) {
-                            const int n_iq = len * hp.idx_n_head * hp.idx_head_dim;
+                            const int n_iq = dsa_r_len * hp.idx_n_head * hp.idx_head_dim;
                             k_nc_f32_to_f16<<<((n_iq >> 2) + 255) / 256, 256, 0, K.st>>>(K.idx_q, (__half *) K.a_bf16, n_iq);
                             const __half * iq_f16 = (const __half *) K.a_bf16;
                             const size_t dsa_cap = std::max<size_t>((size_t) 4 * capacity,
                                                                     std::min<size_t>((size_t) 768 * capacity, 134217728ULL));
-                            const int B_Q = std::max(1, std::min(256, (int) (dsa_cap / (3ULL * (size_t) capacity))));
+                            const size_t ldc_max = (size_t) (((p0_mb + dsa_r_end) + 63) & ~63);
+                            const int B_Q = std::max(1, std::min(256, (int) (dsa_cap / (3ULL * ldc_max))));
                             float * scores_strip = K.dsa_scores;
-                            __half * dots_f16 = (__half *) (K.dsa_scores + (size_t) B_Q * capacity);
+                            __half * dots_f16 = (__half *) (K.dsa_scores + (size_t) B_Q * ldc_max);
                             const float alpha = 1.0f, beta = 0.0f;
-                            for (int r0 = 0; r0 < len; r0 += B_Q) {
-                                const int nb = std::min(B_Q, len - r0);
-                                const int n_vis_b = p0_mb + r0 + nb;
+                            for (int r0 = 0; r0 < dsa_r_len; r0 += B_Q) {
+                                const int nb = std::min(B_Q, dsa_r_len - r0);
+                                const int g_r0 = dsa_r_beg + r0;
+                                const int n_vis_b = p0_mb + g_r0 + nb;
                                 if (n_vis_b <= hp.idx_top_k) continue;
                                 const int ldc = (n_vis_b + 63) & ~63;
                                 rocblas_gemm_ex(K.rb, rocblas_operation_transpose, rocblas_operation_none,
@@ -2619,9 +2789,9 @@ struct nc_engine {
                                                 dots_f16, rocblas_datatype_f16_r, ldc,
                                                 rocblas_datatype_f32_r, rocblas_gemm_algo_standard, 0, 0);
                                 k_nc_dsa_reduce4<<<dim3(((n_vis_b + 3) / 4 + 255) / 256, nb), 256, 0, K.st>>>(
-                                    dots_f16, K.idx_w + (size_t) r0 * hp.idx_n_head, scores_strip, p0_mb + r0, n_vis_b, ldc, nb);
+                                    dots_f16, K.idx_w + (size_t) g_r0 * hp.idx_n_head, scores_strip, p0_mb + g_r0, n_vis_b, ldc, nb);
                                 k_nc_dsa_topk<<<nb, 512, 0, K.st>>>(
-                                    scores_strip, K.dsa_sel + (size_t) r0 * hp.idx_top_k, p0_mb + r0, ldc, hp.idx_top_k, nb);
+                                    scores_strip, K.dsa_sel + (size_t) g_r0 * hp.idx_top_k, p0_mb + g_r0, ldc, hp.idx_top_k, nb);
                             }
                         } else {
                             const int n_vis = p0_mb + len;
@@ -2631,12 +2801,63 @@ struct nc_engine {
                                 K.dsa_scores, K.dsa_sel, p0_mb, capacity, hp.idx_top_k, len);
                         }
                     }
+                    if (!shard_dsa) {
+                        if (h_att_loc == 4 && !need_sparse) {
+                            k_nc_mqa_attn_dense4_q8<<<(len + 3) / 4, 256, 0, K.st>>>(
+                                K.q_buf, K.kc_q8[il], K.kc_qs[il], K.vc_q8[il], K.vc_qs[il], K.attn_out, p0_mb, len);
+                        } else if (h_att_loc == 4) {
+                            k_nc_mqa_attn_sparse4<<<len, 256, 0, K.st>>>(
+                                K.q_buf, K.kc_q8[il], K.kc_qs[il], K.vc_q8[il], K.vc_qs[il], K.dsa_sel, K.attn_out, p0_mb, hp.idx_top_k, len);
+                        } else {
+                            k_nc_mqa_attn<<<dim3(h_att_loc, len), 64, 0, K.st>>>(
+                                K.q_buf, K.kc[il], K.vc[il], need_sparse ? K.dsa_sel : nullptr, K.attn_out, p0_mb, nullptr, h_att_loc, hp.idx_top_k, len,
+                                K.kc_q8[il], K.kc_qs[il], K.vc_q8[il], K.vc_qs[il]);
+                        }
+                        if (c == 0) P.mark(5);
+                        if (len >= 128 && l.wo_qv && (l.wo.K % 128) == 0)
+                            gemm_q8_pf(c, K.attn_out, l.wo_qv, l.wo_qs, upd_mb, len, l.wo.K, D, false);
+                        else
+                            gemm(c, K.attn_out, l.wo, upd_mb, len);
+                        if (l.lora_wo) l.lora_wo.apply_f32(K.attn_out, upd_mb, K.lora_h, len, K.st);
+                        if (c == 0) P.mark(4);
+                    }
+                }
+            }
+            // TP4 data-parallel DSA All-Gather + MQA + Wo (only at >64k ctx where DSA compute >> P2P All-Gather)
+            if (!C[0].ly[il].is_recr && p0_mb + len > 65536 && p0_mb + len > hp.idx_top_k && TP == 4 && qz_link == QZ_LINK_P2P && len >= 64 && C[0].rb != nullptr) {
+                for (int c = 0; c < TP; ++c) {
+                    on(c);
+                    NC_CHECK(hipEventRecord(C[c].ev_dsa_done, C[c].st));
+                }
+                for (int c = 0; c < TP; ++c) {
+                    on(c);
+                    for (int s = 0; s < TP; ++s) {
+                        if (s == c) continue;
+                        const int s_beg = (len * s) / TP;
+                        const int s_len = (len * (s + 1)) / TP - s_beg;
+                        NC_CHECK(hipStreamWaitEvent(C[c].st, C[s].ev_dsa_done, 0));
+                        NC_CHECK(hipMemcpyPeerAsync(
+                            C[c].dsa_sel + (size_t) s_beg * hp.idx_top_k, C[c].dev,
+                            C[s].dsa_sel + (size_t) s_beg * hp.idx_top_k, C[s].dev,
+                            (size_t) s_len * hp.idx_top_k * sizeof(int32_t), C[c].st));
+                    }
+                    NC_CHECK(hipEventRecord(C[c].ev_dsa_ag, C[c].st));
+                }
+                for (int c = 0; c < TP; ++c) {
+                    on(c);
+                    auto & K = C[c];
+                    const auto & l = K.ly[il];
+                    float * upd_mb = K.upd + (size_t) off * D;
+                    for (int s = 0; s < TP; ++s) {
+                        if (s == c) continue;
+                        NC_CHECK(hipStreamWaitEvent(K.st, C[s].ev_dsa_ag, 0));
+                    }
                     if (h_att_loc == 4) {
                         k_nc_mqa_attn_sparse4<<<len, 256, 0, K.st>>>(
-                            K.q_buf, K.kc_q8[il], K.kc_qs[il], K.vc_q8[il], K.vc_qs[il], need_sparse ? K.dsa_sel : nullptr, K.attn_out, p0_mb, hp.idx_top_k, len);
+                            K.q_buf, K.kc_q8[il], K.kc_qs[il], K.vc_q8[il], K.vc_qs[il], K.dsa_sel, K.attn_out, p0_mb, hp.idx_top_k, len);
                     } else {
                         k_nc_mqa_attn<<<dim3(h_att_loc, len), 64, 0, K.st>>>(
-                            K.q_buf, K.kc[il], K.vc[il], need_sparse ? K.dsa_sel : nullptr, K.attn_out, p0_mb, nullptr, h_att_loc, hp.idx_top_k, len,
+                            K.q_buf, K.kc[il], K.vc[il], K.dsa_sel, K.attn_out, p0_mb, nullptr, h_att_loc, hp.idx_top_k, len,
                             K.kc_q8[il], K.kc_qs[il], K.vc_q8[il], K.vc_qs[il]);
                     }
                     if (c == 0) P.mark(5);
@@ -2671,6 +2892,223 @@ struct nc_engine {
             P.mark(1);
         };
 
+        auto run_moe_routed = [&](int il, int off, int len) -> bool {
+            const size_t lat_q_off = (size_t) M_MAX * hp.moe_latent;
+            const size_t lat_s_off = lat_q_off >> 5;
+            for (int c = 0; c < TP; ++c) {
+                on(c);
+                auto & K = C[c];
+                const auto & l = K.ly[il];
+                float * shortcut_mb = K.shortcut + (size_t) off * D;
+                if (!l.lora_lat_dn && len >= 128 && l.w_rtr_lat_qv && (D % 128) == 0 && (l.n_rtr_lat % 64) == 0) {
+                    gemm_q8_pf(c, shortcut_mb, l.w_rtr_lat_qv, l.w_rtr_lat_qs, (float *) K.c_f16, len, D, l.n_rtr_lat, false);
+                    k_nc_rtr_lat_unpack_f32_q8<<<len, 256, 0, K.st>>>(
+                        (const float *) K.c_f16, hp.n_expert, hp.moe_latent, K.router_lg, K.aq, K.as, len);
+                    if (c == 0) P.mark(8);
+                    k_nc_router_topk<<<len, 64, 0, K.st>>>(K.router_lg, l.ffn_exp_probs_b, K.exp_ids, K.exp_wts,
+                                                         hp.n_expert, hp.n_expert_used, hp.expert_scale,
+                                                         hp.expert_norm, hp.router_bias_on_logits, len);
+                    if (c == 0) P.mark(7);
+                } else if (len >= 128 && l.rtr_qv && l.lat_dn_qv && (D % 128) == 0) {
+                    gemm_q8_pf(c, shortcut_mb, l.rtr_qv, l.rtr_qs, K.router_lg, len, D, hp.n_expert, false);
+                    gemm_q8_pf(c, shortcut_mb, l.lat_dn_qv, l.lat_dn_qs, K.latent, len, D, hp.moe_latent, true);
+                    const int nblk_lat = hp.moe_latent / 32;
+                    k_nc_quant_q8<<<dim3((nblk_lat + 7) / 8, len), 256, 0, K.st>>>(K.latent, K.aq, K.as, hp.moe_latent, len);
+                    if (c == 0) P.mark(8);
+                    k_nc_router_topk<<<len, 64, 0, K.st>>>(K.router_lg, l.ffn_exp_probs_b, K.exp_ids, K.exp_wts,
+                                                         hp.n_expert, hp.n_expert_used, hp.expert_scale,
+                                                         hp.expert_norm, hp.router_bias_on_logits, len);
+                    if (c == 0) P.mark(7);
+                } else if (!l.lora_lat_dn && len >= 16 && K.rb && l.w_rtr_lat && l.n_rtr_lat <= 4864) {
+                    const int n_a = len * D;
+                    k_nc_f32_to_f16<<<((n_a >> 2) + 255) / 256, 256, 0, K.st>>>(shortcut_mb, (__half *) K.a_bf16, n_a);
+                    const __half ah = __float2half(1.0f), bh = __float2half(0.0f);
+                    rocblas_gemm_ex(K.rb, rocblas_operation_transpose, rocblas_operation_none,
+                                    l.n_rtr_lat, len, D, &ah,
+                                    l.w_rtr_lat, rocblas_datatype_f16_r, D,
+                                    K.a_bf16, rocblas_datatype_f16_r, D,
+                                    &bh,
+                                    K.c_f16, rocblas_datatype_f16_r, l.n_rtr_lat,
+                                    K.c_f16, rocblas_datatype_f16_r, l.n_rtr_lat,
+                                    rocblas_datatype_f16_r, rocblas_gemm_algo_standard, 0, 0);
+                    k_nc_rtr_lat_unpack_q8<<<len, 256, 0, K.st>>>(
+                        K.c_f16, hp.n_expert, hp.moe_latent, K.router_lg, K.aq, K.as, len);
+                    if (c == 0) P.mark(8);
+                    k_nc_router_topk<<<len, 64, 0, K.st>>>(K.router_lg, l.ffn_exp_probs_b, K.exp_ids, K.exp_wts,
+                                                         hp.n_expert, hp.n_expert_used, hp.expert_scale,
+                                                         hp.expert_norm, hp.router_bias_on_logits, len);
+                    if (c == 0) P.mark(7);
+                } else {
+                    if (len >= 16 && K.rb && l.ffn_gate_inp_f16) {
+                        nc_w wf16 = l.ffn_gate_inp;
+                        wf16.v = l.ffn_gate_inp_f16;
+                        wf16.type = GGML_TYPE_F16;
+                        gemm(c, shortcut_mb, wf16, K.router_lg, len, 1.0f, false);
+                    } else {
+                        gemm(c, shortcut_mb, l.ffn_gate_inp, K.router_lg, len, 1.0f, false);
+                    }
+                    k_nc_router_topk<<<len, 64, 0, K.st>>>(K.router_lg, l.ffn_exp_probs_b, K.exp_ids, K.exp_wts,
+                                                         hp.n_expert, hp.n_expert_used, hp.expert_scale,
+                                                         hp.expert_norm, hp.router_bias_on_logits, len);
+                    if (c == 0) P.mark(7);
+                    gemm(c, shortcut_mb, l.ffn_latent_down, K.latent, len, 1.0f, true);
+                    if (l.lora_lat_dn) l.lora_lat_dn.apply_f32(shortcut_mb, K.latent, K.lora_h, len, K.st);
+                    const int nblk_lat = hp.moe_latent / 32;
+                    k_nc_quant_q8<<<dim3((nblk_lat + 7) / 8, len), 256, 0, K.st>>>(K.latent, K.aq, K.as, hp.moe_latent, len);
+                    if (c == 0) P.mark(8);
+                }
+                const int fl = hp.n_ff_exp[il] / TP;
+                static const bool use_moe32 = (!getenv("QZ_NC_MOE32") || atoi(getenv("QZ_NC_MOE32")) != 0);
+                if (use_moe32 && len >= 512 && hp.n_expert <= 512 && (fl % 64) == 0 && (hp.moe_latent % 64) == 0) {
+                    const int max_tiles = (len * hp.n_expert_used) / 32 + hp.n_expert;
+                    k_nc_moe_group_sort<32><<<1, 512, 0, K.st>>>(
+                        K.exp_ids, K.exp_wts, K.exp_off, K.grp_tok, K.grp_ek, K.grp_wt, K.moe_tiles,
+                        hp.n_expert, hp.n_expert_used, len);
+                    k_nc_moe_up_tiled32_mxfp4_q8<<<dim3(fl / 64, max_tiles), 128, 0, K.st>>>(
+                        K.aq, K.as, (const uint8_t *) l.ffn_up_exps.v, (const uint8_t *) l.ffn_up_exps.s,
+                        K.exp_off, K.moe_tiles, K.grp_tok, K.grp_ek, K.aq + lat_q_off, K.as + lat_s_off,
+                        hp.n_expert, hp.moe_latent, fl, hp.n_expert_used);
+                    if (c == 0) P.mark(9);
+                    k_nc_moe_down_tiled32_mxfp4<<<dim3(hp.moe_latent / 64, max_tiles), 128, 0, K.st>>>(
+                        K.aq + lat_q_off, K.as + lat_s_off, (const uint8_t *) l.ffn_down_exps.v, (const uint8_t *) l.ffn_down_exps.s,
+                        K.exp_off, K.moe_tiles, K.grp_tok, K.grp_ek, K.grp_wt, (__half *) K.moe_mid,
+                        hp.n_expert, fl, hp.moe_latent, hp.n_expert_used);
+                    k_nc_moe_slot_reduce<<<dim3(((hp.moe_latent >> 2) + 255) / 256, len), 256, 0, K.st>>>(
+                        (const __half *) K.moe_mid, K.routed, hp.moe_latent, hp.n_expert_used, len);
+                } else if (len >= 16 && hp.n_expert <= 512 && (fl % 64) == 0 && (hp.moe_latent % 64) == 0) {
+                    const int max_tiles = (len * hp.n_expert_used) / 16 + hp.n_expert;
+                    k_nc_moe_group_sort<16><<<1, 512, 0, K.st>>>(
+                        K.exp_ids, K.exp_wts, K.exp_off, K.grp_tok, K.grp_ek, K.grp_wt, K.moe_tiles,
+                        hp.n_expert, hp.n_expert_used, len);
+                    k_nc_moe_up_tiled_mxfp4_q8<<<dim3(fl / 64, max_tiles), 64, 0, K.st>>>(
+                        K.aq, K.as, (const uint8_t *) l.ffn_up_exps.v, (const uint8_t *) l.ffn_up_exps.s,
+                        K.exp_off, K.moe_tiles, K.grp_tok, K.grp_ek, K.aq + lat_q_off, K.as + lat_s_off,
+                        hp.n_expert, hp.moe_latent, fl, hp.n_expert_used);
+                    if (c == 0) P.mark(9);
+                    k_nc_moe_down_tiled_mxfp4<<<dim3(hp.moe_latent / 64, max_tiles), 64, 0, K.st>>>(
+                        K.aq + lat_q_off, K.as + lat_s_off, (const uint8_t *) l.ffn_down_exps.v, (const uint8_t *) l.ffn_down_exps.s,
+                        K.exp_off, K.moe_tiles, K.grp_tok, K.grp_ek, K.grp_wt, (__half *) K.moe_mid,
+                        hp.n_expert, fl, hp.moe_latent, hp.n_expert_used);
+                    k_nc_moe_slot_reduce<<<dim3(((hp.moe_latent >> 2) + 255) / 256, len), 256, 0, K.st>>>(
+                        (const __half *) K.moe_mid, K.routed, hp.moe_latent, hp.n_expert_used, len);
+                } else {
+                    k_nc_moe_up_mxfp4_q8<<<dim3(fl / 32, hp.n_expert_used, len), 256, 0, K.st>>>(
+                        K.aq, K.as, (const uint8_t *) l.ffn_up_exps.v, (const uint8_t *) l.ffn_up_exps.s,
+                        K.exp_ids, K.aq + lat_q_off, K.as + lat_s_off, hp.moe_latent, fl, hp.n_expert_used, len);
+                    if (c == 0) P.mark(9);
+                    k_nc_moe_down_mxfp4<<<dim3((hp.moe_latent + 7) / 8, len), 256, 0, K.st>>>(
+                        K.aq + lat_q_off, K.as + lat_s_off, (const uint8_t *) l.ffn_down_exps.v, (const uint8_t *) l.ffn_down_exps.s,
+                        K.exp_ids, K.exp_wts, K.routed, fl, hp.moe_latent, hp.n_expert_used, len);
+                }
+                if (c == 0) P.mark(10);
+                if constexpr (TP == 4) {
+                    if (qz_link == QZ_LINK_P2P && len >= 16) {
+                        NC_CHECK(hipEventRecord(K.ev_r_ready, K.st));
+                    }
+                }
+            }
+            const bool ovl_ar_r = (TP == 4 && qz_link == QZ_LINK_P2P && len >= 16);
+            if (ovl_ar_r) {
+                for (int c = 0; c < TP; ++c) {
+                    on(c);
+                    NC_CHECK(hipStreamWaitEvent(C[c].st_ar, C[c].ev_r_ready, 0));
+                }
+                all_reduce(r_ptrs, rp_ptrs, len * hp.moe_latent, nullptr, true);
+                for (int c = 0; c < TP; ++c) {
+                    on(c);
+                    NC_CHECK(hipEventRecord(C[c].ev_r_done, C[c].st_ar));
+                }
+            }
+            return ovl_ar_r;
+        };
+
+        auto run_moe_shexp_latup = [&](int il, int off, int len, int routed_off, int ar_mode) {
+            // ar_mode: 1 = wait ev_r_done, 0 = sync all_reduce(len), -1 = already reduced
+            for (int c = 0; c < TP; ++c) {
+                on(c);
+                auto & K = C[c];
+                const auto & l = K.ly[il];
+                float * cur_mb = K.cur + (size_t) off * D;
+                float * upd_mb = K.upd + (size_t) off * D;
+                const int fl = hp.n_ff_exp[il] / TP;
+                if (!l.lora_sh_up && !l.lora_sh_dn && len >= 128 && l.sh_up_qv && l.sh_dn_qv && (D % 128) == 0 && (fl % 128) == 0) {
+                    const int Mp = (len + PF_MT - 1) & ~(PF_MT - 1);
+                    int8_t * mid_q = (int8_t *) K.ffn_mid;
+                    float * mid_s = (float *) (mid_q + (((size_t) Mp * fl + 255) & ~255ULL));
+                    gemm_q8_pf_relu_q8(c, cur_mb, l.sh_up_qv, l.sh_up_qs, mid_q, mid_s, len, D, fl, false);
+                    gemm_q8_pf(c, nullptr, l.sh_dn_qv, l.sh_dn_qs, upd_mb, len, fl, D, true, mid_q, mid_s);
+                } else if (!l.lora_sh_up && !l.lora_sh_dn && len >= 16 && K.rb && l.ffn_up_shexp.type == GGML_TYPE_F16 && l.ffn_down_shexp.type == GGML_TYPE_F16 &&
+                    fl <= 4096 && D <= 4096) {
+                    const int n_a = len * D;
+                    k_nc_f32_to_f16<<<((n_a >> 2) + 255) / 256, 256, 0, K.st>>>(cur_mb, (__half *) K.a_bf16, n_a);
+                    const __half ah = __float2half(1.0f), bh = __float2half(0.0f);
+                    rocblas_gemm_ex(K.rb, rocblas_operation_transpose, rocblas_operation_none,
+                                    fl, len, D, &ah,
+                                    l.ffn_up_shexp.v, rocblas_datatype_f16_r, D,
+                                    K.a_bf16, rocblas_datatype_f16_r, D,
+                                    &bh,
+                                    K.c_f16, rocblas_datatype_f16_r, fl,
+                                    K.c_f16, rocblas_datatype_f16_r, fl,
+                                    rocblas_datatype_f16_r, rocblas_gemm_algo_standard, 0, 0);
+                    const int nsf = len * fl;
+                    k_nc_f16_relu_sqr_clamp16_inplace<<<((nsf >> 1) + 255) / 256, 256, 0, K.st>>>(K.c_f16, nsf);
+                    rocblas_gemm_ex(K.rb, rocblas_operation_transpose, rocblas_operation_none,
+                                    D, len, fl, &ah,
+                                    l.ffn_down_shexp.v, rocblas_datatype_f16_r, fl,
+                                    K.c_f16, rocblas_datatype_f16_r, fl,
+                                    &bh,
+                                    K.a_bf16, rocblas_datatype_f16_r, D,
+                                    K.a_bf16, rocblas_datatype_f16_r, D,
+                                    rocblas_datatype_f16_r, rocblas_gemm_algo_standard, 0, 0);
+                    k_nc_f16_to_f32<false><<<((n_a >> 2) + 255) / 256, 256, 0, K.st>>>((const __half *) K.a_bf16, upd_mb, n_a);
+                } else {
+                    gemm(c, cur_mb, l.ffn_up_shexp, K.ffn_mid, len);
+                    if (l.lora_sh_up) l.lora_sh_up.apply_f32(cur_mb, K.ffn_mid, K.lora_h, len, K.st);
+                    const int nsf = len * fl;
+                    k_nc_act_relu_sqr_clamp16<<<(nsf + 255) / 256, 256, 0, K.st>>>(K.ffn_mid, nsf);
+                    gemm(c, K.ffn_mid, l.ffn_down_shexp, upd_mb, len);
+                    if (l.lora_sh_dn) l.lora_sh_dn.apply_f32(K.ffn_mid, upd_mb, K.lora_h, len, K.st);
+                }
+                if (c == 0) P.mark(11);
+            }
+            if (ar_mode == 1) {
+                for (int c = 0; c < TP; ++c) {
+                    on(c);
+                    NC_CHECK(hipStreamWaitEvent(C[c].st, C[c].ev_r_done, 0));
+                }
+                P.mark(12);
+            } else if (ar_mode == 0) {
+                all_reduce(r_ptrs, rp_ptrs, len * hp.moe_latent);
+                P.mark(12);
+            }
+            const int dl = hp.moe_latent / TP;
+            for (int c = 0; c < TP; ++c) {
+                on(c);
+                auto & K = C[c];
+                const auto & l = K.ly[il];
+                float * routed_mb = K.routed + (size_t) routed_off * hp.moe_latent;
+                float * upd_mb = K.upd + (size_t) off * D;
+                if (!l.lora_lat_up && len >= 16 && K.rb && l.ffn_latent_up.type == GGML_TYPE_F16) {
+                    k_nc_rmsnorm_slice_f16<<<len, 256, 0, K.st>>>(
+                        routed_mb, l.ffn_routed_norm, (__half *) K.a_bf16,
+                        hp.moe_latent, c * dl, dl, hp.rms_eps, len);
+                    gemm<true>(c, nullptr, l.ffn_latent_up, upd_mb, len, 1.0f, true);
+                } else if (len == 1) {
+                    k_nc_rmsnorm<<<1, 256, 0, K.st>>>(routed_mb, l.ffn_routed_norm, K.latent, hp.moe_latent, hp.rms_eps, 1);
+                    gemm<true>(c, K.latent + c * dl, l.ffn_latent_up, upd_mb, 1);
+                    if (l.lora_lat_up) l.lora_lat_up.apply_f32(K.latent + c * dl, upd_mb, K.lora_h, 1, K.st);
+                } else {
+                    k_nc_rmsnorm<<<len, 256, 0, K.st>>>(routed_mb, l.ffn_routed_norm, K.latent, hp.moe_latent, hp.rms_eps, len);
+                    NC_CHECK(hipMemcpy2DAsync(K.routed_peer, dl * sizeof(float),
+                                              K.latent + c * dl, hp.moe_latent * sizeof(float),
+                                              dl * sizeof(float), len, hipMemcpyDeviceToDevice, K.st));
+                    gemm<true>(c, K.routed_peer, l.ffn_latent_up, upd_mb, len);
+                    if (l.lora_lat_up) l.lora_lat_up.apply_f32(K.routed_peer, upd_mb, K.lora_h, len, K.st);
+                }
+                if (c == 0) P.mark(13);
+            }
+        };
+
         auto run_ffn_mb = [&](int il, int off, int len) {
             if (!C[0].ly[il].is_moe) {
                 for (int c = 0; c < TP; ++c) {
@@ -2680,8 +3118,11 @@ struct nc_engine {
                     float * cur_mb = K.cur + (size_t) off * D;
                     float * upd_mb = K.upd + (size_t) off * D;
                     if (!l.lora_ffn_up && !l.lora_ffn_dn && len >= 128 && l.ffn_up_qv && l.ffn_dn_qv && (D % 128) == 0 && (l.ffn_up.N % 128) == 0) {
-                        gemm_q8_pf(c, cur_mb, l.ffn_up_qv, l.ffn_up_qs, K.ffn_mid, len, D, l.ffn_up.N, false);
-                        gemm_q8_pf<true>(c, K.ffn_mid, l.ffn_dn_qv, l.ffn_dn_qs, upd_mb, len, l.ffn_down.K, D, false);
+                        const int Mp = (len + PF_MT - 1) & ~(PF_MT - 1);
+                        int8_t * mid_q = (int8_t *) K.ffn_mid;
+                        float * mid_s = (float *) (mid_q + (((size_t) Mp * l.ffn_up.N + 255) & ~255ULL));
+                        gemm_q8_pf_relu_q8(c, cur_mb, l.ffn_up_qv, l.ffn_up_qs, mid_q, mid_s, len, D, l.ffn_up.N, false);
+                        gemm_q8_pf(c, nullptr, l.ffn_dn_qv, l.ffn_dn_qs, upd_mb, len, l.ffn_down.K, D, true, mid_q, mid_s);
                     } else {
                         gemm(c, cur_mb, l.ffn_up, K.ffn_mid, len);
                         if (l.lora_ffn_up) l.lora_ffn_up.apply_f32(cur_mb, K.ffn_mid, K.lora_h, len, K.st);
@@ -2693,210 +3134,8 @@ struct nc_engine {
                     if (c == 0) P.mark(11);
                 }
             } else {
-                const size_t lat_q_off = (size_t) M_MAX * hp.moe_latent;
-                const size_t lat_s_off = lat_q_off >> 5;
-                for (int c = 0; c < TP; ++c) {
-                    on(c);
-                    auto & K = C[c];
-                    const auto & l = K.ly[il];
-                    float * shortcut_mb = K.shortcut + (size_t) off * D;
-                    if (!l.lora_lat_dn && len >= 128 && l.w_rtr_lat_qv && (D % 128) == 0 && (l.n_rtr_lat % 64) == 0) {
-                        gemm_q8_pf(c, shortcut_mb, l.w_rtr_lat_qv, l.w_rtr_lat_qs, (float *) K.c_f16, len, D, l.n_rtr_lat, false);
-                        k_nc_rtr_lat_unpack_f32_q8<<<len, 256, 0, K.st>>>(
-                            (const float *) K.c_f16, hp.n_expert, hp.moe_latent, K.router_lg, K.aq, K.as, len);
-                        if (c == 0) P.mark(8);
-                        k_nc_router_topk<<<len, 64, 0, K.st>>>(K.router_lg, l.ffn_exp_probs_b, K.exp_ids, K.exp_wts,
-                                                             hp.n_expert, hp.n_expert_used, hp.expert_scale,
-                                                             hp.expert_norm, hp.router_bias_on_logits, len);
-                        if (c == 0) P.mark(7);
-                    } else if (len >= 128 && l.rtr_qv && l.lat_dn_qv && (D % 128) == 0) {
-                        gemm_q8_pf(c, shortcut_mb, l.rtr_qv, l.rtr_qs, K.router_lg, len, D, hp.n_expert, false);
-                        gemm_q8_pf(c, shortcut_mb, l.lat_dn_qv, l.lat_dn_qs, K.latent, len, D, hp.moe_latent, true);
-                        const int nblk_lat = hp.moe_latent / 32;
-                        k_nc_quant_q8<<<dim3((nblk_lat + 7) / 8, len), 256, 0, K.st>>>(K.latent, K.aq, K.as, hp.moe_latent, len);
-                        if (c == 0) P.mark(8);
-                        k_nc_router_topk<<<len, 64, 0, K.st>>>(K.router_lg, l.ffn_exp_probs_b, K.exp_ids, K.exp_wts,
-                                                             hp.n_expert, hp.n_expert_used, hp.expert_scale,
-                                                             hp.expert_norm, hp.router_bias_on_logits, len);
-                        if (c == 0) P.mark(7);
-                    } else if (!l.lora_lat_dn && len >= 16 && K.rb && l.w_rtr_lat && l.n_rtr_lat <= 4864) {
-                        const int n_a = len * D;
-                        k_nc_f32_to_f16<<<((n_a >> 2) + 255) / 256, 256, 0, K.st>>>(shortcut_mb, (__half *) K.a_bf16, n_a);
-                        const __half ah = __float2half(1.0f), bh = __float2half(0.0f);
-                        rocblas_gemm_ex(K.rb, rocblas_operation_transpose, rocblas_operation_none,
-                                        l.n_rtr_lat, len, D, &ah,
-                                        l.w_rtr_lat, rocblas_datatype_f16_r, D,
-                                        K.a_bf16, rocblas_datatype_f16_r, D,
-                                        &bh,
-                                        K.c_f16, rocblas_datatype_f16_r, l.n_rtr_lat,
-                                        K.c_f16, rocblas_datatype_f16_r, l.n_rtr_lat,
-                                        rocblas_datatype_f16_r, rocblas_gemm_algo_standard, 0, 0);
-                        k_nc_rtr_lat_unpack_q8<<<len, 256, 0, K.st>>>(
-                            K.c_f16, hp.n_expert, hp.moe_latent, K.router_lg, K.aq, K.as, len);
-                        if (c == 0) P.mark(8);
-                        k_nc_router_topk<<<len, 64, 0, K.st>>>(K.router_lg, l.ffn_exp_probs_b, K.exp_ids, K.exp_wts,
-                                                             hp.n_expert, hp.n_expert_used, hp.expert_scale,
-                                                             hp.expert_norm, hp.router_bias_on_logits, len);
-                        if (c == 0) P.mark(7);
-                    } else {
-                        if (len >= 16 && K.rb && l.ffn_gate_inp_f16) {
-                            nc_w wf16 = l.ffn_gate_inp;
-                            wf16.v = l.ffn_gate_inp_f16;
-                            wf16.type = GGML_TYPE_F16;
-                            gemm(c, shortcut_mb, wf16, K.router_lg, len, 1.0f, false);
-                        } else {
-                            gemm(c, shortcut_mb, l.ffn_gate_inp, K.router_lg, len, 1.0f, false);
-                        }
-                        k_nc_router_topk<<<len, 64, 0, K.st>>>(K.router_lg, l.ffn_exp_probs_b, K.exp_ids, K.exp_wts,
-                                                             hp.n_expert, hp.n_expert_used, hp.expert_scale,
-                                                             hp.expert_norm, hp.router_bias_on_logits, len);
-                        if (c == 0) P.mark(7);
-                        gemm(c, shortcut_mb, l.ffn_latent_down, K.latent, len, 1.0f, true);
-                        if (l.lora_lat_dn) l.lora_lat_dn.apply_f32(shortcut_mb, K.latent, K.lora_h, len, K.st);
-                        const int nblk_lat = hp.moe_latent / 32;
-                        k_nc_quant_q8<<<dim3((nblk_lat + 7) / 8, len), 256, 0, K.st>>>(K.latent, K.aq, K.as, hp.moe_latent, len);
-                        if (c == 0) P.mark(8);
-                    }
-                    const int fl = hp.n_ff_exp[il] / TP;
-                    static const bool use_moe32 = (getenv("QZ_NC_MOE32") && atoi(getenv("QZ_NC_MOE32")) != 0);
-                    if (use_moe32 && len >= 256 && hp.n_expert <= 512 && (fl % 64) == 0 && (hp.moe_latent % 64) == 0) {
-                        const int max_tiles = (len * hp.n_expert_used) / 32 + hp.n_expert;
-                        k_nc_moe_group_sort<32><<<1, 512, 0, K.st>>>(
-                            K.exp_ids, K.exp_wts, K.exp_off, K.grp_tok, K.grp_ek, K.grp_wt, K.moe_tiles,
-                            hp.n_expert, hp.n_expert_used, len);
-                        k_nc_moe_up_tiled32_mxfp4_q8<<<dim3(fl / 64, max_tiles), 128, 0, K.st>>>(
-                            K.aq, K.as, (const uint8_t *) l.ffn_up_exps.v, (const uint8_t *) l.ffn_up_exps.s,
-                            K.exp_off, K.moe_tiles, K.grp_tok, K.grp_ek, K.aq + lat_q_off, K.as + lat_s_off,
-                            hp.n_expert, hp.moe_latent, fl, hp.n_expert_used);
-                        if (c == 0) P.mark(9);
-                        k_nc_moe_down_tiled32_mxfp4<<<dim3(hp.moe_latent / 64, max_tiles), 128, 0, K.st>>>(
-                            K.aq + lat_q_off, K.as + lat_s_off, (const uint8_t *) l.ffn_down_exps.v, (const uint8_t *) l.ffn_down_exps.s,
-                            K.exp_off, K.moe_tiles, K.grp_tok, K.grp_ek, K.grp_wt, (__half *) K.moe_mid,
-                            hp.n_expert, fl, hp.moe_latent, hp.n_expert_used);
-                        k_nc_moe_slot_reduce<<<dim3(((hp.moe_latent >> 2) + 255) / 256, len), 256, 0, K.st>>>(
-                            (const __half *) K.moe_mid, K.routed, hp.moe_latent, hp.n_expert_used, len);
-                    } else if (len >= 16 && hp.n_expert <= 512 && (fl % 64) == 0 && (hp.moe_latent % 64) == 0) {
-                        const int max_tiles = (len * hp.n_expert_used) / 16 + hp.n_expert;
-                        k_nc_moe_group_sort<16><<<1, 512, 0, K.st>>>(
-                            K.exp_ids, K.exp_wts, K.exp_off, K.grp_tok, K.grp_ek, K.grp_wt, K.moe_tiles,
-                            hp.n_expert, hp.n_expert_used, len);
-                        k_nc_moe_up_tiled_mxfp4_q8<<<dim3(fl / 64, max_tiles), 64, 0, K.st>>>(
-                            K.aq, K.as, (const uint8_t *) l.ffn_up_exps.v, (const uint8_t *) l.ffn_up_exps.s,
-                            K.exp_off, K.moe_tiles, K.grp_tok, K.grp_ek, K.aq + lat_q_off, K.as + lat_s_off,
-                            hp.n_expert, hp.moe_latent, fl, hp.n_expert_used);
-                        if (c == 0) P.mark(9);
-                        k_nc_moe_down_tiled_mxfp4<<<dim3(hp.moe_latent / 64, max_tiles), 64, 0, K.st>>>(
-                            K.aq + lat_q_off, K.as + lat_s_off, (const uint8_t *) l.ffn_down_exps.v, (const uint8_t *) l.ffn_down_exps.s,
-                            K.exp_off, K.moe_tiles, K.grp_tok, K.grp_ek, K.grp_wt, (__half *) K.moe_mid,
-                            hp.n_expert, fl, hp.moe_latent, hp.n_expert_used);
-                        k_nc_moe_slot_reduce<<<dim3(((hp.moe_latent >> 2) + 255) / 256, len), 256, 0, K.st>>>(
-                            (const __half *) K.moe_mid, K.routed, hp.moe_latent, hp.n_expert_used, len);
-                    } else {
-                        k_nc_moe_up_mxfp4_q8<<<dim3(fl / 32, hp.n_expert_used, len), 256, 0, K.st>>>(
-                            K.aq, K.as, (const uint8_t *) l.ffn_up_exps.v, (const uint8_t *) l.ffn_up_exps.s,
-                            K.exp_ids, K.aq + lat_q_off, K.as + lat_s_off, hp.moe_latent, fl, hp.n_expert_used, len);
-                        if (c == 0) P.mark(9);
-                        k_nc_moe_down_mxfp4<<<dim3((hp.moe_latent + 7) / 8, len), 256, 0, K.st>>>(
-                            K.aq + lat_q_off, K.as + lat_s_off, (const uint8_t *) l.ffn_down_exps.v, (const uint8_t *) l.ffn_down_exps.s,
-                            K.exp_ids, K.exp_wts, K.routed, fl, hp.moe_latent, hp.n_expert_used, len);
-                    }
-                    if (c == 0) P.mark(10);
-                    if constexpr (TP == 4) {
-                        if (qz_link == QZ_LINK_P2P && len >= 16) {
-                            NC_CHECK(hipEventRecord(K.ev_r_ready, K.st));
-                        }
-                    }
-                }
-                const bool ovl_ar_r = (TP == 4 && qz_link == QZ_LINK_P2P && len >= 16);
-                if (ovl_ar_r) {
-                    for (int c = 0; c < TP; ++c) {
-                        on(c);
-                        NC_CHECK(hipStreamWaitEvent(C[c].st_ar, C[c].ev_r_ready, 0));
-                    }
-                    all_reduce(r_ptrs, rp_ptrs, len * hp.moe_latent, nullptr, true);
-                    for (int c = 0; c < TP; ++c) {
-                        on(c);
-                        NC_CHECK(hipEventRecord(C[c].ev_r_done, C[c].st_ar));
-                    }
-                }
-                for (int c = 0; c < TP; ++c) {
-                    on(c);
-                    auto & K = C[c];
-                    const auto & l = K.ly[il];
-                    float * cur_mb = K.cur + (size_t) off * D;
-                    float * upd_mb = K.upd + (size_t) off * D;
-                    const int fl = hp.n_ff_exp[il] / TP;
-                    if (!l.lora_sh_up && !l.lora_sh_dn && len >= 128 && l.sh_up_qv && l.sh_dn_qv && (D % 128) == 0 && (fl % 128) == 0) {
-                        gemm_q8_pf(c, cur_mb, l.sh_up_qv, l.sh_up_qs, K.ffn_mid, len, D, fl, false);
-                        gemm_q8_pf<true>(c, K.ffn_mid, l.sh_dn_qv, l.sh_dn_qs, upd_mb, len, fl, D, false);
-                    } else if (!l.lora_sh_up && !l.lora_sh_dn && len >= 16 && K.rb && l.ffn_up_shexp.type == GGML_TYPE_F16 && l.ffn_down_shexp.type == GGML_TYPE_F16 &&
-                        fl <= 4096 && D <= 4096) {
-                        const int n_a = len * D;
-                        k_nc_f32_to_f16<<<((n_a >> 2) + 255) / 256, 256, 0, K.st>>>(cur_mb, (__half *) K.a_bf16, n_a);
-                        const __half ah = __float2half(1.0f), bh = __float2half(0.0f);
-                        rocblas_gemm_ex(K.rb, rocblas_operation_transpose, rocblas_operation_none,
-                                        fl, len, D, &ah,
-                                        l.ffn_up_shexp.v, rocblas_datatype_f16_r, D,
-                                        K.a_bf16, rocblas_datatype_f16_r, D,
-                                        &bh,
-                                        K.c_f16, rocblas_datatype_f16_r, fl,
-                                        K.c_f16, rocblas_datatype_f16_r, fl,
-                                        rocblas_datatype_f16_r, rocblas_gemm_algo_standard, 0, 0);
-                        const int nsf = len * fl;
-                        k_nc_f16_relu_sqr_clamp16_inplace<<<((nsf >> 1) + 255) / 256, 256, 0, K.st>>>(K.c_f16, nsf);
-                        rocblas_gemm_ex(K.rb, rocblas_operation_transpose, rocblas_operation_none,
-                                        D, len, fl, &ah,
-                                        l.ffn_down_shexp.v, rocblas_datatype_f16_r, fl,
-                                        K.c_f16, rocblas_datatype_f16_r, fl,
-                                        &bh,
-                                        K.a_bf16, rocblas_datatype_f16_r, D,
-                                        K.a_bf16, rocblas_datatype_f16_r, D,
-                                        rocblas_datatype_f16_r, rocblas_gemm_algo_standard, 0, 0);
-                        k_nc_f16_to_f32<false><<<((n_a >> 2) + 255) / 256, 256, 0, K.st>>>((const __half *) K.a_bf16, upd_mb, n_a);
-                    } else {
-                        gemm(c, cur_mb, l.ffn_up_shexp, K.ffn_mid, len);
-                        if (l.lora_sh_up) l.lora_sh_up.apply_f32(cur_mb, K.ffn_mid, K.lora_h, len, K.st);
-                        const int nsf = len * fl;
-                        k_nc_act_relu_sqr_clamp16<<<(nsf + 255) / 256, 256, 0, K.st>>>(K.ffn_mid, nsf);
-                        gemm(c, K.ffn_mid, l.ffn_down_shexp, upd_mb, len);
-                        if (l.lora_sh_dn) l.lora_sh_dn.apply_f32(K.ffn_mid, upd_mb, K.lora_h, len, K.st);
-                    }
-                    if (c == 0) P.mark(11);
-                }
-                if (ovl_ar_r) {
-                    for (int c = 0; c < TP; ++c) {
-                        on(c);
-                        NC_CHECK(hipStreamWaitEvent(C[c].st, C[c].ev_r_done, 0));
-                    }
-                } else {
-                    all_reduce(r_ptrs, rp_ptrs, len * hp.moe_latent);
-                }
-                P.mark(12);
-                const int dl = hp.moe_latent / TP;
-                for (int c = 0; c < TP; ++c) {
-                    on(c);
-                    auto & K = C[c];
-                    const auto & l = K.ly[il];
-                    float * upd_mb = K.upd + (size_t) off * D;
-                    if (!l.lora_lat_up && len >= 16 && K.rb && l.ffn_latent_up.type == GGML_TYPE_F16) {
-                        k_nc_rmsnorm_slice_f16<<<len, 256, 0, K.st>>>(
-                            K.routed, l.ffn_routed_norm, (__half *) K.a_bf16,
-                            hp.moe_latent, c * dl, dl, hp.rms_eps, len);
-                        gemm<true>(c, nullptr, l.ffn_latent_up, upd_mb, len, 1.0f, true);
-                    } else if (len == 1) {
-                        k_nc_rmsnorm<<<1, 256, 0, K.st>>>(K.routed, l.ffn_routed_norm, K.latent, hp.moe_latent, hp.rms_eps, 1);
-                        gemm<true>(c, K.latent + c * dl, l.ffn_latent_up, upd_mb, 1);
-                        if (l.lora_lat_up) l.lora_lat_up.apply_f32(K.latent + c * dl, upd_mb, K.lora_h, 1, K.st);
-                    } else {
-                        k_nc_rmsnorm<<<len, 256, 0, K.st>>>(K.routed, l.ffn_routed_norm, K.latent, hp.moe_latent, hp.rms_eps, len);
-                        NC_CHECK(hipMemcpy2DAsync(K.routed, dl * sizeof(float),
-                                                  K.latent + c * dl, hp.moe_latent * sizeof(float),
-                                                  dl * sizeof(float), len, hipMemcpyDeviceToDevice, K.st));
-                        gemm<true>(c, K.routed, l.ffn_latent_up, upd_mb, len);
-                        if (l.lora_lat_up) l.lora_lat_up.apply_f32(K.routed, upd_mb, K.lora_h, len, K.st);
-                    }
-                    if (c == 0) P.mark(13);
-                }
+                const bool ovl_ar_r = run_moe_routed(il, off, len);
+                run_moe_shexp_latup(il, off, len, 0, ovl_ar_r ? 1 : 0);
             }
         };
 
@@ -2970,13 +3209,46 @@ struct nc_engine {
                     }
                     continue;
                 }
-                for (int b = 0; b < 2; ++b) {
-                    wait_ar_mb(b, 6);
-                    run_hc_after_mix(il, mb_off[b], mb_len[b]);
-                    run_ffn_mb(il, mb_off[b], mb_len[b]);
-                    enqueue_ar_mb(b);
-                    pend_ffn[b] = true;
-                    pend_il[b]  = il;
+                if (il == hp.n_layer - 1 && !need_mtp) {
+                    for (int b = 0; b < 2; ++b) wait_ar_mb(b, 6);
+                    if (want_logits) {
+                        run_hc_after_mix(il, m - 1, 1);
+                        if (has_ffn_cur) {
+                            run_ffn_mb(il, m - 1, 1);
+                            float * u_last[TP], * p_last[TP];
+                            for (int c = 0; c < TP; ++c) {
+                                u_last[c] = C[c].upd + (size_t) (m - 1) * D;
+                                p_last[c] = C[c].peer_buf + (size_t) (m - 1) * D;
+                            }
+                            all_reduce(u_last, p_last, D);
+                            P.mark(14);
+                            run_hc_after_ffn(il, m - 1, 1);
+                        }
+                    }
+                    continue;
+                }
+                if (C[0].ly[il].is_moe) {
+                    // Parallel-shortcut: K.shortcut[0..m-1] is already ready before the mixer!
+                    // Run routed MoE across all m tokens at once (~80 tok/expert instead of 40 -> 2x fewer MXFP4 weight reads!)
+                    // while both mixer ARs finish on st_ar in parallel.
+                    const bool ovl_ar_r = run_moe_routed(il, 0, m);
+                    for (int b = 0; b < 2; ++b) {
+                        wait_ar_mb(b, 6);
+                        run_hc_after_mix(il, mb_off[b], mb_len[b]);
+                        run_moe_shexp_latup(il, mb_off[b], mb_len[b], mb_off[b], (b == 0) ? (ovl_ar_r ? 1 : 0) : -1);
+                        enqueue_ar_mb(b);
+                        pend_ffn[b] = true;
+                        pend_il[b]  = il;
+                    }
+                } else {
+                    for (int b = 0; b < 2; ++b) {
+                        wait_ar_mb(b, 6);
+                        run_hc_after_mix(il, mb_off[b], mb_len[b]);
+                        run_ffn_mb(il, mb_off[b], mb_len[b]);
+                        enqueue_ar_mb(b);
+                        pend_ffn[b] = true;
+                        pend_il[b]  = il;
+                    }
                 }
             }
             for (int b = 0; b < 2; ++b) {
@@ -2991,6 +3263,23 @@ struct nc_engine {
                 run_mixer_mb(il, p0, 0, m, need_head_hc);
                 all_reduce(upd_ptrs, peer_ptrs, m * D);
                 P.mark(6);
+                if (il == hp.n_layer - 1 && !need_mtp) {
+                    if (want_logits) {
+                        run_hc_after_mix(il, m - 1, 1);
+                        if (C[0].ly[il].has_ffn) {
+                            run_ffn_mb(il, m - 1, 1);
+                            float * u_last[TP], * p_last[TP];
+                            for (int c = 0; c < TP; ++c) {
+                                u_last[c] = C[c].upd + (size_t) (m - 1) * D;
+                                p_last[c] = C[c].peer_buf + (size_t) (m - 1) * D;
+                            }
+                            all_reduce(u_last, p_last, D);
+                            P.mark(14);
+                            run_hc_after_ffn(il, m - 1, 1);
+                        }
+                    }
+                    continue;
+                }
                 run_hc_after_mix(il, 0, m);
                 if (!C[0].ly[il].has_ffn) continue;
                 run_ffn_mb(il, 0, m);
@@ -3001,7 +3290,7 @@ struct nc_engine {
         }
 
         pos_cur = p0 + m;
-        if ((m > 1 || p0 > 0) && has_mtp()) prefill_mtp_kv(toks, m, p0, has_img ? img_embd : nullptr, has_img);
+        if (need_mtp && (m > 1 || p0 > 0) && has_mtp()) prefill_mtp_kv(toks, m, p0, has_img ? img_embd : nullptr, has_img);
         if (!want_logits) {
             for (int c = 0; c < TP; ++c) { on(c); NC_CHECK(hipStreamSynchronize(C[c].st)); }
             P.dump(m);
