@@ -965,9 +965,10 @@ struct nc_engine {
             NC_CHECK(qz_dmalloc(&K.idx_w,     (size_t) M_MAX * hp.idx_n_head * sizeof(float), "nc scratch"));
             NC_CHECK(qz_dmalloc(&K.idx_tmp,   (size_t) M_MAX * D * sizeof(float), "nc scratch"));
             const size_t sp_pf_min = kv_sharded ? ((size_t) M_MAX * 16 * (128 + 258)) : 0ULL;
+            const size_t dsa_lim = (TP == 2) ? 33554432ULL : 134217728ULL;
             const size_t dsa_cap = std::max<size_t>(sp_pf_min,
                                     std::max<size_t>((size_t) 4 * kv_cap,
-                                                     std::min<size_t>((size_t) 768 * kv_cap, 134217728ULL)));
+                                                     std::min<size_t>((size_t) 768 * kv_cap, dsa_lim)));
             NC_CHECK(qz_dmalloc(&K.dsa_scores, dsa_cap * sizeof(float), "nc scratch"));
             NC_CHECK(qz_dmalloc(&K.dsa_sel,   (size_t) M_MAX * hp.idx_top_k * sizeof(int32_t), "nc scratch"));
             if (kv_sharded) {
@@ -987,10 +988,14 @@ struct nc_engine {
             NC_CHECK(qz_dmalloc(&K.latent,    (size_t) M_MAX * hp.moe_latent * sizeof(float), "nc scratch"));
             NC_CHECK(qz_dmalloc(&K.routed,    (size_t) M_MAX * hp.moe_latent * sizeof(float), "nc scratch"));
             NC_CHECK(qz_dmalloc(&K.routed_peer,(size_t) M_MAX * hp.moe_latent * sizeof(float), "nc scratch"));
-            NC_CHECK(qz_dmalloc(&K.moe_mid,   (size_t) M_MAX * hp.n_expert_used * max_ff_loc * sizeof(float), "nc scratch"));
+            int max_exp_ff_loc = 0;
+            for (int il = 0; il < hp.n_layer_all; ++il)
+                if (K.ly[il].is_moe) max_exp_ff_loc = std::max(max_exp_ff_loc, hp.n_ff_exp[il] / TP);
+            if (max_exp_ff_loc == 0) max_exp_ff_loc = max_ff_loc;
+            NC_CHECK(qz_dmalloc(&K.moe_mid,   (size_t) M_MAX * hp.n_expert_used * hp.moe_latent * sizeof(__half), "nc scratch"));
             NC_CHECK(qz_dmalloc(&K.ffn_mid,   (size_t) M_MAX * max_ff_loc * sizeof(float), "nc scratch"));
             const size_t lat_q_elems = (size_t) M_MAX * hp.moe_latent;
-            const size_t mid_q_elems = (size_t) M_MAX * hp.n_expert_used * max_ff_loc;
+            const size_t mid_q_elems = (size_t) M_MAX * hp.n_expert_used * max_exp_ff_loc;
             const size_t max_q_elems = lat_q_elems + mid_q_elems;
             NC_CHECK(qz_dmalloc(&K.aq,        max_q_elems * sizeof(int8_t), "nc scratch"));
             NC_CHECK(qz_dmalloc(&K.as,        (max_q_elems / 32) * sizeof(float), "nc scratch"));
@@ -1070,6 +1075,8 @@ struct nc_engine {
                 conv_f16(l.ffn_up_shexp); conv_f16(l.ffn_down_shexp);
                 conv_f16(l.nextn_eh_proj);
                 // Pack GDP [wq, wk, wv, wg, ssm_alpha, ssm_beta] into ONE contiguous 64-aligned FP16 matrix for 1-call prefill!
+                // (Skip duplicate FP16 packs on TP2 to preserve ~1.35 GB/card VRAM for KV cache!)
+                if constexpr (TP == 4) {
                 if (l.is_recr && il < hp.n_layer && l.wq.type == GGML_TYPE_F16 && l.wk.type == GGML_TYPE_F16 &&
                     l.wv.type == GGML_TYPE_F16 && l.wg.type == GGML_TYPE_F16 &&
                     l.ssm_alpha.type == GGML_TYPE_F16 && l.ssm_beta.type == GGML_TYPE_F16) {
@@ -1102,11 +1109,13 @@ struct nc_engine {
                     };
                     cp(l.wq); cp(l.wk); cp(l.wv); cp(l.idx_k); cp(l.idx_proj);
                 }
+                }
                 // FP16 shadow of F32 router weight + packed [router, ffn_latent_down] for 1-call prefill rocBLAS!
                 if (l.is_moe && l.ffn_gate_inp.v && l.ffn_gate_inp.type == GGML_TYPE_F32) {
                     const int nw = l.ffn_gate_inp.N * l.ffn_gate_inp.K;
                     NC_CHECK(qz_dmalloc(&l.ffn_gate_inp_f16, (size_t) nw * sizeof(__half), "nc router f16"));
                     k_nc_f32_to_f16<<<((nw >> 2) + 255) / 256, 256, 0, K.st>>>((const float *) l.ffn_gate_inp.v, l.ffn_gate_inp_f16, nw);
+                    if constexpr (TP == 4) {
                     if (il < hp.n_layer && l.ffn_latent_down.type == GGML_TYPE_F16 && l.ffn_latent_down.K == D) {
                         l.n_rtr_lat = l.ffn_gate_inp.N + l.ffn_latent_down.N;
                         NC_CHECK(qz_dmalloc(&l.w_rtr_lat, (size_t) l.n_rtr_lat * D * sizeof(__half), "nc rtr_lat"));
@@ -1115,11 +1124,13 @@ struct nc_engine {
                         NC_CHECK(hipMemcpyAsync(l.w_rtr_lat,      l.ffn_gate_inp_f16,  c0 * sizeof(__half), hipMemcpyDeviceToDevice, K.st));
                         NC_CHECK(hipMemcpyAsync(l.w_rtr_lat + c0, l.ffn_latent_down.v, c1 * sizeof(__half), hipMemcpyDeviceToDevice, K.st));
                     }
+                    }
                 }
             }
-            // Optional load-time Q8_0 trunk shadows for 2x decode HBM2 BW + 38.1 TOPS W8A8 prefill (default ON; QZ_NC_W8A8=0 -> Q8_0 g32)
+            // Optional load-time Q8_0 trunk shadows for 2x decode HBM2 BW + 38.1 TOPS W8A8 prefill
+            // Default ON on TP4; default OFF on TP2 (saves ~3.4 GB/card on 2x32GB cards; opt-in via QZ_NC_Q8_TRUNK=1)
             const char * q8e = getenv("QZ_NC_Q8_TRUNK");
-            const bool use_q8_trunk = (!q8e || atoi(q8e) != 0);
+            const bool use_q8_trunk = q8e ? (atoi(q8e) != 0) : (TP == 4);
             const char * w8e = getenv("QZ_NC_W8A8");
             const bool use_w8a8 = (!w8e || atoi(w8e) != 0);
             if constexpr (TP == 4 || TP == 2) {
@@ -3077,7 +3088,7 @@ struct nc_engine {
                             k_nc_f32_to_f16<<<((n_iq >> 2) + 255) / 256, 256, 0, K.st>>>(K.idx_q, (__half *) K.a_bf16, n_iq);
                             const __half * iq_f16 = (const __half *) K.a_bf16;
                             const size_t dsa_cap = std::max<size_t>((size_t) 4 * capacity,
-                                                                    std::min<size_t>((size_t) 768 * capacity, 134217728ULL));
+                                                                    std::min<size_t>((size_t) 768 * capacity, (TP == 2) ? 33554432ULL : 134217728ULL));
                             const size_t ldc_max = (size_t) (((p0_mb + dsa_r_end) + 63) & ~63);
                             const int B_Q = std::max(1, std::min(256, (int) (dsa_cap / (3ULL * ldc_max))));
                             float * scores_strip = K.dsa_scores;
