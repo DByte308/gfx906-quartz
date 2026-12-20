@@ -2761,7 +2761,7 @@ __global__ void __launch_bounds__(256, 3) k_nc_mqa_attn_sparse4(
     float am = fmaxf(fmaxf(fabsf(qv.x), fabsf(qv.y)), fmaxf(fabsf(qv.z), fabsf(qv.w)));
     #pragma unroll
     for (int off = 1; off < 64; off <<= 1) am = fmaxf(am, __shfl_xor(am, off, 64));
-    const float q_sc = (am / 127.0f) * 0.0625f;
+    const float q_sc = (am / 127.0f) * (0.0625f * 1.4426950408889634f);
     const float q_id = am > 0.0f ? (127.0f / am) : 0.0f;
     int i0 = __float2int_rn(qv.x * q_id); i0 = i0 < -127 ? -127 : (i0 > 127 ? 127 : i0);
     int i1 = __float2int_rn(qv.y * q_id); i1 = i1 < -127 ? -127 : (i1 > 127 ? 127 : i1);
@@ -2811,12 +2811,12 @@ __global__ void __launch_bounds__(256, 3) k_nc_mqa_attn_sparse4(
             dots[j] = dot;
             if (dot > m_blk) m_blk = dot;
         }
-        const float alpha = __expf(m_max - m_blk);
+        const float alpha = exp2f(m_max - m_blk);
         l_sum *= alpha;
         a0 *= alpha; a1 *= alpha; a2 *= alpha; a3 *= alpha;
         m_max = m_blk;
         for (int j = 0; j < nb; ++j) {
-            const float w = __expf(dots[j] - m_max);
+            const float w = exp2f(dots[j] - m_max);
             l_sum += w;
             const float wv = w * s_vs[buf][j];
             const uint32_t vp = (uint32_t) s_V[buf][j][lane];
@@ -2871,34 +2871,58 @@ __global__ void __launch_bounds__(64) k_nc_mqa_attn(
     float l_sum = 0.0f;
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
 
+    if (!kc && kc_q8 && vc_q8) {
+        const float4 qv = ((const float4 *) (Q + (size_t) (row * h_loc + h) * 256))[lane];
+        float am = fmaxf(fmaxf(fabsf(qv.x), fabsf(qv.y)), fmaxf(fabsf(qv.z), fabsf(qv.w)));
+        #pragma unroll
+        for (int off = 1; off < 64; off <<= 1) am = fmaxf(am, __shfl_xor(am, off, 64));
+        const float q_sc = (am / 127.0f) * (0.0625f * 1.4426950408889634f);
+        const float q_id = am > 0.0f ? (127.0f / am) : 0.0f;
+        int i0 = __float2int_rn(qv.x * q_id); i0 = i0 < -127 ? -127 : (i0 > 127 ? 127 : i0);
+        int i1 = __float2int_rn(qv.y * q_id); i1 = i1 < -127 ? -127 : (i1 > 127 ? 127 : i1);
+        int i2 = __float2int_rn(qv.z * q_id); i2 = i2 < -127 ? -127 : (i2 > 127 ? 127 : i2);
+        int i3 = __float2int_rn(qv.w * q_id); i3 = i3 < -127 ? -127 : (i3 > 127 ? 127 : i3);
+        const int32_t q_pack = (int32_t) (((uint32_t)(uint8_t)(int8_t)i0) | (((uint32_t)(uint8_t)(int8_t)i1) << 8) |
+                                          (((uint32_t)(uint8_t)(int8_t)i2) << 16) | (((uint32_t)(uint8_t)(int8_t)i3) << 24));
+        for (int i = 0; i < n_it; ++i) {
+            const int p = sparse ? srow[i] : i;
+            const int32_t kp = ((const int32_t *) (kc_q8 + (size_t) p * 256))[lane];
+            int32_t idot = __builtin_amdgcn_sdot4(q_pack, kp, 0, false);
+            #pragma unroll
+            for (int off = 1; off < 64; off <<= 1) idot += __shfl_xor(idot, off, 64);
+            const float dot = (float) idot * (q_sc * kc_qs[p]);
+            const float nm = fmaxf(m_max, dot);
+            const float alpha = exp2f(m_max - nm);
+            const float beta  = exp2f(dot - nm);
+            l_sum = l_sum * alpha + beta;
+            const float wv = beta * vc_qs[p];
+            const uint32_t vp = (uint32_t) ((const int32_t *) (vc_q8 + (size_t) p * 256))[lane];
+            a0 = __builtin_fmaf(wv, (float)(int8_t)(vp & 0xFFu), a0 * alpha);
+            a1 = __builtin_fmaf(wv, (float)(int8_t)((vp >> 8) & 0xFFu), a1 * alpha);
+            a2 = __builtin_fmaf(wv, (float)(int8_t)((vp >> 16) & 0xFFu), a2 * alpha);
+            a3 = __builtin_fmaf(wv, (float)(int8_t)((vp >> 24) & 0xFFu), a3 * alpha);
+            m_max = nm;
+        }
+        const float inv_l = l_sum > 0.0f ? (1.0f / l_sum) : 0.0f;
+        ((float4 *) (out + (size_t) (row * h_loc + h) * 256))[lane] =
+            make_float4(a0 * inv_l, a1 * inv_l, a2 * inv_l, a3 * inv_l);
+        return;
+    }
     for (int i = 0; i < n_it; ++i) {
         const int p = sparse ? srow[i] : i;
-        float dot, v0, v1, v2, v3;
-        if (kc) {
-            const __half * kp = kc + (size_t) p * 256;
-            const __half * vp = vc + (size_t) p * 256;
-            dot = q0 * __half2float(kp[lane +   0]) + q1 * __half2float(kp[lane +  64])
-                + q2 * __half2float(kp[lane + 128]) + q3 * __half2float(kp[lane + 192]);
-            v0 = __half2float(vp[lane +   0]); v1 = __half2float(vp[lane +  64]);
-            v2 = __half2float(vp[lane + 128]); v3 = __half2float(vp[lane + 192]);
-        } else {
-            const int8_t * kp = kc_q8 + (size_t) p * 256;
-            const int8_t * vp = vc_q8 + (size_t) p * 256;
-            const float ks = kc_qs[p], vs = vc_qs[p];
-            dot = (q0 * (float) kp[lane +   0] + q1 * (float) kp[lane +  64]
-                 + q2 * (float) kp[lane + 128] + q3 * (float) kp[lane + 192]) * ks;
-            v0 = (float) vp[lane +   0] * vs; v1 = (float) vp[lane +  64] * vs;
-            v2 = (float) vp[lane + 128] * vs; v3 = (float) vp[lane + 192] * vs;
-        }
+        const __half * kp = kc + (size_t) p * 256;
+        const __half * vp = vc + (size_t) p * 256;
+        float dot = q0 * __half2float(kp[lane +   0]) + q1 * __half2float(kp[lane +  64])
+                  + q2 * __half2float(kp[lane + 128]) + q3 * __half2float(kp[lane + 192]);
         dot = nc_wsum64(dot);
         const float nm = fmaxf(m_max, dot);
-        const float alpha = expf(m_max - nm);
-        const float beta = expf(dot - nm);
+        const float alpha = __expf(m_max - nm);
+        const float beta  = __expf(dot - nm);
         l_sum = l_sum * alpha + beta;
-        a0 = a0 * alpha + beta * v0;
-        a1 = a1 * alpha + beta * v1;
-        a2 = a2 * alpha + beta * v2;
-        a3 = a3 * alpha + beta * v3;
+        a0 = a0 * alpha + beta * __half2float(vp[lane +   0]);
+        a1 = a1 * alpha + beta * __half2float(vp[lane +  64]);
+        a2 = a2 * alpha + beta * __half2float(vp[lane + 128]);
+        a3 = a3 * alpha + beta * __half2float(vp[lane + 192]);
         m_max = nm;
     }
     const float inv_l = l_sum > 0.0f ? (1.0f / l_sum) : 0.0f;

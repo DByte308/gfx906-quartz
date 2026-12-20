@@ -21,6 +21,58 @@ __device__ __forceinline__ uint32_t nc_mtp_q8_pack4(float4 v, float id) {
 // PART A: Native MTP (blk.40) Draft Kernels (Single-Stream Q8_0, ~0.35 ms/draft!)
 // ============================================================================
 
+// A0. Zero-host-sync 4-card P2P Argmax All-Reduce + step metadata for chaining MTP drafts on-device!
+//     Uses dedicated uncached am_in/am_flag P2P buffers and monotonic `seq` (completely decoupled from ar_in/ar_flag!).
+//     Grid: <<<1, 1>>>
+__global__ void k_nc_mtp_p2p_argmax_step(
+        const float * __restrict__ my_v_ptr,
+        const int32_t * __restrict__ my_i_ptr,
+        const uint2 * __restrict__ my_in0,
+        const uint2 * __restrict__ my_in1,
+        const uint32_t * __restrict__ my_f0,
+        const uint32_t * __restrict__ my_f1,
+        uint2 * __restrict__ p1_in0,
+        uint32_t * __restrict__ p1_f0,
+        uint2 * __restrict__ p2_in1,
+        uint32_t * __restrict__ p2_f1,
+        uint32_t seq,
+        int32_t * __restrict__ meta_d,
+        int32_t * __restrict__ draft_slot) {
+    float bv = *my_v_ptr;
+    int32_t bi = *my_i_ptr;
+    // Hop 1: exchange with c^1
+    *p1_in0 = make_uint2(__float_as_uint(bv), (uint32_t) bi);
+    __threadfence_system();
+    __hip_atomic_store(p1_f0, seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    while (__hip_atomic_load(my_f0, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < seq)
+        __builtin_amdgcn_s_sleep(0);
+    __builtin_amdgcn_buffer_wbinvl1();
+    {
+        const uint2 pv = *my_in0;
+        const float fv = __uint_as_float(pv.x);
+        const int32_t fi = (int32_t) pv.y;
+        if (fv > bv || (fv == bv && fi < bi)) { bv = fv; bi = fi; }
+    }
+    // Hop 2: exchange with c^3
+    *p2_in1 = make_uint2(__float_as_uint(bv), (uint32_t) bi);
+    __threadfence_system();
+    __hip_atomic_store(p2_f1, seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    while (__hip_atomic_load(my_f1, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < seq)
+        __builtin_amdgcn_s_sleep(0);
+    __builtin_amdgcn_buffer_wbinvl1();
+    {
+        const uint2 pv = *my_in1;
+        const float fv = __uint_as_float(pv.x);
+        const int32_t fi = (int32_t) pv.y;
+        if (fv > bv || (fv == bv && fi < bi)) { bv = fv; bi = fi; }
+    }
+    if (draft_slot) __hip_atomic_store(draft_slot, bi, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+    __hip_atomic_store(&meta_d[0], bi, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+    __hip_atomic_store(&meta_d[1], meta_d[1] + 1, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+    __hip_atomic_store(&meta_d[2], meta_d[2] + 8, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+    __threadfence();
+}
+
 // A1. Fused eh_proj input prep: concat(RMSNorm(emb[tok], enorm), RMSNorm(h_in, hnorm)) -> Q8_0 aq_eh[2*D], as_eh[2*D/32]
 //     Grid: <<<1, 384>>> (each thread handles 8 elements -> 4 threads = 1 exact Q8 block!)
 __global__ __launch_bounds__(384, 2) void k_nc_mtp_eh_norm_q8(
@@ -810,57 +862,81 @@ __global__ __launch_bounds__(256, 4) void k_nc_ver_mqa_splitk_part(
         const int8_t * __restrict__ vc_q8,  // [max_ctx][256]
         const float * __restrict__ vc_qs,   // [max_ctx]
         const int32_t * __restrict__ sel,   // [T][top_k]
-        float * __restrict__ part,          // [T][h_loc][16][258]
+        float * __restrict__ part,          // [T][h_loc][15][258]
         const int32_t * __restrict__ p0_d,
         int h_loc, int top_k) {
     __shared__ float sm[4], sl[4], sa[4][4][64];
     const int h = blockIdx.x, s = blockIdx.y, t = blockIdx.z;
     const int tid = threadIdx.x, wave = tid >> 6, lane = tid & 63;
     const int pos = *p0_d + t;
-    const int chunk = (top_k + 15) >> 4;
+    const int chunk = (top_k + NC_MQA_SPLITK - 1) / NC_MQA_SPLITK;
     const int i0 = s * chunk;
     const int i1 = (i0 + chunk < top_k) ? (i0 + chunk) : top_k;
     const float4 qv = ((const float4 *) (Q + (size_t) (t * h_loc + h) * 256))[lane];
     float am = fmaxf(fmaxf(fabsf(qv.x), fabsf(qv.y)), fmaxf(fabsf(qv.z), fabsf(qv.w)));
     #pragma unroll
     for (int off = 1; off < 64; off <<= 1) am = fmaxf(am, __shfl_xor(am, off, 64));
-    const float q_sc = (am / 127.0f) * 0.0625f;
+    const float q_sc = (am / 127.0f) * (0.0625f * NC_LOG2E);
     const float q_id = am > 0.0f ? (127.0f / am) : 0.0f;
     const int32_t q_pack = nc_dg_pack4_i8(qv, q_id);
     const int32_t * srow = sel + (size_t) t * top_k;
     float m_max = -1e30f, l_sum = 0.0f;
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-    for (int i = i0 + wave; i < i1; i += 4) {
-        const int p = srow[i];
-        if (p < 0 || p > pos) continue;
-        const int32_t kp = ((const int32_t *) (kc_q8 + (size_t) p * 256))[lane];
-        int32_t idot = __builtin_amdgcn_sdot4(q_pack, kp, 0, false);
-        #pragma unroll
-        for (int off = 1; off < 64; off <<= 1) idot += __shfl_xor(idot, off, 64);
-        const float dot = (float) idot * (q_sc * kc_qs[p]);
-        const float m_new = fmaxf(m_max, dot);
-        const float alpha = __expf(m_max - m_new);
-        const float w     = __expf(dot - m_new);
-        l_sum = l_sum * alpha + w;
-        const float wv = w * vc_qs[p];
-        const uint32_t vp = (uint32_t) ((const int32_t *) (vc_q8 + (size_t) p * 256))[lane];
-        a0 = __builtin_fmaf(wv, (float)(int8_t)(vp & 0xFFu), a0 * alpha);
-        a1 = __builtin_fmaf(wv, (float)(int8_t)((vp >> 8) & 0xFFu), a1 * alpha);
-        a2 = __builtin_fmaf(wv, (float)(int8_t)((vp >> 16) & 0xFFu), a2 * alpha);
-        a3 = __builtin_fmaf(wv, (float)(int8_t)((vp >> 24) & 0xFFu), a3 * alpha);
-        m_max = m_new;
+    int i_cur = i0 + wave;
+    int p_cur = -1;
+    while (i_cur < i1) {
+        int p = srow[i_cur];
+        if (p >= 0 && p <= pos) { p_cur = p; break; }
+        i_cur += 4;
+    }
+    if (p_cur >= 0) {
+        int32_t kp_cur = ((const int32_t *) (kc_q8 + (size_t) p_cur * 256))[lane];
+        uint32_t vp_cur = (uint32_t) ((const int32_t *) (vc_q8 + (size_t) p_cur * 256))[lane];
+        float ks_cur = kc_qs[p_cur], vs_cur = vc_qs[p_cur];
+        for (;;) {
+            int i_nxt = i_cur + 4;
+            int p_nxt = -1;
+            while (i_nxt < i1) {
+                int p = srow[i_nxt];
+                if (p >= 0 && p <= pos) { p_nxt = p; break; }
+                i_nxt += 4;
+            }
+            int32_t kp_nxt = 0; uint32_t vp_nxt = 0; float ks_nxt = 0.0f, vs_nxt = 0.0f;
+            if (p_nxt >= 0) {
+                kp_nxt = ((const int32_t *) (kc_q8 + (size_t) p_nxt * 256))[lane];
+                vp_nxt = (uint32_t) ((const int32_t *) (vc_q8 + (size_t) p_nxt * 256))[lane];
+                ks_nxt = kc_qs[p_nxt]; vs_nxt = vc_qs[p_nxt];
+            }
+            int32_t idot = __builtin_amdgcn_sdot4(q_pack, kp_cur, 0, false);
+            #pragma unroll
+            for (int off = 1; off < 64; off <<= 1) idot += __shfl_xor(idot, off, 64);
+            const float dot = (float) idot * (q_sc * ks_cur);
+            const float m_new = fmaxf(m_max, dot);
+            const float alpha = exp2f(m_max - m_new);
+            const float w     = exp2f(dot - m_new);
+            l_sum = l_sum * alpha + w;
+            const float wv = w * vs_cur;
+            a0 = __builtin_fmaf(wv, (float)(int8_t)(vp_cur & 0xFFu), a0 * alpha);
+            a1 = __builtin_fmaf(wv, (float)(int8_t)((vp_cur >> 8) & 0xFFu), a1 * alpha);
+            a2 = __builtin_fmaf(wv, (float)(int8_t)((vp_cur >> 16) & 0xFFu), a2 * alpha);
+            a3 = __builtin_fmaf(wv, (float)(int8_t)((vp_cur >> 24) & 0xFFu), a3 * alpha);
+            m_max = m_new;
+            if (p_nxt < 0) break;
+            i_cur = i_nxt; p_cur = p_nxt;
+            kp_cur = kp_nxt; vp_cur = vp_nxt; ks_cur = ks_nxt; vs_cur = vs_nxt;
+        }
     }
     if (lane == 0) { sm[wave] = m_max; sl[wave] = l_sum; }
     sa[wave][0][lane] = a0; sa[wave][1][lane] = a1; sa[wave][2][lane] = a2; sa[wave][3][lane] = a3;
     __syncthreads();
     if (wave == 0) {
         const float gm = fmaxf(fmaxf(sm[0], sm[1]), fmaxf(sm[2], sm[3]));
-        const float w0 = (sl[0] > 0.0f) ? __expf(sm[0] - gm) : 0.0f;
-        const float w1 = (sl[1] > 0.0f) ? __expf(sm[1] - gm) : 0.0f;
-        const float w2 = (sl[2] > 0.0f) ? __expf(sm[2] - gm) : 0.0f;
-        const float w3 = (sl[3] > 0.0f) ? __expf(sm[3] - gm) : 0.0f;
+        const float w0 = (sl[0] > 0.0f) ? exp2f(sm[0] - gm) : 0.0f;
+        const float w1 = (sl[1] > 0.0f) ? exp2f(sm[1] - gm) : 0.0f;
+        const float w2 = (sl[2] > 0.0f) ? exp2f(sm[2] - gm) : 0.0f;
+        const float w3 = (sl[3] > 0.0f) ? exp2f(sm[3] - gm) : 0.0f;
         const float gl = sl[0] * w0 + sl[1] * w1 + sl[2] * w2 + sl[3] * w3;
-        float * out = part + (size_t) ((t * h_loc + h) * 16 + s) * 258;
+        float * out = part + (size_t) ((t * h_loc + h) * NC_MQA_SPLITK + s) * 258;
         if (lane == 0) { out[0] = gm; out[1] = gl; }
         const float r0 = sa[0][0][lane] * w0 + sa[1][0][lane] * w1 + sa[2][0][lane] * w2 + sa[3][0][lane] * w3;
         const float r1 = sa[0][1][lane] * w0 + sa[1][1][lane] * w1 + sa[2][1][lane] * w2 + sa[3][1][lane] * w3;
@@ -871,23 +947,23 @@ __global__ __launch_bounds__(256, 4) void k_nc_ver_mqa_splitk_part(
 }
 
 __global__ __launch_bounds__(256, 4) void k_nc_ver_mqa_splitk_red_q8(
-        const float * __restrict__ part, // [T][h_loc][16][258]
+        const float * __restrict__ part, // [T][h_loc][15][258]
         int8_t * __restrict__ aq_att,    // [T][h_loc*256]
         float * __restrict__ as_att,     // [T][h_loc*8]
         int h_loc) {
-    __shared__ float s_w[16], s_inv_l;
+    __shared__ float s_w[NC_MQA_SPLITK], s_inv_l;
     const int h = blockIdx.x, t = blockIdx.y;
     const int tid = threadIdx.x, wave = tid >> 6, lane = tid & 63;
-    const float * ph = part + (size_t) (t * h_loc + h) * 16 * 258;
+    const float * ph = part + (size_t) (t * h_loc + h) * NC_MQA_SPLITK * 258;
     if (tid == 0) {
         float gm = -1e30f;
         #pragma unroll
-        for (int s = 0; s < 16; ++s) { const float m = ph[s * 258]; if (m > gm) gm = m; }
+        for (int s = 0; s < NC_MQA_SPLITK; ++s) { const float m = ph[s * 258]; if (m > gm) gm = m; }
         float gl = 0.0f;
         #pragma unroll
-        for (int s = 0; s < 16; ++s) {
+        for (int s = 0; s < NC_MQA_SPLITK; ++s) {
             const float l = ph[s * 258 + 1];
-            const float w = (l > 0.0f) ? __expf(ph[s * 258] - gm) : 0.0f;
+            const float w = (l > 0.0f) ? exp2f(ph[s * 258] - gm) : 0.0f;
             s_w[s] = w;
             gl += l * w;
         }
@@ -897,7 +973,7 @@ __global__ __launch_bounds__(256, 4) void k_nc_ver_mqa_splitk_red_q8(
     const int off = wave * 64 + lane;
     float acc = 0.0f;
     #pragma unroll
-    for (int s = 0; s < 16; ++s) acc += ph[s * 258 + 2 + off] * s_w[s];
+    for (int s = 0; s < NC_MQA_SPLITK; ++s) acc += ph[s * 258 + 2 + off] * s_w[s];
     const float val = acc * s_inv_l;
     const float am = nc_amax32(fabsf(val));
     const float d = am / 127.0f, id = am > 0.0f ? (127.0f / am) : 0.0f;
@@ -994,33 +1070,87 @@ __global__ __launch_bounds__(256, 2) void k_nc_ver_mqa_fused_q8(
     const float q2 = qh[lane + 128] * 0.0625f, q3 = qh[lane + 192] * 0.0625f;
     float m_max = -1e30f, l_sum = 0.0f;
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-    for (int t = wave; t < pos0; t += 4) {
-        float dot, tv0, tv1, tv2, tv3;
-        if (kc) {
-            const __half * kt = kc + (size_t) t * 256;
-            const __half * vt = vc + (size_t) t * 256;
-            dot = q0 * __half2float(kt[lane +   0]) + q1 * __half2float(kt[lane +  64])
-                + q2 * __half2float(kt[lane + 128]) + q3 * __half2float(kt[lane + 192]);
-            tv0 = __half2float(vt[lane +   0]); tv1 = __half2float(vt[lane +  64]);
-            tv2 = __half2float(vt[lane + 128]); tv3 = __half2float(vt[lane + 192]);
-        } else {
-            const int8_t * kt = kc_q8 + (size_t) t * 256;
-            const int8_t * vt = vc_q8 + (size_t) t * 256;
-            const float ks = kc_qs[t], vs = vc_qs[t];
-            dot = (q0 * (float) kt[lane +   0] + q1 * (float) kt[lane +  64]
-                 + q2 * (float) kt[lane + 128] + q3 * (float) kt[lane + 192]) * ks;
-            tv0 = (float) vt[lane +   0] * vs; tv1 = (float) vt[lane +  64] * vs;
-            tv2 = (float) vt[lane + 128] * vs; tv3 = (float) vt[lane + 192] * vs;
+    if (!kc && kc_q8 && vc_q8) {
+        const float4 qv = ((const float4 *) (Q + (size_t) (ti * h_loc + h) * 256))[lane];
+        float am = fmaxf(fmaxf(fabsf(qv.x), fabsf(qv.y)), fmaxf(fabsf(qv.z), fabsf(qv.w)));
+        #pragma unroll
+        for (int off = 1; off < 64; off <<= 1) am = fmaxf(am, __shfl_xor(am, off, 64));
+        const float q_sc = (am / 127.0f) * (0.0625f * NC_LOG2E);
+        const float q_id = am > 0.0f ? (127.0f / am) : 0.0f;
+        const int32_t q_pack = nc_dg_pack4_i8(qv, q_id);
+        for (int t = wave; t < pos0; t += 4) {
+            const int32_t kp = ((const int32_t *) (kc_q8 + (size_t) t * 256))[lane];
+            int32_t idot = __builtin_amdgcn_sdot4(q_pack, kp, 0, false);
+            #pragma unroll
+            for (int off = 1; off < 64; off <<= 1) idot += __shfl_xor(idot, off, 64);
+            const float dot = (float) idot * (q_sc * kc_qs[t]);
+            const float m_new = fmaxf(m_max, dot);
+            const float alpha = exp2f(m_max - m_new);
+            const float w     = exp2f(dot - m_new);
+            l_sum = l_sum * alpha + w;
+            const float wv = w * vc_qs[t];
+            const uint32_t vp = (uint32_t) ((const int32_t *) (vc_q8 + (size_t) t * 256))[lane];
+            a0 = __builtin_fmaf(wv, (float)(int8_t)(vp & 0xFFu), a0 * alpha);
+            a1 = __builtin_fmaf(wv, (float)(int8_t)((vp >> 8) & 0xFFu), a1 * alpha);
+            a2 = __builtin_fmaf(wv, (float)(int8_t)((vp >> 16) & 0xFFu), a2 * alpha);
+            a3 = __builtin_fmaf(wv, (float)(int8_t)((vp >> 24) & 0xFFu), a3 * alpha);
+            m_max = m_new;
         }
+        if (wave == 0) {
+            for (int u = 0; u <= ti; ++u) {
+                const float4 kv = ((const float4 *) (K_cur + (size_t) u * 256))[lane];
+                const float4 vv = ((const float4 *) (V_cur + (size_t) u * 256))[lane];
+                float dot = nc_wsum64((qv.x * kv.x + qv.y * kv.y + qv.z * kv.z + qv.w * kv.w) * (0.0625f * NC_LOG2E));
+                const float m_new = fmaxf(m_max, dot);
+                const float alpha = exp2f(m_max - m_new);
+                const float w     = exp2f(dot - m_new);
+                l_sum = l_sum * alpha + w;
+                a0 = __builtin_fmaf(w, vv.x, a0 * alpha);
+                a1 = __builtin_fmaf(w, vv.y, a1 * alpha);
+                a2 = __builtin_fmaf(w, vv.z, a2 * alpha);
+                a3 = __builtin_fmaf(w, vv.w, a3 * alpha);
+                m_max = m_new;
+            }
+        }
+        if (lane == 0) { sm[wave] = m_max; sl[wave] = l_sum; }
+        sa[wave][0][lane] = a0; sa[wave][1][lane] = a1; sa[wave][2][lane] = a2; sa[wave][3][lane] = a3;
+        __syncthreads();
+        if (wave == 0) {
+            const float gm = fmaxf(fmaxf(sm[0], sm[1]), fmaxf(sm[2], sm[3]));
+            const float w0 = (sl[0] > 0.0f) ? exp2f(sm[0] - gm) : 0.0f;
+            const float w1 = (sl[1] > 0.0f) ? exp2f(sm[1] - gm) : 0.0f;
+            const float w2 = (sl[2] > 0.0f) ? exp2f(sm[2] - gm) : 0.0f;
+            const float w3 = (sl[3] > 0.0f) ? exp2f(sm[3] - gm) : 0.0f;
+            const float gl = sl[0] * w0 + sl[1] * w1 + sl[2] * w2 + sl[3] * w3;
+            const float inv_l = (gl > 0.0f) ? (1.0f / gl) : 0.0f;
+            const float r0 = (sa[0][0][lane] * w0 + sa[1][0][lane] * w1 + sa[2][0][lane] * w2 + sa[3][0][lane] * w3) * inv_l;
+            const float r1 = (sa[0][1][lane] * w0 + sa[1][1][lane] * w1 + sa[2][1][lane] * w2 + sa[3][1][lane] * w3) * inv_l;
+            const float r2 = (sa[0][2][lane] * w0 + sa[1][2][lane] * w1 + sa[2][2][lane] * w2 + sa[3][2][lane] * w3) * inv_l;
+            const float r3 = (sa[0][3][lane] * w0 + sa[1][3][lane] * w1 + sa[2][3][lane] * w2 + sa[3][3][lane] * w3) * inv_l;
+            float qam = fmaxf(fmaxf(fabsf(r0), fabsf(r1)), fmaxf(fabsf(r2), fabsf(r3)));
+            #pragma unroll
+            for (int off = 1; off < 8; off <<= 1) qam = fmaxf(qam, __shfl_xor(qam, off, 64));
+            const float d = qam / 127.0f, id = qam > 0.0f ? (127.0f / qam) : 0.0f;
+            const int base = (ti * h_loc + h) * 256;
+            ((int32_t *) (aq_att + base))[lane] = nc_dg_pack4_i8(make_float4(r0, r1, r2, r3), id);
+            if ((lane & 7) == 0) as_att[(base + lane * 4) >> 5] = d;
+        }
+        return;
+    }
+    for (int t = wave; t < pos0; t += 4) {
+        const __half * kt = kc + (size_t) t * 256;
+        const __half * vt = vc + (size_t) t * 256;
+        float dot = q0 * __half2float(kt[lane +   0]) + q1 * __half2float(kt[lane +  64])
+                  + q2 * __half2float(kt[lane + 128]) + q3 * __half2float(kt[lane + 192]);
         dot = nc_wsum64(dot);
         const float m_new = fmaxf(m_max, dot);
         const float alpha = __expf(m_max - m_new);
         const float w     = __expf(dot - m_new);
         l_sum = l_sum * alpha + w;
-        a0 = a0 * alpha + w * tv0;
-        a1 = a1 * alpha + w * tv1;
-        a2 = a2 * alpha + w * tv2;
-        a3 = a3 * alpha + w * tv3;
+        a0 = a0 * alpha + w * __half2float(vt[lane +   0]);
+        a1 = a1 * alpha + w * __half2float(vt[lane +  64]);
+        a2 = a2 * alpha + w * __half2float(vt[lane + 128]);
+        a3 = a3 * alpha + w * __half2float(vt[lane + 192]);
         m_max = m_new;
     }
     if (wave == 0) {

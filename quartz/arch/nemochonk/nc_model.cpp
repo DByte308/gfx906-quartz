@@ -304,11 +304,7 @@ struct nc_ctx final : qz_ctx {
                 if (mtp_k >= 1) {
                     const int T = mtp_k + 1;
                     int32_t draft[4], pred[4], emit[4];
-                    draft[0] = cur_tok;
-                    for (int d = 0; d < mtp_k; ++d) {
-                        draft[d + 1] = engine.run_mtp_draft(draft[d], cur_pos - 1 + d);
-                    }
-                    engine.run_verify_graph(draft, T, cur_pos, pred);
+                    engine.run_mtp_draft_and_verify(cur_tok, mtp_k, cur_pos, draft, pred);
                     ++st.decode_cycles;
                     int n_emit = 0, n_acc = 1, k_last = 0;
                     if (is_stop(pred[0])) {
