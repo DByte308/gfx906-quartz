@@ -34,6 +34,7 @@ struct nc_ctx final : qz_ctx {
 
     int sys_end_tok = -1;
     int inst_tok = -1;
+    bool prefix_has_mtp = false;
 
     void init_prefix() {
         if (engine.C[0].recr_slab_bytes == 0) return;
@@ -251,7 +252,7 @@ struct nc_ctx final : qz_ctx {
             const bool need_mtp = mtp_enabled;
 
             int p_start = 0;
-            if (!prefix.slots.empty()) {
+            if (!prefix.slots.empty() && (!need_mtp || prefix_has_mtp)) {
                 int common = 0;
                 while (common < (int) prefix.keys.size() && common < n_prompt && prefix.keys[common] == pkeys[common])
                     ++common;
@@ -272,7 +273,9 @@ struct nc_ctx final : qz_ctx {
                 }
             } else {
                 engine.reset();
+                if (!prefix.slots.empty()) prefix.forget_all();
             }
+            if (p_start == 0 || !need_mtp) prefix_has_mtp = need_mtp;
 
             // Pin a snapshot right after the system prompt / before the first user turn
             // so multi-turn chats and agent loops reuse the shared system prefix.

@@ -393,6 +393,7 @@ struct nc_card {
     float * wy_U = nullptr, * wy_M = nullptr, * wy_ec = nullptr;
     float * idx_q = nullptr, * idx_k = nullptr, * idx_w = nullptr, * idx_tmp = nullptr;
     float * dsa_scores = nullptr;
+    size_t dsa_cap = 0;
     int32_t * dsa_sel = nullptr;
     float * sp_q_dec = nullptr, * sp_oml_dec = nullptr; // Sequence-parallel decode/MTP Q [T][16][256] & OML [T][16][258]
     __half * sp_q_pf = nullptr;                         // Sequence-parallel prefill Q [2048][16][256] FP16 (16 MB)
@@ -977,6 +978,7 @@ struct nc_engine {
             const size_t dsa_cap = std::max<size_t>(sp_pf_min,
                                     std::max<size_t>((size_t) 4 * kv_cap,
                                                      std::min<size_t>((size_t) 768 * kv_cap, dsa_lim)));
+            K.dsa_cap = dsa_cap;
             NC_CHECK(qz_dmalloc(&K.dsa_scores, dsa_cap * sizeof(float), "nc scratch"));
             NC_CHECK(qz_dmalloc(&K.dsa_sel,   (size_t) M_MAX * hp.idx_top_k * sizeof(int32_t), "nc scratch"));
             if (kv_sharded) {
@@ -1940,6 +1942,7 @@ struct nc_engine {
                                  C[0].ly[il].rtr_qv && C[0].ly[il].lat_dn_qv &&
                                  C[0].ly[il].sh_up_qv && C[0].ly[il].sh_dn_qv && C[0].ly[il].lat_up_qv);
             const bool fuse_mix_rtr = (TP == 4 && qz_link == QZ_LINK_P2P && q8_moe && use_q8_rtr && D <= 3072 &&
+                                       ((hp.n_ff_exp[il] / TP) % 32) == 0 &&
                                        !C[0].ly[il].lora_lat_dn && !C[0].ly[il].lora_sh_up &&
                                        C[0].ly[il].hc_ffn_read && C[0].ly[il].ffn_norm);
             if (!fuse_mix_rtr)
@@ -2001,14 +2004,14 @@ struct nc_engine {
                                 K.aq_sh, K.as_sh, l.rtr_qv, l.rtr_qs, l.lat_dn_qv, l.lat_dn_qs,
                                 K.router_lg, K.latent, hp.n_expert, hp.moe_latent);
                             if (l.sh_up_q4v) {
-                                k_nc_dec_shup_rtr_q4<<<1 + fl / 32, 256, 0, K.st>>>(
+                                k_nc_dec_shup_rtr_q4<<<1 + (fl + 31) / 32, 256, 0, K.st>>>(
                                     K.router_lg, l.ffn_exp_probs_b, K.latent,
                                     K.exp_ids, K.exp_wts, K.aq, K.as, K.routed,
                                     hp.n_expert, hp.n_expert_used, hp.moe_latent,
                                     hp.expert_scale, hp.expert_norm ? 1 : 0, hp.router_bias_on_logits ? 1 : 0,
                                     K.aq_cur, K.as_cur, l.sh_up_q4v, l.sh_up_q4s, K.aq_sh_mid, K.as_sh_mid, D, fl);
                             } else {
-                                k_nc_dec_shup_rtr_q8<<<1 + fl / 32, 256, 0, K.st>>>(
+                                k_nc_dec_shup_rtr_q8<<<1 + (fl + 31) / 32, 256, 0, K.st>>>(
                                     K.router_lg, l.ffn_exp_probs_b, K.latent,
                                     K.exp_ids, K.exp_wts, K.aq, K.as, K.routed,
                                     hp.n_expert, hp.n_expert_used, hp.moe_latent,
@@ -2238,8 +2241,21 @@ struct nc_engine {
                 if (K.ver_exec_sparse[t]) { (void) hipGraphExecDestroy(K.ver_exec_sparse[t]); K.ver_exec_sparse[t] = nullptr; }
             }
         }
-        if (n_loaded_c0 == 0) {
-            fprintf(stderr, "nemochonk: LoRA %s matched 0 projections\n", path);
+        if (lf.n_errors > 0 || n_loaded_c0 == 0) {
+            fprintf(stderr, "nemochonk: LoRA %s failed (%d errors, %d matched projections)\n",
+                    path, lf.n_errors, n_loaded_c0);
+            for (int c = 0; c < TP; ++c) {
+                on(c);
+                auto & K = C[c];
+                for (void * p : K.lora_allocs) if (p) (void) qz_dfree(p);
+                K.lora_allocs.clear();
+                for (auto & l : K.ly) {
+                    l.lora_wq = {}; l.lora_wk = {}; l.lora_wv = {}; l.lora_wo = {};
+                    l.lora_ffn_up = {}; l.lora_ffn_dn = {};
+                    l.lora_lat_dn = {}; l.lora_lat_up = {}; l.lora_sh_up = {}; l.lora_sh_dn = {};
+                }
+                K.lora_out = {};
+            }
             return false;
         }
         has_lora = true;
@@ -3174,8 +3190,7 @@ struct nc_engine {
                                 const int n_iq = len * hp.idx_n_head * hp.idx_head_dim;
                                 k_nc_f32_to_f16<<<((n_iq >> 2) + 255) / 256, 256, 0, K.st>>>(K.idx_q, (__half *) K.a_bf16, n_iq);
                                 const __half * iq_f16 = (const __half *) K.a_bf16;
-                                const size_t dsa_cap = std::max<size_t>((size_t) 4 * kv_cap,
-                                                                        std::min<size_t>((size_t) 768 * kv_cap, 134217728ULL));
+                                const size_t dsa_cap = K.dsa_cap;
                                 const size_t ldc_max = (size_t) ((n_vis_loc_max + 63) & ~63);
                                 const int B_Q = std::max(1, std::min(256, (int) (dsa_cap / (3ULL * ldc_max))));
                                 float * scores_strip = K.dsa_scores;
@@ -3210,8 +3225,7 @@ struct nc_engine {
                             const int n_iq = dsa_r_len * hp.idx_n_head * hp.idx_head_dim;
                             k_nc_f32_to_f16<<<((n_iq >> 2) + 255) / 256, 256, 0, K.st>>>(K.idx_q, (__half *) K.a_bf16, n_iq);
                             const __half * iq_f16 = (const __half *) K.a_bf16;
-                            const size_t dsa_cap = std::max<size_t>((size_t) 4 * capacity,
-                                                                    std::min<size_t>((size_t) 768 * capacity, (TP == 2) ? 33554432ULL : 134217728ULL));
+                            const size_t dsa_cap = K.dsa_cap;
                             const size_t ldc_max = (size_t) (((p0_mb + dsa_r_end) + 63) & ~63);
                             const int B_Q = std::max(1, std::min(256, (int) (dsa_cap / (3ULL * ldc_max))));
                             float * scores_strip = K.dsa_scores;

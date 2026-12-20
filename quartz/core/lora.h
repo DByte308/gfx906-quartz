@@ -126,17 +126,27 @@ struct lora_pair {
 struct lora_file {
     qz_gguf g;
     std::string path_str;
+    FILE * fp = nullptr;
     float alpha = 0.0f;   // 0 means use rank (alpha / r = 1.0)
     float user_scale = 1.0f;
+    mutable int n_errors = 0;
     std::unordered_map<std::string, int64_t> a_idx, b_idx;
+
+    ~lora_file() { if (fp) { fclose(fp); fp = nullptr; } }
 
     bool open(const char * path, float scale) {
         if (!path || !g.open(path)) {
             fprintf(stderr, "quartz_lora: cannot open %s\n", path ? path : "(null)");
             return false;
         }
+        fp = fopen(path, "rb");
+        if (!fp) {
+            fprintf(stderr, "quartz_lora: cannot open %s for tensor read\n", path);
+            return false;
+        }
         path_str = path;
         user_scale = scale;
+        n_errors = 0;
         alpha = g.f32("adapter.lora.alpha", 0.0f);
         const int64_t nt = gguf_get_n_tensors(g.ctx);
         for (int64_t i = 0; i < nt; ++i) {
@@ -156,14 +166,13 @@ struct lora_file {
     }
 
     bool read_as_f16(int64_t ti, std::vector<__half> & out) const {
+        if (!fp) return false;
         const int64_t * ne = gguf_get_tensor_ne(g.ctx, ti);
         const ggml_type type = gguf_get_tensor_type(g.ctx, ti);
         const size_t nel = (size_t) ne[0] * (size_t) (ne[1] > 0 ? ne[1] : 1);
         out.resize(nel);
-        FILE * fp = fopen(path_str.c_str(), "rb");
-        if (!fp) return false;
         const uint64_t off = gguf_get_data_offset(g.ctx) + gguf_get_tensor_offset(g.ctx, ti);
-        if (fseeko(fp, (off_t) off, SEEK_SET) != 0) { fclose(fp); return false; }
+        if (fseeko(fp, (off_t) off, SEEK_SET) != 0) return false;
         bool ok = false;
         if (type == GGML_TYPE_F16) {
             ok = (fread(out.data(), sizeof(__half), nel, fp) == nel);
@@ -181,8 +190,11 @@ struct lora_file {
                     out[i] = __float2half(f);
                 }
             }
+        } else {
+            fprintf(stderr, "quartz_lora: unsupported tensor dtype %d for %s (expected F16/F32/BF16)\n",
+                    (int) type, gguf_get_tensor_name(g.ctx, ti));
+            return false;
         }
-        fclose(fp);
         return ok;
     }
 
@@ -199,6 +211,7 @@ struct lora_file {
         const int R_b = (int) neb[0], N_full = (int) neb[1];
         if (R <= 0 || R > MAX_RANK || R != R_b) {
             fprintf(stderr, "quartz_lora: bad rank for %s (R=%d, R_b=%d, max=%d)\n", base_name.c_str(), R, R_b, MAX_RANK);
+            ++n_errors;
             return false;
         }
         const int K_loc = (mode == SLICE_ROW) ? loc_dim : K_full;
@@ -206,10 +219,14 @@ struct lora_file {
         if (K_loc != expect_K_loc || N_loc != expect_N_loc) {
             fprintf(stderr, "quartz_lora: shape mismatch for %s (got %dx%d, expected %dx%d)\n",
                     base_name.c_str(), K_loc, N_loc, expect_K_loc, expect_N_loc);
+            ++n_errors;
             return false;
         }
         std::vector<__half> a_full, b_full;
-        if (!read_as_f16(ia->second, a_full) || !read_as_f16(ib->second, b_full)) return false;
+        if (!read_as_f16(ia->second, a_full) || !read_as_f16(ib->second, b_full)) {
+            ++n_errors;
+            return false;
+        }
 
         std::vector<__half> a_loc((size_t) R * K_loc);
         if (mode == SLICE_ROW) {
@@ -233,12 +250,14 @@ struct lora_file {
                 qz_dmalloc(&dB, b_loc.size() * sizeof(__half), "lora_b") != hipSuccess) {
                 if (dA) (void) qz_dfree(dA);
                 if (dB) (void) qz_dfree(dB);
+                ++n_errors;
                 return false;
             }
         }
         if (hipMemcpy(dA, a_loc.data(), a_loc.size() * sizeof(__half), hipMemcpyHostToDevice) != hipSuccess ||
             hipMemcpy(dB, b_loc.data(), b_loc.size() * sizeof(__half), hipMemcpyHostToDevice) != hipSuccess) {
             (void) qz_dfree(dA); (void) qz_dfree(dB);
+            ++n_errors;
             return false;
         }
         allocs.push_back(dA);
