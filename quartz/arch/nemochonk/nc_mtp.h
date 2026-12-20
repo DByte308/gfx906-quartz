@@ -695,12 +695,14 @@ __global__ __launch_bounds__(256, 4) void k_nc_ver_dsa_score(
         float * __restrict__ scores,        // [T][stride]
         uint32_t * __restrict__ g_buf,      // [T][8196] (hist1 at +0)
         const int32_t * __restrict__ p0_d,
-        int stride) {
+        int stride,
+        int kv_rank = 0, int kv_tp = 1) {
     __shared__ int4  s_qv[T][4][8]; // <= 2 KB LDS -> 0 VGPR spills!
     __shared__ float s_qsc[T][4];
     __shared__ float s_wt[T][4];
-    const int p0 = *p0_d;
-    const int max_pos = p0 + T - 1;
+    const int gp0 = *p0_d;
+    const int gmax = gp0 + T - 1;
+    const int max_pos = (kv_tp > 1) ? ((gmax >= kv_rank) ? ((gmax - kv_rank) / kv_tp) : -1) : gmax;
     const int tid = threadIdx.x, lane = tid & 63, sub = lane & 7;
     // First T*4*8 threads (<= 128 threads) quantize iq[T][4][128] once into LDS
     if (tid < T * 4 * 8) {
@@ -728,7 +730,9 @@ __global__ __launch_bounds__(256, 4) void k_nc_ver_dsa_score(
         const float ksc = ikc_qs[p];
         #pragma unroll
         for (int t = 0; t < T; ++t) {
-            if (p <= p0 + t) {
+            const int gt = gp0 + t;
+            const int pt_max = (kv_tp > 1) ? ((gt >= kv_rank) ? ((gt - kv_rank) / kv_tp) : -1) : gt;
+            if (p <= pt_max) {
                 int32_t d0 = nc_dg_sdot4_16(s_qv[t][0][sub], kv);
                 int32_t d1 = nc_dg_sdot4_16(s_qv[t][1][sub], kv);
                 int32_t d2 = nc_dg_sdot4_16(s_qv[t][2][sub], kv);
@@ -799,9 +803,11 @@ __global__ __launch_bounds__(256, 4) void k_nc_ver_dsa_topk_p2(
         int32_t * __restrict__ sel_idx,    // [T][top_k]
         uint32_t * __restrict__ g_buf,     // [T][8196]
         const int32_t * __restrict__ p0_d,
-        int stride, int top_k) {
+        int stride, int top_k,
+        int kv_rank = 0, int kv_tp = 1) {
     const int t = blockIdx.y;
-    const int n = *p0_d + t + 1;
+    const int gt = *p0_d + t;
+    const int n = (kv_tp > 1) ? ((gt >= kv_rank) ? ((gt - kv_rank) / kv_tp + 1) : 0) : (gt + 1);
     const int gid = (int) blockIdx.x * 256 + threadIdx.x;
     const int gstr = (int) gridDim.x * 256;
     int32_t * sel = sel_idx + (size_t) t * top_k;
@@ -832,9 +838,11 @@ __global__ __launch_bounds__(256, 4) void k_nc_ver_dsa_topk_p3(
         int32_t * __restrict__ sel_idx,    // [T][top_k]
         uint32_t * __restrict__ g_buf,     // [T][8196]
         const int32_t * __restrict__ p0_d,
-        int stride, int top_k, int pass) {
+        int stride, int top_k, int pass,
+        int kv_rank = 0, int kv_tp = 1) {
     const int t = blockIdx.y;
-    const int n = *p0_d + t + 1;
+    const int gt = *p0_d + t;
+    const int n = (kv_tp > 1) ? ((gt >= kv_rank) ? ((gt - kv_rank) / kv_tp + 1) : 0) : (gt + 1);
     uint32_t * meta = g_buf + (size_t) t * 8196 + 8192;
     if (n <= top_k || meta[1] == 0u || meta[3] >= (uint32_t) top_k) return;
     const float * sc = scores + (size_t) t * stride;
@@ -864,14 +872,17 @@ __global__ __launch_bounds__(256, 4) void k_nc_ver_mqa_splitk_part(
         const int32_t * __restrict__ sel,   // [T][top_k]
         float * __restrict__ part,          // [T][h_loc][15][258]
         const int32_t * __restrict__ p0_d,
-        int h_loc, int top_k) {
+        int h_loc, int top_k,
+        int kv_rank = 0, int kv_tp = 1) {
     __shared__ float sm[4], sl[4], sa[4][4][64];
     const int h = blockIdx.x, s = blockIdx.y, t = blockIdx.z;
     const int tid = threadIdx.x, wave = tid >> 6, lane = tid & 63;
-    const int pos = *p0_d + t;
-    const int chunk = (top_k + NC_MQA_SPLITK - 1) / NC_MQA_SPLITK;
+    const int gpos = *p0_d + t;
+    const int pos = (kv_tp > 1) ? ((gpos >= kv_rank) ? ((gpos - kv_rank) / kv_tp) : -1) : gpos;
+    const int n_tot = sel ? top_k : (pos + 1);
+    const int chunk = (n_tot + NC_MQA_SPLITK - 1) / NC_MQA_SPLITK;
     const int i0 = s * chunk;
-    const int i1 = (i0 + chunk < top_k) ? (i0 + chunk) : top_k;
+    const int i1 = (i0 + chunk < n_tot) ? (i0 + chunk) : n_tot;
     const float4 qv = ((const float4 *) (Q + (size_t) (t * h_loc + h) * 256))[lane];
     float am = fmaxf(fmaxf(fabsf(qv.x), fabsf(qv.y)), fmaxf(fabsf(qv.z), fabsf(qv.w)));
     #pragma unroll
@@ -879,13 +890,13 @@ __global__ __launch_bounds__(256, 4) void k_nc_ver_mqa_splitk_part(
     const float q_sc = (am / 127.0f) * (0.0625f * NC_LOG2E);
     const float q_id = am > 0.0f ? (127.0f / am) : 0.0f;
     const int32_t q_pack = nc_dg_pack4_i8(qv, q_id);
-    const int32_t * srow = sel + (size_t) t * top_k;
+    const int32_t * srow = sel ? (sel + (size_t) t * top_k) : nullptr;
     float m_max = -1e30f, l_sum = 0.0f;
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
     int i_cur = i0 + wave;
     int p_cur = -1;
     while (i_cur < i1) {
-        int p = srow[i_cur];
+        int p = srow ? srow[i_cur] : i_cur;
         if (p >= 0 && p <= pos) { p_cur = p; break; }
         i_cur += 4;
     }
@@ -897,7 +908,7 @@ __global__ __launch_bounds__(256, 4) void k_nc_ver_mqa_splitk_part(
             int i_nxt = i_cur + 4;
             int p_nxt = -1;
             while (i_nxt < i1) {
-                int p = srow[i_nxt];
+                int p = srow ? srow[i_nxt] : i_nxt;
                 if (p >= 0 && p <= pos) { p_nxt = p; break; }
                 i_nxt += 4;
             }

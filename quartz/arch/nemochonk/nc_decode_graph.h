@@ -1714,8 +1714,10 @@ __global__ __launch_bounds__(256, 4) void k_nc_dec_dsa_score_m1(
         float * __restrict__ scores,        // [max_ctx]
         uint32_t * __restrict__ g_hist,     // [4096] pre-zeroed coarse histogram
         const int32_t * __restrict__ p0_d,
-        int pos_off = 0) {
-    const int pos = *p0_d + pos_off;
+        int pos_off = 0,
+        int kv_rank = 0, int kv_tp = 1) {
+    const int gpos = *p0_d + pos_off;
+    const int pos = (kv_tp > 1) ? ((gpos >= kv_rank) ? ((gpos - kv_rank) / kv_tp) : -1) : gpos;
     const int tid = threadIdx.x, lane = tid & 63, sub = lane & 7;
     const int n_keys = (int) gridDim.x * 32;
     const int k_id = (int) blockIdx.x * 32 + (tid >> 3);
@@ -1818,8 +1820,10 @@ __global__ __launch_bounds__(256, 4) void k_nc_dec_dsa_topk_p2(
         uint32_t * __restrict__ meta,
         const int32_t * __restrict__ p0_d,
         int top_k,
-        int pos_off = 0) {
-    const int n = *p0_d + pos_off + 1;
+        int pos_off = 0,
+        int kv_rank = 0, int kv_tp = 1) {
+    const int gpos = *p0_d + pos_off;
+    const int n = (kv_tp > 1) ? ((gpos >= kv_rank) ? ((gpos - kv_rank) / kv_tp + 1) : 0) : (gpos + 1);
     const int gid = (int) blockIdx.x * 256 + threadIdx.x;
     const int stride = (int) gridDim.x * 256;
     if (n <= top_k) {
@@ -1847,8 +1851,10 @@ __global__ __launch_bounds__(256, 4) void k_nc_dec_dsa_topk_p3(
         const int32_t * __restrict__ p0_d,
         int top_k,
         int pass, // 0 = strictly > cut2, 1 = == cut2 ties
-        int pos_off = 0) {
-    const int n = *p0_d + pos_off + 1;
+        int pos_off = 0,
+        int kv_rank = 0, int kv_tp = 1) {
+    const int gpos = *p0_d + pos_off;
+    const int n = (kv_tp > 1) ? ((gpos >= kv_rank) ? ((gpos - kv_rank) / kv_tp + 1) : 0) : (gpos + 1);
     if (n <= top_k || meta[1] == 0u || meta[3] >= (uint32_t) top_k) return;
     const uint32_t cut1 = meta[0], cut2 = meta[2];
     const int gid = (int) blockIdx.x * 256 + threadIdx.x;
@@ -1880,14 +1886,17 @@ __global__ __launch_bounds__(256, 4) void k_nc_dec_mqa_splitk_part(
         float * __restrict__ part,
         const int32_t * __restrict__ p0_d,
         int top_k,
-        int pos_off = 0) {
+        int pos_off = 0,
+        int kv_rank = 0, int kv_tp = 1) {
     __shared__ float sm[4], sl[4], sa[4][4][64];
     const int h = blockIdx.x, s = blockIdx.y;
     const int tid = threadIdx.x, wave = tid >> 6, lane = tid & 63;
-    const int pos = *p0_d + pos_off;
-    const int chunk = (top_k + NC_MQA_SPLITK - 1) / NC_MQA_SPLITK;
+    const int gpos = *p0_d + pos_off;
+    const int pos = (kv_tp > 1) ? ((gpos >= kv_rank) ? ((gpos - kv_rank) / kv_tp) : -1) : gpos;
+    const int n_tot = dsa_sel ? top_k : (pos + 1);
+    const int chunk = (n_tot + NC_MQA_SPLITK - 1) / NC_MQA_SPLITK;
     const int i0 = s * chunk;
-    const int i1 = (i0 + chunk < top_k) ? (i0 + chunk) : top_k;
+    const int i1 = (i0 + chunk < n_tot) ? (i0 + chunk) : n_tot;
     // Quantize 256-dim Q once per wave (4 contiguous dims per lane -> 1 int32 q_pack); fold LOG2E into q_sc!
     const float4 qv = ((const float4 *) (Q + (size_t) h * 256))[lane];
     float am = fmaxf(fmaxf(fabsf(qv.x), fabsf(qv.y)), fmaxf(fabsf(qv.z), fabsf(qv.w)));
@@ -1902,7 +1911,7 @@ __global__ __launch_bounds__(256, 4) void k_nc_dec_mqa_splitk_part(
     int i_cur = i0 + wave;
     int t_cur = -1;
     while (i_cur < i1) {
-        int t = dsa_sel[i_cur];
+        int t = dsa_sel ? dsa_sel[i_cur] : i_cur;
         if (t >= 0 && t <= pos) { t_cur = t; break; }
         i_cur += 4;
     }
@@ -1914,7 +1923,7 @@ __global__ __launch_bounds__(256, 4) void k_nc_dec_mqa_splitk_part(
             int i_nxt = i_cur + 4;
             int t_nxt = -1;
             while (i_nxt < i1) {
-                int t = dsa_sel[i_nxt];
+                int t = dsa_sel ? dsa_sel[i_nxt] : i_nxt;
                 if (t >= 0 && t <= pos) { t_nxt = t; break; }
                 i_nxt += 4;
             }
@@ -2001,6 +2010,138 @@ __global__ __launch_bounds__(256, 4) void k_nc_dec_mqa_splitk_red_q8(
     const int idx = h * 256 + off;
     aq_att[idx] = (int8_t) (iv < -127 ? -127 : (iv > 127 ? 127 : iv));
     if ((lane & 31) == 0) as_att[idx >> 5] = d;
+}
+
+// 22f. Sequence-Parallel KV Decode/MTP: All-Gather Q[T][4][256] -> sp_q[T][16][256] across 4 GPUs w/ 2-hop P2P barrier!
+//      Grid: <<<1, 256>>>
+__global__ __launch_bounds__(256) void k_nc_sp_q_ag_dec(
+        const float * __restrict__ Q_loc,   // [T][4][256]
+        float * __restrict__ dst0,          // [T][16][256] on card 0
+        float * __restrict__ dst1,          // [T][16][256] on card 1
+        float * __restrict__ dst2,          // [T][16][256] on card 2
+        float * __restrict__ dst3,          // [T][16][256] on card 3
+        uint32_t * __restrict__ my_f0, uint32_t * __restrict__ my_f1,
+        uint32_t * __restrict__ p1_f0, uint32_t * __restrict__ p2_f1,
+        const uint32_t * __restrict__ base_d, uint32_t seq_off,
+        int rank, int T) {
+    const int tid = threadIdx.x;
+    const uint32_t seq = (base_d ? *base_d : 0u) + seq_off;
+    const int tot4 = T * 4 * 64;
+    for (int i = tid; i < tot4; i += 256) {
+        const int t = i >> 8;
+        const int hl = (i >> 6) & 3;
+        const int c4 = i & 63;
+        const float4 v = ((const float4 *) (Q_loc + (size_t) (t * 4 + hl) * 256))[c4];
+        const size_t off = (size_t) (t * 16 + rank * 4 + hl) * 64 + c4;
+        ((float4 *) dst0)[off] = v;
+        ((float4 *) dst1)[off] = v;
+        ((float4 *) dst2)[off] = v;
+        ((float4 *) dst3)[off] = v;
+    }
+    __threadfence_system();
+    __syncthreads();
+    if (tid == 0) {
+        __hip_atomic_store(p1_f0, seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        while (__hip_atomic_load(my_f0, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < seq)
+            __builtin_amdgcn_s_sleep(0);
+        __hip_atomic_store(p2_f1, seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        while (__hip_atomic_load(my_f1, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < seq)
+            __builtin_amdgcn_s_sleep(0);
+    }
+    __syncthreads();
+    __builtin_amdgcn_buffer_wbinvl1();
+}
+
+// 22g. Sequence-Parallel KV Decode/MTP: Reduce 15 split-K partials -> PUSH (PCIe write, 0 remote reads!) (gm, gl, O[256]) to owning card `h>>2`'s sp_oml[rank][T][4][258]
+//      Grid: <<<dim3(16, T), 256>>>
+__global__ __launch_bounds__(256, 4) void k_nc_sp_splitk_red_oml_dec(
+        const float * __restrict__ part,    // [T][16][15][258]
+        float * __restrict__ dst0,          // [4][T][4][258] on card 0 (uncached!)
+        float * __restrict__ dst1,          // [4][T][4][258] on card 1 (uncached!)
+        float * __restrict__ dst2,          // [4][T][4][258] on card 2 (uncached!)
+        float * __restrict__ dst3,          // [4][T][4][258] on card 3 (uncached!)
+        int rank, int T) {
+    __shared__ float s_w[NC_MQA_SPLITK], s_gm, s_gl;
+    const int h = blockIdx.x, t = blockIdx.y;
+    const int tid = threadIdx.x;
+    const float * ph = part + (size_t) (t * 16 + h) * NC_MQA_SPLITK * 258;
+    if (tid == 0) {
+        float gm = -1e30f;
+        #pragma unroll
+        for (int s = 0; s < NC_MQA_SPLITK; ++s) { const float m = ph[s * 258]; if (m > gm) gm = m; }
+        float gl = 0.0f;
+        #pragma unroll
+        for (int s = 0; s < NC_MQA_SPLITK; ++s) {
+            const float l = ph[s * 258 + 1];
+            const float w = (l > 0.0f) ? exp2f(ph[s * 258] - gm) : 0.0f;
+            s_w[s] = w;
+            gl += l * w;
+        }
+        s_gm = gm; s_gl = gl;
+    }
+    __syncthreads();
+    float acc = 0.0f;
+    #pragma unroll
+    for (int s = 0; s < NC_MQA_SPLITK; ++s) acc += ph[s * 258 + 2 + tid] * s_w[s];
+    const int owner = h >> 2;
+    float * dbase = (owner == 0) ? dst0 : (owner == 1) ? dst1 : (owner == 2) ? dst2 : dst3;
+    float * dst = dbase + (size_t) ((rank * T + t) * 4 + (h & 3)) * 258;
+    if (tid == 0) { dst[0] = s_gm; dst[1] = s_gl; }
+    dst[2 + tid] = acc;
+}
+
+// 22h. Sequence-Parallel KV Decode/MTP: 2-hop P2P barrier + 100% LOCAL exact online-softmax merge across 4 ranks + Q8 quant -> aq_att/as_att!
+//      Grid: <<<1, 256>>>
+__global__ __launch_bounds__(256) void k_nc_sp_mqa_merge_q8_dec(
+        const float * __restrict__ sp_oml,  // local [4][T][4][258] (uncached!)
+        int8_t * __restrict__ aq_att,       // [T][4*256]
+        float * __restrict__ as_att,        // [T][4*8]
+        uint32_t * __restrict__ my_f0, uint32_t * __restrict__ my_f1,
+        uint32_t * __restrict__ p1_f0, uint32_t * __restrict__ p2_f1,
+        const uint32_t * __restrict__ base_d, uint32_t seq_off,
+        int T) {
+    const int tid = threadIdx.x;
+    const uint32_t seq = (base_d ? *base_d : 0u) + seq_off;
+    __threadfence_system();
+    __syncthreads();
+    if (tid == 0) {
+        __hip_atomic_store(p1_f0, seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        while (__hip_atomic_load(my_f0, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < seq)
+            __builtin_amdgcn_s_sleep(0);
+        __hip_atomic_store(p2_f1, seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        while (__hip_atomic_load(my_f1, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < seq)
+            __builtin_amdgcn_s_sleep(0);
+    }
+    __syncthreads();
+    __builtin_amdgcn_buffer_wbinvl1();
+
+    for (int t = 0; t < T; ++t) {
+        #pragma unroll
+        for (int hl = 0; hl < 4; ++hl) {
+            const float * p0 = sp_oml + (size_t) ((0 * T + t) * 4 + hl) * 258;
+            const float * p1 = sp_oml + (size_t) ((1 * T + t) * 4 + hl) * 258;
+            const float * p2 = sp_oml + (size_t) ((2 * T + t) * 4 + hl) * 258;
+            const float * p3 = sp_oml + (size_t) ((3 * T + t) * 4 + hl) * 258;
+            const float m0 = p0[0], l0 = p0[1];
+            const float m1 = p1[0], l1 = p1[1];
+            const float m2 = p2[0], l2 = p2[1];
+            const float m3 = p3[0], l3 = p3[1];
+            const float gm = fmaxf(fmaxf(m0, m1), fmaxf(m2, m3));
+            const float w0 = (l0 > 0.0f) ? exp2f(m0 - gm) : 0.0f;
+            const float w1 = (l1 > 0.0f) ? exp2f(m1 - gm) : 0.0f;
+            const float w2 = (l2 > 0.0f) ? exp2f(m2 - gm) : 0.0f;
+            const float w3 = (l3 > 0.0f) ? exp2f(m3 - gm) : 0.0f;
+            const float gl = l0 * w0 + l1 * w1 + l2 * w2 + l3 * w3;
+            const float inv_l = (gl > 0.0f) ? (1.0f / gl) : 0.0f;
+            const float val = (p0[2 + tid] * w0 + p1[2 + tid] * w1 + p2[2 + tid] * w2 + p3[2 + tid] * w3) * inv_l;
+            const float am = nc_amax32(fabsf(val));
+            const float d = am / 127.0f, id = am > 0.0f ? (127.0f / am) : 0.0f;
+            int iv = __float2int_rn(val * id);
+            const int idx = (t * 4 + hl) * 256 + tid;
+            aq_att[idx] = (int8_t) (iv < -127 ? -127 : (iv > 127 ? 127 : iv));
+            if ((tid & 31) == 0) as_att[idx >> 5] = d;
+        }
+    }
 }
 
 // 23. FUSED 4-wave split-T Attention decode: layernorm(idx_k) + kv_store + dense/sparse QSA MQA attention + Q8 quant!
