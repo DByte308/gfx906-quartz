@@ -40,7 +40,7 @@ inline void seed_nextn(engine_card & k, const hparams & hp, const int * ids, int
     project(l.k, b->key);
     project(l.v, b->value);
     project(l.index_k, b->index_key);
-    ref_layer_norm<<<n,WAVE>>>(b->index_key, b->read, IDX_DIM, hp.ln_eps, l.k_norm, l.k_bias, LD);
+    ref_decode_layer_norm<<<n,WAVE>>>(b->index_key, b->read, IDX_DIM, hp.ln_eps, l.k_norm, l.k_bias, LD);
     dsa_store<<<n,HD>>>(l.cache, start, b);
 
     // At a fused last chunk the live snapshot describes P-1. Core

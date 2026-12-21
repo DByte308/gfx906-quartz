@@ -141,17 +141,37 @@ __global__ void ref_matvec(q8_matrix w, const q8_input * a, float * y,
     }
 }
 
+// Decode GDP norm: wave-strided FP64 sum of FP32 squares, XOR 32..1.
+__global__ void ref_decode_wave_norm(const float * x, float * y, int n, float eps, const float * weight,
+                                     int src_stride = 0, int dst_stride = 0) {
+    static_assert(order::decode_norm == order::kind::tree_f64);
+    x += blockIdx.y*src_stride;
+    y += blockIdx.y*dst_stride;
+    const int base = blockIdx.x * n;
+    double ss = 0.0;
+    for (int i = threadIdx.x; i < n; i += WAVE) {
+        const float v = x[base + i];
+        ss += double(v * v);
+    }
+    for (int d = WAVE/2; d; d /= 2) ss += __shfl_xor(ss, d, WAVE);
+    const float scale = 1.f / sqrtf(float(ss / n) + (weight ? eps : eps / n));
+    for (int i = threadIdx.x; i < n; i += WAVE) {
+        const int j = base + i;
+        y[j] = (x[j] * scale) * (weight ? weight[j] : 1.f / sqrtf(float(n)));
+    }
+}
+
 // Emulate four waves with one. Keep the reference independent of the
 // fast path's workgroup reduction and fused HC read.
 __global__ void ref_decode_norm(const float * x, float * out, int n, float eps, const float * weight,
                                 int stride = 0) {
+    static_assert(order::decode_rms == order::kind::tree_f64 && order::decode_rms_threads == 4*WAVE);
     x += blockIdx.x*stride;
     out += blockIdx.x*stride;
-    static_assert(order::decode_rms_threads == 4*WAVE);
     double part[4] = {};
     for (int w = 0; w < 4; ++w) {
         for (int i = w*WAVE+threadIdx.x; i < n; i += order::decode_rms_threads)
-            part[w] += x[i]*x[i];
+            part[w] += double(x[i]*x[i]);
         for (int d = WAVE/2; d; d /= 2) part[w] += __shfl_xor(part[w], d, WAVE);
     }
     const double sum = (part[0]+part[2])+(part[1]+part[3]);
@@ -448,6 +468,33 @@ __global__ void ref_layer_norm(const float * x, float * y, int n, float eps,
         y[i] = ((x[i] - mean) * scale) * weight[i] + bias[i];
 }
 
+// Decode indexer LayerNorm: 4-wave stride-256 FP64 tree for mean and variance,
+// matching cycle/verify/draft layer_norm() bit for bit.
+__global__ void ref_decode_layer_norm(const float * x, float * y, int n, float eps,
+                                      const float * weight, const float * bias, int stride = 0) {
+    static_assert(order::decode_layer_norm == order::kind::tree_f64 && order::decode_rms_threads == 4*WAVE);
+    x += blockIdx.x * stride;
+    y += blockIdx.x * stride;
+    double part[4] = {};
+    for (int w = 0; w < 4; ++w) {
+        for (int i = w*WAVE + threadIdx.x; i < n; i += order::decode_rms_threads)
+            part[w] += double(x[i]);
+        for (int d = WAVE/2; d; d /= 2) part[w] += __shfl_xor(part[w], d, WAVE);
+    }
+    const float mean = float((part[0]+part[2])+(part[1]+part[3])) / n;
+    double sp[4] = {};
+    for (int w = 0; w < 4; ++w) {
+        for (int i = w*WAVE + threadIdx.x; i < n; i += order::decode_rms_threads) {
+            const float v = x[i] - mean;
+            sp[w] += double(v * v);
+        }
+        for (int d = WAVE/2; d; d /= 2) sp[w] += __shfl_xor(sp[w], d, WAVE);
+    }
+    const float scale = 1.f / sqrtf(float(((sp[0]+sp[2])+(sp[1]+sp[3])) / n) + eps);
+    for (int i = threadIdx.x; i < n; i += WAVE)
+        y[i] = ((x[i] - mean) * scale) * weight[i] + bias[i];
+}
+
 // CPU ggml_vec_dot_f32: 32 stride-32 FMA partials, then these offsets.
 // Used for both the router and the indexer (including widened FP16 keys).
 __device__ inline float ref_f32_dot_sum(float dot) {
@@ -478,20 +525,67 @@ __global__ void ref_f32_project(W w, const float * x, float * y, float scale,
     }
 }
 
-// One group per visible position. As in ggml_lightning_indexer, apply
-// ReLU, multiply by the prescaled weight, then add in ascending head
-// order without contraction. All visible positions have a zero mask.
+typedef _Float16 m5_h2 __attribute__((ext_vector_type(2)));
+__device__ __forceinline__ m5_h2 m5_to_h2(unsigned int u) { return __builtin_bit_cast(m5_h2, u); }
+
+static constexpr int FLASH_TP = 32;
+static constexpr int FLASH_TILES_PER_SPLIT = 2; // 64 keys per split, independent of T
+static constexpr int FLASH_MAX_SPLITS = INDEX_K / (FLASH_TP * FLASH_TILES_PER_SPLIT); // 32
+static constexpr int FLASH_PART_STRIDE = HD + 2; // 256 acc + m + l
+
+// Fixed FMA polynomial exp2(x) for x <= 0 (range reduction + ldexp), bit-identical
+// across cycle, verify, draft, R1, and CPU. Returns 0 for x <= -125 or NaN.
+__host__ __device__ __forceinline__ float m5_exp2_f32(float x) {
+    const bool ok = x > -125.f;
+    const float xc = ok ? x : 0.f;
+    const float n = nearbyintf(xc);
+    const float f = xc - n;
+#ifdef __HIP_DEVICE_COMPILE__
+    auto lit = [](uint32_t u) { float v; asm volatile("s_mov_b32 %0, %1" : "=s"(v) : "i"(u)); return v; };
+    float p = lit(0x39222002u);
+    p = fmaf(p, f, lit(0x3aaf844bu));
+    p = fmaf(p, f, lit(0x3c1d950eu));
+    p = fmaf(p, f, lit(0x3d6357b6u));
+    p = fmaf(p, f, lit(0x3e75fdf0u));
+    p = fmaf(p, f, lit(0x3f317218u));
+#else
+    float p = 0x1.444004p-13f;
+    p = fmaf(p, f, 0x1.5f0896p-10f);
+    p = fmaf(p, f, 0x1.3b2a1cp-7f);
+    p = fmaf(p, f, 0x1.c6af6cp-5f);
+    p = fmaf(p, f, 0x1.ebfbe0p-3f);
+    p = fmaf(p, f, 0x1.62e430p-1f);
+#endif
+    p = fmaf(p, f, 1.f);
+    const int k = int(n);
+    const uint32_t bits = uint32_t(k + 127) << 23;
+    float scale;
+    __builtin_memcpy(&scale, &bits, sizeof(scale));
+    return ok ? (p * scale) : 0.f;
+}
+
+// One 16-lane group per visible position, matching cycle_grid::index() bit for bit
+// (order::decode_index = kind::dot2_f16): FP16 query + FP16 key via 4 v_dot2_f32_f16,
+// XOR 8,4,2,1 reduction, ReLU * weight summed in ascending head order.
 __global__ void ref_index_scores(ref_kv cache, const float * q, const float * w, float * scores) {
-    static_assert(order::cpu<order::index_dot, order::index_sum>);
-    const int t = blockIdx.x;
-    float score = 0;
+    static_assert(order::decode_index == order::kind::dot2_f16 && IDX_DIM == 128);
+    const int t = blockIdx.x, lane = threadIdx.x;
+    const uint32_t * kp = reinterpret_cast<const uint32_t *>(cache.index[cache.phys(t)] + lane * 8);
+    float score = 0.f;
+    #pragma unroll 1
     for (int h = 0; h < IDX_HEADS; ++h) {
-        float dot = 0;
-        for (int i = threadIdx.x; i < IDX_DIM; i += 32)
-            dot = fmaf(q[h * IDX_DIM + i], __half2float(cache.index[cache.phys(t)][i]), dot);
-        score += fmaxf(ref_f32_dot_sum(dot), 0.f) * w[h];
+        const float * qh = q + h * IDX_DIM + lane * 8;
+        float d = 0.f;
+        #pragma unroll 1
+        for (int u = 0; u < 4; ++u) {
+            const __half h0 = __float2half(qh[2 * u]), h1 = __float2half(qh[2 * u + 1]);
+            const m5_h2 q2 = m5_to_h2(uint32_t(__half_as_ushort(h0)) | (uint32_t(__half_as_ushort(h1)) << 16));
+            d = __builtin_amdgcn_fdot2(q2, m5_to_h2(kp[u]), d, false);
+        }
+        for (int s = 8; s; s >>= 1) d += __shfl_xor(d, s);
+        score += fmaxf(d, 0.f) * w[h];
     }
-    if (!threadIdx.x) scores[t] = score + 0.f;
+    if (!lane) scores[t] = score + 0.f;
 }
 
 __device__ inline uint32_t ref_index_key(float score) {
@@ -518,16 +612,13 @@ __global__ void ref_index_select(const float * scores, int n, int32_t * ids, uin
         cutoff |= uint32_t(byte) << shift;
         mask |= 255u << shift;
     }
-    int at = 0;
+    int at = 0, rem = rank;
     for (int t = 0; t < n; ++t) {
-        keep[t] = ref_index_key(scores[t]) > cutoff;
-        if (keep[t]) ids[at++] = t;
-    }
-    for (int t = 0; t < n && at < INDEX_K; ++t) {
-        if (ref_index_key(scores[t]) == cutoff) {
-            keep[t] = 1;
-            ids[at++] = t;
-        }
+        const uint32_t key = ref_index_key(scores[t]);
+        const bool live = key > cutoff || (key == cutoff && rem > 0);
+        if (key == cutoff && rem > 0) --rem;
+        keep[t] = live;
+        if (live) ids[at++] = t;
     }
 }
 
@@ -582,6 +673,120 @@ __global__ void ref_attend(ref_kv cache, const float * prob, int n, float * out)
         dot = fmaf(__half2float(cache.value[cache.phys(t)][j]), prob[h * n + t], dot);
     dot = ref_half_dot_sum(dot);
     if (!threadIdx.x) out[h * HD + j] = dot;
+}
+
+// R1 reference for Qwen4-style split-K flash attention (order::decode_attention = kind::flash_f16).
+// Bit-identical to cycle_grid::attention(): 32-key tiles, 64-key splits, FP16 v_dot2 QK/V,
+// m5_exp2_f32 online softmax + FP16 probs, and ascending combine.
+__global__ void ref_flash_split(ref_kv cache, const float * q, const int32_t * sel, int n, float * partials) {
+    static_assert(order::decode_attention == order::kind::flash_f16 && HD == 256);
+    constexpr float SC = 0.0625f * 1.4426950408889634f;
+    constexpr float FBIG = -1e30f;
+    const int sp = blockIdx.x, h = blockIdx.y, lane = threadIdx.x;
+    const bool sparse = n > INDEX_K;
+    const int count = sparse ? INDEX_K : n;
+    const int ntiles = (count + FLASH_TP - 1) / FLASH_TP;
+    const int tl0 = sp * FLASH_TILES_PER_SPLIT;
+    const int tl1 = min(ntiles, tl0 + FLASH_TILES_PER_SPLIT);
+    const float * qr = q + h * HD;
+
+    __shared__ __half pw[FLASH_TP];
+    float m_run = FBIG, l_ln = 0.f;
+    float ac[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+
+    for (int tl = tl0; tl < tl1; ++tl) {
+        const int ki = tl * FLASH_TP + lane;
+        const int phys = cache.phys(sparse ? sel[min(ki, count - 1)] : min(ki, count - 1));
+        const __half * kr = cache.key[phys];
+        float s0 = 0.f, s1 = 0.f;
+        for (int c = 0; c < 32; ++c) {
+            const uint4 k4 = *reinterpret_cast<const uint4 *>(kr + c * 8);
+            const float4 q0 = *reinterpret_cast<const float4 *>(qr + c * 8);
+            const float4 q1 = *reinterpret_cast<const float4 *>(qr + c * 8 + 4);
+            const __half2 qh0 = __float22half2_rn(make_float2(q0.x, q0.y));
+            const __half2 qh1 = __float22half2_rn(make_float2(q0.z, q0.w));
+            const __half2 qh2 = __float22half2_rn(make_float2(q1.x, q1.y));
+            const __half2 qh3 = __float22half2_rn(make_float2(q1.z, q1.w));
+            s0 = __builtin_amdgcn_fdot2(__builtin_bit_cast(m5_h2, qh0), m5_to_h2(k4.x), s0, false);
+            s1 = __builtin_amdgcn_fdot2(__builtin_bit_cast(m5_h2, qh1), m5_to_h2(k4.y), s1, false);
+            s0 = __builtin_amdgcn_fdot2(__builtin_bit_cast(m5_h2, qh2), m5_to_h2(k4.z), s0, false);
+            s1 = __builtin_amdgcn_fdot2(__builtin_bit_cast(m5_h2, qh3), m5_to_h2(k4.w), s1, false);
+        }
+        const float s = (ki < count) ? (s0 + s1) * SC : FBIG;
+        float mt = s;
+        #pragma unroll
+        for (int d = 16; d; d >>= 1) mt = fmaxf(mt, __shfl_xor(mt, d, 32));
+        const float mn = fmaxf(m_run, mt);
+        if (mn > FBIG) {
+            const float al = m5_exp2_f32(m_run - mn);
+            const __half ph = __float2half(s > FBIG ? m5_exp2_f32(s - mn) : 0.f);
+            l_ln = l_ln * al + __half2float(ph);
+            pw[lane] = ph;
+            if (al != 1.f) {
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) ac[i] *= al;
+            }
+            m_run = mn;
+        } else {
+            pw[lane] = __float2half(0.f);
+        }
+        __syncthreads();
+
+        const int d0 = lane * 8;
+        for (int k2 = 0; k2 < FLASH_TP / 2; ++k2) {
+            const m5_h2 p2 = m5_to_h2(*reinterpret_cast<const unsigned *>(pw + k2 * 2));
+            const int p0 = tl * FLASH_TP + k2 * 2;
+            const int p1 = p0 + 1;
+            const __half * v0 = cache.value[cache.phys(sparse ? sel[min(p0, count - 1)] : min(p0, count - 1))] + d0;
+            const __half * v1 = cache.value[cache.phys(sparse ? sel[min(p1, count - 1)] : min(p1, count - 1))] + d0;
+            const uint16_t m0 = p0 < count ? 0xffffu : 0u;
+            const uint16_t m1 = p1 < count ? 0xffffu : 0u;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const uint32_t h0 = __half_as_ushort(v0[j]) & m0;
+                const uint32_t h1 = __half_as_ushort(v1[j]) & m1;
+                ac[j] = __builtin_amdgcn_fdot2(p2, m5_to_h2(h0 | (h1 << 16)), ac[j], false);
+            }
+        }
+        __syncthreads();
+    }
+
+    float l_sum = l_ln;
+    #pragma unroll
+    for (int d = 16; d; d >>= 1) l_sum += __shfl_xor(l_sum, d, 32);
+    float * dst = partials + (size_t(h) * FLASH_MAX_SPLITS + sp) * FLASH_PART_STRIDE;
+    *reinterpret_cast<float4 *>(dst + lane * 8)     = make_float4(ac[0], ac[1], ac[2], ac[3]);
+    *reinterpret_cast<float4 *>(dst + lane * 8 + 4) = make_float4(ac[4], ac[5], ac[6], ac[7]);
+    if (!lane) {
+        dst[HD]     = m_run;
+        dst[HD + 1] = l_sum;
+    }
+}
+
+__global__ void ref_flash_combine(const float * partials, int nsplits, float * out) {
+    constexpr float FBIG = -1e30f;
+    const int hh = blockIdx.x, tx = threadIdx.x;
+    const float * base = partials + (size_t(hh) * FLASH_MAX_SPLITS) * FLASH_PART_STRIDE;
+    __shared__ float ws[FLASH_MAX_SPLITS + 1];
+    if (tx < 32) {
+        const float mi = tx < nsplits ? base[tx * FLASH_PART_STRIDE + HD] : FBIG;
+        float M = mi;
+        #pragma unroll
+        for (int d = 16; d; d >>= 1) M = fmaxf(M, __shfl_xor(M, d, 32));
+        const float wgt = (tx < nsplits && mi > FBIG) ? m5_exp2_f32(mi - M) : 0.f;
+        ws[tx] = wgt;
+        float lsum = tx < nsplits ? wgt * base[tx * FLASH_PART_STRIDE + HD + 1] : 0.f;
+        #pragma unroll
+        for (int d = 16; d; d >>= 1) lsum += __shfl_xor(lsum, d, 32);
+        if (!tx) ws[FLASH_MAX_SPLITS] = lsum > 0.f ? 1.f / lsum : 0.f;
+    }
+    __syncthreads();
+    float os = 0.f;
+    for (int s = 0; s < nsplits; ++s) {
+        const float w = ws[s];
+        if (w > 0.f) os += w * base[s * FLASH_PART_STRIDE + tx];
+    }
+    out[hh * HD + tx] = os * ws[FLASH_MAX_SPLITS];
 }
 
 // FP32 sigmoid: negate, scalar exp, add one, reciprocal. Keep the

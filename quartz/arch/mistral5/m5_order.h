@@ -5,7 +5,7 @@
 #include "../../core/nc.h"
 
 namespace m5::order {
-enum class kind { llama_cpu, block32_fma, wy_f32, serial_fma, online_f32, lane32, lane64 };
+enum class kind { llama_cpu, block32_fma, wy_f32, serial_fma, online_f32, lane32, lane64, tree_f64, flash_f16, dot2_f16 };
 
 // pf_gemm and pf_gemm_sm visit K in ascending 32-element blocks. Sum
 // each signed byte dot exactly, multiply the two widened half scales,
@@ -38,9 +38,12 @@ inline constexpr kind verify_dense = dense_decode;
 static_assert(mtp_eh == dense_decode && mtp_dense == dense_decode && mtp_head == dense_decode &&
               mtp_up == expert_up && mtp_down == expert_down && verify_dense == dense_decode);
 inline constexpr int lanes(kind k) { return k == kind::lane32 ? 32 : k == kind::lane64 ? 64 : 0; }
-// Decode HC and routed RMS: round squares to FP32, sum in double
+// Decode HC, routed, and NextN RMS: round squares to FP32, sum in FP64
 // at stride 256, reduce XOR 32..1 per wave, then (0+2)+(1+3).
 inline constexpr int decode_rms_threads = 256;
+inline constexpr kind decode_rms        = kind::tree_f64;
+inline constexpr kind decode_norm       = kind::tree_f64;  // GDP wave-strided FP64 tree + XOR 32..1
+inline constexpr kind decode_layer_norm = kind::tree_f64;  // MQA stride-256 FP64 tree + XOR 32..1 + (0+2)+(1+3)
 inline constexpr kind expert_sum     = kind::llama_cpu;  // weighted local latent
 inline constexpr kind router_dot     = kind::llama_cpu;
 inline constexpr kind router_sum     = kind::llama_cpu;
@@ -68,7 +71,18 @@ inline constexpr kind index_prefill  = kind::serial_fma;
 inline constexpr kind mqa_prefill    = kind::online_f32;
 inline constexpr int online_keys = 4;
 
-// Decode uses the original padded time axis and two-pass CPU trees.
+// Decode attention: Qwen4-style flash attention with FP16 v_dot2 QK/V (exact
+// 3-term fused sum a0*b0+a1*b1+c rounded once to FP32, pinned by fdot2_test.cpp),
+// XOR-swizzled 32-key LDS tiles, online softmax with fixed deg-6 FMA polynomial
+// exp2 (m5_exp2_f32) + FP16 probs, fixed 2-tile (64-key) splits independent of T,
+// and ascending combine. R1 adopts the exact same arithmetic and order.
+inline constexpr kind decode_attention = kind::flash_f16;
+// Decode indexer scoring: FP16 query + FP16 key, 16 lanes per key (8 elements/lane
+// via 4 v_dot2_f32_f16), XOR 8,4,2,1 reduce, ReLU * weight summed over 4 heads.
+// R1 adopts the exact same arithmetic and order.
+inline constexpr kind decode_index     = kind::dot2_f16;
+
+// Decode uses the original padded time axis and two-pass CPU trees (R1 oracle).
 inline constexpr kind index_dot      = kind::llama_cpu;
 inline constexpr kind index_sum      = kind::llama_cpu;
 inline constexpr kind attention_dot  = kind::llama_cpu;

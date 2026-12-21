@@ -32,15 +32,18 @@ inline void engine_card::mixer(int i, int pos, const hparams & hp) {
 }
 
 inline void ref_attend_row(engine_card & k, activations * b, ref_kv cache, int pos) {
-    const uint8_t * mask = nullptr;
-    if (pos + 1 > INDEX_K) {
-        ref_index_scores<<<pos + 1, 32>>>(cache, b->index_query, b->index_weight, k.index_scores);
-        ref_index_select<<<1, 1>>>(k.index_scores, pos + 1, k.index_ids, k.keep);
-        mask = k.keep;
+    const int n = pos + 1;
+    const bool sparse = n > INDEX_K;
+    if (sparse) {
+        ref_index_scores<<<n, 16>>>(cache, b->index_query, b->index_weight, k.index_scores);
+        ref_index_select<<<1, 1>>>(k.index_scores, n, k.index_ids, k.keep);
     }
-    ref_scores<<<dim3(pos + 1, LOCAL_Q), 32>>>(cache, b->query, mask, k.scores, pos + 1);
-    ref_softmax<<<LOCAL_Q, 8>>>(k.scores, pos + 1);
-    ref_attend<<<dim3(HD, LOCAL_Q), 32>>>(cache, k.scores, pos + 1, b->heads);
+    const int count = sparse ? INDEX_K : n;
+    const int ntiles = (count + FLASH_TP - 1) / FLASH_TP;
+    const int nsplits = (ntiles + FLASH_TILES_PER_SPLIT - 1) / FLASH_TILES_PER_SPLIT;
+    float * partials = reinterpret_cast<float *>(k.stripes);
+    ref_flash_split<<<dim3(nsplits, LOCAL_Q), 32>>>(cache, b->query, sparse ? k.index_ids : nullptr, n, partials);
+    ref_flash_combine<<<LOCAL_Q, HD>>>(partials, nsplits, b->heads);
 }
 
 // build_mqa sends plain Q/K/V projections into attention. No RoPE.
@@ -51,10 +54,10 @@ inline void engine_card::mqa(const ref_layer & l, int pos, float eps) {
     // All four projections share the quantized mixer input. Cache the
     // normalized index key even when all positions are still visible.
     decode_project(l.index_k, b->index_key);
-    ref_layer_norm<<<1, WAVE>>>(b->index_key, b->index_key, IDX_DIM, eps, l.k_norm, l.k_bias);
+    ref_decode_layer_norm<<<1, WAVE>>>(b->index_key, b->index_key, IDX_DIM, eps, l.k_norm, l.k_bias);
     ref_store_kv<<<1, HD>>>(l.cache, pos, b->key, b->value, b->index_key);
     if (pos + 1 > INDEX_K) {
-        ref_layer_norm<<<1, WAVE>>>(b->xn, b->read, D, eps, l.q_norm, l.q_bias);
+        ref_decode_layer_norm<<<1, WAVE>>>(b->xn, b->read, D, eps, l.q_norm, l.q_bias);
         quantize(b->read, D);
         decode_project(l.index_q, b->index_query);
         ref_f32_project<order::index_proj><<<IDX_HEADS, 32>>>(l.index_proj, b->xn, b->index_weight, 1.f / sqrtf(float(IDX_DIM * IDX_HEADS)));
@@ -63,23 +66,28 @@ inline void engine_card::mqa(const ref_layer & l, int pos, float eps) {
     quantize(b->heads, LOCAL_Q * HD);
 }
 
+template<bool Decode = false>
 inline void ref_gdp_prepare(activations * b, const ref_layer & l, const hparams & hp) {
     ref_conv<<<(1 + 2 * R) * HEADS, STATE>>>(b->qkv, l.conv, l.history, b->mixed);
     ref_silu<<<(1 + R) * HEADS, STATE>>>(b->mixed);
     ref_silu<<<R * HEADS, V>>>(b->mixed + QK);
-    ref_norm<<<(1 + R) * HEADS, WAVE>>>(b->mixed, b->mixed, STATE, 1e-6f, nullptr);
+    if constexpr (Decode) ref_decode_wave_norm<<<(1 + R) * HEADS, WAVE>>>(b->mixed, b->mixed, STATE, 1e-6f, nullptr);
+    else                  ref_norm<<<(1 + R) * HEADS, WAVE>>>(b->mixed, b->mixed, STATE, 1e-6f, nullptr);
     ref_beta<<<R, HEADS>>>(b->beta);
     ref_decay<<<1, HEADS>>>(b->alpha, l.dt, l.a, hp.ssm_decay_min);
 }
 
+template<bool Decode = false>
 inline void ref_gdp_finish(activations * b, const ref_layer & l, const hparams & hp) {
     ref_silu<<<HEADS, V>>>(b->gate);
     ref_gate<<<HEADS, V>>>(b->output, b->gate);
-    ref_norm<<<HEADS, WAVE>>>(b->output, b->output, V, hp.rms_eps, l.norm);
+    if constexpr (Decode) ref_decode_wave_norm<<<HEADS, WAVE>>>(b->output, b->output, V, hp.rms_eps, l.norm);
+    else                  ref_norm<<<HEADS, WAVE>>>(b->output, b->output, V, hp.rms_eps, l.norm);
 }
 
+template<bool Decode = false>
 inline void ref_gdp_row(activations * b, const ref_layer & l, const hparams & hp) {
-    ref_gdp_prepare(b, l, hp);
+    ref_gdp_prepare<Decode>(b, l, hp);
     // llama.cpp pads V to 128. Its upper 64 columns start at zero and
     // remain zero, so the active state is stored directly in tap order.
     float * state = l.state;
@@ -87,7 +95,7 @@ inline void ref_gdp_row(activations * b, const ref_layer & l, const hparams & hp
     for (int u = 0; u < R; ++u)
         ref_delta<<<HEADS, V>>>(state, b->mixed + (u + 1) * Q, b->mixed + QK + u * VO, b->beta + u * HEADS);
     ref_query<<<HEADS, V>>>(state, b->mixed, b->output);
-    ref_gdp_finish(b, l, hp);
+    ref_gdp_finish<Decode>(b, l, hp);
 }
 
 inline void engine_card::gdp(const ref_layer & l, const hparams & hp) {
@@ -98,7 +106,7 @@ inline void engine_card::gdp(const ref_layer & l, const hparams & hp) {
     decode_project(l.beta, b->beta);
     decode_project(l.gate, b->gate);
 
-    ref_gdp_row(b, l, hp);
+    ref_gdp_row<true>(b, l, hp);
     quantize(b->output, VO);
 }
 

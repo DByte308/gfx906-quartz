@@ -170,8 +170,11 @@ struct buffers {
             w.put(tile, dsa_ids, size_t(n)*INDEX_K, "dsa-id-tile", W::mqa);
             w.put(tile, dsa_scores, std::min<int64_t>(int64_t(m)*ctx, std::max(ctx, DSA_FLOATS)),
                   "dsa-score-tile", W::mqa);
-            w.put(at, stripes, 32*(INDEX_K+1), "decode-stripes", token);
         }
+        // Radix histograms (8 KB) during index(), reused as flash-attention partials
+        // (VERIFY_ROWS * LOCAL_Q * 32 * (HD + 2) floats = 528 KB) during attention().
+        const size_t flash_words = std::max<size_t>(32*(INDEX_K+1), size_t(VERIFY_ROWS)*LOCAL_Q*32*(HD+2));
+        w.put(at, stripes, flash_words, "decode-stripes", token);
         // Only the fused prediction needs the state after the last
         // row while the live state still holds P-1. It lives across
         // all subsequent prefill work, but never a differential MoE
