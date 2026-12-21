@@ -87,7 +87,7 @@ struct cycle_args {
     const float * head_read, * head_norm;
     cycle_links links;
     cycle_control * control;
-    int rank, id, pos;
+    int rank, id, pos, ctx;
     unsigned ticket;
     float rms, ln, minimum, expert_scale;
     bool trace, sampled;
@@ -728,102 +728,294 @@ struct cycle_grid {
         bar(phase::mqa);
     }
 
-    // The prefill ID tile is idle. Give each of the 32 original
-    // reduction lanes its own list, ordered by time, storing the compact
-    // index ci in [0..INDEX_K) so scores stay L2-resident (128 KB).
-    __device__ __forceinline__ void stripes(const int * selected) const {
-        const int col = tid()/WAVE, lane = tid()%WAVE;
+    // Coalesced stripe layout inside p.stripes (32*(INDEX_K+1) = 65568 ints).
+    // Each (row, col) gets STRIPE_CAP=256 slots in row-major [k*32 + col] order so V reads
+    // stripe_ci and stripe_phys with 100% coalescing across the 32 lanes.
+    static constexpr int STRIPE_CAP = 256;
+    __device__ __forceinline__ int * stripe_len(int r) const { return p.stripes + r * 32; }
+    __device__ __forceinline__ int & stripe_max(int r) const { return p.stripes[32 * INDEX_K + 1 + r]; }
+    __device__ __forceinline__ int * stripe_ci(int r) const { return p.stripes + 128 + r * (STRIPE_CAP * 32); }
+    __device__ __forceinline__ int * stripe_phys(int r) const { return p.stripes + 128 + 2 * (STRIPE_CAP * 32) + r * (STRIPE_CAP * 32); }
+    __device__ __forceinline__ int * union_phys() const { return p.stripes + 128 + 4 * (STRIPE_CAP * 32); }
+    __device__ __forceinline__ int * union_ci0() const { return p.stripes + 128 + 4 * (STRIPE_CAP * 32) + 2 * INDEX_K; }
+    __device__ __forceinline__ int * union_ci1() const { return p.stripes + 128 + 4 * (STRIPE_CAP * 32) + 4 * INDEX_K; }
+    __device__ __forceinline__ int & union_extra() const { return p.stripes[32 * INDEX_K]; }
+
+    // 8 blocks per row (32 waves = 1 wave per mod-32 lane) build coalesced [k*32+col]
+    // (ci, phys) lists in 32 chunks of 64 keys.
+    __device__ __forceinline__ void stripes_fast(const ref_layer & l, const int * selected, int r, int col) const {
+        const int lane = tx % WAVE;
+        int * dst_ci = stripe_ci(r);
+        int * dst_phys = stripe_phys(r);
+        int n = 0;
+        for (int start = 0; start < INDEX_K; start += WAVE) {
+            const int ci = start + lane;
+            const int t = selected[ci];
+            const bool match = (t & 31) == col;
+            const auto bits = __ballot(match);
+            if (match) {
+                const int i = n + __popcll(bits & ((1ull << lane) - 1));
+                if (i < STRIPE_CAP) {
+                    dst_ci[i * 32 + col] = ci;
+                    dst_phys[i * 32 + col] = l.cache.phys(t);
+                }
+            }
+            n += __popcll(bits);
+        }
+        if (!lane) {
+            stripe_len(r)[col] = n;
+            atomicMax(&stripe_max(r), n);
+        }
+    }
+
+    // Fallback stripes when any lane exceeds STRIPE_CAP (adversarial distribution):
+    // uses the full 32*(INDEX_K+1) layout for a single row.
+    __device__ __forceinline__ void stripes_fallback(const int * selected) const {
+        const int col = tid() / WAVE, lane = tid() % WAVE;
         if (col >= 32) return;
         int n = 0;
         for (int start = 0; start < INDEX_K; start += WAVE) {
-            const int ci = start+lane;
+            const int ci = start + lane;
             const int t = selected[ci];
-            const auto bits = __ballot(t%32 == col);
-            const int i = n+__popcll(bits & ((1ull<<lane)-1));
-            if (t%32 == col) p.stripes[(1+i)*32+col] = ci;
+            const bool match = (t & 31) == col;
+            const auto bits = __ballot(match);
+            if (match) p.stripes[(1 + n + __popcll(bits & ((1ull << lane) - 1))) * 32 + col] = ci;
             n += __popcll(bits);
         }
         if (!lane) p.stripes[col] = n;
     }
 
-    // One block per head. Scores are stored compactly in p.scores[h*count + i]
-    // (<= 128 KB total, L2-resident). Only the first retained key of each
-    // original eight-key group writes its sum. Missing terms are +0, exact vs R1.
-    __device__ __forceinline__ void softmax(int n, int count, bool sparse, const int * selected) const {
+    __device__ __forceinline__ int bsearch_sorted(const int * arr, int n, int target) const {
+        int lo = 0, hi = n;
+        while (lo < hi) {
+            const int mid = (lo + hi) >> 1;
+            if (arr[mid] < target) lo = mid + 1;
+            else hi = mid;
+        }
+        return (lo < n && arr[lo] == target) ? lo : -1;
+    }
+
+    // Softmax for one (row, head) on one block. Keeps R1's exact two-pass CPU order.
+    // In sparse mode, compacts non-empty 8-key groups into totals[] before the FP64 sum.
+    __device__ __forceinline__ void softmax_row(float * row, int n, int count, bool sparse, const int * selected) const {
         __shared__ float maxima[4], inv;
+        __shared__ int ngroups, wave_cnt[4];
         float * totals = scratch();
-        const int j = tx;
-        float * row = p.scores+bx*count;
+        const int j = tx, lane = j % WAVE, wave = j / WAVE;
         float hi = -INFINITY;
         for (int i = j; i < count; i += CYCLE_THREADS)
             hi = fmaxf(hi, row[i]);
         for (int d = WAVE/2; d; d /= 2) hi = fmaxf(hi, __shfl_xor(hi,d,WAVE));
-        if (!(j%WAVE)) maxima[j/WAVE] = hi;
+        if (!lane) maxima[wave] = hi;
         __syncthreads();
         hi = fmaxf(fmaxf(maxima[0], maxima[1]), fmaxf(maxima[2], maxima[3]));
         for (int i = j; i < count; i += CYCLE_THREADS)
             row[i] = ref_vec_exp(row[i]-hi);
         __syncthreads();
-        const int groups = sparse ? count : (count+7)/8;
-        for (int i = j; i < groups; i += CYCLE_THREADS) {
-            float total = 0;
-            if (!sparse) {
-                const int base = i*8;
+        if (!sparse) {
+            const int groups = (count + 7) / 8;
+            for (int i = j; i < groups; i += CYCLE_THREADS) {
+                const int base = i * 8;
                 float v[8];
                 #pragma unroll
-                for (int k = 0; k < 8; ++k) v[k] = base+k < n ? row[base+k] : 0.f;
-                total = ((v[0]+v[4])+(v[2]+v[6]))+((v[1]+v[5])+(v[3]+v[7]));
-            } else {
-                const int base = selected[i]&~7;
-                if (!i || selected[i-1] < base) {
-                    float v[8] = {};
-                    for (int m = i; m < count && selected[m] < base + 8; ++m)
-                        v[selected[m] - base] = row[m];
-                    total = ((v[0]+v[4])+(v[2]+v[6]))+((v[1]+v[5])+(v[3]+v[7]));
-                }
+                for (int k = 0; k < 8; ++k) v[k] = base + k < n ? row[base + k] : 0.f;
+                totals[i] = ((v[0]+v[4])+(v[2]+v[6]))+((v[1]+v[5])+(v[3]+v[7]));
             }
-            totals[i] = total;
-        }
-        __syncthreads();
-        if (!j) {
-            double sum = 0;
-            #pragma unroll 8
-            for (int i = 0; i < groups; ++i) sum += totals[i];
-            inv = float(1.0/sum);
+            __syncthreads();
+            if (!j) {
+                double sum = 0;
+                #pragma unroll 8
+                for (int i = 0; i < groups; ++i) sum += totals[i];
+                inv = float(1.0 / sum);
+            }
+        } else {
+            if (!j) ngroups = 0;
+            __syncthreads();
+            for (int base_i = 0; base_i < count; base_i += CYCLE_THREADS) {
+                const int i = base_i + j;
+                bool is_head = false;
+                float total = 0.f;
+                if (i < count) {
+                    const int base = selected[i] & ~7;
+                    if (!i || selected[i - 1] < base) {
+                        is_head = true;
+                        float v[8] = {};
+                        for (int m = i; m < count && selected[m] < base + 8; ++m)
+                            v[selected[m] - base] = row[m];
+                        total = ((v[0]+v[4])+(v[2]+v[6]))+((v[1]+v[5])+(v[3]+v[7]));
+                    }
+                }
+                const auto bits = __ballot(is_head);
+                if (!lane) wave_cnt[wave] = __popcll(bits);
+                __syncthreads();
+                int dst = ngroups + __popcll(bits & ((1ull << lane) - 1));
+                for (int w = 0; w < wave; ++w) dst += wave_cnt[w];
+                if (is_head) totals[dst] = total;
+                __syncthreads();
+                if (!j) {
+                    for (int w = 0; w < 4; ++w) ngroups += wave_cnt[w];
+                }
+                __syncthreads();
+            }
+            if (!j) {
+                double sum = 0;
+                const int gcnt = ngroups;
+                #pragma unroll 8
+                for (int i = 0; i < gcnt; ++i) sum += totals[i];
+                inv = float(1.0 / sum);
+            }
         }
         __syncthreads();
         for (int i = j; i < count; i += CYCLE_THREADS)
             row[i] *= inv;
     }
 
-    __device__ __forceinline__ void attention(const ref_layer & l, int r) {
+    // LDS-staged 16-byte V accumulation with register prefetch of both V and probabilities.
+    // Each block owns (row, h0..h0+hgrp-1, col_base..col_base+7); 8 sub-waves own the 8 columns
+    // and share the staged probabilities p_lds (eliminating 8x redundant score loads).
+    // Preserves the exact per-(row, head, col, lane) FMA chain and ref_half_dot_sum tree.
+    template<int Rows>
+    __device__ __forceinline__ void attention_v(const ref_layer & l, int r_base, int count0, int count1,
+                                                bool sparse, const int * dense_phys) const {
+        static_assert(HD % 8 == 0 && CYCLE_THREADS == 256);
+        constexpr int hgrp = (Rows == 2 && LOCAL_Q >= 8) ? 2 : 1;
+        static_assert(LOCAL_Q % hgrp == 0 && 8 * (8 + hgrp) * 32 <= D);
+        constexpr int ng = LOCAL_Q / hgrp;
+        constexpr int c_tiles = HD / 8;
+        constexpr int total_tasks = Rows * ng * c_tiles;
+        const int sw = tx / 32, lane = tx % 32;
+        float * v_lds = scratch(); // [8][8][32] = 2048 floats (8192 B)
+        float * p_lds = v_lds + 8 * 8 * 32; // [8][hgrp][32] <= 2048 B
+
+        for (int task = bx; task < total_tasks; task += gridDim.x) {
+            const int col_base = (task % c_tiles) * 8;
+            const int tmp = task / c_tiles;
+            const int h0 = (tmp % ng) * hgrp;
+            const int rr = tmp / ng;
+            const int r = r_base + rr;
+            const int count = rr ? count1 : count0;
+            const int n = a.pos + r + 1;
+            const float * score_base = p.scores + (rr ? LOCAL_Q * count0 : 0) + h0 * count;
+            const int my_len = sparse ? stripe_len(r)[lane] : (n + 31 - lane) / 32;
+            const int max_len = sparse ? stripe_max(r) : (n + 31) / 32;
+            const int * s_ci = sparse ? stripe_ci(r) : nullptr;
+            const int * s_phys = sparse ? stripe_phys(r) : nullptr;
+
+            auto prefetch_v = [&](int kb, uint4 & v_reg, float (&p_reg)[hgrp]) {
+                const int k = kb + sw;
+                if (k < my_len) {
+                    const int ci = sparse ? s_ci[k * 32 + lane] : (k * 32 + lane);
+                    const int phys = sparse ? s_phys[k * 32 + lane] : dense_phys[ci];
+                    __builtin_memcpy(&v_reg, &l.cache.value[phys][col_base], sizeof(uint4));
+                    #pragma unroll
+                    for (int dh = 0; dh < hgrp; ++dh)
+                        p_reg[dh] = score_base[dh * count + ci];
+                } else {
+                    v_reg = {0u, 0u, 0u, 0u};
+                    #pragma unroll
+                    for (int dh = 0; dh < hgrp; ++dh) p_reg[dh] = 0.f;
+                }
+            };
+
+            float dot[hgrp] = {};
+            if (max_len > 0) {
+                uint4 v_cur;
+                float p_cur[hgrp];
+                prefetch_v(0, v_cur, p_cur);
+                #pragma unroll 1
+                for (int kb = 0; kb < max_len; kb += 8) {
+                    const uint32_t w[4] = {v_cur.x, v_cur.y, v_cur.z, v_cur.w};
+                    #pragma unroll
+                    for (int p4 = 0; p4 < 4; ++p4) {
+                        const float2 f2 = __half22float2(*reinterpret_cast<const __half2 *>(&w[p4]));
+                        v_lds[(sw * 8 + p4 * 2 + 0) * 32 + lane] = f2.x;
+                        v_lds[(sw * 8 + p4 * 2 + 1) * 32 + lane] = f2.y;
+                    }
+                    #pragma unroll
+                    for (int dh = 0; dh < hgrp; ++dh)
+                        p_lds[(sw * hgrp + dh) * 32 + lane] = p_cur[dh];
+                    __syncthreads();
+                    if (kb + 8 < max_len) prefetch_v(kb + 8, v_cur, p_cur);
+                    #pragma unroll
+                    for (int u = 0; u < 8; ++u) {
+                        if (kb + u < my_len) {
+                            const float val = v_lds[(u * 8 + sw) * 32 + lane];
+                            #pragma unroll
+                            for (int dh = 0; dh < hgrp; ++dh)
+                                dot[dh] = fmaf(val, p_lds[(u * hgrp + dh) * 32 + lane], dot[dh]);
+                        }
+                    }
+                    __syncthreads();
+                }
+            }
+            auto & b = p.b[r];
+            #pragma unroll
+            for (int dh = 0; dh < hgrp; ++dh) {
+                const float value = ref_half_dot_sum(dot[dh]);
+                if (!lane) b.heads[(h0 + dh) * HD + col_base + sw] = value;
+            }
+        }
+    }
+
+    // Single-row attention (T==1 cycle, draft, or T==2 boundary/small-ctx/overflow fallback).
+    __device__ __forceinline__ void attention_one(const ref_layer & l, int r) {
         static_assert(order::cpu<order::attention_dot, order::softmax_sum, order::attention_value>);
-        const int lane = tid()%32, n = a.pos+r+1;
+        const int lane = tx % 32, sw = tx / 32, n = a.pos + r + 1;
         const bool sparse = n > INDEX_K;
         auto & b = p.b[r];
         const int * selected = selection(r);
         const int count = min(n, INDEX_K);
-        if (sparse) stripes(selected);
-        // Load each K vector once per key and reuse across all LOCAL_Q=16 heads
-        // when count >= 256 (16x fewer K-cache HBM reads); at very short contexts
-        // spread (head, key) across all sub-waves to keep the grid saturated.
+        int * dense_phys = reinterpret_cast<int *>(p.index_scores);
+        if (sparse) {
+            if (bx < 8) stripes_fast(l, selected, r, bx * 4 + tx / WAVE);
+        } else {
+            for (int t = tid(); t < count; t += size()) dense_phys[t] = l.cache.phys(t);
+        }
         if (count >= 256) {
-            for (int k_idx = tid()/32; k_idx < count; k_idx += size()/32) {
-                const int t = sparse ? selected[k_idx] : k_idx;
-                const __half * krow = l.cache.key[l.cache.phys(t)];
-                float kv[HD/32];
-                #pragma unroll
-                for (int u = 0; u < HD/32; ++u)
-                    kv[u] = __half2float(krow[lane + u*32]);
+            float * k_lds = scratch(); // [8][256] = 8192 B
+            const int u_ld = lane >> 2, l0_ld = (lane & 3) << 3;
+            const int n_tiles = (count + 7) / 8;
+            auto prefetch_k = [&](int tile, uint4 & k_reg) {
+                const int k_idx = tile * 8 + sw;
+                if (k_idx < count) {
+                    const int t = sparse ? selected[k_idx] : k_idx;
+                    __builtin_memcpy(&k_reg, &l.cache.key[l.cache.phys(t)][lane * 8], sizeof(uint4));
+                } else {
+                    k_reg = {0u, 0u, 0u, 0u};
+                }
+            };
+            if (bx < n_tiles) {
+                uint4 k_cur;
+                prefetch_k(bx, k_cur);
                 #pragma unroll 1
-                for (int h = 0; h < LOCAL_Q; ++h) {
-                    const float * qrow = b.query + h*HD;
-                    float dot = 0;
+                for (int tile = bx; tile < n_tiles; tile += gridDim.x) {
+                    const uint32_t w[4] = {k_cur.x, k_cur.y, k_cur.z, k_cur.w};
                     #pragma unroll
-                    for (int u = 0; u < HD/32; ++u)
-                        dot = fmaf(kv[u], qrow[lane + u*32], dot);
-                    dot = ref_half_dot_sum(dot);
-                    if (!lane) p.scores[h*count + k_idx] = dot*(1.f/16.f);
+                    for (int p4 = 0; p4 < 4; ++p4) {
+                        const float2 f2 = __half22float2(*reinterpret_cast<const __half2 *>(&w[p4]));
+                        k_lds[sw * 256 + u_ld * 32 + ((l0_ld + p4 * 2 + 0) ^ u_ld)] = f2.x;
+                        k_lds[sw * 256 + u_ld * 32 + ((l0_ld + p4 * 2 + 1) ^ u_ld)] = f2.y;
+                    }
+                    __syncthreads();
+                    if (tile + gridDim.x < n_tiles) prefetch_k(tile + gridDim.x, k_cur);
+                    const int k_idx = tile * 8 + sw;
+                    if (k_idx < count) {
+                        float kv[HD/32];
+                        #pragma unroll
+                        for (int u = 0; u < HD/32; ++u)
+                            kv[u] = k_lds[sw * 256 + u * 32 + (lane ^ u)];
+                        #pragma unroll 1
+                        for (int h = 0; h < LOCAL_Q; ++h) {
+                            const float * qrow = b.query + h * HD;
+                            float dot = 0;
+                            #pragma unroll
+                            for (int u = 0; u < HD/32; ++u)
+                                dot = fmaf(kv[u], qrow[lane + u * 32], dot);
+                            dot = ref_half_dot_sum(dot);
+                            if (!lane) p.scores[h * count + k_idx] = dot * (1.f/16.f);
+                        }
+                    }
+                    __syncthreads();
                 }
             }
         } else {
@@ -838,34 +1030,191 @@ struct cycle_grid {
             }
         }
         bar(phase::mqa);
-        if (bx < LOCAL_Q) softmax(n, count, sparse, selected);
+        const bool overflow = sparse && stripe_max(r) > STRIPE_CAP;
+        if (bx < LOCAL_Q) softmax_row(p.scores + bx * count, n, count, sparse, selected);
         bar(phase::mqa);
-        const int len = sparse ? p.stripes[lane] : (n+31-lane)/32;
-        // Share each V element across 4 query heads (256 cols x 4 head-groups = 1024 sub-waves),
-        // cutting V-cache reads 4x while preserving the exact per-head FP32 stride-32 chain.
-        constexpr int hgrp = 4;
-        static_assert(LOCAL_Q % hgrp == 0);
-        constexpr int ng = LOCAL_Q / hgrp;
-        for (int task = tid()/32; task < ng*HD; task += size()/32) {
-            const int h0 = (task / HD) * hgrp;
-            const int col = task % HD;
-            float dot[hgrp] = {};
-            #pragma unroll 4
-            for (int k = 0; k < len; ++k) {
-                const int ci = sparse ? p.stripes[(1+k)*32+lane] : (32*k+lane);
-                const int t = sparse ? selected[ci] : ci;
-                const float val = __half2float(l.cache.value[l.cache.phys(t)][col]);
+        if (!overflow) {
+            attention_v<1>(l, r, count, count, sparse, dense_phys);
+            bar(phase::mqa);
+        } else {
+            stripes_fallback(selected);
+            bar(phase::mqa);
+            const int len = p.stripes[lane];
+            constexpr int hgrp = 4;
+            constexpr int ng = LOCAL_Q / hgrp;
+            for (int task = tid()/32; task < ng*HD; task += size()/32) {
+                const int h0 = (task / HD) * hgrp, col = task % HD;
+                float dot[hgrp] = {};
+                for (int k = 0; k < len; ++k) {
+                    const int ci = p.stripes[(1+k)*32+lane];
+                    const float val = __half2float(l.cache.value[l.cache.phys(selected[ci])][col]);
+                    #pragma unroll
+                    for (int dh = 0; dh < hgrp; ++dh) dot[dh] = fmaf(val, p.scores[(h0+dh)*count + ci], dot[dh]);
+                }
                 #pragma unroll
-                for (int dh = 0; dh < hgrp; ++dh)
-                    dot[dh] = fmaf(val, p.scores[(h0+dh)*count + ci], dot[dh]);
+                for (int dh = 0; dh < hgrp; ++dh) {
+                    const float value = ref_half_dot_sum(dot[dh]);
+                    if (!lane) b.heads[(h0+dh)*HD + col] = value;
+                }
             }
-            #pragma unroll
-            for (int dh = 0; dh < hgrp; ++dh) {
-                const float value = ref_half_dot_sum(dot[dh]);
-                if (!lane) b.heads[(h0+dh)*HD + col] = value;
+            bar(phase::mqa);
+        }
+    }
+
+    // Fused two-row attention for T==2 when both rows are sparse or both dense and fit in p.scores.
+    // Returns false if any stripe lane exceeds STRIPE_CAP (caller falls back to attention_one).
+    __device__ __forceinline__ bool attention_both(const ref_layer & l) {
+        static_assert(T == 2);
+        static_assert(order::cpu<order::attention_dot, order::softmax_sum, order::attention_value>);
+        const int lane = tx % 32, sw = tx / 32;
+        const int n0 = a.pos + 1, n1 = a.pos + 2;
+        const bool sparse = n0 > INDEX_K;
+        const int count0 = sparse ? INDEX_K : n0;
+        const int count1 = sparse ? INDEX_K : n1;
+        const int * sel0 = selection(0);
+        const int * sel1 = selection(1);
+        int * dense_phys = reinterpret_cast<int *>(p.index_scores);
+        int union_n = count1;
+
+        if (sparse) {
+            if (bx < 16) {
+                const int r = bx >> 3;
+                const int col = (bx & 7) * 4 + tx / WAVE;
+                stripes_fast(l, r ? sel1 : sel0, r, col);
+            } else {
+                const int u_tid = (bx - 16) * CYCLE_THREADS + tx;
+                const int u_size = (gridDim.x - 16) * CYCLE_THREADS;
+                int * up = union_phys(), * uc0 = union_ci0(), * uc1 = union_ci1();
+                for (int i = u_tid; i < INDEX_K; i += u_size) {
+                    const int t = sel0[i];
+                    up[i] = l.cache.phys(t);
+                    uc0[i] = i;
+                    uc1[i] = bsearch_sorted(sel1, INDEX_K, t);
+                }
+                for (int j = u_tid; j < INDEX_K; j += u_size) {
+                    const int t = sel1[j];
+                    if (bsearch_sorted(sel0, INDEX_K, t) < 0) {
+                        const int pos = INDEX_K + atomicAdd(&union_extra(), 1);
+                        up[pos] = l.cache.phys(t);
+                        uc0[pos] = -1;
+                        uc1[pos] = j;
+                    }
+                }
+            }
+            bar(phase::mqa);
+            if (stripe_max(0) > STRIPE_CAP || stripe_max(1) > STRIPE_CAP) return false;
+            union_n = INDEX_K + union_extra();
+        } else {
+            for (int t = tid(); t < n1; t += size()) dense_phys[t] = l.cache.phys(t);
+        }
+
+        // K scoring for both rows in one pass over the union (reading each K row once).
+        if (union_n >= 256) {
+            float * k_lds = scratch(); // [8][256] = 8192 B
+            const int u_ld = lane >> 2, l0_ld = (lane & 3) << 3;
+            const int n_tiles = (union_n + 7) / 8;
+            const int * up = sparse ? union_phys() : nullptr;
+            const int * uc0 = sparse ? union_ci0() : nullptr;
+            const int * uc1 = sparse ? union_ci1() : nullptr;
+            auto prefetch_k = [&](int tile, uint4 & k_reg) {
+                const int k_idx = tile * 8 + sw;
+                if (k_idx < union_n) {
+                    const int phys = sparse ? up[k_idx] : l.cache.phys(k_idx);
+                    __builtin_memcpy(&k_reg, &l.cache.key[phys][lane * 8], sizeof(uint4));
+                } else {
+                    k_reg = {0u, 0u, 0u, 0u};
+                }
+            };
+            if (bx < n_tiles) {
+                uint4 k_cur;
+                prefetch_k(bx, k_cur);
+                #pragma unroll 1
+                for (int tile = bx; tile < n_tiles; tile += gridDim.x) {
+                    const uint32_t w[4] = {k_cur.x, k_cur.y, k_cur.z, k_cur.w};
+                    #pragma unroll
+                    for (int p4 = 0; p4 < 4; ++p4) {
+                        const float2 f2 = __half22float2(*reinterpret_cast<const __half2 *>(&w[p4]));
+                        k_lds[sw * 256 + u_ld * 32 + ((l0_ld + p4 * 2 + 0) ^ u_ld)] = f2.x;
+                        k_lds[sw * 256 + u_ld * 32 + ((l0_ld + p4 * 2 + 1) ^ u_ld)] = f2.y;
+                    }
+                    __syncthreads();
+                    if (tile + gridDim.x < n_tiles) prefetch_k(tile + gridDim.x, k_cur);
+                    const int k_idx = tile * 8 + sw;
+                    if (k_idx < union_n) {
+                        const int ci0 = sparse ? uc0[k_idx] : (k_idx < n0 ? k_idx : -1);
+                        const int ci1 = sparse ? uc1[k_idx] : k_idx;
+                        float kv[HD/32];
+                        #pragma unroll
+                        for (int u = 0; u < HD/32; ++u)
+                            kv[u] = k_lds[sw * 256 + u * 32 + (lane ^ u)];
+                        #pragma unroll 1
+                        for (int h = 0; h < LOCAL_Q; ++h) {
+                            if (ci0 >= 0) {
+                                const float * q0 = p.b[0].query + h * HD;
+                                float dot0 = 0;
+                                #pragma unroll
+                                for (int u = 0; u < HD/32; ++u) dot0 = fmaf(kv[u], q0[lane + u * 32], dot0);
+                                dot0 = ref_half_dot_sum(dot0);
+                                if (!lane) p.scores[h * count0 + ci0] = dot0 * (1.f/16.f);
+                            }
+                            if (ci1 >= 0) {
+                                const float * q1 = p.b[1].query + h * HD;
+                                float dot1 = 0;
+                                #pragma unroll
+                                for (int u = 0; u < HD/32; ++u) dot1 = fmaf(kv[u], q1[lane + u * 32], dot1);
+                                dot1 = ref_half_dot_sum(dot1);
+                                if (!lane) p.scores[LOCAL_Q * count0 + h * count1 + ci1] = dot1 * (1.f/16.f);
+                            }
+                        }
+                    }
+                    __syncthreads();
+                }
+            }
+        } else {
+            for (int i = tid()/32; i < LOCAL_Q * union_n; i += size()/32) {
+                const int k_idx = i % union_n, h = i / union_n;
+                const __half * krow = l.cache.key[l.cache.phys(k_idx)];
+                float dot0 = 0, dot1 = 0;
+                const bool has0 = k_idx < n0;
+                for (int j = lane; j < HD; j += 32) {
+                    const float kv = __half2float(krow[j]);
+                    if (has0) dot0 = fmaf(kv, p.b[0].query[h * HD + j], dot0);
+                    dot1 = fmaf(kv, p.b[1].query[h * HD + j], dot1);
+                }
+                if (has0) {
+                    dot0 = ref_half_dot_sum(dot0);
+                    if (!lane) p.scores[h * count0 + k_idx] = dot0 * (1.f/16.f);
+                }
+                dot1 = ref_half_dot_sum(dot1);
+                if (!lane) p.scores[LOCAL_Q * count0 + h * count1 + k_idx] = dot1 * (1.f/16.f);
             }
         }
         bar(phase::mqa);
+
+        // Softmax for both rows and all LOCAL_Q heads in parallel (2 * LOCAL_Q blocks).
+        if (bx < 2 * LOCAL_Q) {
+            const int r = bx / LOCAL_Q, h = bx % LOCAL_Q;
+            const int cnt = r ? count1 : count0;
+            float * row = p.scores + (r ? LOCAL_Q * count0 : 0) + h * cnt;
+            softmax_row(row, r ? n1 : n0, cnt, sparse, r ? sel1 : sel0);
+        }
+        bar(phase::mqa);
+
+        // V accumulation for both rows together.
+        attention_v<2>(l, 0, count0, count1, sparse, dense_phys);
+        bar(phase::mqa);
+        return true;
+    }
+
+    __device__ __forceinline__ void attention(const ref_layer & l) {
+        if constexpr (T == 2) {
+            const int n0 = a.pos + 1, n1 = a.pos + 2;
+            const bool same_mode = (n0 > INDEX_K) == (n1 > INDEX_K);
+            const int need = min(n0, INDEX_K) + min(n1, INDEX_K);
+            if (same_mode && need <= a.ctx && attention_both(l)) return;
+        }
+        #pragma unroll 1
+        for (int t = 0; t < T; ++t) attention_one(l, t);
     }
 
     // Speculative bytes are saved before publication. After the last
@@ -919,11 +1268,14 @@ struct cycle_grid {
             f32(l.index_proj, b.xn, b.index_weight, IDX_HEADS, 1.f/sqrtf(float(IDX_DIM*IDX_HEADS)));
         }
         bar(phase::mqa);
-        if (sparse) index(l);
-        // Reuse one set of time stripes and score scratch. Each row
-        // sees only its own prefix, including on a dense/sparse split.
-        #pragma unroll 1
-        for (int t = 0; t < T; ++t) attention(l, t);
+        if (sparse) {
+            if (!tid()) {
+                stripe_max(0) = 0;
+                if constexpr (T == 2) { stripe_max(1) = 0; union_extra() = 0; }
+            }
+            index(l);
+        }
+        attention(l);
         if constexpr (T > 1) {
             kv<true>(l, layer);
 #ifdef QZ_M5_CYCLE_PROFILE
@@ -1209,7 +1561,7 @@ inline cycle_args cycle_arguments(ref_engine & e, int c, int id, int pos, bool t
     auto & k = e.card[c];
     return {{k.cycle_rows, k.exchange, k.scores, k.index_scores, k.logits, k.keep, k.index_ids, k.stripes, k.ties},
             k.device_layers, k.embedding, k.head, k.head_read, k.head_norm,
-            cycle_links(e.link, c), k.control, c, id, pos, e.link.ticket,
+            cycle_links(e.link, c), k.control, c, id, pos, e.capacity, e.link.ticket,
             e.hp.rms_eps, e.hp.ln_eps, e.hp.ssm_decay_min, e.hp.expert_scale, trace, sampled};
 }
 
