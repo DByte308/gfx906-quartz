@@ -5,7 +5,7 @@
 #include "../../core/nc.h"
 
 namespace m5::order {
-enum class kind { llama_cpu, block32_fma, wy_f32, serial_fma, online_f32, lane32, lane64, tree_f64 };
+enum class kind { llama_cpu, block32_fma, wy_f32, serial_fma, online_f32, lane32, lane64, tree_f64, flash_f16 };
 
 // pf_gemm and pf_gemm_sm visit K in ascending 32-element blocks. Sum
 // each signed byte dot exactly, multiply the two widened half scales,
@@ -71,7 +71,12 @@ inline constexpr kind index_prefill  = kind::serial_fma;
 inline constexpr kind mqa_prefill    = kind::online_f32;
 inline constexpr int online_keys = 4;
 
-// Decode uses the original padded time axis and two-pass CPU trees.
+// Decode attention: Qwen4-style flash attention with FP16 v_dot2 QK/V,
+// XOR-swizzled 32-key LDS tiles, online softmax with exp2 + FP16 probs,
+// fixed 2-tile (64-key) splits independent of T, and ascending combine.
+inline constexpr kind decode_attention = kind::flash_f16;
+
+// Decode uses the original padded time axis and two-pass CPU trees (R1 oracle).
 inline constexpr kind index_dot      = kind::llama_cpu;
 inline constexpr kind index_sum      = kind::llama_cpu;
 inline constexpr kind attention_dot  = kind::llama_cpu;

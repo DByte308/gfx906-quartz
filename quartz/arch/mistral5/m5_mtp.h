@@ -31,11 +31,11 @@ m5_draft(cycle_args a, nextn_weights w, const float * previous, float * hidden) 
 #ifdef QZ_M5_CYCLE_PROFILE
     if (!threadIdx.x && !blockIdx.x) draft_times.begin = __builtin_amdgcn_s_memrealtime();
 #endif
+    __shared__ cycle_shared<1> sh;
     __shared__ cycle_row row;
-    __shared__ cycle_input sm[1];
     if (!threadIdx.x) row = a.row;
     __syncthreads();
-    cycle_grid<> g{a, row, sm, a.pos*BARRIER_STRIDE, a.ticket, true};
+    cycle_grid<> g{a, row, sh, a.pos*BARRIER_STRIDE, a.ticket, true};
     const auto & l = a.layers[NL];
     auto & b = *row.b;
     g.embed(a.id);
@@ -100,10 +100,10 @@ m5_verify(cycle_args a, verify_storage v, int proposed) {
     if (!threadIdx.x && !blockIdx.x) cycle_times.begin = __builtin_amdgcn_s_memrealtime();
 #endif
     __shared__ cycle_row row;
-    __shared__ cycle_input sm[T];
+    __shared__ cycle_shared<T> sh;
     if (!threadIdx.x) row = a.row;
     __syncthreads();
-    cycle_grid<T> g{a, row, sm, a.pos*BARRIER_STRIDE, a.ticket, false, v};
+    cycle_grid<T> g{a, row, sh, a.pos*BARRIER_STRIDE, a.ticket, false, v};
     g.embed(a.id, proposed >= 0 ? proposed : a.control[VERIFY_ROWS].result.winner.id);
     for (int i = 0; i < NL; ++i) g.block(i);
     g.head();
