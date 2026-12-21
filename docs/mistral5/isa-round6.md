@@ -247,3 +247,44 @@ Sampled settings: temperature 1.0, top-k 64, top-p 0.95, seed 42, server order `
 | 16,384 | Sampled | 101.16 | 9.89 | **119.25** | 13.83 | 1.649 | `1a582543` |
 | 54,000 | Greedy | 101.02 | 9.90 | **118.57** | 13.22 | 1.568 | `a8ab97f2` |
 | 54,000 | Sampled | 99.61 | 10.04 | **119.50** | 13.63 | 1.628 | `dda52ecc` |
+
+
+---
+
+## Round 6b report (2026-12-21, branch `mistral5-decode`, 178 W cap)
+
+### Item 1 — Bit-exact R1 and MSCHK (`8a95841`)
+- **What changed:**
+  - Replaced `__builtin_amdgcn_exp2f` in `cycle_grid::attention()` with a branchless degree-6 FMA polynomial `m5_exp2_f32` (`nearbyintf` range reduction + 6-term Horner FMA + IEEE exponent scale, SGPR-materialized literals for 0 VGPR overhead, max error **0.80 ULP**, **0/200,000** GPU vs CPU bit diffs).
+  - Added [fdot2_test.cpp](file:///home/iacopo/projects/gfx906-quartz-agy/tests/mistral5/fdot2_test.cpp) pinning gfx906 `v_dot2_f32_f16` (`__builtin_amdgcn_fdot2`) against an exact `__float128` CPU model: exact 3-term fused sum `(a0*b0 + a1*b1 + c)` rounded once to IEEE FP32 nearest-even (**0/200,000** bit diffs vs `__float128`, vs 22,399 diffs for sequential FMAs and 14,815 diffs for product-then-add).
+  - Updated R1 (`ref_index_scores`, `ref_index_select`, `ref_flash_split`, `ref_flash_combine` in `m5_ref_kernels.h` and `m5_ref.h`) to match the decode kernels bit for bit: 16-lane `v_dot2_f32_f16` indexer, ascending-order selected IDs, `FLASH_TP = 32` tiles, 64-key splits, FP16 query and probabilities, `m5_exp2_f32`, and ascending combine.
+  - Removed every cosine tolerance (`compare_f32_tol`, `compare_f16_tol`, `MQA_STREAM_COS`, `MQA_TAP_COS`) from `cycle_check` and `mtp_check`; restored strict byte-exact `compare()` on every tap at every layer, the `"MTP MSCHK winner mismatch"` and `"MSCHK greedy ID mismatch"` errors, candidate-KV checks, and `ties` checks.
+- **Checks:**
+  - `fdot2_test`: `fdot2_diff=0/200000`, `exp2_diff=0/200000`, `exp2_max_ulp=0.80`.
+  - `spill_check.py`: PASS (132/132; `m5_verify<2>` 127 VGPR 0/0, `m5_cycle` 123 VGPR 0/0, `m5_draft` 84 VGPR 0/0, `ref_index_scores` 18 VGPR 0/0).
+  - `make lib` & `make tp4`: PASS.
+  - Strict bit-exact `QZ_M5_MSCHK=1` (12 steps each, every tap & layer byte-exact vs R1, MTP off = MTP on):
+    - L = 2,040 (crossing 2,048 dense→sparse): MTP off `c97b3b07` = MTP on `c97b3b07` — **OK**
+    - L = 4,088 (crossing 4,096 D1 split-indexer): MTP off `88aa28a4` = MTP on `88aa28a4` — **OK**
+    - L = 16,384: MTP off `529f94fc` = MTP on `529f94fc` — **OK**
+  - `exact` suite (MTP on = off greedy & sampled, host = P2P, determinism, prefix resume): **ALL MATCH**.
+- **Speed delta vs Round 6 Item 4 (16K, rank 0, prof build):**
+  - Verify MQA: `1087.52 → 1090.56 µs` (**+3.0 µs**, +0.28%); verify total `11.66 → 11.70 ms`.
+  - Cycle MQA: `972.80 → 966.72 µs` (**−6.1 µs**); cycle total `9.72 → 9.48 ms`.
+  - Draft MQA: `165.60 → 151.36 µs`; draft total `974.9 → 960.2 µs`.
+
+### Item 2 — Control-ratio quality gate & paired `dNLL` (`e678e8b`)
+- **What changed:** Extended `tests/mistral5/quality.py` with `--control-dir`, `--texts` (default 4 disjoint texts × 256 steps = **1,024 tokens/length** at offsets `0 / 54,500 / 109,000 / 163,500`), `--dump-only`, control ratios for mean KL, p99 KL, top-1 miss, router miss, and indexer miss, and paired per-token `dNLL = NLL(cand) − NLL(ref)` (mean ± SE). Pass rule: every metric ≤ `1.5×` order-only control and `dNLL_mean ≤ +2.0 SE`.
+- **Control:** `4bfa5e4` (`2a540f7`) with **only** the 10-expert FP32 combine loop in `routed_head` reversed (`r = USED-1 .. 0`, zero precision change):
+  - L = 2,048 (N = 1,024): mean KL `1.960e-3`, p99 `1.334e-2`, top-1 `97.66%`, router `98.32%`, idx `99.907%`, dNLL `−0.00235 ± 0.00253`.
+  - L = 16,384 (N = 1,024): mean KL `9.979e-4`, p99 `1.050e-2`, top-1 `97.46%`, router `98.11%`, idx `99.139%`, dNLL `−0.00168 ± 0.00134`.
+  - L = 54,000 (N = 1,024): mean KL `1.300e-3`, p99 `1.296e-2`, top-1 `98.83%`, router `98.22%`, idx `98.920%`, dNLL `+0.00027 ± 0.00214`.
+- **Round 6b candidate vs `4bfa5e4` reference & reversed-combine control (4 × 256 = 1,024 steps/length):**
+
+| Length | N | Mean KL (×ctrl) | p99 KL (×ctrl) | Top-1 (miss ×ctrl) | Router (miss ×ctrl) | Idx mean (miss ×ctrl) | dNLL (mean ± SE) | Gate |
+|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| 2,048 | 1,024 | 2.446e-03 (1.25×) | 1.585e-02 (1.19×) | 98.34% (0.71×) | 97.93% (1.23×) | 99.896% (1.12×) | +0.00401 ± 0.00256 (+1.56 SE) | **PASS** |
+| 16,384 | 1,024 | 9.338e-04 (0.94×) | 9.502e-03 (0.91×) | 96.88% (1.23×) | 97.57% (1.29×) | 98.891% (1.29×) | +0.00132 ± 0.00132 (+1.00 SE) | **PASS** |
+| 54,000 | 1,024 | 1.889e-03 (1.45×) | 1.288e-02 (0.99×) | 98.44% (1.33×) | 97.88% (1.19×) | 98.695% (1.21×) | +0.00186 ± 0.00280 (+0.66 SE) | **PASS** |
+
+Overall quality gate: **PASS** (every ratio `0.71×–1.45× ≤ 1.5×`, every `dNLL` within `+1.56 SE ≤ +2.0 SE`).
