@@ -584,15 +584,37 @@ struct cycle_grid {
     // prefix table are dead before attention builds its time stripes.
     static constexpr int bins = 4*T*256;
     template<bool WriteKeep = true>
-    __device__ __forceinline__ void select_range(int lo, int hi_0, bool split) {
-        static_assert(bins+2*256 <= 32*(INDEX_K+1));
+    __device__ __forceinline__ void select_range(int lo, int hi_0, bool split, const float * peer_base = nullptr) {
+        static_assert(bins+2*256 <= 4096 && 4096 + T*4*INDEX_K <= 32*INDEX_K);
         const int j = tx, lane = j%WAVE, wave = j/WAVE;
         const int r = bx%T, group = bx/T;
         const int groups = (gridDim.x+T-1-r)/T;
-        const int hi = (a.rank || !split) ? (hi_0 + r) : hi_0;
-        const float * scores = p.scores+r*(a.pos+T);
+        const int hi = peer_base ? (2 * INDEX_K) : ((a.rank || !split) ? (hi_0 + r) : hi_0);
         const int span = (hi - lo + groups - 1)/groups;
         const int start = lo + span*group, end = min(start+span, hi);
+        float * cand_s = peer_base ? reinterpret_cast<float *>(p.stripes + 4096 + r * (4 * INDEX_K)) : nullptr;
+        int * cand_p = peer_base ? (p.stripes + 4096 + r * (4 * INDEX_K) + 2 * INDEX_K) : nullptr;
+        if (peer_base) {
+            const int n = a.pos + T;
+            const int * sel = selection(r);
+            const float * peer_s = peer_base + r * (2 * INDEX_K);
+            const int * peer_p = reinterpret_cast<const int *>(peer_s + INDEX_K);
+            const int lo_off = a.rank ? INDEX_K : 0;
+            const int hi_off = a.rank ? 0 : INDEX_K;
+            for (int i = start + j; i < end; i += CYCLE_THREADS) {
+                if (i >= lo_off && i < lo_off + INDEX_K) {
+                    const int idx = i - lo_off;
+                    const int lpos = sel[idx];
+                    cand_s[i] = p.scores[r*n + lpos];
+                    cand_p[i] = lpos;
+                } else {
+                    const int idx = i - hi_off;
+                    cand_s[i] = __builtin_nontemporal_load(peer_s + idx);
+                    cand_p[i] = __builtin_nontemporal_load(peer_p + idx);
+                }
+            }
+        }
+        const float * scores = peer_base ? cand_s : (p.scores+r*(a.pos+T));
         __shared__ unsigned carry[4], digit, remain;
         auto * hist = reinterpret_cast<unsigned *>(scratch());
         unsigned prefix = 0, valid = 0, rank = INDEX_K;
@@ -659,7 +681,7 @@ struct cycle_grid {
             gt += __shfl_xor(gt,d);
             eq += __shfl_xor(eq,d);
         }
-        emit<WriteKeep>(start, end, scores, selection(r), mask(r), prefix, int(rank)-eq, gt+min(eq,int(rank)));
+        emit<WriteKeep>(start, end, scores, selection(r), mask(r), prefix, int(rank)-eq, gt+min(eq,int(rank)), cand_p);
     }
 
     __device__ __forceinline__ void index(const ref_layer & l) {
@@ -752,29 +774,15 @@ struct cycle_grid {
             __syncthreads();
             if (!tx) signal<1>(bx);
             __syncthreads();
+        } else {
+            const int z_tid = (bx - xblocks) * CYCLE_THREADS + tx;
+            const int z_size = (gridDim.x - xblocks) * CYCLE_THREADS;
+            for (int i = z_tid; i < bins; i += z_size) p.stripes[i] = 0;
         }
         bar(phase::mqa);
-        if (bx < T) {
-            const int r = bx;
-            float * cand_s = reinterpret_cast<float *>(p.stripes + r * (4 * INDEX_K));
-            int * cand_p = p.stripes + r * (4 * INDEX_K) + 2 * INDEX_K;
-            const int * sel = selection(r);
-            const float * peer_s = path.mine->slot[s].data + offset + r * (2 * INDEX_K);
-            const int * peer_p = reinterpret_cast<const int *>(peer_s + INDEX_K);
-            const int lo_off = a.rank ? INDEX_K : 0;
-            const int hi_off = a.rank ? 0 : INDEX_K;
-            for (int i = tx; i < INDEX_K; i += CYCLE_THREADS) {
-                const int lpos = sel[i];
-                cand_s[lo_off + i] = p.scores[r*n + lpos];
-                cand_p[lo_off + i] = lpos;
-                cand_s[hi_off + i] = __builtin_nontemporal_load(peer_s + i);
-                cand_p[hi_off + i] = __builtin_nontemporal_load(peer_p + i);
-            }
-            __syncthreads();
-            unsigned rank;
-            const unsigned cutoff = dsa_cutoff(cand_s, 2 * INDEX_K, rank, tx);
-            emit<false>(0, 2 * INDEX_K, cand_s, selection(r), mask(r), cutoff, rank, 0, cand_p);
-        }
+        // Grid-wide radix merge of both cards' sorted top-INDEX_K candidates (4096 total).
+        // Rank 0's half precedes rank 1's half, so index order == ascending position order.
+        select_range<false>(0, 2 * INDEX_K, false, path.mine->slot[s].data + offset);
         bar(phase::mqa);
     }
 
