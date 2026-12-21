@@ -1,21 +1,21 @@
 {
   "_ZL12qz_topk_rowsPKfiiP15HIP_vector_typeIfLj2EE": {
-    "lds": 1040,
+    "lds": 1172,
     "name": "qz_topk_rows(float const*, int, int, HIP_vector_type<float, 2u>*)",
     "reloads": 0,
     "scratch": 0,
-    "sgpr": 43,
+    "sgpr": 54,
     "spills": 0,
-    "vgpr": 13
+    "vgpr": 22
   },
   "_ZL16qz_topk_rows_tab11qz_topk_tabiiP15HIP_vector_typeIfLj2EE": {
-    "lds": 1040,
+    "lds": 1172,
     "name": "qz_topk_rows_tab(qz_topk_tab, int, int, HIP_vector_type<float, 2u>*)",
     "reloads": 0,
     "scratch": 0,
-    "sgpr": 43,
+    "sgpr": 49,
     "spills": 0,
-    "vgpr": 13
+    "vgpr": 22
   },
   "_ZN2m510dsa_selectEPKfPiii": {
     "lds": 4152,
