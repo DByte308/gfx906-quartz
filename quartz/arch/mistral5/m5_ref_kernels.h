@@ -141,17 +141,37 @@ __global__ void ref_matvec(q8_matrix w, const q8_input * a, float * y,
     }
 }
 
+// Decode GDP norm: wave-strided FP64 sum of FP32 squares, XOR 32..1.
+__global__ void ref_decode_wave_norm(const float * x, float * y, int n, float eps, const float * weight,
+                                     int src_stride = 0, int dst_stride = 0) {
+    static_assert(order::decode_norm == order::kind::tree_f64);
+    x += blockIdx.y*src_stride;
+    y += blockIdx.y*dst_stride;
+    const int base = blockIdx.x * n;
+    double ss = 0.0;
+    for (int i = threadIdx.x; i < n; i += WAVE) {
+        const float v = x[base + i];
+        ss += double(v * v);
+    }
+    for (int d = WAVE/2; d; d /= 2) ss += __shfl_xor(ss, d, WAVE);
+    const float scale = 1.f / sqrtf(float(ss / n) + (weight ? eps : eps / n));
+    for (int i = threadIdx.x; i < n; i += WAVE) {
+        const int j = base + i;
+        y[j] = (x[j] * scale) * (weight ? weight[j] : 1.f / sqrtf(float(n)));
+    }
+}
+
 // Emulate four waves with one. Keep the reference independent of the
 // fast path's workgroup reduction and fused HC read.
 __global__ void ref_decode_norm(const float * x, float * out, int n, float eps, const float * weight,
                                 int stride = 0) {
+    static_assert(order::decode_rms == order::kind::tree_f64 && order::decode_rms_threads == 4*WAVE);
     x += blockIdx.x*stride;
     out += blockIdx.x*stride;
-    static_assert(order::decode_rms_threads == 4*WAVE);
     double part[4] = {};
     for (int w = 0; w < 4; ++w) {
         for (int i = w*WAVE+threadIdx.x; i < n; i += order::decode_rms_threads)
-            part[w] += x[i]*x[i];
+            part[w] += double(x[i]*x[i]);
         for (int d = WAVE/2; d; d /= 2) part[w] += __shfl_xor(part[w], d, WAVE);
     }
     const double sum = (part[0]+part[2])+(part[1]+part[3]);
@@ -444,6 +464,33 @@ __global__ void ref_layer_norm(const float * x, float * y, int n, float eps,
         for (int j = 0; j < WAVE; j += 8) ss += __shfl(sq, j, WAVE);
     }
     const float scale = 1.f / sqrtf(float(ss / n) + eps);
+    for (int i = threadIdx.x; i < n; i += WAVE)
+        y[i] = ((x[i] - mean) * scale) * weight[i] + bias[i];
+}
+
+// Decode indexer LayerNorm: 4-wave stride-256 FP64 tree for mean and variance,
+// matching cycle/verify/draft layer_norm() bit for bit.
+__global__ void ref_decode_layer_norm(const float * x, float * y, int n, float eps,
+                                      const float * weight, const float * bias, int stride = 0) {
+    static_assert(order::decode_layer_norm == order::kind::tree_f64 && order::decode_rms_threads == 4*WAVE);
+    x += blockIdx.x * stride;
+    y += blockIdx.x * stride;
+    double part[4] = {};
+    for (int w = 0; w < 4; ++w) {
+        for (int i = w*WAVE + threadIdx.x; i < n; i += order::decode_rms_threads)
+            part[w] += double(x[i]);
+        for (int d = WAVE/2; d; d /= 2) part[w] += __shfl_xor(part[w], d, WAVE);
+    }
+    const float mean = float((part[0]+part[2])+(part[1]+part[3])) / n;
+    double sp[4] = {};
+    for (int w = 0; w < 4; ++w) {
+        for (int i = w*WAVE + threadIdx.x; i < n; i += order::decode_rms_threads) {
+            const float v = x[i] - mean;
+            sp[w] += double(v * v);
+        }
+        for (int d = WAVE/2; d; d /= 2) sp[w] += __shfl_xor(sp[w], d, WAVE);
+    }
+    const float scale = 1.f / sqrtf(float(((sp[0]+sp[2])+(sp[1]+sp[3])) / n) + eps);
     for (int i = threadIdx.x; i < n; i += WAVE)
         y[i] = ((x[i] - mean) * scale) * weight[i] + bias[i];
 }

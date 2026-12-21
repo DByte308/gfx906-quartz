@@ -261,54 +261,65 @@ struct cycle_grid {
         if constexpr (QZ_NC == 4) exchange_hop<2>(n, hc, false, with_routed);
     }
 
-    // One wave owns one norm. Keep R1's ordered double sum of rounded
-    // FP32 squares, including L2's epsilon and the final 1/sqrt(n).
+    // One wave owns one norm. Fixed-order wave-strided FP64 tree + XOR 32..1.
     __device__ __forceinline__ void norm(float * x, int n, float eps, float gain, bool weighted) const {
-        static_assert(order::cpu<order::rms_sum>);
+        static_assert(order::decode_norm == order::kind::tree_f64);
         const int lane = tx%WAVE;
-        double sum = 0;
-        for (int j = lane; j < n; j += WAVE) {
-            const float sq = x[j]*x[j];
-            #pragma unroll
-            for (int i = 0; i < WAVE; ++i) sum += __shfl(sq, i, WAVE);
-        }
+        double sum = 0.0;
+        for (int j = lane; j < n; j += WAVE) sum += double(x[j]*x[j]);
+        for (int d = WAVE/2; d; d /= 2) sum += __shfl_xor(sum, d, WAVE);
         const float scale = 1.f/sqrtf(float(sum/n) + (weighted ? eps : eps/n));
         for (int j = lane; j < n; j += WAVE)
             x[j] = (x[j]*scale) * gain;
     }
 
-    __device__ __forceinline__ float rms(double sum, int n) const {
-        static_assert(CYCLE_THREADS == order::decode_rms_threads && CYCLE_THREADS == 4*WAVE);
+    __device__ __forceinline__ double bsum(double sum) const {
+        static_assert(order::decode_rms == order::kind::tree_f64 &&
+                      CYCLE_THREADS == order::decode_rms_threads && CYCLE_THREADS == 4*WAVE);
         __shared__ double part[4];
-        for (int d = WAVE/2; d; d /= 2) sum += __shfl_xor(sum,d,WAVE);
+        for (int d = WAVE/2; d; d /= 2) sum += __shfl_xor(sum, d, WAVE);
+        __syncthreads();
         if (!(tx%WAVE)) part[tx/WAVE] = sum;
         __syncthreads();
-        const double ss = (part[0]+part[2])+(part[1]+part[3]);
-        return 1.f/sqrtf(float(ss/n)+a.rms);
+        return (part[0]+part[2])+(part[1]+part[3]);
     }
 
-    __device__ __forceinline__ void hc_read_row(int t, const float * w, const float * gain, float * dst) {
-        static_assert(order::cpu<order::hc_read>);
-        float value[D/CYCLE_THREADS];
-        double sum = 0;
-        #pragma unroll
+    __device__ __forceinline__ float rms(double sum, int n) const {
+        return 1.f/sqrtf(float(bsum(sum)/n) + a.rms);
+    }
+
+    __device__ __forceinline__ void hc_read_row(int t, const float * w, const float * gain, float * dst,
+                                                bool pack_input = false, float * hidden_dst = nullptr) {
+        static_assert(order::cpu<order::hc_read> && order::decode_rms == order::kind::tree_f64);
+        float * out = cycle_at(dst, t);
+        double sum = 0.0;
+        #pragma unroll 1
         for (int i = 0; i < D/CYCLE_THREADS; ++i) {
             const int j = i*CYCLE_THREADS+tx;
-            float x = 0;
+            float x = 0.f;
             for (int k = 0; k < HC; ++k) x = fmaf(w[k], p.b[t].streams[k*D+j], x);
-            value[i] = x;
-            sum += x*x;
+            out[j] = x;
+            sum += double(x*x);
         }
         const float inv = rms(sum, D);
-        #pragma unroll
+        #pragma unroll 1
         for (int i = 0; i < D/CYCLE_THREADS; ++i) {
             const int j = i*CYCLE_THREADS+tx;
-            cycle_at(dst,t)[j] = (value[i]*inv)*gain[j];
+            const float v = (out[j]*inv)*gain[j];
+            out[j] = v;
+            if (hidden_dst) hidden_dst[j] = v;
+            if (pack_input) {
+                const float hi = qz_amax32(fabsf(v));
+                if (!(j%32)) p.b[t].input.scales[j/32] = __half2float(__float2half_rn(hi/127.f));
+                p.b[t].input.values[j] = int8_t(nearbyintf(v*(hi ? 127.f/hi : 0.f)));
+            }
         }
     }
 
-    __device__ __forceinline__ void read(const float * w, const float * gain, float * dst, phase kind = phase::dense) {
-        if (bx < T) hc_read_row(bx, w, gain, dst);
+    __device__ __forceinline__ void read(const float * w, const float * gain, float * dst,
+                                         phase kind = phase::dense, bool pack_input = false, bool save_hidden = false) {
+        if (bx < T) hc_read_row(bx, w, gain, dst, pack_input,
+                                (save_hidden && T > 1) ? verify.hidden + bx*D : nullptr);
         bar(kind);
     }
 
@@ -474,90 +485,29 @@ struct cycle_grid {
         return tile;
     }
 
-    // Exact bit position of the lowest set bit of a finite nonzero FP32 value.
-    // Returns +10000 for +/-0.0f and -10000 for Inf/NaN (forcing serial fallback).
-    __device__ __forceinline__ int f32_lsb(float x) const {
-        const unsigned u = __float_as_uint(x) & 0x7fffffffu;
-        if (!u) return 10000;
-        const int exp_bits = int(u >> 23);
-        if (exp_bits == 255) return -10000;
-        const unsigned frac = u & 0x7fffffu;
-        if (!exp_bits) return -149 + (__ffs(int(frac)) - 1);
-        return (exp_bits - 150) + (__ffs(int(frac | 0x800000u)) - 1);
-    }
-
-    // Parallel FP64 sum over tile[0..n-1] that is mathematically guaranteed bit-identical
-    // to the serial ascending FP64 sum whenever (hi_exp - min_lsb <= 52): every partial
-    // sum |S_k| <= sum|tile[i]| < 2^(hi_exp+1) <= 2^(min_lsb+53), so no addition in either
-    // order rounds. Falls back to the exact serial loop otherwise.
-    __device__ __forceinline__ double exact_sum_tile(const float * tile, int n, bool nonneg) const {
-        const int j = tx, lane = j % WAVE, wave = j / WAVE;
-        double sum = 0.0, asum = 0.0;
-        int min_lsb = 10000;
-        for (int i = j; i < n; i += CYCLE_THREADS) {
-            const float v = tile[i];
-            sum += double(v);
-            if (!nonneg) asum += fabs(double(v));
-            min_lsb = min(min_lsb, f32_lsb(v));
-        }
-        for (int d = WAVE / 2; d; d /= 2) {
-            sum += __shfl_xor(sum, d, WAVE);
-            if (!nonneg) asum += __shfl_xor(asum, d, WAVE);
-            min_lsb = min(min_lsb, __shfl_xor(min_lsb, d, WAVE));
-        }
-        __shared__ double s_sum[4], s_asum[4], s_res;
-        __shared__ int s_lsb[4];
-        if (!lane) {
-            s_sum[wave] = sum;
-            if (!nonneg) s_asum[wave] = asum;
-            s_lsb[wave] = min_lsb;
-        }
-        __syncthreads();
-        if (!j) {
-            const double tot = (s_sum[0] + s_sum[2]) + (s_sum[1] + s_sum[3]);
-            const double atot = nonneg ? tot : ((s_asum[0] + s_asum[2]) + (s_asum[1] + s_asum[3]));
-            const int lsb = min(min(s_lsb[0], s_lsb[1]), min(s_lsb[2], s_lsb[3]));
-            bool exact = (lsb == 10000);
-            if (!exact && lsb > -10000 && atot > 0.0) {
-                const double bound = atot * (1.0 + 1e-9);
-                const unsigned long long bu = __double_as_longlong(bound);
-                const int hi_exp = int((bu >> 52) & 0x7ffull) - 1023;
-                exact = (hi_exp - lsb <= 52);
-            }
-            if (exact) {
-                s_res = tot;
-            } else {
-                double ser = 0.0;
-                #pragma unroll 8
-                for (int i = 0; i < n; ++i) ser += tile[i];
-                s_res = ser;
-            }
-        }
-        __syncthreads();
-        return s_res;
-    }
-
-    // One workgroup stages the input. Sums mean and variance (groups of eight)
-    // in parallel when the no-rounding exponent bound holds, serial fallback otherwise.
+    // Parallel 4-wave stride-256 FP64 tree for mean and variance (order::decode_layer_norm).
+    // Optionally fuses Q8_0 packing of the output into pack_dst.
     __device__ __forceinline__ void layer_norm(const float * x, float * y, int n,
-                                               const float * weight, const float * bias) const {
-        static_assert(order::cpu<order::layer_norm>);
-        const int j = tx;
-        float * tile = scratch();
-        for (int i = j; i < n; i += CYCLE_THREADS) tile[i] = x[i];
-        __syncthreads();
-        const float mean = float(exact_sum_tile(tile, n, false)) / n;
-        for (int i = j; i < n; i += CYCLE_THREADS) {
+                                               const float * weight, const float * bias,
+                                               q8_input * pack_dst = nullptr) const {
+        static_assert(order::decode_layer_norm == order::kind::tree_f64);
+        double sum = 0.0;
+        for (int i = tx; i < n; i += CYCLE_THREADS) sum += double(x[i]);
+        const float mean = float(bsum(sum)) / n;
+        double ss = 0.0;
+        for (int i = tx; i < n; i += CYCLE_THREADS) {
             const float v = x[i] - mean;
-            float sq = v * v;
-            for (int d = 4; d; d /= 2) sq += __shfl_xor(sq, d, 8);
-            if (!(i % 8)) tile[i / 8] = sq;
+            ss += double(v * v);
         }
-        __syncthreads();
-        const float scale = 1.f / sqrtf(float(exact_sum_tile(tile, n / 8, true) / n) + a.ln);
-        for (int i = j; i < n; i += CYCLE_THREADS) {
-            const float z = (x[i] - mean) * scale;
-            y[i] = z * weight[i] + bias[i];
+        const float scale = 1.f / sqrtf(float(bsum(ss) / n) + a.ln);
+        for (int i = tx; i < n; i += CYCLE_THREADS) {
+            const float out = ((x[i] - mean) * scale) * weight[i] + bias[i];
+            y[i] = out;
+            if (pack_dst) {
+                const float hi = qz_amax32(fabsf(out));
+                if (!(i % 32)) pack_dst->scales[i / 32] = __half2float(__float2half_rn(hi / 127.f));
+                pack_dst->values[i] = int8_t(nearbyintf(out * (hi ? 127.f / hi : 0.f)));
+            }
         }
     }
 
@@ -1352,12 +1302,11 @@ struct cycle_grid {
             layer_norm(r.index_key, r.index_key, IDX_DIM, l.k_norm, l.k_bias);
         } else if (sparse && bx < 2*T) {
             auto & r = p.b[bx-T];
-            layer_norm(r.xn, r.read, D, l.q_norm, l.q_bias);
+            layer_norm(r.xn, r.read, D, l.q_norm, l.q_bias, &r.input);
         }
         bar(phase::mqa);
         kv<false>(l, layer);
         if (sparse) {
-            pack(b.read, D, false, 1, phase::mqa);
             project<D>(l.index_q, b.index_query);
             f32(l.index_proj, b.xn, b.index_weight, IDX_HEADS, 1.f/sqrtf(float(IDX_DIM*IDX_HEADS)));
         }
@@ -1494,10 +1443,9 @@ struct cycle_grid {
         float inv[T];
         #pragma unroll
         for (int t = 0; t < T; ++t) {
-            double sum = 0;
+            double sum = 0.0;
             for (int i = tx; i < LATENT; i += CYCLE_THREADS)
-                sum += p.b[t].latent[i]*p.b[t].latent[i];
-            if (t) __syncthreads();
+                sum += double(p.b[t].latent[i]*p.b[t].latent[i]);
             inv[t] = rms(sum, LATENT);
         }
         __syncthreads();
@@ -1528,8 +1476,7 @@ struct cycle_grid {
         auto & b = *p.b;
         // Both consume the pre-mixer streams, with independent norms.
         if (l.shortcut && bx >= T && bx < 2*T) hc_read_row(bx - T, l.shortcut, l.pre_exp_norm, b.routed);
-        read(l.attn.read, l.attn.norm, b.xn);
-        pack(b.xn, D);
+        read(l.attn.read, l.attn.norm, b.xn, phase::dense, true);
         if (l.state) gdp(l);
         else mqa(l, i);
         if (l.state) project<VO>(l.out, p.x->part, sizeof(exchange_row));
@@ -1541,8 +1488,7 @@ struct cycle_grid {
         if (merge_routed) routed_tail(l);
 
         if (l.ffn.read) {
-            read(l.ffn.read, l.ffn.norm, b.xn);
-            pack(b.xn, D);
+            read(l.ffn.read, l.ffn.norm, b.xn, phase::dense, true);
             project<D>(l.up, b.ff);
             bar();
             pack(b.ff, l.up.rows, true);
@@ -1597,12 +1543,7 @@ struct cycle_grid {
     }
 
     __device__ __forceinline__ void head() {
-        if (!draft) read(a.head_read, a.head_norm, p.b->xn, phase::head);
-        if constexpr (T > 1) {
-            for (int j = tid(); j < D; j += size())
-                for (int t = 0; t < T; ++t) verify.hidden[t*D+j] = p.b[t].xn[j];
-        }
-        pack(p.b->xn, D, false, 1, phase::head);
+        if (!draft) read(a.head_read, a.head_norm, p.b->xn, phase::head, true, true);
         // The ID tile is free. Retain one local winner per wave while
         // writing the full logit vector, then merge the wave winners.
         cycle_stage<D>(sm, p.b);

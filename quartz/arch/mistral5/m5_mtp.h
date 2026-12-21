@@ -5,14 +5,25 @@
 
 constexpr int DRAFT_SENDS = 3, TARGET_SENDS = 73;
 
-__device__ __forceinline__ void nextn_norm(cycle_grid<> & g, const float * x, float * dst, const float * gain) {
-    if (!blockIdx.x) {
-        double sum = 0;
-        for (int j = threadIdx.x; j < D; j += CYCLE_THREADS) sum += x[j]*x[j];
-        const float inv = g.rms(sum, D);
-        for (int j = threadIdx.x; j < D; j += CYCLE_THREADS) dst[j] = (x[j]*inv)*gain[j];
+__device__ __forceinline__ void nextn_norm_block(cycle_grid<> & g, const float * x, float * dst,
+                                                 const float * gain, q8_input * pack_dst = nullptr,
+                                                 int pack_off = 0, float * copy_dst = nullptr) {
+    double sum = 0.0;
+    #pragma unroll 1
+    for (int j = threadIdx.x; j < D; j += CYCLE_THREADS) sum += double(x[j]*x[j]);
+    const float inv = g.rms(sum, D);
+    #pragma unroll 1
+    for (int j = threadIdx.x; j < D; j += CYCLE_THREADS) {
+        const float v = (x[j]*inv)*gain[j];
+        dst[j] = v;
+        if (copy_dst) copy_dst[j] = v;
+        if (pack_dst) {
+            const float hi = qz_amax32(fabsf(v));
+            const int pj = pack_off + j;
+            if (!(pj%32)) pack_dst->scales[pj/32] = __half2float(__float2half_rn(hi/127.f));
+            pack_dst->values[pj] = int8_t(nearbyintf(v*(hi ? 127.f/hi : 0.f)));
+        }
     }
-    g.bar(phase::norm);
 }
 
 __global__ void __launch_bounds__(CYCLE_THREADS, 2)
@@ -28,14 +39,20 @@ m5_draft(cycle_args a, nextn_weights w, const float * previous, float * hidden) 
     const auto & l = a.layers[NL];
     auto & b = *row.b;
     g.embed(a.id);
-    nextn_norm(g, b.streams, b.streams, w.enorm);
-    nextn_norm(g, previous, b.streams+D, w.hnorm);
-    g.pack(b.streams, 2*D, false, 1, phase::eh);
+    if (blockIdx.x < 2) {
+        const bool b1 = blockIdx.x == 1;
+        nextn_norm_block(g, b1 ? previous : b.streams, b1 ? b.streams+D : b.streams,
+                         b1 ? w.hnorm : w.enorm, &b.input, b1 ? D : 0);
+    }
+    g.bar(phase::eh);
     g.project<2*D>(w.eh, b.streams);
     g.bar(phase::eh);
-    nextn_norm(g, b.streams, b.xn, l.attn.norm);
-    nextn_norm(g, b.streams, b.routed, l.pre_exp_norm);
-    g.pack(b.xn, D);
+    if (blockIdx.x < 2) {
+        const bool b1 = blockIdx.x == 1;
+        nextn_norm_block(g, b.streams, b1 ? b.routed : b.xn, b1 ? l.pre_exp_norm : l.attn.norm,
+                         b1 ? nullptr : &b.input);
+    }
+    g.bar(phase::norm);
     g.mqa(l, NL);
     g.project<LOCAL_Q*HD>(l.out, row.x->part);
     g.bar();
@@ -44,8 +61,8 @@ m5_draft(cycle_args a, nextn_weights w, const float * previous, float * hidden) 
     for (int j = g.tid(); j < D; j += g.size()) b.streams[j] += row.x->update[j];
     g.bar();
     g.routed_tail(l);
-    nextn_norm(g, b.streams, b.xn, l.ffn.norm);
-    g.pack(b.xn, D);
+    if (blockIdx.x == 0) nextn_norm_block(g, b.streams, b.xn, l.ffn.norm, &b.input);
+    g.bar(phase::norm);
     g.project<D>(l.up, b.ff);
     g.bar();
     g.pack(b.ff, LOCAL_EXP, true);
@@ -54,8 +71,8 @@ m5_draft(cycle_args a, nextn_weights w, const float * previous, float * hidden) 
     g.exchange(D, nullptr, true);
     for (int j = g.tid(); j < D; j += g.size()) b.streams[j] += row.x->update[j];
     g.bar();
-    nextn_norm(g, b.streams, b.xn, w.head_norm);
-    for (int j = g.tid(); j < D; j += g.size()) hidden[j] = b.xn[j];
+    if (blockIdx.x == 0) nextn_norm_block(g, b.streams, b.xn, w.head_norm, &b.input, 0, hidden);
+    g.bar(phase::norm);
     g.head();
 #ifdef QZ_M5_CYCLE_PROFILE
     if (!g.tid()) draft_times.end = __builtin_amdgcn_s_memrealtime();
