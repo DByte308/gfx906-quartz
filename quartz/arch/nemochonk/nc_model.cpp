@@ -321,7 +321,8 @@ struct nc_ctx final : qz_ctx {
             st.prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
 
             int why = 0;
-            int cur_mtp_k = mtp_auto ? 1 : cfg_mtp_k;
+            const bool gap_adaptive = (engine.mtp_draft_gap() > 0.0f);
+            int cur_mtp_k = mtp_auto ? (gap_adaptive ? (n_prompt >= 8192 ? 2 : 3) : 1) : cfg_mtp_k;
 
             if (max_new > 0) {
                 ++st.decode_tok;
@@ -339,18 +340,19 @@ struct nc_ctx final : qz_ctx {
                 if (aborted.load()) { why = 2; break; }
                 const int rem = max_new - st.n_gen;
                 const int max_k_ctx = engine.capacity - cur_pos - 2;
+                if (mtp_auto && gap_adaptive) cur_mtp_k = (cur_pos >= 8192) ? 2 : 3;
                 const int mtp_k = can_mtp ? std::min(cur_mtp_k, std::min(rem - 1, max_k_ctx)) : 0;
                 if (mtp_k >= 1) {
-                    const int T = mtp_k + 1;
                     int32_t draft[4], pred[4], emit[4];
-                    engine.run_mtp_draft_and_verify(cur_tok, mtp_k, cur_pos, draft, pred);
+                    const int actual_k = engine.run_mtp_draft_and_verify(cur_tok, mtp_k, cur_pos, draft, pred);
+                    const int T = actual_k + 1;
                     ++st.decode_cycles;
                     int n_emit = 0, n_acc = 1, k_last = 0;
                     if (is_stop(pred[0])) {
                         why = 1;
                     } else {
                         emit[n_emit++] = pred[0];
-                        for (int j = 0; j < mtp_k; ++j) {
+                        for (int j = 0; j < actual_k; ++j) {
                             if (pred[j] != draft[j + 1]) break;
                             if (st.n_gen + n_emit >= max_new) break;
                             k_last = j + 1;
@@ -371,7 +373,7 @@ struct nc_ctx final : qz_ctx {
                     }
                     cur_tok = pred[k_last];
                     cur_pos += n_acc;
-                    if (mtp_auto) {
+                    if (mtp_auto && !gap_adaptive) {
                         const int max_auto_k = (cur_pos >= 8192) ? 2 : 3;
                         if (n_acc == T) cur_mtp_k = std::min(max_auto_k, cur_mtp_k + 1);
                         else            cur_mtp_k = std::max(1, cur_mtp_k - 1);

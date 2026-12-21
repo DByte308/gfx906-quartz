@@ -257,7 +257,8 @@ __global__ void __launch_bounds__(256) k_nc_hc_write_read_rmsnorm(
         const float * __restrict__ upd,
         const float * __restrict__ r1, const float * __restrict__ nw1, float * __restrict__ out1,
         const float * __restrict__ r2, const float * __restrict__ nw2, float * __restrict__ out2,
-        int D, float eps, int m) {
+        int D, float eps, int m,
+        int8_t * __restrict__ q1 = nullptr, float * __restrict__ qs1 = nullptr) {
     __shared__ float s_sum1[4], s_sum2[4];
     const int row = blockIdx.x;
     if (row >= m) return;
@@ -272,8 +273,8 @@ __global__ void __launch_bounds__(256) k_nc_hc_write_read_rmsnorm(
     float4 * s1 = (float4 *) (streams + (size_t) (row * 3 + 1) * D);
     float4 * s2 = (float4 *) (streams + (size_t) (row * 3 + 2) * D);
     const float4 * u = (const float4 *) (upd + (size_t) row * D);
-    float4 * d1 = (float4 *) (out1 + (size_t) row * D);
-    float4 * d2 = r2 ? (float4 *) (out2 + (size_t) row * D) : nullptr;
+    float4 * d1 = out1 ? (float4 *) (out1 + (size_t) row * D) : nullptr;
+    float4 * d2 = (r2 && out2) ? (float4 *) (out2 + (size_t) row * D) : nullptr;
     const int D4 = D >> 2;
     float ss1 = 0.0f, ss2 = 0.0f;
     // Fast register-buffered path for D <= 3072 (D4 <= 768 = 3 float4s/thread -> zero d1/d2 HBM round-trip!)
@@ -317,18 +318,45 @@ __global__ void __launch_bounds__(256) k_nc_hc_write_read_rmsnorm(
         const float inv2 = r2 ? rsqrtf((s_sum2[0] + s_sum2[1] + s_sum2[2] + s_sum2[3]) / (float) D + eps) : 0.0f;
         const float4 * n1 = (const float4 *) nw1;
         const float4 * n2 = r2 ? (const float4 *) nw2 : nullptr;
+        float am1 = 0.0f;
         #pragma unroll
         for (int j = 0; j < 3; ++j) {
             const int d = tid + j * 256;
             if (d < D4) {
                 float4 v1 = r_v1[j]; const float4 g1 = n1[d];
                 v1.x *= inv1 * g1.x; v1.y *= inv1 * g1.y; v1.z *= inv1 * g1.z; v1.w *= inv1 * g1.w;
-                d1[d] = v1;
-                if (r2) {
+                if (d1) d1[d] = v1;
+                if (q1) {
+                    r_v1[j] = v1;
+                    am1 = fmaxf(am1, fmaxf(fmaxf(fabsf(v1.x), fabsf(v1.y)), fmaxf(fabsf(v1.z), fabsf(v1.w))));
+                }
+                if (r2 && d2) {
                     float4 v2 = r_v2[j]; const float4 g2 = n2[d];
                     v2.x *= inv2 * g2.x; v2.y *= inv2 * g2.y; v2.z *= inv2 * g2.z; v2.w *= inv2 * g2.w;
                     d2[d] = v2;
                 }
+            }
+        }
+        if (q1) {
+            am1 = nc_wmax64(am1);
+            if (lane == 0) s_sum1[wave] = am1;
+            __syncthreads();
+            const float gm = fmaxf(fmaxf(s_sum1[0], s_sum1[1]), fmaxf(s_sum1[2], s_sum1[3]));
+            const float id = gm > 0.0f ? (127.0f / gm) : 0.0f;
+            if (tid == 0) qs1[row] = gm / 127.0f;
+            uint32_t * dq = (uint32_t *) (q1 + (size_t) row * D);
+            auto pack4 = [](float4 v, float sc) -> uint32_t {
+                int i0 = __float2int_rn(v.x * sc); i0 = i0 < -127 ? -127 : (i0 > 127 ? 127 : i0);
+                int i1 = __float2int_rn(v.y * sc); i1 = i1 < -127 ? -127 : (i1 > 127 ? 127 : i1);
+                int i2 = __float2int_rn(v.z * sc); i2 = i2 < -127 ? -127 : (i2 > 127 ? 127 : i2);
+                int i3 = __float2int_rn(v.w * sc); i3 = i3 < -127 ? -127 : (i3 > 127 ? 127 : i3);
+                return ((uint32_t)(uint8_t)(int8_t)i0) | (((uint32_t)(uint8_t)(int8_t)i1) << 8) |
+                       (((uint32_t)(uint8_t)(int8_t)i2) << 16) | (((uint32_t)(uint8_t)(int8_t)i3) << 24);
+            };
+            #pragma unroll
+            for (int j = 0; j < 3; ++j) {
+                const int d = tid + j * 256;
+                if (d < D4) dq[d] = pack4(r_v1[j], id);
             }
         }
         return;
@@ -2529,10 +2557,10 @@ __global__ void __launch_bounds__(512, 2) k_nc_gdp_wy_scan16(
         if (lane < L) s_Uh[wave][lane] = U[lane * 64 + v_col] - acc;
         __syncthreads();
 
-        const uint2 * kt2 = (const uint2 *) Kt;
-        uint2 * skt2 = (uint2 *) &sm.s_Kt[0][0];
-        #pragma unroll
-        for (int i = 0; i < 3; ++i) skt2[tid + i * 512] = kt2[tid + i * 512];
+        const uint4 * kt4 = (const uint4 *) Kt;
+        uint4 * skt4 = (uint4 *) &sm.s_Kt[0][0];
+        skt4[tid] = kt4[tid];
+        if (tid < 256) skt4[tid + 512] = kt4[tid + 512];
 
         if (lane >= 48) {
             const int t = lane - 48;
@@ -2581,6 +2609,46 @@ __global__ void k_nc_gdp_out_norm(float * __restrict__ out,
     const float ss = nc_wsum64(v * v);
     const float inv = rsqrtf(ss / 64.0f + eps);
     out[idx] = v * inv * ssm_norm[h * 64 + lane];
+}
+
+// Fused GDP Output Gate * SiLU + per-head RMSNorm + per-row INT8 quant -> (pf_Ag, pf_sag)
+// Eliminates writing/re-reading K.attn_out (25.2 MB/layer x 36 layers = 907 MB saved per 2048-tok chunk!)
+// Grid: <<<m, 256>>>  (requires h_loc <= 48, i.e. K_dim = h_loc * 64 <= 3072)
+__global__ void __launch_bounds__(256) k_nc_gdp_out_norm_q8_row(
+        const float * __restrict__ out,
+        const float * __restrict__ gate,
+        const float * __restrict__ ssm_norm,
+        int8_t * __restrict__ dst_q,
+        float * __restrict__ dst_s,
+        int h_loc, float eps, int m) {
+    __shared__ float s_y[3072];
+    __shared__ float sm[4];
+    const int row = blockIdx.x;
+    if (row >= m) return;
+    const int tid = threadIdx.x, wave = tid >> 6, lane = tid & 63;
+    const int K_dim = h_loc * 64;
+    const size_t base = (size_t) row * K_dim;
+    float am = 0.0f;
+    for (int h = wave; h < h_loc; h += 4) {
+        const int off = h * 64 + lane;
+        const float v = out[base + off] * nc_silu(gate[base + off]);
+        const float ss = nc_wsum64(v * v);
+        const float inv = rsqrtf(ss / 64.0f + eps);
+        const float y = v * inv * ssm_norm[off];
+        s_y[off] = y;
+        am = fmaxf(am, fabsf(y));
+    }
+    am = nc_wmax64(am);
+    if (lane == 0) sm[wave] = am;
+    __syncthreads();
+    const float g = fmaxf(fmaxf(sm[0], sm[1]), fmaxf(sm[2], sm[3]));
+    const float id = g > 0.0f ? (127.0f / g) : 0.0f;
+    if (tid == 0) dst_s[row] = g / 127.0f;
+    int8_t * dst_row = dst_q + base;
+    for (int i = tid; i < K_dim; i += 256) {
+        int iv = __float2int_rn(s_y[i] * id);
+        dst_row[i] = (int8_t) (iv < -127 ? -127 : (iv > 127 ? 127 : iv));
+    }
 }
 
 // ---- MQA NoPE Attention + DSA Lightning Indexer ----

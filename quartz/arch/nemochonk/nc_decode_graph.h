@@ -2231,6 +2231,96 @@ __global__ __launch_bounds__(256, 4) void k_nc_lm_head_q8_preq_argmax(
     }
 }
 
+// 21b. Pre-Quantized Q8_0 LM Head + Block Top-2 (for lossless MTP logit-gap early stopping, 0 extra HBM2 reads!)
+//      Grid: <<<(valid_vocab + 31) / 32, 256>>>
+__global__ __launch_bounds__(256, 4) void k_nc_lm_head_q8_preq_top2(
+        const int8_t * __restrict__ aq_cur, const float * __restrict__ as_cur,
+        const int8_t * __restrict__ qv, const __half * __restrict__ qs,
+        float * __restrict__ blk_v1, int32_t * __restrict__ blk_i1, float * __restrict__ blk_v2,
+        int D, int valid_vocab, int vocab_off) {
+    __shared__ float sv1[4], sv2[4];
+    __shared__ int32_t si1[4];
+    const int tid = threadIdx.x, wave = tid >> 6, lane = tid & 63;
+    const int r_base = blockIdx.x * 32;
+    const int n16 = D >> 4, nblk = D >> 5;
+    const int4 * a4 = (const int4 *) aq_cur;
+    float bv1 = -1e30f, bv2 = -1e30f;
+    int32_t bi1 = 0;
+    for (int r = wave; r < 32; r += 4) {
+        const int row = r_base + r;
+        if (row < valid_vocab) {
+            const int4 * w4 = (const int4 *) (qv + (size_t) row * D);
+            const __half * qsr = qs + (size_t) row * nblk;
+            float sum = 0.0f;
+            #pragma unroll 3
+            for (int i = lane; i < n16; i += 64) {
+                const int b = i >> 1;
+                sum = __builtin_fmaf((float) nc_dg_sdot4_16(a4[i], w4[i]), as_cur[b] * __half2float(qsr[b]), sum);
+            }
+            sum = nc_wsum64(sum);
+            if (lane == 0) {
+                if (sum > bv1 || (sum == bv1 && row < bi1)) { bv2 = bv1; bv1 = sum; bi1 = row; }
+                else if (sum > bv2) { bv2 = sum; }
+            }
+        }
+    }
+    if (lane == 0) { sv1[wave] = bv1; si1[wave] = bi1; sv2[wave] = bv2; }
+    __syncthreads();
+    if (tid == 0) {
+        float gv1 = sv1[0], gv2 = sv2[0];
+        int32_t gi1 = si1[0];
+        #pragma unroll
+        for (int w = 1; w < 4; ++w) {
+            const float wv1 = sv1[w], wv2 = sv2[w];
+            const int32_t wi1 = si1[w];
+            if (wv1 > gv1 || (wv1 == gv1 && wi1 < gi1)) {
+                gv2 = fmaxf(gv1, wv2); gv1 = wv1; gi1 = wi1;
+            } else {
+                gv2 = fmaxf(gv2, wv1);
+            }
+        }
+        blk_v1[blockIdx.x] = gv1;
+        blk_i1[blockIdx.x] = gi1 + vocab_off;
+        blk_v2[blockIdx.x] = gv2;
+    }
+}
+
+// Reduce per-block Top-2 into out_v[0]=top1_v, out_v[1]=top2_v, out_i[0]=top1_i (safe for n_blk == 0!)
+__global__ __launch_bounds__(256) void k_nc_top2_reduce(
+        const float * __restrict__ blk_v1, const int32_t * __restrict__ blk_i1,
+        const float * __restrict__ blk_v2, int n_blk,
+        float * __restrict__ out_v, int32_t * __restrict__ out_i) {
+    __shared__ float sv1[256], sv2[256];
+    __shared__ int32_t si1[256];
+    const int tid = threadIdx.x;
+    float bv1 = -1e30f, bv2 = -1e30f;
+    int32_t bi1 = 0;
+    for (int i = tid; i < n_blk; i += 256) {
+        const float v1 = blk_v1[i], v2 = blk_v2[i];
+        const int32_t idx = blk_i1[i];
+        if (v1 > bv1 || (v1 == bv1 && idx < bi1)) {
+            bv2 = fmaxf(bv1, v2); bv1 = v1; bi1 = idx;
+        } else {
+            bv2 = fmaxf(bv2, v1);
+        }
+    }
+    sv1[tid] = bv1; si1[tid] = bi1; sv2[tid] = bv2;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s) {
+            const float ov1 = sv1[tid + s], ov2 = sv2[tid + s];
+            const int32_t oi1 = si1[tid + s];
+            if (ov1 > sv1[tid] || (ov1 == sv1[tid] && oi1 < si1[tid])) {
+                sv2[tid] = fmaxf(sv1[tid], ov2); sv1[tid] = ov1; si1[tid] = oi1;
+            } else {
+                sv2[tid] = fmaxf(sv2[tid], ov1);
+            }
+        }
+        __syncthreads();
+    }
+    if (tid == 0) { out_v[0] = sv1[0]; out_v[1] = sv2[0]; out_i[0] = si1[0]; }
+}
+
 // 22. 0-LDS 0-__syncthreads() MXFP4 MoE DOWN (L2-hot aq_mid, per-lane weighted sum, single nc_wsum32, 2-expert prefetch!)
 //     Grid: <<<(moe_latent / 8) * SPLITS, 256>>>  (SPLITS=1 -> 96 blks, 0 atomicAdd; SPLITS=2 -> 192 blks; SPLITS=5 -> 480 blks)
 template <int SPLITS = 2>
