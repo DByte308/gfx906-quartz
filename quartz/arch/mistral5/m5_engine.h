@@ -194,7 +194,7 @@ struct engine_card : buffers {
     exchange_row * x = nullptr;
     q8_matrix embedding{}, head{};
     nextn_weights nextn{};
-    int draft_blocks = 0, verify_blocks = 0;
+    int draft_blocks = 0, verify_blocks = 0, seed_blocks = 0;
     const float * head_read = nullptr, * head_norm = nullptr;
     ref_layer layers[NLA]{};
     std::vector<int> table; // host mirror for R1 taps and MSCHK
@@ -331,6 +331,7 @@ struct engine {
     hparams hp{};
     int capacity = 0, chunk_limit = CHUNK, message_start = -1;
     bool mtp = false;
+    int seed_bar = 0;
     weights w;
     engine_card card[QZ_NC];
     pair_exchange link;
@@ -404,6 +405,7 @@ struct engine {
     // After a restore the blobs replace the cold reset. Neither case
     // clears KV, since parked entries can still own any physical page.
     void reset(bool restored = false) {
+        seed_bar = 0;
         for (auto & k : card) {
             k.on();
             M5_HIP(hipMemset(k.control, 0, sizeof(cycle_control)*(mtp ? MTP_CONTROLS : 1)));

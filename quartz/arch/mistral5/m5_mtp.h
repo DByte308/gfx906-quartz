@@ -26,6 +26,27 @@ __device__ __forceinline__ void nextn_norm_block(cycle_grid<> & g, const float *
     }
 }
 
+__device__ __forceinline__ void nextn_embed_norm_block(cycle_grid<> & g, q8_matrix embedding, int id,
+                                                       float * dst, const float * gain, q8_input * pack_dst) {
+    double sum = 0.0;
+    #pragma unroll 1
+    for (int j = threadIdx.x; j < D; j += CYCLE_THREADS) {
+        const int at = id * D + j;
+        const float v = __half2float(embedding.scales[at / 32]) * float(embedding.values[at]);
+        dst[j] = v;
+        sum += double(v * v);
+    }
+    const float inv = g.rms(sum, D);
+    #pragma unroll 1
+    for (int j = threadIdx.x; j < D; j += CYCLE_THREADS) {
+        const float v = (dst[j] * inv) * gain[j];
+        dst[j] = v;
+        const float hi = qz_amax32(fabsf(v));
+        if (!(j % 32)) pack_dst->scales[j / 32] = __half2float(__float2half_rn(hi / 127.f));
+        pack_dst->values[j] = int8_t(nearbyintf(v * (hi ? 127.f / hi : 0.f)));
+    }
+}
+
 __global__ void __launch_bounds__(CYCLE_THREADS, 2)
 m5_draft(cycle_args a, nextn_weights w, const float * previous, float * hidden) {
 #ifdef QZ_M5_CYCLE_PROFILE
@@ -211,16 +232,83 @@ inline mtp_round launch_mtp(ref_engine & e, int id, int pos, bool trace, int tes
     return {draft, first, r[1].result.winner.id, first == (test_id >= 0 ? test_id : draft)};
 }
 
+// Fused promote + single-row NextN KV seed + hidden commit in one persistent
+// local kernel (4 grid barriers, zero cross-card exchange). Replaces promote_row,
+// two D2D copies, and the 14-kernel seed_nextn chain on every accepted MTP round.
+__global__ void __launch_bounds__(CYCLE_THREADS, 2)
+m5_advance_nextn(cycle_args a, verify_storage v, nextn_weights w, float * mtp_hidden,
+                 const float * next_hidden, bool promote, int gen) {
+    __shared__ cycle_shared<1> sh;
+    __shared__ cycle_row row;
+    if (!threadIdx.x) row = a.row;
+    __syncthreads();
+    cycle_grid<> g{a, row, sh, gen, a.ticket, true};
+    const auto & l = a.layers[NL];
+    auto & b = *row.b;
+    if (blockIdx.x == 0) {
+        nextn_embed_norm_block(g, a.embedding, a.id, b.streams, w.enorm, &b.input);
+    } else if (blockIdx.x == 1) {
+        nextn_norm_block(g, mtp_hidden, b.streams + D, w.hnorm, &b.input, D);
+    } else if (promote) {
+        const int ptid = (blockIdx.x - 2) * CYCLE_THREADS + threadIdx.x;
+        const int psize = (gridDim.x - 2) * CYCLE_THREADS;
+        for (int i = ptid; i < v.ns; i += psize) v.state[i] = v.rollback[i];
+        for (int i = ptid; i < v.nh; i += psize) v.history[i] = v.rollback[v.ns + i];
+        if (ptid < NL) a.row.ties[ptid] = v.suffix->ties[ptid];
+        for (int i = ptid; i < NL * HD; i += psize) {
+            const int layer = i / HD, j = i % HD;
+            const auto & kv = a.layers[layer].cache;
+            if (!kv.key) continue;
+            const int at = kv.phys(a.pos);
+            const auto & src = v.suffix->kv[layer];
+            kv.key[at][j] = src.key[j];
+            kv.value[at][j] = src.value[j];
+            if (j < IDX_DIM) kv.index[at][j] = src.index[j];
+        }
+        for (int i = ptid; i < LOCAL_VOCAB; i += psize) a.row.logits[i] = a.row.logits[LOCAL_VOCAB + i];
+    }
+    qz_grid_barrier(&a.control[0].barrier, ++gen);
+    g.project<2 * D>(w.eh, b.streams);
+    if (blockIdx.x == 0) {
+        for (int j = threadIdx.x; j < D; j += CYCLE_THREADS) mtp_hidden[j] = next_hidden[j];
+    }
+    qz_grid_barrier(&a.control[0].barrier, ++gen);
+    if (blockIdx.x == 0) nextn_norm_block(g, b.streams, b.xn, l.attn.norm, &b.input);
+    qz_grid_barrier(&a.control[0].barrier, ++gen);
+    cycle_stage<D>(sh.sm, row.b);
+    cycle_project<D>(sh.sm, l.k, b.key);
+    cycle_project<D>(sh.sm, l.v, b.value);
+    cycle_project<D>(sh.sm, l.index_k, b.index_key);
+    qz_grid_barrier(&a.control[0].barrier, ++gen);
+    if (blockIdx.x == 0) {
+        g.layer_norm(b.index_key, b.read, IDX_DIM, l.k_norm, l.k_bias);
+        __syncthreads();
+        const int at = l.cache.phys(a.pos);
+        for (int j = threadIdx.x; j < HD; j += CYCLE_THREADS) {
+            l.cache.key[at][j] = __float2half_rn(b.key[j]);
+            l.cache.value[at][j] = __float2half_rn(b.value[j]);
+            if (j < IDX_DIM) l.cache.index[at][j] = __float2half_rn(b.read[j]);
+        }
+    }
+}
+
 // Commit only a token the caller actually consumes. Row zero already
 // has its predictor KV from m5_draft. A promoted token (or a single
 // decode at the window edge) still needs its own KV, using the preceding
 // target hidden. No draft forward is needed for a discarded suffix.
 inline void advance_nextn(ref_engine & e, int id, int pos, bool promote) {
-    for (auto & k : e.card) {
+    const int gen = e.seed_bar;
+    e.seed_bar += 4;
+    for (int c = 0; c < QZ_NC; ++c) {
+        auto & k = e.card[c];
         k.on();
-        if (promote) promote_row<<<256,256>>>(verify_buffers(k), k.device_layers, k.ties, pos, k.logits);
-        copy_hidden(k.rows->xn, promote ? k.mtp_hidden+D : k.cycle_rows->xn);
-        seed_nextn(k, e.hp, &id, pos, 1);
+        if (!k.seed_blocks) k.seed_blocks = resident_blocks(k, m5_advance_nextn);
+        auto a = cycle_arguments(e, c, id, pos, false, false);
+        a.control += VERIFY_ROWS + 1;
+        m5_advance_nextn<<<k.seed_blocks, CYCLE_THREADS>>>(
+            a, verify_buffers(k), k.nextn, k.mtp_hidden,
+            promote ? k.mtp_hidden + D : k.cycle_rows->xn, promote, gen);
+        ref_check(hipGetLastError(), "MTP advance");
     }
 }
 
