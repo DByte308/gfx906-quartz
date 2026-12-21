@@ -184,8 +184,8 @@ inline mtp_round launch_mtp(ref_engine & e, int id, int pos, bool trace, int tes
     for (int c = 0; c < QZ_NC; ++c) {
         auto & k = e.card[c];
         k.on();
-        report_cycle(c, pos, k.draft_blocks, result[c][VERIFY_ROWS].result.barriers, true);
-        report_cycle(c, pos, k.verify_blocks, result[c][0].result.barriers);
+        report_cycle(c, pos, k.draft_blocks, result[c][VERIFY_ROWS].result.barriers, "draft");
+        report_cycle(c, pos, k.verify_blocks, result[c][0].result.barriers, "verify");
     }
 #endif
     if (draws) {

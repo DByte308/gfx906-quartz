@@ -21,28 +21,42 @@ struct cycle_profile {
 };
 __device__ cycle_profile cycle_times, draft_times;
 
-// Opt in at compile time, then choose one zero-based token position
-// with QZ_M5_PROFILE_POS. No trace storage or reads in normal builds.
-inline void report_cycle(int rank, int pos, int blocks, int n, bool draft = false) {
-    if (qz_env_int("QZ_M5_PROFILE_POS", -1) != pos) return;
+// Opt in at compile time, then choose a zero-based token position range
+// with QZ_M5_PROFILE_POS [.. QZ_M5_PROFILE_END]. Set QZ_M5_PROFILE_DETAIL=1
+// for per-barrier work, spread, release latency, and phase.
+// No trace storage or reads in normal builds.
+inline void report_cycle(int rank, int pos, int blocks, int n, const char * kind = "cycle") {
+    const int lo = qz_env_int("QZ_M5_PROFILE_POS", -1);
+    if (lo < 0) return;
+    const int hi = qz_env_int("QZ_M5_PROFILE_END", lo);
+    if (pos < lo || pos > hi) return;
+    const bool draft = !strcmp(kind, "draft");
+    const bool detail = qz_env_on("QZ_M5_PROFILE_DETAIL");
     auto p = std::make_unique<cycle_profile>();
     if (draft) ref_check(hipMemcpyFromSymbol(p.get(), HIP_SYMBOL(draft_times), sizeof(*p)), "draft profile");
     else ref_check(hipMemcpyFromSymbol(p.get(), HIP_SYMBOL(cycle_times), sizeof(*p)), "cycle profile");
+    constexpr const char * names[] = {"dense","gdp","mqa","route","up","down","exchange","head","embed","norm","eh","restore"};
+    static_assert(sizeof(names)/sizeof(*names) == int(phase::count));
+    constexpr double us = 1.0/25;  // MI50 s_memrealtime, 25 MHz
     uint64_t prev = p->begin, barrier = 0, ticks[int(phase::count)] = {};
     for (int i = 0; i < n; ++i) {
         const auto & s = p->points[i];
-        const auto last = *std::max_element(s.arrive, s.arrive+blocks);
+        const auto mm = std::minmax_element(s.arrive, s.arrive+blocks);
+        const auto first = *mm.first, last = *mm.second;
         if (last < prev || last > s.release || unsigned(s.kind) >= unsigned(phase::count))
             throw std::runtime_error("invalid cycle timestamp");
         ticks[int(s.kind)] += last-prev;
         barrier += s.release-last;
+        if (detail)
+            fprintf(stderr, "m5 %s detail rank=%d pos=%d bar=%d phase=%s work=%.2f spread=%.2f release=%.2f\n",
+                    kind, rank, pos, i, names[int(s.kind)], us*(last-prev), us*(last-first), us*(s.release-last));
         prev = s.release;
     }
     ticks[int(phase::head)] += p->end-prev;
-    constexpr const char * names[] = {"dense","gdp","mqa","route","up","down","exchange","head","embed","norm","eh","restore"};
-    static_assert(sizeof(names)/sizeof(*names) == int(phase::count));
-    constexpr double us = 1.0/25;  // MI50 s_memrealtime, 25 MHz
-    fprintf(stderr, "m5 %s rank=%d pos=%d us", draft ? "draft" : "cycle", rank, pos);
+    if (detail)
+        fprintf(stderr, "m5 %s detail rank=%d pos=%d bar=%d phase=head work=%.2f spread=0.00 release=0.00\n",
+                kind, rank, pos, n, us*(p->end-prev));
+    fprintf(stderr, "m5 %s rank=%d pos=%d us", kind, rank, pos);
     for (int i = 0; i < int(phase::count); ++i) fprintf(stderr, " %s=%.2f", names[i], us*ticks[i]);
     fprintf(stderr, " barriers=%.2f total=%.2f\n", us*barrier, us*(p->end-p->begin));
 }
@@ -1237,7 +1251,7 @@ inline int launch_cycle(ref_engine & e, int id, int pos, bool trace, sampling * 
         if (out[c].barriers >= BARRIER_STRIDE || out[c].ticket != e.link.ticket+expected)
             throw std::runtime_error("unexpected cycle barrier or exchange count");
 #ifdef QZ_M5_CYCLE_PROFILE
-        report_cycle(c, pos, k.cycle_blocks, out[c].barriers);
+        report_cycle(c, pos, k.cycle_blocks, out[c].barriers, "cycle");
 #endif
     }
     if (draws) {
