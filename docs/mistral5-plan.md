@@ -120,6 +120,7 @@ Correctness ladder, used by every gate:
     median logit cosine ≥ 0.9998. A TP2 engine cannot reach the earlier 0.99995: the split sums change
     rounding at block 0 (≈1e−6), and 40 layers and router flips amplify it (step 03b: 0.99985,
     53/53 argmax, 2,481/2,520 router picks equal).
+- **Contract change (2026-12-21, maintainer): Qwen4's contract.** Decode no longer has to equal llama.cpp's CPU arithmetic. Still bit-exact: MTP on = off (verify row = decode step), host = P2P, run-to-run, keyed sampling with and without drafts, prefix-cache resume = recompute, batch = solo; no order may depend on the row count, the grid size or arrival order. Allowed: any fixed reduction order, FP32 sums, FP16 dot products in attention and the indexer, online softmax with hardware exp, split attention with a fixed combine. R1 adopts order-only changes and stays bit-exact there; precision changes get per-tap error bounds. The proof of quality is a teacher-forced gate against the frozen `4bfa5e4` build (bit-equal to llama.cpp CPU with TP2 split sums) at 2K / 16K / 54K: mean KL ≤ 1e-3, p99 ≤ 1e-2, top-1 ≥ 99%, perplexity within 0.2%, indexer top-2,048 overlap ≥ 99.5%. The rules above describe the arithmetic up to `4bfa5e4`. Brief: [isa-round6.md](mistral5/isa-round6.md)
 - **R2 lab ordered library** (`native-ordered`, `mtp`): performance targets only. Not a bitwise
   reference, because our embeddings follow llama.cpp (Q8_0 → FP32) and the lab's use BF16.
 
@@ -261,6 +262,7 @@ Sub-stages, each gated bitwise against R1:
 
 | Date | Stage | Decision | Evidence | Commit |
 |---|---|---|---|---|
+| 2026-12-21 | all | Qwen4's correctness contract replaces "= llama.cpp CPU": mode invariance stays bit-exact, arithmetic may change, quality gated by KL/top-1/perplexity/indexer overlap against the frozen `4bfa5e4` build | maintainer; 16K profile and Qwen4 ISA comparison | — |
 | 2026-12-19 | all | Codex implements, Claude writes briefs and docs; briefs in `docs/mistral5/step-NN.md` | maintainer | — |
 | 2026-12-19 | 1 | `quartz/arch/mistral5/`, namespace `m5`, registered for `general.architecture = nemochonk` | maintainer | — |
 | 2026-12-19 | all | Work in a separate worktree on branch `mistral5` off `main` | maintainer | — |
