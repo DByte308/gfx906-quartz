@@ -1439,9 +1439,9 @@ struct cycle_grid {
     __device__ __forceinline__ void routed_tail(const ref_layer & l) {
         auto & b = *p.b;
         static_assert(LOCAL_LATENT % 32 == 0 && LOCAL_LATENT <= 2*CYCLE_THREADS);
-        // Reserve the tail blocks for the FFN HC read. They need only
+        // Reserve the tail blocks for the FFN HC read or NextN norm. They need only
         // the new streams and can run throughout the projection.
-        const int blocks = gridDim.x - (draft ? 0 : T*stripes);
+        const int blocks = gridDim.x - T*stripes;
         if (bx >= blocks) return;
         float inv[T];
         #pragma unroll

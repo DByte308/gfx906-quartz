@@ -47,6 +47,38 @@ __device__ __forceinline__ void nextn_embed_norm_block(cycle_grid<> & g, q8_matr
     }
 }
 
+// Every stripe repeats the original 256-lane RMS tree. Its output
+// groups are disjoint, and x stays immutable until the next barrier.
+// A null x supplies the embedding directly, with no stream round trip.
+__device__ __forceinline__ void nextn_stripe(cycle_grid<> & g, int stripe, const float * x,
+                                             const float * gain, q8_input & q,
+                                             int off = 0, float * dst = nullptr) {
+    static_assert(order::decode_rms == order::kind::tree_f64);
+    constexpr int n = D/CYCLE_THREADS, width = n/cycle_grid<>::stripes;
+    static_assert(n % cycle_grid<>::stripes == 0);
+    float values[width];
+    double sum = 0.0;
+    #pragma unroll
+    for (int i = 0; i < n; ++i) {
+        const int j = i*CYCLE_THREADS + threadIdx.x;
+        const int at = g.a.id * D + j;
+        const float v = x ? ((cycle_grid<>::global_float *)x)[j]
+                          : __half2float(g.a.embedding.scales[at/32])*float(g.a.embedding.values[at]);
+        if (i/width == stripe) values[i%width] = v;
+        sum += double(v*v);
+    }
+    const float inv = g.rms(sum, D);
+    #pragma unroll
+    for (int i = 0; i < width; ++i) {
+        const int j = (width*stripe+i)*CYCLE_THREADS + threadIdx.x;
+        const float v = (values[i]*inv)*((cycle_grid<>::global_float *)gain)[j];
+        if (dst) dst[j] = v;
+        const float hi = qz_amax32(fabsf(v));
+        if (!(j%32)) q.scales[(off+j)/32] = __half2float(__float2half_rn(hi/127.f));
+        q.values[off+j] = int8_t(nearbyintf(v*(hi ? 127.f/hi : 0.f)));
+    }
+}
+
 __global__ void __launch_bounds__(CYCLE_THREADS, 2)
 m5_draft(cycle_args a, nextn_weights w, const float * previous, float * hidden) {
 #ifdef QZ_M5_CYCLE_PROFILE
@@ -59,27 +91,24 @@ m5_draft(cycle_args a, nextn_weights w, const float * previous, float * hidden) 
     cycle_grid<> g{a, row, sh, a.pos*BARRIER_STRIDE, a.ticket, true};
     const auto & l = a.layers[NL];
     auto & b = *row.b;
-    g.embed(a.id);
-    if (blockIdx.x < 2) {
-        const bool b1 = blockIdx.x == 1;
-        nextn_norm_block(g, b1 ? previous : b.streams, b1 ? b.streams+D : b.streams,
-                         b1 ? w.hnorm : w.enorm, &b.input, b1 ? D : 0);
-    }
+    constexpr int stripes = cycle_grid<>::stripes;
+    const int bx = blockIdx.x;
+    if (bx < stripes) nextn_stripe(g, bx, nullptr, w.enorm, b.input);
+    else if (bx < 2*stripes) nextn_stripe(g, bx-stripes, previous, w.hnorm, b.input, D);
     g.bar(phase::eh);
     g.project<2*D>(w.eh, b.streams);
     g.bar(phase::eh);
-    if (blockIdx.x < 2) {
-        const bool b1 = blockIdx.x == 1;
-        nextn_norm_block(g, b.streams, b1 ? b.routed : b.xn, b1 ? l.pre_exp_norm : l.attn.norm,
-                         b1 ? &b.exp_input[0] : &b.input);
-    }
+    if (bx < stripes) nextn_stripe(g, bx, b.streams, l.attn.norm, b.input, 0, b.xn);
+    else if (bx < 2*stripes)
+        nextn_stripe(g, bx-stripes, b.streams, l.pre_exp_norm, b.exp_input[0], 0, b.routed);
     g.bar(phase::norm);
     g.mqa(l, NL);
     g.project<LOCAL_Q*HD>(l.out, row.x->part);
     g.routed_head(l, NL);
     g.exchange(D, nullptr, false, true);
     g.routed_tail(l);
-    if (blockIdx.x == 0) nextn_norm_block(g, b.streams, b.xn, l.ffn.norm, &b.input);
+    const int stripe = bx - (int(gridDim.x) - stripes);
+    if (stripe >= 0) nextn_stripe(g, stripe, b.streams, l.ffn.norm, b.input);
     g.bar(phase::norm);
     g.project<D>(l.up, b.ff);
     g.bar();
@@ -87,7 +116,7 @@ m5_draft(cycle_args a, nextn_weights w, const float * previous, float * hidden) 
     g.project<LOCAL_EXP>(l.down, row.x->part);
     g.bar();
     g.exchange(D, nullptr, true);
-    if (blockIdx.x == 0) nextn_norm_block(g, b.streams, b.xn, w.head_norm, &b.input, 0, hidden);
+    if (bx < stripes) nextn_stripe(g, bx, b.streams, w.head_norm, b.input, 0, hidden);
     g.bar(phase::norm);
     g.head();
 #ifdef QZ_M5_CYCLE_PROFILE
