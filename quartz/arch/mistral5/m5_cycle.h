@@ -15,6 +15,7 @@ struct cycle_profile {
     static constexpr int max_grid = 256;
     struct point {
         uint64_t arrive[max_grid], release;
+        uint64_t bytes;
         phase kind;
     } points[BARRIER_STRIDE];
     uint64_t begin, end;
@@ -23,7 +24,7 @@ __device__ cycle_profile cycle_times, draft_times;
 
 // Opt in at compile time, then choose a zero-based token position range
 // with QZ_M5_PROFILE_POS [.. QZ_M5_PROFILE_END]. Set QZ_M5_PROFILE_DETAIL=1
-// for per-barrier work, spread, release latency, and phase.
+// for per-barrier work, spread, release latency, bytes, GB/s, and phase summary.
 // No trace storage or reads in normal builds.
 inline void report_cycle(int rank, int pos, int blocks, int n, const char * kind = "cycle") {
     const int lo = qz_env_int("QZ_M5_PROFILE_POS", -1);
@@ -39,23 +40,47 @@ inline void report_cycle(int rank, int pos, int blocks, int n, const char * kind
     static_assert(sizeof(names)/sizeof(*names) == int(phase::count));
     constexpr double us = 1.0/25;  // MI50 s_memrealtime, 25 MHz
     uint64_t prev = p->begin, barrier = 0, ticks[int(phase::count)] = {};
+    uint64_t rel_ticks[int(phase::count)] = {}, pbytes[int(phase::count)] = {};
+    int pbars[int(phase::count)] = {};
     for (int i = 0; i < n; ++i) {
         const auto & s = p->points[i];
         const auto mm = std::minmax_element(s.arrive, s.arrive+blocks);
         const auto first = *mm.first, last = *mm.second;
         if (last < prev || last > s.release || unsigned(s.kind) >= unsigned(phase::count))
             throw std::runtime_error("invalid cycle timestamp");
-        ticks[int(s.kind)] += last-prev;
-        barrier += s.release-last;
-        if (detail)
-            fprintf(stderr, "m5 %s detail rank=%d pos=%d bar=%d phase=%s work=%.2f spread=%.2f release=%.2f\n",
-                    kind, rank, pos, i, names[int(s.kind)], us*(last-prev), us*(last-first), us*(s.release-last));
+        const uint64_t wt = last-prev, rt = s.release-last;
+        ticks[int(s.kind)] += wt;
+        rel_ticks[int(s.kind)] += rt;
+        pbytes[int(s.kind)] += s.bytes;
+        pbars[int(s.kind)] += 1;
+        barrier += rt;
+        if (detail) {
+            const double w_us = us*wt;
+            const double gbps = w_us > 0.0 ? double(s.bytes) / (w_us * 1e3) : 0.0;
+            fprintf(stderr, "m5 %s detail rank=%d pos=%d bar=%d phase=%s work=%.2f spread=%.2f release=%.2f bytes=%llu gbps=%.1f\n",
+                    kind, rank, pos, i, names[int(s.kind)], w_us, us*(last-first), us*rt,
+                    (unsigned long long)s.bytes, gbps);
+        }
         prev = s.release;
     }
     ticks[int(phase::head)] += p->end-prev;
-    if (detail)
-        fprintf(stderr, "m5 %s detail rank=%d pos=%d bar=%d phase=head work=%.2f spread=0.00 release=0.00\n",
+    if (detail) {
+        fprintf(stderr, "m5 %s detail rank=%d pos=%d bar=%d phase=head work=%.2f spread=0.00 release=0.00 bytes=0 gbps=0.0\n",
                 kind, rank, pos, n, us*(p->end-prev));
+        uint64_t tot_bytes = 0;
+        for (int i = 0; i < int(phase::count); ++i) {
+            tot_bytes += pbytes[i];
+            if (!pbars[i] && !ticks[i]) continue;
+            const double w_us = us*ticks[i];
+            const double gbps = w_us > 0.0 ? double(pbytes[i]) / (w_us * 1e3) : 0.0;
+            fprintf(stderr, "m5 %s phase rank=%d pos=%d phase=%-8s bars=%3d work_ms=%.3f rel_ms=%.3f MB=%.2f gbps=%.1f\n",
+                    kind, rank, pos, names[i], pbars[i], w_us*1e-3, us*rel_ticks[i]*1e-3, double(pbytes[i])*1e-6, gbps);
+        }
+        const double tot_w = us*(p->end-p->begin - barrier);
+        fprintf(stderr, "m5 %s phase rank=%d pos=%d phase=%-8s bars=%3d work_ms=%.3f rel_ms=%.3f MB=%.2f gbps=%.1f\n",
+                kind, rank, pos, "TOTAL", n, tot_w*1e-3, us*barrier*1e-3, double(tot_bytes)*1e-6,
+                tot_w > 0.0 ? double(tot_bytes)/(tot_w*1e3) : 0.0);
+    }
     fprintf(stderr, "m5 %s rank=%d pos=%d us", kind, rank, pos);
     for (int i = 0; i < int(phase::count); ++i) fprintf(stderr, " %s=%.2f", names[i], us*ticks[i]);
     fprintf(stderr, " barriers=%.2f total=%.2f\n", us*barrier, us*(p->end-p->begin));
@@ -135,7 +160,15 @@ struct cycle_grid {
 
     __device__ int tid() const { return bx*CYCLE_THREADS+tx; }
     __device__ int size() const { return gridDim.x*CYCLE_THREADS; }
-    __device__ __forceinline__ void bar([[maybe_unused]] phase kind = phase::dense) {
+    static __device__ __forceinline__ uint64_t q8_bytes(int rows, int cols) {
+        return uint64_t(rows) * (uint64_t(cols) + uint64_t(cols / 32) * 2ull);
+    }
+    static __device__ __forceinline__ uint64_t mx_bytes(int experts, int rows, int cols) {
+        return uint64_t(experts) * uint64_t(rows) * (uint64_t(cols / 2) + uint64_t(cols / 32));
+    }
+
+    __device__ __forceinline__ void bar([[maybe_unused]] phase kind = phase::dense,
+                                        [[maybe_unused]] uint64_t bytes = 0) {
 #ifdef QZ_M5_CYCLE_PROFILE
         auto & stamp = (draft ? draft_times : cycle_times).points[generation-a.pos*BARRIER_STRIDE];
         asm volatile("s_waitcnt vmcnt(0) lgkmcnt(0)" ::: "memory");
@@ -146,6 +179,7 @@ struct cycle_grid {
 #ifdef QZ_M5_CYCLE_PROFILE
         if (!tid()) {
             stamp.release = __builtin_amdgcn_s_memrealtime();
+            stamp.bytes = bytes;
             stamp.kind = kind;
         }
 #endif
@@ -277,7 +311,7 @@ struct cycle_grid {
             }
         }
         // Finish all slices before switching peers or reusing the source.
-        bar(phase::exchange);
+        bar(phase::exchange, uint64_t(T) * (uint64_t(total_n) * 12ull + uint64_t(hc ? HC * D * 8 : D * 8)));
     }
 
     __device__ __forceinline__ void exchange(int n, const ref_hc * hc, bool add_latent = false, bool with_routed = false) {
@@ -342,10 +376,11 @@ struct cycle_grid {
     }
 
     __device__ __forceinline__ void read(const float * w, const float * gain, float * dst,
-                                         phase kind = phase::dense, bool pack_input = false, bool save_hidden = false) {
+                                         phase kind = phase::dense, bool pack_input = false, bool save_hidden = false,
+                                         uint64_t extra_bytes = 0) {
         if (bx < T) hc_read_row(bx, w, gain, dst, pack_input,
                                 (save_hidden && T > 1) ? verify.hidden + bx*D : nullptr);
-        bar(kind);
+        bar(kind, extra_bytes + uint64_t(T) * (uint64_t(HC * D) * 4ull + uint64_t(D) * 12ull + (pack_input ? uint64_t(D + D/8) : 0ull)));
     }
 
     // Quantize each 32-byte group from the unrounded maximum. The scale
@@ -364,7 +399,7 @@ struct cycle_grid {
             if (!(j%32)) dst.scales[j/32] = __half2float(__float2half_rn(hi/127.f));
             dst.values[j] = int8_t(nearbyintf(v*(hi ? 127.f/hi : 0.f)));
         }
-        bar(kind);
+        bar(kind, uint64_t(T) * uint64_t(span) * 5ull);
     }
 
     template<int K>
@@ -418,7 +453,8 @@ struct cycle_grid {
         cycle_project<D>(sh.sm, l.alpha, b.alpha, sizeof(cycle_activations), nullptr, tx, bx);
         cycle_project<D>(sh.sm, l.beta, b.beta, sizeof(cycle_activations), nullptr, tx, bx);
         cycle_project<D>(sh.sm, l.gate, b.gate, sizeof(cycle_activations), nullptr, tx, bx);
-        bar(phase::gdp);
+        bar(phase::gdp, q8_bytes(l.q.rows + l.k.rows + l.v.rows + l.alpha.rows + l.beta.rows + l.gate.rows, D) +
+                        uint64_t(T) * uint64_t(CHANNELS + HEADS + R*HEADS + VO) * 4ull);
         for (int j = tid(); j < CHANNELS; j += size()) {
             float history[CONV-1], filter[CONV];
             for (int k = 0; k < CONV-1; ++k) history[k] = l.history[k*CHANNELS+j];
@@ -447,12 +483,12 @@ struct cycle_grid {
                 r.alpha[h] = ref_scalar_exp(g);
             }
         }
-        bar(phase::gdp);
+        bar(phase::gdp, uint64_t(CHANNELS) * uint64_t((CONV-1)*4 + CONV*4 + T*(8 + (CONV-1)*4)));
         for (int i = tid()/WAVE; i < T*(R+1)*HEADS; i += size()/WAVE) {
             float * x = p.b[i/((R+1)*HEADS)].mixed+i%((R+1)*HEADS)*STATE;
             norm(x, STATE, 1e-6f, 1.f/sqrtf(float(STATE)), false);
         }
-        bar(phase::gdp);
+        bar(phase::gdp, uint64_t(T) * uint64_t((R+1)*HEADS*STATE) * 8ull);
 
         // One 32-lane group owns a column through all three updates.
         // Four live values per lane, same stride-32 FMA tree as R1.
@@ -486,7 +522,7 @@ struct cycle_grid {
                 for (int j = 0; j < 4; ++j) dst[(lane+32*j)*V] = z[j];
             }
         }
-        bar(phase::gdp);
+        bar(phase::gdp, uint64_t(HEADS*STATE*V) * 4ull * uint64_t(1 + T) + uint64_t(T) * uint64_t(CHANNELS + 2*VO) * 4ull);
         for (int h = tid()/WAVE; h < HEADS; h += size()/WAVE) {
             // The per-lane gains are shared by the two normalizations.
             // Fuse Q8_0 packing of VO directly into the norm wave to remove one barrier.
@@ -503,7 +539,7 @@ struct cycle_grid {
                 p.b[t].input.values[j] = int8_t(nearbyintf(v*(hi ? 127.f/hi : 0.f)));
             }
         }
-        bar(phase::gdp);
+        bar(phase::gdp, uint64_t(T) * uint64_t(VO) * 9ull);
     }
 
     // Reuse flash_sm.buf (16 KB) as block-local scratch for radix hist and router bias.
@@ -746,7 +782,7 @@ struct cycle_grid {
             }
             if (!lane) for (int r = 0; r < T; ++r) p.scores[r*n+t] = score[r]+0.f;
         }
-        bar(phase::mqa);
+        bar(phase::mqa, uint64_t(hi_max - lo) * uint64_t(IDX_DIM * 2 + T * 4));
         if (!split) {
             if constexpr (T == 2) select_range<false>(0, a.pos+1, false);
             else if (!bx) {
@@ -997,9 +1033,8 @@ struct cycle_grid {
             }
             __syncthreads();
         }
-        bar(phase::mqa);
-
-        // Fixed-order combine across splits 0..nsplits[t]-1 on T * LOCAL_Q blocks,
+        bar(phase::mqa, uint64_t(T) * uint64_t(count_r[0]) * uint64_t(2 * HD * 2) +
+                        uint64_t(total_tasks) * uint64_t(LOCAL_Q * FLASH_PART_STRIDE) * 4ull);
         // fusing Q8_0 packing of b.heads into b.input.
         for (int u = bx; u < T * LOCAL_Q; u += gridDim.x) {
             const int t = u / LOCAL_Q, hh = u % LOCAL_Q;
@@ -1033,7 +1068,8 @@ struct cycle_grid {
             if (u + gridDim.x < T * LOCAL_Q) __syncthreads();
         }
         if constexpr (T > 1) kv<true>(l, layer);
-        bar(phase::mqa);
+        bar(phase::mqa, uint64_t(total_tasks) * uint64_t(LOCAL_Q * FLASH_PART_STRIDE) * 4ull +
+                        uint64_t(T * LOCAL_Q * HD) * 5ull);
     }
 
     // Speculative bytes are saved before publication. After the last
@@ -1071,7 +1107,8 @@ struct cycle_grid {
         cycle_project<D>(sh.sm, l.k, b.key, sizeof(cycle_activations), nullptr, tx, bx);
         cycle_project<D>(sh.sm, l.v, b.value, sizeof(cycle_activations), nullptr, tx, bx);
         cycle_project<D>(sh.sm, l.index_k, b.index_key, sizeof(cycle_activations), nullptr, tx, bx);
-        bar(phase::mqa);
+        bar(phase::mqa, q8_bytes(l.q.rows + l.k.rows + l.v.rows + l.index_k.rows, D) +
+                        uint64_t(T) * uint64_t(LOCAL_Q*HD + 2*HD + IDX_DIM) * 4ull);
         if (bx < T) {
             auto & r = p.b[bx];
             layer_norm(r.index_key, r.index_key, IDX_DIM, l.k_norm, l.k_bias);
@@ -1079,13 +1116,14 @@ struct cycle_grid {
             auto & r = p.b[bx-T];
             layer_norm(r.xn, r.read, D, l.q_norm, l.q_bias, &r.input);
         }
-        bar(phase::mqa);
+        bar(phase::mqa, uint64_t(T) * (uint64_t(IDX_DIM * 8) + (sparse ? uint64_t(D * 9) : 0ull)));
         kv<false>(l, layer);
         if (sparse) {
             project<D>(l.index_q, b.index_query);
             f32(l.index_proj, b.xn, b.index_weight, IDX_HEADS, 1.f/sqrtf(float(IDX_DIM*IDX_HEADS)));
         }
-        bar(phase::mqa);
+        bar(phase::mqa, uint64_t(T) * uint64_t(2*HD + IDX_DIM) * 6ull +
+                        (sparse ? q8_bytes(l.index_q.rows, D) + uint64_t(IDX_HEADS * D) * sizeof(*l.index_proj) : 0ull));
         if (sparse) index(l);
         attention(l, layer);
     }
@@ -1146,7 +1184,10 @@ struct cycle_grid {
         }
         __syncthreads();
         cycle_project<D>(sh.sm, l.latent_down, b.latent, sizeof(cycle_activations), nullptr, tx, bx);
-        bar(phase::route);
+        bar(phase::route, q8_bytes(l.out.rows, l.state ? VO : LOCAL_Q*HD) +
+                          uint64_t(NE) * uint64_t(D) * sizeof(*l.router) +
+                          q8_bytes(l.latent_down.rows, D) +
+                          uint64_t(T) * uint64_t(D + NE + LATENT) * 4ull);
         const int route_blk = gridDim.x > 3 ? 3 : 0;
         if constexpr (T == 1) {
             if (bx == route_blk && tx < WAVE) {
@@ -1188,10 +1229,12 @@ struct cycle_grid {
         }
         pack(b.latent, LATENT, false, 1, phase::route);
         cycle_expert<false,4,T>(l.exp_up,p.b,p.selected,tx,bx);
-        bar(phase::up);
+        bar(phase::up, mx_bytes(T == 1 ? USED : p.selected[0], LOCAL_EXP, LATENT) +
+                       uint64_t(T * USED * LOCAL_EXP) * 4ull);
         pack(b.exp_up, LOCAL_EXP, true, USED, phase::route);
         cycle_expert<true,4,T>(l.exp_down,p.b,p.selected,tx,bx);
-        bar(phase::down);
+        bar(phase::down, mx_bytes(T == 1 ? USED : p.selected[0], LATENT, LOCAL_EXP) +
+                         uint64_t(T * USED * LATENT) * 4ull);
     }
 
     // Post-exchange half of the routed MoE path: reads the reduced LATENT vector from
@@ -1235,25 +1278,27 @@ struct cycle_grid {
         auto & b = *p.b;
         // Both consume the pre-mixer streams, with independent norms.
         if (l.shortcut && bx >= T && bx < 2*T) hc_read_row(bx - T, l.shortcut, l.pre_exp_norm, b.routed);
-        read(l.attn.read, l.attn.norm, b.xn, phase::dense, true);
+        read(l.attn.read, l.attn.norm, b.xn, phase::dense, true, false,
+             l.shortcut ? uint64_t(T) * uint64_t(HC * D * 4 + D * 12) : 0ull);
         if (l.state) gdp(l);
         else mqa(l, i);
         if (l.state) project<VO>(l.out, p.x->part, sizeof(exchange_row));
         else project<LOCAL_Q*HD>(l.out, p.x->part, sizeof(exchange_row));
         const bool merge_routed = l.ffn.read && l.shortcut;
         if (merge_routed) routed_head(l, i);
-        else bar();
+        else bar(phase::dense, q8_bytes(l.out.rows, l.state ? VO : LOCAL_Q*HD) + uint64_t(T * D) * 4ull);
         exchange(D, &l.attn, false, merge_routed);
         if (merge_routed) routed_tail(l);
 
         if (l.ffn.read) {
-            read(l.ffn.read, l.ffn.norm, b.xn, phase::dense, true);
+            read(l.ffn.read, l.ffn.norm, b.xn, phase::dense, true, false,
+                 merge_routed ? q8_bytes(l.latent_up.rows, LOCAL_LATENT) + uint64_t(T * (LATENT + D)) * 4ull : 0ull);
             project<D>(l.up, b.ff);
-            bar();
+            bar(phase::dense, q8_bytes(l.up.rows, D) + uint64_t(T * l.up.rows) * 4ull);
             pack(b.ff, l.up.rows, true);
             if (l.shortcut) project<LOCAL_EXP>(l.down, p.x->part, sizeof(exchange_row));
             else project<LOCAL_FF>(l.down, p.x->part, sizeof(exchange_row));
-            bar();
+            bar(phase::dense, q8_bytes(l.down.rows, l.shortcut ? LOCAL_EXP : LOCAL_FF) + uint64_t(T * D) * 4ull);
             static_assert(order::cpu<order::shared_latent>);
             exchange(D, &l.ffn, l.shortcut != nullptr);
         }
@@ -1284,7 +1329,7 @@ struct cycle_grid {
                 for (int s = 0; s < HC; ++s) p.b[t].streams[s*D+j] = x;
             }
         }
-        bar(phase::embed);
+        bar(phase::embed, uint64_t(T) * (q8_bytes(1, D) + uint64_t(HC * D) * 4ull));
     }
 
     template<int Hop>
@@ -1307,7 +1352,7 @@ struct cycle_grid {
         // writing the full logit vector, then merge the wave winners.
         cycle_stage<D>(sh.sm, p.b);
         cycle_project<D>(sh.sm, a.head, p.logits, LOCAL_VOCAB*sizeof(float), a.sampled ? nullptr : p.selected);
-        bar(phase::head);
+        bar(phase::head, q8_bytes(a.head.rows, D) + uint64_t(T * LOCAL_VOCAB) * 4ull);
         ++ticket;
         // A sampled head keeps the ticket reserved but sends no winner.
         // The next kernel reads only its own rank's completed logits.
