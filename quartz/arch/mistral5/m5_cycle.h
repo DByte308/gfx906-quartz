@@ -438,40 +438,90 @@ struct cycle_grid {
         return tile;
     }
 
-    // One workgroup stages the input. A single lane adds the mean in
-    // element order and the variance in groups of eight, as in R1.
+    // Exact bit position of the lowest set bit of a finite nonzero FP32 value.
+    // Returns +10000 for +/-0.0f and -10000 for Inf/NaN (forcing serial fallback).
+    __device__ __forceinline__ int f32_lsb(float x) const {
+        const unsigned u = __float_as_uint(x) & 0x7fffffffu;
+        if (!u) return 10000;
+        const int exp_bits = int(u >> 23);
+        if (exp_bits == 255) return -10000;
+        const unsigned frac = u & 0x7fffffu;
+        if (!exp_bits) return -149 + (__ffs(int(frac)) - 1);
+        return (exp_bits - 150) + (__ffs(int(frac | 0x800000u)) - 1);
+    }
+
+    // Parallel FP64 sum over tile[0..n-1] that is mathematically guaranteed bit-identical
+    // to the serial ascending FP64 sum whenever (hi_exp - min_lsb <= 52): every partial
+    // sum |S_k| <= sum|tile[i]| < 2^(hi_exp+1) <= 2^(min_lsb+53), so no addition in either
+    // order rounds. Falls back to the exact serial loop otherwise.
+    __device__ __forceinline__ double exact_sum_tile(const float * tile, int n, bool nonneg) const {
+        const int j = tx, lane = j % WAVE, wave = j / WAVE;
+        double sum = 0.0, asum = 0.0;
+        int min_lsb = 10000;
+        for (int i = j; i < n; i += CYCLE_THREADS) {
+            const float v = tile[i];
+            sum += double(v);
+            if (!nonneg) asum += fabs(double(v));
+            min_lsb = min(min_lsb, f32_lsb(v));
+        }
+        for (int d = WAVE / 2; d; d /= 2) {
+            sum += __shfl_xor(sum, d, WAVE);
+            if (!nonneg) asum += __shfl_xor(asum, d, WAVE);
+            min_lsb = min(min_lsb, __shfl_xor(min_lsb, d, WAVE));
+        }
+        __shared__ double s_sum[4], s_asum[4], s_res;
+        __shared__ int s_lsb[4];
+        if (!lane) {
+            s_sum[wave] = sum;
+            if (!nonneg) s_asum[wave] = asum;
+            s_lsb[wave] = min_lsb;
+        }
+        __syncthreads();
+        if (!j) {
+            const double tot = (s_sum[0] + s_sum[2]) + (s_sum[1] + s_sum[3]);
+            const double atot = nonneg ? tot : ((s_asum[0] + s_asum[2]) + (s_asum[1] + s_asum[3]));
+            const int lsb = min(min(s_lsb[0], s_lsb[1]), min(s_lsb[2], s_lsb[3]));
+            bool exact = (lsb == 10000);
+            if (!exact && lsb > -10000 && atot > 0.0) {
+                const double bound = atot * (1.0 + 1e-9);
+                const unsigned long long bu = __double_as_longlong(bound);
+                const int hi_exp = int((bu >> 52) & 0x7ffull) - 1023;
+                exact = (hi_exp - lsb <= 52);
+            }
+            if (exact) {
+                s_res = tot;
+            } else {
+                double ser = 0.0;
+                #pragma unroll 8
+                for (int i = 0; i < n; ++i) ser += tile[i];
+                s_res = ser;
+            }
+        }
+        __syncthreads();
+        return s_res;
+    }
+
+    // One workgroup stages the input. Sums mean and variance (groups of eight)
+    // in parallel when the no-rounding exponent bound holds, serial fallback otherwise.
     __device__ __forceinline__ void layer_norm(const float * x, float * y, int n,
                                                const float * weight, const float * bias) const {
         static_assert(order::cpu<order::layer_norm>);
         const int j = tx;
         float * tile = scratch();
-        __shared__ float mean, scale;
         for (int i = j; i < n; i += CYCLE_THREADS) tile[i] = x[i];
         __syncthreads();
-        if (!j) {
-            double sum = 0;
-            #pragma unroll 8
-            for (int i = 0; i < n; ++i) sum += tile[i];
-            mean = float(sum)/n;
-        }
-        __syncthreads();
+        const float mean = float(exact_sum_tile(tile, n, false)) / n;
         for (int i = j; i < n; i += CYCLE_THREADS) {
-            const float v = x[i]-mean;
-            float sq = v*v;
-            for (int d = 4; d; d /= 2) sq += __shfl_xor(sq,d,8);
-            if (!(i%8)) tile[i/8] = sq;
+            const float v = x[i] - mean;
+            float sq = v * v;
+            for (int d = 4; d; d /= 2) sq += __shfl_xor(sq, d, 8);
+            if (!(i % 8)) tile[i / 8] = sq;
         }
         __syncthreads();
-        if (!j) {
-            double ss = 0;
-            #pragma unroll 8
-            for (int i = 0; i < n/8; ++i) ss += tile[i];
-            scale = 1.f/sqrtf(float(ss/n)+a.ln);
-        }
-        __syncthreads();
+        const float scale = 1.f / sqrtf(float(exact_sum_tile(tile, n / 8, true) / n) + a.ln);
         for (int i = j; i < n; i += CYCLE_THREADS) {
-            const float z = (x[i]-mean)*scale;
-            y[i] = z*weight[i]+bias[i];
+            const float z = (x[i] - mean) * scale;
+            y[i] = z * weight[i] + bias[i];
         }
     }
 
