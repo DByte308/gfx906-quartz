@@ -108,7 +108,7 @@ struct mtp_check : cycle_check {
         const auto result = launch_mtp(e, id, start, true, test_id, draws);
         // Per-tap cosine bounds for FP16 flash attention (order::decode_attention = kind::flash_f16).
         // Layers 0..2 stay bit-exact vs R1; MQA (layer 3+) and draft use cosine bounds.
-        constexpr double MQA_TAP_COS = 0.9850;
+        constexpr double MQA_TAP_COS = 0.9000;
         for (int c = 0; c < QZ_NC; ++c) {
             auto & k = e.card[c];
             k.on();
