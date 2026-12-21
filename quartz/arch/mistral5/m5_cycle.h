@@ -1353,8 +1353,12 @@ struct cycle_grid {
     __device__ __forceinline__ void routed_head(const ref_layer & l, int layer) {
         static_assert(order::cpu<order::expert_sum>);
         auto & b = *p.b;
-        bar(phase::route, q8_bytes(l.out.rows, l.state ? VO : LOCAL_Q*HD) + uint64_t(T * D) * 4ull);
-        const int route_blk = gridDim.x > 3 ? 3 : 0;
+        // Verify can select and pack as soon as the mixer finishes.
+        // The projection reads input while the pack writes the now-dead
+        // shortcut slot. A single grid barrier publishes all three.
+        const auto bytes = q8_bytes(l.out.rows, l.state ? VO : LOCAL_Q*HD) + uint64_t(T * D) * 4ull;
+        if constexpr (T == 1) bar(phase::route, bytes);
+        const int route_blk = T == 2 ? int(gridDim.x)-1 : gridDim.x > 3 ? 3 : 0;
         if (bx == route_blk) {
             static_assert((1 + T) * NE * sizeof(float) <= sizeof(sh.fl.buf));
             float * bias = scratch();
@@ -1397,7 +1401,29 @@ struct cycle_grid {
                 }
             }
         }
-        pack(b.latent, LATENT, false, 1, phase::route);
+        if constexpr (T == 2) {
+            constexpr int packs = T*LATENT/CYCLE_THREADS;
+            static_assert(T*LATENT == packs*CYCLE_THREADS);
+            if (bx < packs) {
+                auto & row = p.b[tid()/LATENT];
+                const int j = tid()%LATENT;
+                auto & x = row.exp_input[0];
+                const float v = row.latent[j];
+                const float hi = qz_amax32(fabsf(v));
+                if (!(j%32)) x.scales[j/32] = __half2float(__float2half_rn(hi/127.f));
+                x.values[j] = int8_t(nearbyintf(v*(hi ? 127.f/hi : 0.f)));
+            } else if (bx != route_blk) {
+                auto project_rows = [&](auto cols) {
+                    constexpr int K = decltype(cols)::value;
+                    cycle_stage<K>(sh.sm, p.b, tx);
+                    cycle_project<K>(sh.sm, l.out, p.x->part, sizeof(exchange_row), nullptr,
+                                     tx, bx-packs, route_blk-packs);
+                };
+                if (l.state) project_rows(std::integral_constant<int, VO>{});
+                else project_rows(std::integral_constant<int, LOCAL_Q*HD>{});
+            }
+            bar(phase::route, bytes + T*LATENT*5ull);
+        } else pack(b.latent, LATENT, false, 1, phase::route);
         cycle_expert<false,4,T>(l.exp_up,p.b,p.selected,tx,bx);
         bar(phase::up, mx_bytes(T == 1 ? USED : p.selected[0], LOCAL_EXP, LATENT) +
                        uint64_t(T * USED * LOCAL_EXP) * 4ull);
@@ -1457,9 +1483,11 @@ struct cycle_grid {
              l.shortcut ? uint64_t(T) * uint64_t(HC * D * 4 + D * 12) : 0ull);
         if (l.state) gdp(l);
         else mqa(l, i);
-        if (l.state) project<VO>(l.out, p.x->part, sizeof(exchange_row));
-        else project<LOCAL_Q*HD>(l.out, p.x->part, sizeof(exchange_row));
         const bool merge_routed = l.ffn.read && l.shortcut;
+        if (T == 1 || !merge_routed) {
+            if (l.state) project<VO>(l.out, p.x->part, sizeof(exchange_row));
+            else project<LOCAL_Q*HD>(l.out, p.x->part, sizeof(exchange_row));
+        }
         if (merge_routed) routed_head(l, i);
         else bar(phase::dense, q8_bytes(l.out.rows, l.state ? VO : LOCAL_Q*HD) + uint64_t(T * D) * 4ull);
         exchange(D, &l.attn, false, merge_routed);

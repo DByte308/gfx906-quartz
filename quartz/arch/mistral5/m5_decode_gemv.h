@@ -182,7 +182,7 @@ __device__ __forceinline__ void cycle_expert(mx_matrix w, cycle_activations * b,
             for (int t = 0; t < U; ++t) {
                 const int r = t ? (code>>24)-1 : first%USED;
                 auto & act = b[t ? 1 : first/USED];
-                const auto & x = Down ? act.exp_input[r] : act.input;
+                const auto & x = Down ? act.exp_input[r] : T == 2 ? act.exp_input[0] : act.input;
                 __builtin_memcpy(&lo[t], x.values+32*g, 16);
                 __builtin_memcpy(&hi[t], x.values+32*g+16, 16);
                 scale[t] = x.scales[g];
