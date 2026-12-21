@@ -99,3 +99,128 @@ Append to this file: what the ISA of the old and new seed shows, the kernel desi
 and prefill tok/s before and after at 4,096 / 16,384 / 65,536 / 131,072 (`drive.py`, as in
 profile-r8.md: 2,421 / 2,363 / 2,272 / 2,145), decode tok/s and tok/round unchanged, and every
 check with its result.
+
+### Round 9 results
+
+TP2, two MI50s at 178 W, starting from `adc7368`. **0.246 s for 131,072
+tokens** in the five seed kernels on rank 0, down from 3.911 s in the
+original chain. 2,289 tok/s cold prefill. No arithmetic order, precision,
+weight layout, R1, CPU replay or single-token decode changes.
+
+#### Design and generated gfx906 ISA
+
+- The old wave computed just one scalar. Clang already formed eight
+  `v_dot4_i32_i8` per block of 32, but also emitted 32 `v_perm_b32`, four
+  `global_load_dwordx4` and a final six `ds_bpermute_b32` shuffles. Each token
+  reread the weights. In projection trials a 16×16 tile with eight lanes per
+  4×2 microtile beat larger tiles and the 16-lane version. Full unrolling
+  was slower. The isolated trials compared all 2,048 × 3,072 FP32 EH outputs
+  to `ref_decode_q8`.
+- `nextn_project` stages each input and weight block once per tile, using
+  two `buffer_load_dwordx4` and one `buffer_load_ushort` per loader lane.
+  Two waves load inputs, two load weights. Double-buffered LDS feeds
+  `ds_read_b128` and 64 DOT4s per inner step (128 in the two-way unrolled
+  ISA), with no byte permutations. Both `v_fma_mix_f32` scale multiplies
+  have a zero addend. The accumulator gets a separate FP32 add.
+- Each physical lane covers eight logical lanes, taking increasing steps of
+  64 blocks within each. Group bases 0, 32, 16, 48, 8, 40, 24, 56 give the
+  XOR 32, 16, 8 tree by pairwise addition. A swizzle and two DPP steps
+  finish XOR 4, 2, 1. The second projection covers concatenated K, V and
+  index K. The two packs run the four stride-256 FP64 norm partials and
+  Q8 conversion together. The store fuses index LayerNorm with paged FP16
+  writes. Prompt IDs sit after the compact Q8 panel, avoiding possible
+  aliasing with the assignment plan at custom chunk capacities.
+- On P2P TP2, chunks of at least 32 rows split on a 16-row boundary.
+  Each rank has the full target output. The second slice reads the
+  preceding target hidden row locally at the split. It writes the finished rows locally
+  and to its peer using only its local page map. An availability barrier
+  precedes the writes. System fences and a delivery barrier precede reuse.
+  Both ranks still snapshot the full chunk. Host links, TP4 and shorter
+  chunks compute all rows locally.
+
+#### Measurements
+
+The profile uses `drive.py` with a 140,000-token context and 192 generated
+tokens per request, greedy then keyed
+sampling (T=1, k=64, p=0.95, seed 42). Before values come from the round 8
+logs and raw traces. I pinned the docs input to `692c13f` for the comparison.
+An initial 128K run on the current docs had different hashes. Tokenizing
+both corpora found the first changed input at zero-based offset 129,565,
+where the new brief enters the prompt. The other three prompts matched
+in full. With the pinned corpus, all four lengths reproduced the round 8
+hashes and exact cycle counts in both plain and traced runs. Prefill rates use the unprofiled cold request. Times
+are rank 0 kernel sums in seconds from separate rocprofv3 runs. The
+round 8 `anc.py` group includes all prefill `ref_*` and `dsa_store` calls,
+including trunk work. The group column retains that definition and includes
+the new seed kernels. The seed-only column counts just the 13 original or
+five replacement launches per chunk in dispatch order.
+
+| Tokens | Profile group before → after | Seed only before → after | Prefill tok/s before → after | Gain |
+|---:|---:|---:|---:|---:|
+| 4,096 | 0.1259 → 0.0125 | 0.1211 → 0.0078 | 2,421 → 2,578 | +6.5% |
+| 16,384 | 0.4991 → 0.0430 | 0.4864 → 0.0304 | 2,363 → 2,517 | +6.5% |
+| 65,536 | 1.9965 → 0.1689 | 1.9528 → 0.1233 | 2,272 → 2,422 | +6.6% |
+| 131,072 | 4.0039 → 0.3349 | 3.9112 → 0.2462 | 2,145 → 2,289 | +6.7% |
+
+At 128K the profile group ran 12.0× faster and the seed alone ran 15.9× faster.
+Rank 0 spent 200.79 ms in EH, 26.90 ms in the three-way projection,
+11.31 and 5.13 ms in the packs, and 2.09 ms in the final store, including
+peer writes. Rank 1 spent 242.52 ms total. Each rank issued 320 seed
+launches instead of 832. The rank 0 sum of first-to-last seed kernel spans
+was 247.05 ms. The end-to-end cold prefill rates include synchronization
+and host work.
+
+| Tokens | Greedy tok/s before → after | Sampled tok/s before → after | Unchanged tok/round G / S | Unchanged ID hashes G / S |
+|---:|---:|---:|---:|:---|
+| 4,096 | 173.30 → 173.17 | 163.66 → 164.30 | 1.68 / 1.61 | `2c48d049` / `b071d990` |
+| 16,384 | 186.98 → 187.52 | 164.86 → 166.03 | 1.85 / 1.64 | `30088eda` / `af4f0f2d` |
+| 65,536 | 162.01 → 162.87 | 150.37 → 151.17 | 1.64 / 1.54 | `5b578aa0` / `52c2a0df` |
+| 131,072 | 155.14 → 156.08 | 145.19 → 146.62 | 1.63 / 1.54 | `514dcbc0` / `c03ba090` |
+
+#### Checks
+
+- `make -j20 lib tp4` built cleanly. `spill_check.py` passed all 136 tracked
+  kernels. Only the retired `nextn_inputs` and its five replacements changed
+  in the baseline. All five have **0 scratch bytes, 0 spills and 0 reloads**.
+
+| Kernel | VGPR | SGPR | LDS bytes |
+|:---|---:|---:|---:|
+| `nextn_pack<true>` | 36 | 25 | 32 |
+| `nextn_project<6144>` | 113 | 98 | 18,432 |
+| `nextn_pack<false>` | 24 | 14 | 32 |
+| `nextn_project<3072>` | 113 | 98 | 18,432 |
+| `nextn_store` | 20 | 26 | 32 |
+
+- `tests/mistral5/nextn_seed.cpp` passed 72 cases per link, both cards,
+  with the real MTP weights and reversed physical page order. Compared
+  every byte of K, V, index K (including untouched pages) and all four
+  hidden slots to the old seed. Sizes 1, 7, 33 (uneven split), 512 and
+  2,048, starts 0 and 37, both `stage` values and distinct `mid` values
+  among −1, 0, half and last.
+- The tap gate passed on P2P and host. All 358 qa0 and 358 boundary taps
+  per link matched R1 byte for byte. P2P also passed checkqa0 and
+  checkboundary (444 panels per card each) and the 2,048, 4,096 and
+  54,588-token ID checks.
+- The greedy and keyed sampled suite passed at 29, 2,040 (twice), 4,080,
+  16,384 and 54,000. All 576 IDs per run matched across P2P MTP off, P2P
+  MTP on and host MTP on. Both MTP links matched the old cycle counts.
+  Repeating with 2,039 cached tokens gave the cold IDs and rounds, including
+  a separate sampled-first run at `QZ_M5_TEST_CHUNK=320`.
+- Strict `QZ_M5_MSCHK=1` passed with MTP on for greedy and sampled decode
+  at 2,040, 4,088 and 16,384 (8 IDs each) and 54,000 (4 each). The fresh
+  MTP-on run before the change and the final run matched all 632 IDs,
+  cache-hit lengths and cycle counts including strict checks. No order
+  change or quality gate was needed.
+- GPU tests ran individually under `flock /tmp/quartz-gpu.lock` after
+  checking for no KFD processes, idle cards and 178 W caps. The longest
+  final run took 83.8 s including load. Both MI50s were empty at exit.
+
+The 48-token invariance runs used the current `dec6.py` corpus offsets.
+These are the first eight hex digits of the ID-list MD5 and the acceptance
+results before and after.
+
+| Prompt | Greedy hash | Sampled hash | Greedy / sampled rounds for 48 IDs | Greedy / sampled tok/round |
+|---:|:---|:---|---:|---:|
+| 2,040 | `3f005a4d` | `8b65fff9` | 26 / 31 | 1.85 / 1.55 |
+| 16,384 | `88d52c10` | `88d52c10` | 25 / 26 | 1.92 / 1.85 |
+| 54,000 | `dab13a60` | `de34bd24` | 28 / 29 | 1.71 / 1.66 |

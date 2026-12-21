@@ -53,6 +53,24 @@
     "spills": 0,
     "vgpr": 12
   },
+  "_ZN2m510nextn_packILb0EEEvPKNS_11activationsEPNS_8nextn_q8EfPKfS7_S7_NS_9q8_matrixEPKi": {
+    "lds": 32,
+    "name": "void m5::nextn_pack<false>(m5::activations const*, m5::nextn_q8*, float, float const*, float const*, float const*, m5::q8_matrix, int const*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 14,
+    "spills": 0,
+    "vgpr": 24
+  },
+  "_ZN2m510nextn_packILb1EEEvPKNS_11activationsEPNS_8nextn_q8EfPKfS7_S7_NS_9q8_matrixEPKi": {
+    "lds": 32,
+    "name": "void m5::nextn_pack<true>(m5::activations const*, m5::nextn_q8*, float, float const*, float const*, float const*, m5::q8_matrix, int const*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 25,
+    "spills": 0,
+    "vgpr": 36
+  },
   "_ZN2m510pair_smallEPKNS_12exchange_rowEiijPNS_10pair_inboxES4_": {
     "lds": 0,
     "name": "m5::pair_small(m5::exchange_row const*, int, int, unsigned int, m5::pair_inbox*, m5::pair_inbox*)",
@@ -341,6 +359,15 @@
     "spills": 0,
     "vgpr": 29
   },
+  "_ZN2m511nextn_storeEPKNS_11activationsEiNS_6ref_kvES3_PKfS5_f": {
+    "lds": 32,
+    "name": "m5::nextn_store(m5::activations const*, int, m5::ref_kv, m5::ref_kv, float const*, float const*, float)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 26,
+    "spills": 0,
+    "vgpr": 20
+  },
   "_ZN2m511promote_rowENS_14verify_storageEPKNS_9ref_layerEPNS_11router_tiesEiPf": {
     "lds": 0,
     "name": "m5::promote_row(m5::verify_storage, m5::ref_layer const*, m5::router_ties*, int, float*)",
@@ -422,15 +449,6 @@
     "spills": 0,
     "vgpr": 22
   },
-  "_ZN2m512nextn_inputsENS_9q8_matrixEPKiPKfPNS_11activationsE": {
-    "lds": 0,
-    "name": "m5::nextn_inputs(m5::q8_matrix, int const*, float const*, m5::activations*)",
-    "reloads": 0,
-    "scratch": 0,
-    "sgpr": 17,
-    "spills": 0,
-    "vgpr": 12
-  },
   "_ZN2m512pack_q8_vec4ILb0EEEvPKfiiiPaPf": {
     "lds": 0,
     "name": "void m5::pack_q8_vec4<false>(float const*, int, int, int, signed char*, float*)",
@@ -493,6 +511,24 @@
     "sgpr": 98,
     "spills": 0,
     "vgpr": 59
+  },
+  "_ZN2m513nextn_projectILi3072EEEvPKNS_8nextn_q8EiPNS_11activationsENS_9q8_matrixES6_S6_": {
+    "lds": 18432,
+    "name": "void m5::nextn_project<3072>(m5::nextn_q8 const*, int, m5::activations*, m5::q8_matrix, m5::q8_matrix, m5::q8_matrix)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 98,
+    "spills": 0,
+    "vgpr": 113
+  },
+  "_ZN2m513nextn_projectILi6144EEEvPKNS_8nextn_q8EiPNS_11activationsENS_9q8_matrixES6_S6_": {
+    "lds": 18432,
+    "name": "void m5::nextn_project<6144>(m5::nextn_q8 const*, int, m5::activations*, m5::q8_matrix, m5::q8_matrix, m5::q8_matrix)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 98,
+    "spills": 0,
+    "vgpr": 113
   },
   "_ZN2m513prefill_embedENS_9q8_matrixEPKiPNS_11activationsE": {
     "lds": 0,

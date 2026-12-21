@@ -898,8 +898,7 @@ struct prefill_chunk {
             fprintf(stderr, "mistral5: %d MoE layers rows=%d visible=%d routed core=%.3f ms full MoE=%.3f ms\n",
                     moe_layers, m, start+m, core_ms, moe_ms);
         int next = head(draws);
-        if (e.mtp) for (auto & k : e.card)
-            seed_nextn(k, e.hp, prompt, start, m, stage, mid);
+        if (e.mtp) seed_nextn(e, prompt, start, m, stage, mid);
         if (stages) {
             e.sync();
             const double total = std::chrono::duration<double, std::milli>(clock::now()-begin).count();
