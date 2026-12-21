@@ -5,48 +5,6 @@
 
 constexpr int DRAFT_SENDS = 3, TARGET_SENDS = 73;
 
-__device__ __forceinline__ void nextn_norm_block(cycle_grid<> & g, const float * x, float * dst,
-                                                 const float * gain, q8_input * pack_dst = nullptr,
-                                                 int pack_off = 0, float * copy_dst = nullptr) {
-    double sum = 0.0;
-    #pragma unroll 1
-    for (int j = threadIdx.x; j < D; j += CYCLE_THREADS) sum += double(x[j]*x[j]);
-    const float inv = g.rms(sum, D);
-    #pragma unroll 1
-    for (int j = threadIdx.x; j < D; j += CYCLE_THREADS) {
-        const float v = (x[j]*inv)*gain[j];
-        dst[j] = v;
-        if (copy_dst) copy_dst[j] = v;
-        if (pack_dst) {
-            const float hi = qz_amax32(fabsf(v));
-            const int pj = pack_off + j;
-            if (!(pj%32)) pack_dst->scales[pj/32] = __half2float(__float2half_rn(hi/127.f));
-            pack_dst->values[pj] = int8_t(nearbyintf(v*(hi ? 127.f/hi : 0.f)));
-        }
-    }
-}
-
-__device__ __forceinline__ void nextn_embed_norm_block(cycle_grid<> & g, q8_matrix embedding, int id,
-                                                       float * dst, const float * gain, q8_input * pack_dst) {
-    double sum = 0.0;
-    #pragma unroll 1
-    for (int j = threadIdx.x; j < D; j += CYCLE_THREADS) {
-        const int at = id * D + j;
-        const float v = __half2float(embedding.scales[at / 32]) * float(embedding.values[at]);
-        dst[j] = v;
-        sum += double(v * v);
-    }
-    const float inv = g.rms(sum, D);
-    #pragma unroll 1
-    for (int j = threadIdx.x; j < D; j += CYCLE_THREADS) {
-        const float v = (dst[j] * inv) * gain[j];
-        dst[j] = v;
-        const float hi = qz_amax32(fabsf(v));
-        if (!(j % 32)) pack_dst->scales[j / 32] = __half2float(__float2half_rn(hi / 127.f));
-        pack_dst->values[j] = int8_t(nearbyintf(v * (hi ? 127.f / hi : 0.f)));
-    }
-}
-
 // Every stripe repeats the original 256-lane RMS tree. Its output
 // groups are disjoint, and x stays immutable until the next barrier.
 // A null x supplies the embedding directly, with no stream round trip.
@@ -274,15 +232,24 @@ m5_advance_nextn(cycle_args a, verify_storage v, nextn_weights w, float * mtp_hi
     cycle_grid<> g{a, row, sh, gen, a.ticket, true};
     const auto & l = a.layers[NL];
     auto & b = *row.b;
-    if (blockIdx.x == 0) {
-        nextn_embed_norm_block(g, a.embedding, a.id, b.streams, w.enorm, &b.input);
-    } else if (blockIdx.x == 1) {
-        nextn_norm_block(g, mtp_hidden, b.streams + D, w.hnorm, &b.input, D);
-    } else if (promote) {
-        const int ptid = (blockIdx.x - 2) * CYCLE_THREADS + threadIdx.x;
-        const int psize = (gridDim.x - 2) * CYCLE_THREADS;
-        for (int i = ptid; i < v.ns; i += psize) v.state[i] = v.rollback[i];
-        for (int i = ptid; i < v.nh; i += psize) v.history[i] = v.rollback[v.ns + i];
+    constexpr int stripes = cycle_grid<>::stripes;
+    const int bx = blockIdx.x;
+    if (bx < stripes) nextn_stripe(g, bx, nullptr, w.enorm, b.input);
+    else if (bx < 2*stripes) nextn_stripe(g, bx-stripes, mtp_hidden, w.hnorm, b.input, D);
+    else if (promote) {
+        const int ptid = (bx - 2*stripes)*CYCLE_THREADS + threadIdx.x;
+        const int psize = (gridDim.x - 2*stripes)*CYCLE_THREADS;
+        // Disjoint, aligned workspace planes. Move four components per
+        // lane and queue independent reads before the matching writes.
+        static_assert(v.ns%4 == 0 && v.nh%4 == 0 && LOCAL_VOCAB%4 == 0);
+        auto copy = [&](float * dst, const float * src, int n) {
+            #pragma unroll 4
+            for (int i = ptid; i < n/4; i += psize)
+                reinterpret_cast<float4 *>(dst)[i] = reinterpret_cast<const float4 *>(src)[i];
+        };
+        copy(v.state, v.rollback, v.ns);
+        copy(v.history, v.rollback + v.ns, v.nh);
+        copy(row.logits, row.logits + LOCAL_VOCAB, LOCAL_VOCAB);
         if (ptid < NL) a.row.ties[ptid] = v.suffix->ties[ptid];
         for (int i = ptid; i < NL * HD; i += psize) {
             const int layer = i / HD, j = i % HD;
@@ -294,20 +261,24 @@ m5_advance_nextn(cycle_args a, verify_storage v, nextn_weights w, float * mtp_hi
             kv.value[at][j] = src.value[j];
             if (j < IDX_DIM) kv.index[at][j] = src.index[j];
         }
-        for (int i = ptid; i < LOCAL_VOCAB; i += psize) a.row.logits[i] = a.row.logits[LOCAL_VOCAB + i];
     }
     qz_grid_barrier(&a.control[0].barrier, ++gen);
     g.project<2 * D>(w.eh, b.streams);
-    if (blockIdx.x == 0) {
-        for (int j = threadIdx.x; j < D; j += CYCLE_THREADS) mtp_hidden[j] = next_hidden[j];
-    }
+    if (g.tid() < D) mtp_hidden[g.tid()] = next_hidden[g.tid()];
     qz_grid_barrier(&a.control[0].barrier, ++gen);
-    if (blockIdx.x == 0) nextn_norm_block(g, b.streams, b.xn, l.attn.norm, &b.input);
+    if (bx < stripes) nextn_stripe(g, bx, b.streams, l.attn.norm, b.input);
     qz_grid_barrier(&a.control[0].barrier, ++gen);
     cycle_stage<D>(sh.sm, row.b);
-    cycle_project<D>(sh.sm, l.k, b.key);
-    cycle_project<D>(sh.sm, l.v, b.value);
-    cycle_project<D>(sh.sm, l.index_k, b.index_key);
+    // A single wave walk covers all 640 independent projection rows.
+    static_assert(IDX_DIM <= HD);
+    constexpr int waves = CYCLE_THREADS/WAVE;
+    for (int i = bx*waves + threadIdx.x/WAVE; i < 2*HD + IDX_DIM; i += gridDim.x*waves) {
+        const auto & matrix = i < HD ? l.k : i < 2*HD ? l.v : l.index_k;
+        float * dst = i < HD ? b.key : i < 2*HD ? b.value : b.index_key;
+        float sum[1];
+        cycle_dot<D>(sh.sm, matrix, i%HD, threadIdx.x%WAVE, sum);
+        if (!(threadIdx.x%WAVE)) dst[i%HD] = sum[0];
+    }
     qz_grid_barrier(&a.control[0].barrier, ++gen);
     if (blockIdx.x == 0) {
         g.layer_norm<IDX_DIM>(b.index_key, b.read, l.k_norm, l.k_bias);

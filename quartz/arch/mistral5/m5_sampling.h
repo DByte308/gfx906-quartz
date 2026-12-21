@@ -2,6 +2,101 @@
 // key. A discarded verify row never consumes a draw from either stream.
 #pragma once
 
+// Each block selects 64 from one equal, full shard. Keep keys in
+// registers through the four radix passes. Each lane owns consecutive
+// token IDs, so an exclusive scan also resolves cutoff ties by ID.
+constexpr int TOPK_THREADS = 1024;
+
+__device__ __forceinline__ unsigned topk_scan(unsigned n, int lane) {
+    #pragma unroll
+    for (int d = 1; d < WAVE; d *= 2) {
+        const unsigned left = __shfl_up(n, d, WAVE);
+        if (lane >= d) n += left;
+    }
+    return n;
+}
+
+__global__ void __launch_bounds__(TOPK_THREADS)
+m5_topk_rows(const float * logits, int id0, float2 * out) {
+    constexpr int chunk = LOCAL_VOCAB/QZ_TOPK_NB, items = chunk/TOPK_THREADS;
+    constexpr int copies = 4;
+    static_assert(LOCAL_VOCAB == QZ_TOPK_NB*TOPK_THREADS*items && items%4 == 0);
+    static_assert(chunk < 65536 && chunk >= QZ_TOPK);
+    // Spread hot high-byte bins over four banks by padding the stride.
+    __shared__ unsigned hist[copies][257], prefix, need, totals[TOPK_THREADS/WAVE];
+    const int tx = threadIdx.x, lane = tx%WAVE, wave = tx/WAVE;
+    const int first = blockIdx.x*chunk + tx*items;
+    float v[items];
+    unsigned key[items];
+    #pragma unroll
+    for (int i = 0; i < items; i += 4) {
+        const auto a = *(qz_gu4 *)(logits + first+i);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float x = __uint_as_float(a[j]);
+            v[i+j] = x;
+            key[i+j] = qz_fkey(x == 0.f ? 0.f : x);
+        }
+    }
+    if (!tx) { prefix = 0; need = QZ_TOPK; }
+    #pragma unroll 1
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        for (int i = tx; i < copies*256; i += TOPK_THREADS) hist[i/256][i%256] = 0;
+        __syncthreads();
+        const unsigned pre = prefix, mask = 0xffffff00u << shift;
+        #pragma unroll
+        for (int i = 0; i < items; ++i) {
+            if ((key[i] & mask) == pre)
+                atomicAdd(&hist[tx%copies][(key[i] >> shift) & 255], 1u);
+        }
+        __syncthreads();
+        if (wave == 0) {
+            // Four adjacent bins per lane, ordered from largest to smallest.
+            const int bin = 255 - lane*4;
+            const unsigned rank = need;
+            unsigned count[4] = {};
+            #pragma unroll
+            for (int r = 0; r < copies; ++r) {
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) count[j] += hist[r][bin-j];
+            }
+            const unsigned n = count[0]+count[1]+count[2]+count[3];
+            unsigned before = topk_scan(n, lane)-n;
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                if (before < rank && rank <= before+count[j]) {
+                    prefix = pre | (unsigned(bin-j) << shift);
+                    need = rank-before;
+                }
+                before += count[j];
+            }
+        }
+        __syncthreads();
+    }
+
+    // Pack two counts into one scan. Neither can carry into the other.
+    const unsigned cut = prefix, equal = need;
+    unsigned n = 0;
+    #pragma unroll
+    for (int i = 0; i < items; ++i)
+        n += key[i] > cut ? 65536u : unsigned(key[i] == cut);
+    const unsigned sum = topk_scan(n, lane);
+    if (lane == WAVE-1) totals[wave] = sum;
+    __syncthreads();
+    unsigned prev = sum-n;
+    #pragma unroll
+    for (int w = 0; w < TOPK_THREADS/WAVE; ++w)
+        if (w < wave) prev += totals[w];
+    unsigned gt = prev >> 16, eq = prev & 65535;
+    out += blockIdx.x*QZ_TOPK;
+    #pragma unroll
+    for (int i = 0; i < items; ++i) {
+        const float2 pair = make_float2(v[i], __int_as_float(id0+first+i));
+        if (key[i] > cut) out[gt++] = pair;
+        if (key[i] == cut && eq < equal) out[QZ_TOPK-equal+eq++] = pair;
+    }
+}
+
 struct sampling {
     qz_sampler target, draft;
     const bool check;
@@ -60,7 +155,7 @@ struct sampling {
             auto & k = e.card[c];
             k.on();
             const float * src = proposal ? k.draft_logits : k.logits + row*LOCAL_VOCAB;
-            qz_topk_rows<<<QZ_TOPK_NB,256>>>(src, LOCAL_VOCAB, c*LOCAL_VOCAB, candidates(k));
+            m5_topk_rows<<<QZ_TOPK_NB, TOPK_THREADS>>>(src, c*LOCAL_VOCAB, candidates(k));
             ref_check(hipGetLastError(), "sample top-k");
         }
         for (int c = 0; c < QZ_NC; ++c) {
