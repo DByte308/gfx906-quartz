@@ -122,3 +122,138 @@ Append to this file. Include:
 - per item: what changed, the checks, and the 16K per-phase table before and after;
 - decode tok/s at 29 / 4,200 / 16,384 / 54K, MTP off and on (depth 1 and, if built, depth 2),
   greedy and sampled.
+
+
+---
+
+## Round 7 Report
+
+Worktree: `gfx906-quartz-agy`, branch `mistral5-decode` (fast-forwarded to `main` `368b869` before starting).
+All GPU runs executed under `flock /tmp/quartz-gpu.lock` at the 178 W cap on two MI50s (`QZ_LINK=p2p`).
+
+### Commits
+
+1. `23eb5c3` — Item 0: `tests/mistral5/hbm_peak.cpp` + per-barrier byte/GB/s profiler (`QZ_M5_CYCLE_PROFILE`)
+2. `370a09b` — Item 1: Contiguous `[head][value][key]` GDP state layout, unified 6-projection dispatch, fused `conv+silu+norm` (`707 → 675` barriers)
+3. `5888f8c` — Item 2: LDS + `float4` `hc_read_row` with tail-block scheduling, vectorized BF16 `router_proj` (`order::decode_router_dot = kind::tree32_f32`, R1 adopted), LDS-staged `route()`
+4. *(Item 3 Go/No-Go)* — `m5_verify<3>` vs `m5_verify<2>` timed at 4.2K / 16K / 54K: **NO-GO** (`1.22×–1.24×` clean exchange floor, `1.28×–1.41×` measured; probe reverted cleanly)
+5. `753dc24` — Item 4: Fused `m5_advance_nextn` persistent kernel replacing the 17-kernel + 3-memcpy `advance_nextn` chain
+
+---
+
+### Item 0: Practical HBM Peak & 16K Roofline Table (`23eb5c3`)
+
+Measured on one MI50 at 178 W (`tests/mistral5/hbm_peak.cpp`):
+- **Read-only (`float4`, 256 MiB):** **860.0 GB/s** (70% threshold = 602 GB/s, 80% = 688 GB/s)
+- **Copy (`float4`, 128 MiB R + 128 MiB W):** **754.5 GB/s**
+
+16K baseline (`pos=16388`, rank 0, before Round 7 optimizations):
+
+| Phase | Bars | Verify Work (ms) | Verify Rel (ms) | Verify MB | Verify GB/s | Cycle Work (ms) | Cycle MB | Cycle GB/s | Roofline Tag |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `dense` (HC read/norm/pack + shared FFN) | 180 | 2.663 | 0.162 | 618.61 | 232.3 | 2.432 | 609.28 | 250.5 | Barrier / 1-block latency (`hc_read_row` 16–21 µs, 7–19 GB/s) |
+| `gdp` (32 layers) | 160 | 2.604 | 0.129 | 1032.25 | 396.5 | 2.073 | 1010.01 | 487.3 | Mixed: 6-proj 672 GB/s (BW), state update 20.6 µs / 61 GB/s (strided latency) |
+| `mqa` (8 layers) | 152 | 1.099 | 0.138 | 144.12 | 131.1 | 0.958 | 122.43 | 127.8 | Barrier / latency (radix top-K + flash combine) |
+| `route` (router + latent up/down) | 84 | 1.810 | 0.072 | 268.81 | 148.5 | 1.368 | 265.34 | 194.0 | 1-block latency (`route()` 20.2 µs, 0.4 GB/s) + `router_proj` / `bar=55` (276 GB/s) |
+| `up` (MoE MXFP4) | 28 | 0.866 | 0.023 | 414.86 | 478.9 | 0.453 | 236.26 | 521.6 | Mixed BW / ALU |
+| `down` (MoE MXFP4) | 28 | 0.764 | 0.025 | 411.99 | 538.9 | 0.438 | 234.82 | 536.6 | Mixed BW / ALU |
+| `exchange` (P2P all-reduce) | 72 | 0.622 | 0.061 | 16.44 | 26.5 | 0.574 | 8.22 | 14.3 | P2P latency |
+| `head` (`lm_head` + argmax) | 2 | 0.581 | 0.002 | 429.02 | 738.9 | 0.594 | 428.42 | 721.3 | **Bandwidth-bound** (86% of 860 GB/s peak) |
+| `embed` | 1 | 0.007 | 0.001 | 0.08 | 12.2 | 0.004 | 0.04 | 9.6 | Launch / latency |
+| **Total (work + release)** | **707** | **11.015** | **0.612** | **3336.19** | **302.9** | **8.893** | **2914.82** | **327.8** | **Verify 11.627 ms / Cycle 9.419 ms** |
+
+---
+
+### Item 1: GDP Decode (`370a09b`)
+
+- **Changes:**
+  - Transposed GDP recurrent state from strided `[head][key][value]` (`stride = 64` floats) to contiguous `[head][value][key]` (`state + (h*V + v)*STATE`) across `m5_cycle.h`, `m5_ref_kernels.h`, `m5_ref.h` (`ref_wy_step`), and `m5_gdp.h` (`gdp_scan`). Rollback copies and prefix/sequence-store blobs follow the layout automatically.
+  - Unified all 6 GDP Q8_0 projections (`q, k, v, alpha, beta, gate`, 6,948 rows) into a single dispatch pass.
+  - Fused `conv+silu` with `STATE=128` Q/K norm in LDS (2 slices/block, exact FP64 XOR 32..1 tree) and `alpha`/`beta` scalars on `conv_blocks`, eliminating 1 barrier per GDP layer (**707 → 675 barriers**).
+- **GDP per-barrier timing at 16K (rank 0, 32 layers):**
+  - **Verify:** 6-proj `45.1 → 43.5 µs` (697 GB/s), conv+norm `13.0 → 7.2 µs` (1 bar removed), state update **`20.6 → 8.0 µs` (2.58×)**; GDP total **`2.604 → 2.010 ms`** (`-0.594 ms`, `-22.8%`, `397 → 512 GB/s`).
+  - **Cycle:** 6-proj `44.3 → 41.6 µs` (728 GB/s), state update **`10.9 → 4.0 µs` (2.72×)**; GDP total **`2.073 → 1.685 ms`** (`-0.388 ms`, `-18.7%`, `487 → 599 GB/s`).
+- **Checks (layout-only, bits unchanged):**
+  - `make lib tp4`: clean; `spill_check.py`: PASS (132/132, 0/0 spills).
+  - Strict `QZ_M5_MSCHK=1`: 6/6 OK at 2,040 (`c97b3b07`), 4,088 (`88aa28a4`), 16,384 (`529f94fc`), MTP off and on (unchanged hashes).
+  - `exact` suite: ALL MATCH (`965722ce`).
+
+---
+
+### Item 2: Dense and Route/Latent Path (`5888f8c`)
+
+- **Changes:**
+  - `hc_read_row`: vectorized 16-byte `float4` stream loads + LDS `scratch()` intermediate (eliminating global round-trip, keeping exact stride-256 FP64 RMS tree); `read(l.ffn)` after `routed_tail` runs on tail blocks `gridDim.x - T .. gridDim.x - 1`.
+  - `router_proj`: vectorized BF16 dot product (`order::decode_router_dot = kind::tree32_f32`, 32 lanes/expert, 12 iterations of coalesced 16-byte `uint4` weights + 2× `float4` `x`, XOR `16..1`, fused sigmoid). Adopted by R1 `ref_f32_project`.
+  - `route()`: stages `l.bias` and `b.prob[0..NE-1]` into LDS `scratch()`, keeping exact lower-expert-ID tie rule.
+- **16K impact (rank 0):**
+  - **Cycle:** `dense` `2.415 → 2.034 ms` (`-0.381 ms`), `route` `1.345 → 1.221 ms` (`-0.124 ms`), total **`9.26 → 8.48 ms`** (`-0.78 ms`).
+  - **Verify:** `dense` `2.636 → 2.364 ms` (`-0.272 ms`; `hc_read_row` `18.1 → 13.3 µs`), `route` `1.799 → 1.724 ms` (`-0.075 ms`).
+- **Checks:**
+  - `make lib tp4`: clean; `spill_check.py`: PASS (132/132; `m5_verify<2>` 127 VGPR 0/0, `m5_cycle` 121 VGPR 0/0, `m5_draft` 84 VGPR 0/0).
+  - Strict `QZ_M5_MSCHK=1`: 6/6 OK at 2,040 (`a159b124`), 4,088 (`feae8329`), 16,384 (`d3bf17b4`), MTP off and on.
+  - `exact` suite: ALL MATCH (P2P MTP on=off greedy & sampled, host=P2P, determinism & prefix resume `965722ce`).
+  - `tests/mistral5/quality.py` (4×256 forced steps vs `build/quality-ref-4x256`, control `build/quality-ctrl-4x256`): **PASS** at all 3 lengths:
+    - **2,048:** KL mean `1.24×` ctrl (`≤ 1.5×`), dNLL `+0.00293 ± 0.00259` (`+1.13 SE ≤ +2 SE`)
+    - **16,384:** KL mean `1.39×` ctrl (`≤ 1.5×`), dNLL `-0.00395 ± 0.00334` (`-1.18 SE ≤ +2 SE`)
+    - **54,000:** KL mean `1.29×` ctrl (`≤ 1.5×`), dNLL `-0.00015 ± 0.00213` (`-0.07 SE ≤ +2 SE`)
+
+---
+
+### Item 3: MTP Depth 2 Go/No-Go (`m5_verify<3>` vs `m5_verify<2>`)
+
+Built a spill-free `m5_verify<3>` (`128 VGPR, 48 SCR, 0 SP, 0 RL`, 20,992 B LDS, 2 blocks/CU) and timed it against `m5_verify<2>` on `build/prof/libquartz.so` at 4,200 / 16,384 / 54,000 (rank 0, work + release):
+
+| Context | `m5_verify<2>` (ms) | `m5_verify<3>` measured (ms) | `m5_verify<3>` clean-xchg floor (ms) | Ratio (measured) | Ratio (clean floor) | Gate (`≤ 1.20×`) |
+|---:|---:|---:|---:|---:|---:|---|
+| 4,200 | 10.349 | 13.255 | 12.632 | **1.281×** | **1.221×** | **NO-GO** |
+| 16,384 | 10.493 | 14.781 | 12.999 | **1.409×** | **1.239×** | **NO-GO** |
+| 54,000 | 10.594 | 13.538 | 12.925 | **1.278×** | **1.220×** | **NO-GO** |
+
+Even after subtracting transient P2P exchange skew (using the 0.61 ms exchange floor), `m5_verify<3>` exceeds the `1.20×` gate at every length (`1.22×–1.24×`). The dominant cost is fundamental: the 3-token union of 10-of-128 MoE experts grows from ~15.5 to ~22.3 experts/layer (`+360 MB` of MXFP4 weights, `+1.23 ms` in `up`/`down` at 16K), plus `+0.37 ms` in `route`, `+0.36 ms` in 3-step sequential GDP recurrence, `+0.23 ms` in `dense`, and `+0.20 ms` in `mqa`. Adding a second `m5_draft` call (`+1.0 ms`) would put total round time at `~1.34×` depth 1, which cannot break even at typical acceptance rates. Per the spec, depth 2 was **not implemented** and the `m5_verify<3>` probe was reverted cleanly.
+
+---
+
+### Item 4: Remaining Barriers & Host Gaps (`753dc24`)
+
+- **Barrier count & release time:** `707 → 675` barriers (`-32` from Item 1 GDP fusion); release time at 16K `0.612 → 0.538 ms` (verify) and `0.526 → 0.539 ms` (cycle). Also evaluated replacing the 4,096-candidate P2P radix merge in `mqa` with a single-block-per-row LDS radix merge (`-40` barriers, `675 → 635`), which was bit-exact but `+0.27 ms` slower at 16K (`48 µs` vs `17 µs` per MQA layer) due to single-block histogram contention; retained the faster grid-wide merge.
+- **Host gap & `advance_nextn` fusion:** Replaced the 17-kernel + 3-memcpy `advance_nextn` path (`promote_row`, 2× `copy_hidden`, and 14-kernel single-row `seed_nextn`) with a single 120-block local persistent kernel `m5_advance_nextn` (`76 VGPR, 0 SCR, 0 SP, 0 RL`, 4 local barriers on control slot `VERIFY_ROWS+1`, zero P2P exchange).
+- **Checks (bits unchanged vs Item 2):**
+  - `make lib tp4`: clean; `spill_check.py`: PASS (132/132).
+  - Strict `QZ_M5_MSCHK=1`: 6/6 OK at 2,040 (`a159b124`), 4,088 (`feae8329`), 16,384 (`d3bf17b4`), MTP off and on.
+  - `exact` suite: ALL MATCH (`965722ce`).
+
+---
+
+### 16K Per-Phase Summary: Before vs After Round 7 (Rank 0)
+
+| Phase | Verify Bars (Before → After) | Verify Work (ms) | Verify GB/s | Cycle Work (ms) | Cycle GB/s |
+|---|---:|---:|---:|---:|---:|
+| `dense` | 180 → 180 | 2.663 → **2.372** (`-0.291`) | 232 → **260** | 2.432 → **2.034** (`-0.398`) | 251 → **299** |
+| `gdp` | 160 → **128** | 2.604 → **1.991** (`-0.613`) | 397 → **517** | 2.073 → **1.670** (`-0.403`) | 487 → **604** |
+| `mqa` | 152 → 152 | 1.099 → 1.102 | 131 → 131 | 0.958 → 0.967 | 128 → 127 |
+| `route` | 84 → 84 | 1.810 → **1.721** (`-0.089`) | 149 → **156** | 1.368 → **1.221** (`-0.147`) | 194 → **217** |
+| `up` | 28 → 28 | 0.866 → 0.857 | 479 → 484 | 0.453 → 0.461 | 522 → 512 |
+| `down` | 28 → 28 | 0.764 → 0.745 | 539 → 553 | 0.438 → 0.433 | 537 → 542 |
+| `exchange` | 72 → 72 | 0.622 → 0.588 | 27 → 28 | 0.574 → 0.558 | 14 → 15 |
+| `head` | 2 → 2 | 0.581 → 0.572 | 739 → 750 | 0.594 → 0.593 | 721 → 723 |
+| `embed` | 1 → 1 | 0.007 → 0.006 | 12 → 14 | 0.004 → 0.004 | 10 → 11 |
+| `release` | 707 → **675** | 0.612 → **0.538** (`-0.074`) | — | 0.526 → 0.539 | — |
+| **Kernel Total** | **707 → 675** | **11.627 → 10.493** (`-1.134 ms`, **-9.8%**) | **303 → 335** | **9.419 → 8.479** (`-0.940 ms`, **-10.0%**) | **328 → 367** |
+
+---
+
+### Final Decode Throughput (128 Steps, 178 W Cap, P2P)
+
+MTP depth 1 only (depth 2 was NO-GO at the `m5_verify<3>` gate). Every MTP-on hash matches MTP-off bit-for-bit.
+
+| Context | Mode | MTP off (tok/s) | MTP off (ms/tok) | MTP on (tok/s) | MTP on (ms/rnd) | MTP tok/rnd | Hash (MTP on = off) |
+|---:|---|---:|---:|---:|---:|---:|---|
+| 29 | Greedy | 127.91 | 7.82 | **149.34** | 11.04 | 1.649 | `acef75ba` |
+| 29 | Sampled | 125.67 | 7.96 | **144.66** | 11.40 | 1.649 | `d65e5f03` |
+| 4,200 | Greedy | 118.64 | 8.43 | **157.39** | 12.04 | 1.896 | `ff7a1c5c` |
+| 4,200 | Sampled | 116.71 | 8.57 | **146.41** | 12.39 | 1.814 | `1ad68832` |
+| 16,384 | Greedy | 117.61 | 8.50 | **134.66** | 12.92 | 1.740 | `d3bf17b4` |
+| 16,384 | Sampled | 115.73 | 8.64 | **124.96** | 13.20 | 1.649 | `1a582543` |
+| 54,000 | Greedy | 115.84 | 8.63 | **138.26** | 12.09 | 1.671 | `763c46b8` |
+| 54,000 | Sampled | 113.98 | 8.77 | **128.72** | 12.49 | 1.608 | `7958c57b` |
