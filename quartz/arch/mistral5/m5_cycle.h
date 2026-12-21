@@ -147,82 +147,118 @@ struct cycle_grid {
     // As in prefill, i+2 cannot be sent before the peer has consumed i
     // and sent i+1. Tickets span prefill, R1 checks and token boundaries.
     template<int Hop>
-    __device__ __forceinline__ void signal(int block) const {
+    __device__ __forceinline__ cycle_flags make_flags() const {
         const auto path = a.links.path[Hop-1];
         auto flag = [&](pair_inbox * side) {
             auto & s = side->slot[ticket&1];
             return draft ? &s.draft_ready : &s.verify_ready[0];
         };
-        // Point directly to this peer's receiving slot. Each hop has its
-        // own payload and flags, so the same ticket can serve both.
         cycle_flags f{a.rank, flag(path.mine), {}, a.control[0].result.error};
         const int k = peer_k(a.rank, Hop);
         f.xflag_px[k-1] = flag(path.peer);
-        if constexpr (QZ_NC == 2) qz_xflag_b(f, ticket, block);
-        else qz_xflag_k(f, ticket, k, block);
-        qz_xwait_slot(f, ticket, block);
+        return f;
     }
 
     template<int Hop>
-    __device__ __forceinline__ void exchange_hop(int n, const ref_hc * hc, bool add_latent = false) {
+    __device__ __forceinline__ void send_flag(int slot_idx) const {
+        const auto f = make_flags<Hop>();
+        const int k = peer_k(a.rank, Hop);
+        if constexpr (QZ_NC == 2) qz_xflag_b(f, ticket, slot_idx);
+        else qz_xflag_k(f, ticket, k, slot_idx);
+    }
+
+    template<int Hop>
+    __device__ __forceinline__ void wait_flag(int slot_idx) const {
+        const auto f = make_flags<Hop>();
+        qz_xwait_slot(f, ticket, slot_idx);
+    }
+
+    template<int Hop>
+    __device__ __forceinline__ void signal(int block) const {
+        send_flag<Hop>(block);
+        wait_flag<Hop>(block);
+    }
+
+    // Per-row push + per-row flag (modeled on Qwen4's exch_sum_t): block t sends all
+    // floats of row t in one coalesced float4 burst and sets verify_ready[t]. Combine
+    // blocks for row t wait only on verify_ready[t]. When with_routed is true, merges
+    // the independent D (attn/GDP) and LATENT (routed experts) exchanges into one.
+    template<int Hop>
+    __device__ __forceinline__ void exchange_hop(int n, const ref_hc * hc, bool add_latent = false, bool with_routed = false) {
         static_assert(order::cpu<order::cross_card, order::hc_write>);
         static_assert(CYCLE_THREADS == 256 && D%256 == 0 && LATENT%256 == 0);
+        static_assert(SMALL_SUM >= T*(D+LATENT) && 2*D >= D+LATENT);
         const auto path = a.links.path[Hop-1];
-        const int width = draft ? n : CYCLE_THREADS;
-        const int start = bx*width;
-        if (start < n) {
-            const int s = ticket&1;
-            static_assert(SMALL_SUM >= (T+1)*D);
-            const int offset = draft ? SMALL_SUM-2*D : 0;
-            #pragma unroll
-            for (int t = 0; t < T; ++t)
-                for (int j = start+4*tx; j < start+width; j += 4*CYCLE_THREADS) {
-                    QZ_XCK(qz_xck_store(a.rank, peer_k(a.rank,Hop), Hop == 1 ? XS_PUSH : XS_HOP2));
-                    if (Hop == 1 && add_latent) {
-                        float4 a4, b4;
-                        __builtin_memcpy(&a4, p.x[t].part+j, sizeof(float4));
-                        __builtin_memcpy(&b4, p.b[t].latent_part+j, sizeof(float4));
-                        float4 sum4{a4.x+b4.x, a4.y+b4.y, a4.z+b4.z, a4.w+b4.w};
-                        __builtin_memcpy(p.x[t].part+j, &sum4, sizeof(float4));
-                        __builtin_memcpy(path.peer->slot[s].data+offset+t*D+j, &sum4, sizeof(float4));
-                    } else {
-                        __builtin_memcpy(path.peer->slot[s].data+offset+t*D+j, p.x[t].part+j, sizeof(float4));
-                    }
+        const int s = ticket&1;
+        const int offset = draft ? SMALL_SUM-2*D : 0;
+        const int total_n = with_routed ? (n + LATENT) : n;
+        if (bx < T) {
+            const int t = bx;
+            float * dst = path.peer->slot[s].data + offset + t*total_n;
+            for (int j = 4*tx; j < n; j += 4*CYCLE_THREADS) {
+                QZ_XCK(qz_xck_store(a.rank, peer_k(a.rank,Hop), Hop == 1 ? XS_PUSH : XS_HOP2));
+                if (Hop == 1 && add_latent) {
+                    float4 a4, b4;
+                    __builtin_memcpy(&a4, p.x[t].part+j, sizeof(float4));
+                    __builtin_memcpy(&b4, p.b[t].latent_part+j, sizeof(float4));
+                    float4 sum4{a4.x+b4.x, a4.y+b4.y, a4.z+b4.z, a4.w+b4.w};
+                    __builtin_memcpy(dst+j, &sum4, sizeof(float4));
+                } else {
+                    __builtin_memcpy(dst+j, p.x[t].part+j, sizeof(float4));
                 }
+            }
+            if (with_routed) {
+                for (int j = 4*tx; j < LATENT; j += 4*CYCLE_THREADS) {
+                    QZ_XCK(qz_xck_store(a.rank, peer_k(a.rank,Hop), Hop == 1 ? XS_PUSH : XS_HOP2));
+                    __builtin_memcpy(dst+n+j, p.b[t].latent_part+j, sizeof(float4));
+                }
+            }
             __threadfence_system();
             QZ_XCK(qz_xck_end(a.rank));
             __syncthreads();
-            if (!tx) signal<Hop>(bx);
+            if (!tx) send_flag<Hop>(t);
             __syncthreads();
-            #pragma unroll 4
-            for (int j = start+tx; j < start+width; j += CYCLE_THREADS) {
-                #pragma unroll
-                for (int t = 0; t < T; ++t) {
-                    const float x = p.x[t].part[j];
-                    const float z = __builtin_nontemporal_load(path.mine->slot[s].data+offset+t*D+j);
-                    const float y = (a.rank & Hop) ? __fadd_rn(z,x) : __fadd_rn(x,z);
-                    if constexpr (Hop*2 < QZ_NC) p.x[t].part[j] = y;
-                    else if (!hc) p.x[t].update[j] = y;
-                    else {
-                        float old[HC];
-                        for (int k = 0; k < HC; ++k) old[k] = p.b[t].streams[k*D+j];
-                        for (int k = 0; k < HC; ++k) {
-                            float v = 0;
-                            for (int h = 0; h < HC; ++h) v = fmaf(hc->mix[k*HC+h], old[h], v);
-                            p.b[t].streams[k*D+j] = v + hc->write[k]*y;
-                        }
+        }
+        const int n_slices = total_n / CYCLE_THREADS;
+        for (int idx = bx; idx < T*n_slices; idx += gridDim.x) {
+            const int t = idx % T;
+            const int sl = idx / T;
+            const int j = sl*CYCLE_THREADS + tx;
+            if (!tx) wait_flag<Hop>(t);
+            __syncthreads();
+            const float * src = path.mine->slot[s].data + offset + t*total_n;
+            if (j < n) {
+                const float x = (Hop == 1 && add_latent) ? (p.x[t].part[j] + p.b[t].latent_part[j]) : p.x[t].part[j];
+                const float z = __builtin_nontemporal_load(src+j);
+                const float y = (a.rank & Hop) ? __fadd_rn(z,x) : __fadd_rn(x,z);
+                if constexpr (Hop*2 < QZ_NC) p.x[t].part[j] = y;
+                else if (!hc) p.x[t].update[j] = y;
+                else {
+                    float old[HC];
+                    for (int k = 0; k < HC; ++k) old[k] = p.b[t].streams[k*D+j];
+                    for (int k = 0; k < HC; ++k) {
+                        float v = 0;
+                        for (int h = 0; h < HC; ++h) v = fmaf(hc->mix[k*HC+h], old[h], v);
+                        p.b[t].streams[k*D+j] = v + hc->write[k]*y;
                     }
                 }
+            } else {
+                const int lj = j - n;
+                const float x = p.b[t].latent_part[lj];
+                const float z = __builtin_nontemporal_load(src+j);
+                const float y = (a.rank & Hop) ? __fadd_rn(z,x) : __fadd_rn(x,z);
+                if constexpr (Hop*2 < QZ_NC) p.b[t].latent_part[lj] = y;
+                else p.b[t].latent[lj] = y;
             }
         }
         // Finish all slices before switching peers or reusing the source.
         bar(phase::exchange);
     }
 
-    __device__ __forceinline__ void exchange(int n, const ref_hc * hc, bool add_latent = false) {
+    __device__ __forceinline__ void exchange(int n, const ref_hc * hc, bool add_latent = false, bool with_routed = false) {
         ++ticket;
-        exchange_hop<1>(n, hc, add_latent);
-        if constexpr (QZ_NC == 4) exchange_hop<2>(n, hc, false);
+        exchange_hop<1>(n, hc, add_latent, with_routed);
+        if constexpr (QZ_NC == 4) exchange_hop<2>(n, hc, false, with_routed);
     }
 
     // One wave owns one norm. Keep R1's ordered double sum of rounded
@@ -1378,7 +1414,10 @@ struct cycle_grid {
         return id;
     }
 
-    __device__ __forceinline__ void routed(const ref_layer & l, int layer) {
+    // Pre-exchange half of the routed MoE path: depends only on b.routed (computed from
+    // pre-mixer streams), so it runs before the attn/GDP exchange and merges its LATENT
+    // partial into that same exchange via p.b[t].latent_part[0..LATENT-1].
+    __device__ __forceinline__ void routed_head(const ref_layer & l, int layer) {
         static_assert(order::cpu<order::expert_sum>);
         auto & b = *p.b;
         f32(l.router, b.routed, b.prob, NE, 1.f);
@@ -1398,8 +1437,6 @@ struct cycle_grid {
                 route(b, bias, p.ties[layer]);
             }
         } else if (bx == route_blk) {
-            // One bias read, two independent selections. Build the union
-            // only after both rank lists and tie counts are available.
             float * bias = scratch();
             for (int i = tx; i < NE; i += CYCLE_THREADS) bias[i] = l.bias[i];
             __syncthreads();
@@ -1442,43 +1479,45 @@ struct cycle_grid {
                 auto & x = p.b[t];
                 float sum = 0;
                 for (int r = 0; r < USED; ++r) sum = fmaf(x.exp_down[r*LATENT+j], x.scaled_weight[r], sum);
-                p.x[t].part[j] = sum;
+                x.latent_part[j] = sum;
             }
         }
         bar(phase::route);
-        exchange(LATENT, nullptr);
-        // Compute latent RMS redundantly in every block and quantize this card's
-        // LOCAL_LATENT slice straight into LDS, removing two grid barriers per layer.
-        {
-            static_assert(LOCAL_LATENT % 32 == 0 && LOCAL_LATENT <= 2*CYCLE_THREADS);
-            float inv[T];
+    }
+
+    // Post-exchange half of the routed MoE path: reads the reduced LATENT vector from
+    // p.b[t].latent[0..LATENT-1], computes latent RMS in every block, and projects latent_up
+    // into p.b[t].latent_part[0..D-1].
+    __device__ __forceinline__ void routed_tail(const ref_layer & l) {
+        auto & b = *p.b;
+        static_assert(LOCAL_LATENT % 32 == 0 && LOCAL_LATENT <= 2*CYCLE_THREADS);
+        float inv[T];
+        #pragma unroll
+        for (int t = 0; t < T; ++t) {
+            double sum = 0;
+            for (int i = tx; i < LATENT; i += CYCLE_THREADS)
+                sum += p.b[t].latent[i]*p.b[t].latent[i];
+            if (t) __syncthreads();
+            inv[t] = rms(sum, LATENT);
+        }
+        __syncthreads();
+        const int base = a.rank * LOCAL_LATENT;
+        for (int j = tx; j < LOCAL_LATENT; j += CYCLE_THREADS) {
+            const float gain = l.routed_norm[base + j];
             #pragma unroll
             for (int t = 0; t < T; ++t) {
-                double sum = 0;
-                for (int i = tx; i < LATENT; i += CYCLE_THREADS)
-                    sum += p.x[t].update[i]*p.x[t].update[i];
-                if (t) __syncthreads();
-                inv[t] = rms(sum, LATENT);
+                const float v = (p.b[t].latent[base + j]*inv[t])*gain;
+                const float hi = qz_amax32(fabsf(v));
+                if (!(j%32)) sm[t].d[j/32] = __half2float(__float2half_rn(hi/127.f));
+                sm[t].q[j] = (unsigned char)int8_t(nearbyintf(v*(hi ? 127.f/hi : 0.f)));
             }
-            __syncthreads();
-            const int base = a.rank * LOCAL_LATENT;
-            for (int j = tx; j < LOCAL_LATENT; j += CYCLE_THREADS) {
-                const float gain = l.routed_norm[base + j];
-                #pragma unroll
-                for (int t = 0; t < T; ++t) {
-                    const float v = (p.x[t].update[base + j]*inv[t])*gain;
-                    const float hi = qz_amax32(fabsf(v));
-                    if (!(j%32)) sm[t].d[j/32] = __half2float(__float2half_rn(hi/127.f));
-                    sm[t].q[j] = (unsigned char)int8_t(nearbyintf(v*(hi ? 127.f/hi : 0.f)));
-                }
-            }
-            if (tx >= LOCAL_LATENT/32 && tx < (LOCAL_LATENT+1023)/1024*32)
-                #pragma unroll
-                for (int t = 0; t < T; ++t) sm[t].d[tx] = 0.f;
-            __syncthreads();
-            cycle_project<LOCAL_LATENT>(sm, l.latent_up, b.latent_part, sizeof(cycle_activations), nullptr, tx, bx);
-            bar(phase::route);
         }
+        if (tx >= LOCAL_LATENT/32 && tx < (LOCAL_LATENT+1023)/1024*32)
+            #pragma unroll
+            for (int t = 0; t < T; ++t) sm[t].d[tx] = 0.f;
+        __syncthreads();
+        cycle_project<LOCAL_LATENT>(sm, l.latent_up, b.latent_part, sizeof(cycle_activations), nullptr, tx, bx);
+        bar(phase::route);
     }
 
     __device__ __forceinline__ void block(int i) {
@@ -1496,10 +1535,12 @@ struct cycle_grid {
         if (l.state) project<VO>(l.out, p.x->part, sizeof(exchange_row));
         else project<LOCAL_Q*HD>(l.out, p.x->part, sizeof(exchange_row));
         bar();
-        exchange(D, &l.attn);
+        const bool merge_routed = l.ffn.read && l.shortcut;
+        if (merge_routed) routed_head(l, i);
+        exchange(D, &l.attn, false, merge_routed);
+        if (merge_routed) routed_tail(l);
 
         if (l.ffn.read) {
-            if (l.shortcut) routed(l, i);
             read(l.ffn.read, l.ffn.norm, b.xn);
             pack(b.xn, D);
             project<D>(l.up, b.ff);
@@ -1651,7 +1692,7 @@ inline int launch_cycle(ref_engine & e, int id, int pos, bool trace, sampling * 
     }
     e.resident_boundary(true);
     cycle_result out[QZ_NC];
-    const unsigned expected = 101u + ((QZ_NC == 2 && pos + 1 >= 2 * INDEX_K) ? unsigned(MQA_LAYERS) : 0u);
+    const unsigned expected = 73u + ((QZ_NC == 2 && pos + 1 >= 2 * INDEX_K) ? unsigned(MQA_LAYERS) : 0u);
     for (int c = 0; c < QZ_NC; ++c) {
         auto & k = e.card[c];
         k.on();

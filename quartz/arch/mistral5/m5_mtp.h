@@ -3,7 +3,7 @@
 #pragma once
 #pragma clang fp contract(off)
 
-constexpr int DRAFT_SENDS = 4, TARGET_SENDS = 101;
+constexpr int DRAFT_SENDS = 3, TARGET_SENDS = 73;
 
 __device__ __forceinline__ void nextn_norm(cycle_grid<> & g, const float * x, float * dst, const float * gain) {
     if (!blockIdx.x) {
@@ -39,11 +39,12 @@ m5_draft(cycle_args a, nextn_weights w, const float * previous, float * hidden) 
     g.mqa(l, NL);
     g.project<LOCAL_Q*HD>(l.out, row.x->part);
     g.bar();
-    g.exchange(D, nullptr);
+    g.routed_head(l, NL);
+    g.exchange(D, nullptr, false, true);
     for (int j = g.tid(); j < D; j += g.size()) b.streams[j] += row.x->update[j];
     g.bar();
+    g.routed_tail(l);
     nextn_norm(g, b.streams, b.xn, l.ffn.norm);
-    g.routed(l, NL);
     g.pack(b.xn, D);
     g.project<D>(l.up, b.ff);
     g.bar();
