@@ -32,15 +32,18 @@ inline void engine_card::mixer(int i, int pos, const hparams & hp) {
 }
 
 inline void ref_attend_row(engine_card & k, activations * b, ref_kv cache, int pos) {
-    const uint8_t * mask = nullptr;
-    if (pos + 1 > INDEX_K) {
-        ref_index_scores<<<pos + 1, 32>>>(cache, b->index_query, b->index_weight, k.index_scores);
-        ref_index_select<<<1, 1>>>(k.index_scores, pos + 1, k.index_ids, k.keep);
-        mask = k.keep;
+    const int n = pos + 1;
+    const bool sparse = n > INDEX_K;
+    if (sparse) {
+        ref_index_scores<<<n, 16>>>(cache, b->index_query, b->index_weight, k.index_scores);
+        ref_index_select<<<1, 1>>>(k.index_scores, n, k.index_ids, k.keep);
     }
-    ref_scores<<<dim3(pos + 1, LOCAL_Q), 32>>>(cache, b->query, mask, k.scores, pos + 1);
-    ref_softmax<<<LOCAL_Q, 8>>>(k.scores, pos + 1);
-    ref_attend<<<dim3(HD, LOCAL_Q), 32>>>(cache, k.scores, pos + 1, b->heads);
+    const int count = sparse ? INDEX_K : n;
+    const int ntiles = (count + FLASH_TP - 1) / FLASH_TP;
+    const int nsplits = (ntiles + FLASH_TILES_PER_SPLIT - 1) / FLASH_TILES_PER_SPLIT;
+    float * partials = reinterpret_cast<float *>(k.stripes);
+    ref_flash_split<<<dim3(nsplits, LOCAL_Q), 32>>>(cache, b->query, sparse ? k.index_ids : nullptr, n, partials);
+    ref_flash_combine<<<LOCAL_Q, HD>>>(partials, nsplits, b->heads);
 }
 
 // build_mqa sends plain Q/K/V projections into attention. No RoPE.

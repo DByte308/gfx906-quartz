@@ -71,12 +71,15 @@ inline constexpr kind index_prefill  = kind::serial_fma;
 inline constexpr kind mqa_prefill    = kind::online_f32;
 inline constexpr int online_keys = 4;
 
-// Decode attention: Qwen4-style flash attention with FP16 v_dot2 QK/V,
-// XOR-swizzled 32-key LDS tiles, online softmax with exp2 + FP16 probs,
-// fixed 2-tile (64-key) splits independent of T, and ascending combine.
+// Decode attention: Qwen4-style flash attention with FP16 v_dot2 QK/V (exact
+// 3-term fused sum a0*b0+a1*b1+c rounded once to FP32, pinned by fdot2_test.cpp),
+// XOR-swizzled 32-key LDS tiles, online softmax with fixed deg-6 FMA polynomial
+// exp2 (m5_exp2_f32) + FP16 probs, fixed 2-tile (64-key) splits independent of T,
+// and ascending combine. R1 adopts the exact same arithmetic and order.
 inline constexpr kind decode_attention = kind::flash_f16;
 // Decode indexer scoring: FP16 query + FP16 key, 16 lanes per key (8 elements/lane
 // via 4 v_dot2_f32_f16), XOR 8,4,2,1 reduce, ReLU * weight summed over 4 heads.
+// R1 adopts the exact same arithmetic and order.
 inline constexpr kind decode_index     = kind::dot2_f16;
 
 // Decode uses the original padded time axis and two-pass CPU trees (R1 oracle).

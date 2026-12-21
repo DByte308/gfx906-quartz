@@ -109,14 +109,6 @@ struct verify_storage {
     static constexpr int ns = GDP_LAYERS*NS, nh = GDP_LAYERS*NH;
 };
 
-typedef _Float16 m5_h2 __attribute__((ext_vector_type(2)));
-__device__ __forceinline__ m5_h2 m5_to_h2(unsigned int u) { return __builtin_bit_cast(m5_h2, u); }
-
-static constexpr int FLASH_TP = 32;
-static constexpr int FLASH_TILES_PER_SPLIT = 2; // 64 keys per split, independent of T
-static constexpr int FLASH_MAX_SPLITS = INDEX_K / (FLASH_TP * FLASH_TILES_PER_SPLIT); // 32
-static constexpr int FLASH_PART_STRIDE = HD + 2; // 256 acc + m + l
-
 struct flash_sm {
     __half buf[FLASH_TP * HD];       // 16,384 B: XOR-swizzled K tile, reused for paired V tile
     __half pw[LOCAL_Q * FLASH_TP];   // <= 512 B: FP16 online softmax probabilities
@@ -948,8 +940,9 @@ struct cycle_grid {
                 for (int d = 16; d; d >>= 1) mt = fmaxf(mt, __shfl_xor(mt, d, 32));
                 const float mn = fmaxf(m_run, mt);
                 if (mn > FBIG) {
-                    const float al = __builtin_amdgcn_exp2f(m_run - mn);
-                    const __half ph = __float2half(s > FBIG ? __builtin_amdgcn_exp2f(s - mn) : 0.f);
+                    float al = m5_exp2_f32(m_run - mn);
+                    asm volatile("" : "+v"(al));
+                    const __half ph = __float2half(s > FBIG ? m5_exp2_f32(s - mn) : 0.f);
                     l_ln = l_ln * al + __half2float(ph);
                     if (h_act) fl.pw[h * FLASH_TP + lane] = ph;
                     if (al != 1.f) {
@@ -1017,7 +1010,7 @@ struct cycle_grid {
                 float M = mi;
                 #pragma unroll
                 for (int d = 16; d; d >>= 1) M = fmaxf(M, __shfl_xor(M, d, 32));
-                const float wgt = (tx < ns && mi > FBIG) ? __builtin_amdgcn_exp2f(mi - M) : 0.f;
+                const float wgt = (tx < ns && mi > FBIG) ? m5_exp2_f32(mi - M) : 0.f;
                 fl.ws[tx] = wgt;
                 float lsum = tx < ns ? wgt * base[tx * FLASH_PART_STRIDE + HD + 1] : 0.f;
                 #pragma unroll
@@ -1472,42 +1465,6 @@ struct cycle_check {
                 " R1=" + std::to_string(*diff.second) + " cycle=" + std::to_string(*diff.first));
         }
     }
-    void compare_f32_tol(int i, int c, const char * name, const void * device, const void * ref,
-                         size_t n_bytes, double min_cos) const {
-        const auto data = read(device, n_bytes);
-        const float * got = reinterpret_cast<const float *>(data.data());
-        const float * exp = reinterpret_cast<const float *>(ref);
-        const size_t n = n_bytes / sizeof(float);
-        double dot = 0.0, na = 0.0, nb = 0.0;
-        for (size_t k = 0; k < n; ++k) {
-            const double a = double(got[k]), b = double(exp[k]);
-            if (!std::isfinite(a))
-                throw std::runtime_error("MSCHK non-finite " + std::string(name) + " block " + std::to_string(i));
-            dot += a * b; na += a * a; nb += b * b;
-        }
-        const double cos = (na > 0.0 && nb > 0.0) ? dot / std::sqrt(na * nb) : (na == nb ? 1.0 : 0.0);
-        if (cos < min_cos)
-            throw std::runtime_error("MSCHK pos " + std::to_string(pos) + " block " + std::to_string(i) +
-                " rank " + std::to_string(c) + " " + name + " cos=" + std::to_string(cos) +
-                " < " + std::to_string(min_cos));
-    }
-    void compare_f16_tol(int i, int c, const char * name, const void * device, const void * ref,
-                         size_t n_bytes, double min_cos) const {
-        const auto data = read(device, n_bytes);
-        const __half * got = reinterpret_cast<const __half *>(data.data());
-        const __half * exp = reinterpret_cast<const __half *>(ref);
-        const size_t n = n_bytes / sizeof(__half);
-        double dot = 0.0, na = 0.0, nb = 0.0;
-        for (size_t k = 0; k < n; ++k) {
-            const double a = double(__half2float(got[k])), b = double(__half2float(exp[k]));
-            dot += a * b; na += a * a; nb += b * b;
-        }
-        const double cos = (na > 0.0 && nb > 0.0) ? dot / std::sqrt(na * nb) : (na == nb ? 1.0 : 0.0);
-        if (cos < min_cos)
-            throw std::runtime_error("MSCHK pos " + std::to_string(pos) + " block " + std::to_string(i) +
-                " rank " + std::to_string(c) + " " + name + " cos=" + std::to_string(cos) +
-                " < " + std::to_string(min_cos));
-    }
 
     int run(ref_engine & e, int id, int position, int row, sampling * draws) {
         pos = position;
@@ -1542,51 +1499,36 @@ struct cycle_check {
         }
         const int next = launch_cycle(e, id, pos, true, draws);
         int gdp_slot[QZ_NC] = {};
-        // First MQA layer is layer 3: layers 0..2 stay bit-exact vs R1; from layer 3 onward,
-        // FP16 flash attention (order::decode_attention = kind::flash_f16) uses per-tap cosine bounds.
-        constexpr double MQA_STREAM_COS = 0.9000;  // streams/state/history after FP16 flash attention/indexer (allows MoE near-tie flips)
-        constexpr double MQA_LOGIT_COS  = 0.9900;  // final logits vs FP32/FP64 R1 oracle
-        constexpr double MQA_KV_COS     = 0.9900;  // KV cache rows after FP16 flash attention
-        bool seen_mqa = false;
-        for (int i = 0; i <= NL; ++i) {
-            if (i < NL && !e.card[0].layers[i].state) seen_mqa = true;
-            for (int c = 0; c < QZ_NC; ++c) {
-                auto & k = e.card[c];
-                const auto & s = saved[c];
-                k.on();
-                if (i == NL) {
-                    compare_f32_tol(i, c, "logits", k.logits, s.logits.data(), s.logits.size(), MQA_LOGIT_COS);
-                    continue;
-                }
-                const auto & l = k.layers[i];
-                if (!seen_mqa)
-                    compare(i, c, "streams", k.cycle_rows[i+1].streams, trace.data()+(i*QZ_NC+c)*HC*D, HC*D*sizeof(float));
-                else
-                    compare_f32_tol(i, c, "streams", k.cycle_rows[i+1].streams, trace.data()+(i*QZ_NC+c)*HC*D, HC*D*sizeof(float), MQA_STREAM_COS);
-                if (l.state) {
-                    const int slot = gdp_slot[c]++;
-                    if (!seen_mqa) {
-                        compare(i, c, "state", l.state, s.state.data()+slot*sizeof(*k.state), sizeof(*k.state));
-                        compare(i, c, "history", l.history, s.history.data()+slot*sizeof(*k.history), sizeof(*k.history));
-                    } else {
-                        compare_f32_tol(i, c, "state", l.state, s.state.data()+slot*sizeof(*k.state), sizeof(*k.state), MQA_STREAM_COS);
-                        compare_f32_tol(i, c, "history", l.history, s.history.data()+slot*sizeof(*k.history), sizeof(*k.history), MQA_STREAM_COS);
-                    }
-                } else {
-                    k.runs(pos+1, [&](int t, int p, int n) {
-                        auto part = [&](const char * name, auto rows, const bytes & data) {
-                            compare_f16_tol(i, c, name, rows+p, data.data()+t*sizeof(*rows), n*sizeof(*rows), MQA_KV_COS);
-                        };
-                        part("keys", l.cache.key, s.cache[i].key);
-                        part("values", l.cache.value, s.cache[i].value);
-                        part("index keys", l.cache.index, s.cache[i].index);
-                    });
-                }
-                if (!seen_mqa)
-                    compare(i, c, "ties", k.ties+i, s.ties.data()+i*sizeof(router_ties), sizeof(router_ties));
+        for (int i = 0; i <= NL; ++i) for (int c = 0; c < QZ_NC; ++c) {
+            auto & k = e.card[c];
+            const auto & s = saved[c];
+            k.on();
+            auto check = [&](const char * name, const void * ptr, const bytes & ref) {
+                compare(i, c, name, ptr, ref.data(), ref.size());
+            };
+            if (i == NL) {
+                check("logits", k.logits, s.logits);
+                continue;
             }
+            const auto & l = k.layers[i];
+            compare(i, c, "streams", k.cycle_rows[i+1].streams, trace.data()+(i*QZ_NC+c)*HC*D, HC*D*sizeof(float));
+            if (l.state) {
+                const int slot = gdp_slot[c]++;
+                compare(i, c, "state", l.state, s.state.data()+slot*sizeof(*k.state), sizeof(*k.state));
+                compare(i, c, "history", l.history, s.history.data()+slot*sizeof(*k.history), sizeof(*k.history));
+            } else {
+                k.runs(pos+1, [&](int t, int p, int n) {
+                    auto part = [&](const char * name, auto rows, const bytes & data) {
+                        compare(i, c, name, rows+p, data.data()+t*sizeof(*rows), n*sizeof(*rows));
+                    };
+                    part("keys", l.cache.key, s.cache[i].key);
+                    part("values", l.cache.value, s.cache[i].value);
+                    part("index keys", l.cache.index, s.cache[i].index);
+                });
+            }
+            compare(i, c, "ties", k.ties+i, s.ties.data()+i*sizeof(router_ties), sizeof(router_ties));
         }
-        (void)expected;
+        if (!draws && next != expected) throw std::runtime_error("MSCHK greedy ID mismatch at pos " + std::to_string(pos));
         return next;
     }
 };

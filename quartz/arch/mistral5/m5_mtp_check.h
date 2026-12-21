@@ -106,43 +106,35 @@ struct mtp_check : cycle_check {
         }
         const int test_id = force ? proposal(prediction, target[0], force) : -1;
         const auto result = launch_mtp(e, id, start, true, test_id, draws);
-        // Per-tap cosine bounds for FP16 flash attention (order::decode_attention = kind::flash_f16).
-        // Layers 0..2 stay bit-exact vs R1; MQA (layer 3+) and draft use cosine bounds.
-        constexpr double MQA_TAP_COS = 0.9000;
+        if (prediction != result.draft || (!draws && (target[0] != result.first || target[1] != result.second)))
+            throw std::runtime_error("MTP MSCHK winner mismatch");
         for (int c = 0; c < QZ_NC; ++c) {
             auto & k = e.card[c];
             k.on();
+            auto match = [&](const char * label, const void * p, const bytes & b) {
+                compare(NL,c,label,p,b.data(),b.size());
+            };
             pos = start;
-            compare_f32_tol(NL, c, "draft hidden", k.draft_hidden, draft[c].hidden.data(), draft[c].hidden.size(), MQA_TAP_COS);
-            compare_f32_tol(NL, c, "draft logits", k.draft_logits, draft[c].logits.data(), draft[c].logits.size(), MQA_TAP_COS);
-            compare_kv(k, c, NL, draft[c]);
-            for (int t : {0, 1}) {
-                if (t && prediction != result.draft && !force) continue; // candidate token differed at near-tie
-                pos = start + t;
+            match("draft hidden", k.draft_hidden, draft[c].hidden);
+            match("draft logits", k.draft_logits, draft[c].logits);
+            compare_kv(k,c,NL,draft[c]);
+            for (int t : {0,1}) {
+                pos = start+t;
                 auto & f = after[t][c];
-                compare_f32_tol(NL, c, "target hidden", k.mtp_hidden+t*D, f.hidden.data(), f.hidden.size(), MQA_TAP_COS);
-                compare_f32_tol(NL, c, "target logits", k.logits+t*LOCAL_VOCAB, f.logits.data(), f.logits.size(), MQA_TAP_COS);
-                compare_f32_tol(NL, c, "GDP", t ? k.rollback : k.state[0], f.state.data(), f.state.size(), MQA_TAP_COS);
-                compare_f32_tol(NL, c, "history", t ? k.rollback+verify_storage::ns : k.history[0], f.history.data(), f.history.size(), MQA_TAP_COS);
-                bool seen_mqa = false;
+                match("target hidden", k.mtp_hidden+t*D, f.hidden);
+                match("target logits", k.logits+t*LOCAL_VOCAB, f.logits);
+                match("GDP", t ? k.rollback : k.state[0], f.state);
+                match("history", t ? k.rollback+verify_storage::ns : k.history[0], f.history);
+                compare(NL,c,"ties",t ? k.suffix->ties : k.ties,f.ties.data(),NL*sizeof(router_ties));
                 for (int i = 0; i < NL; ++i) {
-                    if (k.layers[i].cache.key) seen_mqa = true;
-                    if (!seen_mqa)
-                        compare(i, c, "streams", k.verify_trace+(t*NL+i)*HC*D,
-                                streams[t].data()+(i*QZ_NC+c)*HC*D, HC*D*sizeof(float));
-                    else
-                        compare_f32_tol(i, c, "streams", k.verify_trace+(t*NL+i)*HC*D,
-                                        streams[t].data()+(i*QZ_NC+c)*HC*D, HC*D*sizeof(float), MQA_TAP_COS);
+                    compare(i,c,"streams",k.verify_trace+(t*NL+i)*HC*D,
+                            streams[t].data()+(i*QZ_NC+c)*HC*D,HC*D*sizeof(float));
                     if (!k.layers[i].cache.key) continue;
-                    const int at = k.table.at(pos/PAGE)*PAGE + pos%PAGE;
-                    const auto & ref_kv = (t ? unused[c] : f).kv[i];
-                    compare_f16_tol(i, c, "key", k.layers[i].cache.key[at], ref_kv.key, sizeof(ref_kv.key), MQA_TAP_COS);
-                    compare_f16_tol(i, c, "value", k.layers[i].cache.value[at], ref_kv.value, sizeof(ref_kv.value), MQA_TAP_COS);
-                    compare_f16_tol(i, c, "index", k.layers[i].cache.index[at], ref_kv.index, sizeof(ref_kv.index), MQA_TAP_COS);
+                    compare_kv(k,c,i,t ? unused[c] : f);
+                    if (t) compare(i,c,"candidate KV",k.suffix->kv+i,f.kv+i,sizeof(f.kv[i]));
                 }
             }
         }
-        (void)target;
         return result;
     }
 };
