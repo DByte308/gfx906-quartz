@@ -55,11 +55,8 @@ m5_draft(cycle_args a, nextn_weights w, const float * previous, float * hidden) 
     g.bar(phase::norm);
     g.mqa(l, NL);
     g.project<LOCAL_Q*HD>(l.out, row.x->part);
-    g.bar();
     g.routed_head(l, NL);
     g.exchange(D, nullptr, false, true);
-    for (int j = g.tid(); j < D; j += g.size()) b.streams[j] += row.x->update[j];
-    g.bar();
     g.routed_tail(l);
     if (blockIdx.x == 0) nextn_norm_block(g, b.streams, b.xn, l.ffn.norm, &b.input);
     g.bar(phase::norm);
@@ -69,8 +66,6 @@ m5_draft(cycle_args a, nextn_weights w, const float * previous, float * hidden) 
     g.project<LOCAL_EXP>(l.down, row.x->part);
     g.bar();
     g.exchange(D, nullptr, true);
-    for (int j = g.tid(); j < D; j += g.size()) b.streams[j] += row.x->update[j];
-    g.bar();
     if (blockIdx.x == 0) nextn_norm_block(g, b.streams, b.xn, w.head_norm, &b.input, 0, hidden);
     g.bar(phase::norm);
     g.head();

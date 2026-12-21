@@ -212,6 +212,14 @@ struct cycle_grid {
         const int s = ticket&1;
         const int offset = draft ? SMALL_SUM-2*D : 0;
         const int total_n = with_routed ? (n + LATENT) : n;
+        auto routed_sum = [&](int t, int lj) {
+            const auto & x = p.b[t];
+            float sum = 0.f;
+            #pragma unroll
+            for (int r = 0; r < USED; ++r)
+                sum = fmaf(x.exp_down[r*LATENT+lj], x.scaled_weight[r], sum);
+            return sum;
+        };
         if (bx < T) {
             const int t = bx;
             float * dst = path.peer->slot[s].data + offset + t*total_n;
@@ -230,7 +238,12 @@ struct cycle_grid {
             if (with_routed) {
                 for (int j = 4*tx; j < LATENT; j += 4*CYCLE_THREADS) {
                     QZ_XCK(qz_xck_store(a.rank, peer_k(a.rank,Hop), Hop == 1 ? XS_PUSH : XS_HOP2));
-                    __builtin_memcpy(dst+n+j, p.b[t].latent_part+j, sizeof(float4));
+                    if constexpr (Hop == 1) {
+                        float4 v{routed_sum(t,j), routed_sum(t,j+1), routed_sum(t,j+2), routed_sum(t,j+3)};
+                        __builtin_memcpy(dst+n+j, &v, sizeof(float4));
+                    } else {
+                        __builtin_memcpy(dst+n+j, p.b[t].latent_part+j, sizeof(float4));
+                    }
                 }
             }
             __threadfence_system();
@@ -252,7 +265,7 @@ struct cycle_grid {
                 const float z = __builtin_nontemporal_load(src+j);
                 const float y = (a.rank & Hop) ? __fadd_rn(z,x) : __fadd_rn(x,z);
                 if constexpr (Hop*2 < QZ_NC) p.x[t].part[j] = y;
-                else if (!hc) p.x[t].update[j] = y;
+                else if (!hc) p.b[t].streams[j] += y;
                 else {
                     float old[HC];
                     for (int k = 0; k < HC; ++k) old[k] = p.b[t].streams[k*D+j];
@@ -264,7 +277,7 @@ struct cycle_grid {
                 }
             } else {
                 const int lj = j - n;
-                const float x = p.b[t].latent_part[lj];
+                const float x = (Hop == 1) ? routed_sum(t, lj) : p.b[t].latent_part[lj];
                 const float z = __builtin_nontemporal_load(src+j);
                 const float y = (a.rank & Hop) ? __fadd_rn(z,x) : __fadd_rn(x,z);
                 if constexpr (Hop*2 < QZ_NC) p.b[t].latent_part[lj] = y;
@@ -368,7 +381,7 @@ struct cycle_grid {
         cycle_project<K>(sh.sm, w, out, stride, nullptr, tx, bx);
     }
 
-    template<class W>
+    template<bool Sigmoid = false, class W>
     __device__ __forceinline__ void f32(W __restrict__ w, const float * __restrict__ x, float * __restrict__ out, int rows, float scale) const {
         static_assert(order::cpu<order::router_dot, order::index_proj>);
         static_assert(D % 128 == 0);
@@ -394,7 +407,11 @@ struct cycle_grid {
             }
             for (int t = 0; t < T; ++t) {
                 sum[t] = ref_f32_dot_sum(sum[t]);
-                if (!lane) cycle_at(out,t)[row] = sum[t]*scale;
+                if (!lane) {
+                    float v = sum[t]*scale;
+                    if constexpr (Sigmoid) v = 1.f/(1.f+ref_scalar_exp(-v));
+                    cycle_at(out,t)[row] = v;
+                }
             }
         }
     }
@@ -1121,14 +1138,21 @@ struct cycle_grid {
     __device__ __forceinline__ void routed_head(const ref_layer & l, int layer) {
         static_assert(order::cpu<order::expert_sum>);
         auto & b = *p.b;
-        f32(l.router, b.routed, b.prob, NE, 1.f);
-        pack(b.routed, D, false, 1, phase::route);
-        for (int i = tid(); i < NE; i += size())
-            for (int t = 0; t < T; ++t) {
-                float & x = p.b[t].prob[i];
-                x = 1.f/(1.f+ref_scalar_exp(-x));
+        f32<true>(l.router, b.routed, b.prob, NE, 1.f);
+        __syncthreads();
+        #pragma unroll
+        for (int t = 0; t < T; ++t) {
+            const float * x = p.b[t].routed;
+            for (int j = tx; j < D; j += CYCLE_THREADS) {
+                const float v = x[j];
+                const float hi = qz_amax32(fabsf(v));
+                if (!(j%32)) sh.sm[t].d[j/32] = __half2float(__float2half_rn(hi/127.f));
+                sh.sm[t].q[j] = (unsigned char)int8_t(nearbyintf(v*(hi ? 127.f/hi : 0.f)));
             }
-        project<D>(l.latent_down, b.latent);
+            if (tx >= D/32 && tx < (D+1023)/1024*32) sh.sm[t].d[tx] = 0.f;
+        }
+        __syncthreads();
+        cycle_project<D>(sh.sm, l.latent_down, b.latent, sizeof(cycle_activations), nullptr, tx, bx);
         bar(phase::route);
         const int route_blk = gridDim.x > 3 ? 3 : 0;
         if constexpr (T == 1) {
@@ -1175,15 +1199,6 @@ struct cycle_grid {
         pack(b.exp_up, LOCAL_EXP, true, USED, phase::route);
         cycle_expert<true,4,T>(l.exp_down,p.b,p.selected,tx,bx);
         bar(phase::down);
-        for (int j = tid(); j < LATENT; j += size()) {
-            for (int t = 0; t < T; ++t) {
-                auto & x = p.b[t];
-                float sum = 0;
-                for (int r = 0; r < USED; ++r) sum = fmaf(x.exp_down[r*LATENT+j], x.scaled_weight[r], sum);
-                x.latent_part[j] = sum;
-            }
-        }
-        bar(phase::route);
     }
 
     // Post-exchange half of the routed MoE path: reads the reduced LATENT vector from
@@ -1217,7 +1232,6 @@ struct cycle_grid {
             for (int t = 0; t < T; ++t) sh.sm[t].d[tx] = 0.f;
         __syncthreads();
         cycle_project<LOCAL_LATENT>(sh.sm, l.latent_up, b.latent_part, sizeof(cycle_activations), nullptr, tx, bx);
-        bar(phase::route);
     }
 
     __device__ __forceinline__ void block(int i) {
@@ -1233,9 +1247,9 @@ struct cycle_grid {
         else mqa(l, i);
         if (l.state) project<VO>(l.out, p.x->part, sizeof(exchange_row));
         else project<LOCAL_Q*HD>(l.out, p.x->part, sizeof(exchange_row));
-        bar();
         const bool merge_routed = l.ffn.read && l.shortcut;
         if (merge_routed) routed_head(l, i);
+        else bar();
         exchange(D, &l.attn, false, merge_routed);
         if (merge_routed) routed_tail(l);
 
