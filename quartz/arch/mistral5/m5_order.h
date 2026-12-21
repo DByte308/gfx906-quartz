@@ -5,7 +5,7 @@
 #include "../../core/nc.h"
 
 namespace m5::order {
-enum class kind { llama_cpu, block32_fma, wy_f32, serial_fma, online_f32, lane32, lane64, tree_f64, flash_f16, dot2_f16 };
+enum class kind { llama_cpu, block32_fma, wy_f32, serial_fma, online_f32, lane32, lane64, tree_f64, flash_f16, dot2_f16, tree32_f32 };
 
 // pf_gemm and pf_gemm_sm visit K in ascending 32-element blocks. Sum
 // each signed byte dot exactly, multiply the two widened half scales,
@@ -45,7 +45,8 @@ inline constexpr kind decode_rms        = kind::tree_f64;
 inline constexpr kind decode_norm       = kind::tree_f64;  // GDP wave-strided FP64 tree + XOR 32..1
 inline constexpr kind decode_layer_norm = kind::tree_f64;  // MQA stride-256 FP64 tree + XOR 32..1 + (0+2)+(1+3)
 inline constexpr kind expert_sum     = kind::llama_cpu;  // weighted local latent
-inline constexpr kind router_dot     = kind::llama_cpu;
+inline constexpr kind router_dot        = kind::llama_cpu;  // prefill router GEMM
+inline constexpr kind decode_router_dot = kind::tree32_f32; // decode router: 32 lanes, 8 BF16/lane, XOR 16..1
 inline constexpr kind router_sum     = kind::llama_cpu;
 inline constexpr kind hc_read        = kind::llama_cpu;
 inline constexpr kind hc_write       = kind::llama_cpu;

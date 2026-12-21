@@ -350,21 +350,39 @@ struct cycle_grid {
     __device__ __forceinline__ void hc_read_row(int t, const float * w, const float * gain, float * dst,
                                                 bool pack_input = false, float * hidden_dst = nullptr) {
         static_assert(order::cpu<order::hc_read> && order::decode_rms == order::kind::tree_f64);
+        static_assert(D % (4 * CYCLE_THREADS) == 0 && D * sizeof(float) <= sizeof(sh.fl.buf));
         float * out = cycle_at(dst, t);
+        float * tmp = scratch();
+        float wk[HC];
+        #pragma unroll
+        for (int k = 0; k < HC; ++k) wk[k] = w[k];
+        __syncthreads();
+        #pragma unroll 1
+        for (int i = 0; i < D / (4 * CYCLE_THREADS); ++i) {
+            const int j = (i * CYCLE_THREADS + tx) * 4;
+            float x0 = 0.f, x1 = 0.f, x2 = 0.f, x3 = 0.f;
+            #pragma unroll
+            for (int k = 0; k < HC; ++k) {
+                const float4 s4 = *reinterpret_cast<const float4 *>(p.b[t].streams + k * D + j);
+                x0 = fmaf(wk[k], s4.x, x0);
+                x1 = fmaf(wk[k], s4.y, x1);
+                x2 = fmaf(wk[k], s4.z, x2);
+                x3 = fmaf(wk[k], s4.w, x3);
+            }
+            *reinterpret_cast<float4 *>(tmp + j) = make_float4(x0, x1, x2, x3);
+        }
+        __syncthreads();
         double sum = 0.0;
         #pragma unroll 1
         for (int i = 0; i < D/CYCLE_THREADS; ++i) {
-            const int j = i*CYCLE_THREADS+tx;
-            float x = 0.f;
-            for (int k = 0; k < HC; ++k) x = fmaf(w[k], p.b[t].streams[k*D+j], x);
-            out[j] = x;
+            const float x = tmp[i*CYCLE_THREADS + tx];
             sum += double(x*x);
         }
         const float inv = rms(sum, D);
         #pragma unroll 1
         for (int i = 0; i < D/CYCLE_THREADS; ++i) {
             const int j = i*CYCLE_THREADS+tx;
-            const float v = (out[j]*inv)*gain[j];
+            const float v = (tmp[j]*inv)*gain[j];
             out[j] = v;
             if (hidden_dst) hidden_dst[j] = v;
             if (pack_input) {
@@ -377,10 +395,12 @@ struct cycle_grid {
 
     __device__ __forceinline__ void read(const float * w, const float * gain, float * dst,
                                          phase kind = phase::dense, bool pack_input = false, bool save_hidden = false,
-                                         uint64_t extra_bytes = 0) {
-        if (bx < T) hc_read_row(bx, w, gain, dst, pack_input,
-                                (save_hidden && T > 1) ? verify.hidden + bx*D : nullptr);
-        bar(kind, extra_bytes + uint64_t(T) * (uint64_t(HC * D) * 4ull + uint64_t(D) * 12ull + (pack_input ? uint64_t(D + D/8) : 0ull)));
+                                         uint64_t extra_bytes = 0, bool tail_blocks = false) {
+        const int r_bx = tail_blocks ? (bx - (int(gridDim.x) - T)) : bx;
+        if (r_bx >= 0 && r_bx < T)
+            hc_read_row(r_bx, w, gain, dst, pack_input,
+                        (save_hidden && T > 1) ? verify.hidden + r_bx*D : nullptr);
+        bar(kind, extra_bytes + uint64_t(T) * (uint64_t(HC * D) * 4ull + uint64_t(D) * 8ull + (pack_input ? uint64_t(D + D/8) : 0ull)));
     }
 
     // Quantize each 32-byte group from the unrounded maximum. The scale
@@ -406,6 +426,50 @@ struct cycle_grid {
     __device__ __forceinline__ void project(q8_matrix w, float * out, size_t stride = sizeof(cycle_activations)) {
         cycle_stage<K>(sh.sm, p.b, tx);
         cycle_project<K>(sh.sm, w, out, stride, nullptr, tx, bx);
+    }
+
+    // Vectorized BF16 router projection (order::decode_router_dot = kind::tree32_f32):
+    // 32 lanes per expert, 12 iterations of 16-byte uint4 (8 BF16s) + 2x float4 x,
+    // XOR 16..1 reduction, fused sigmoid.
+    __device__ __forceinline__ void router_proj(const uint16_t * __restrict__ w, const float * __restrict__ x,
+                                                float * __restrict__ out) const {
+        static_assert(order::decode_router_dot == order::kind::tree32_f32 && D % 256 == 0);
+        const int lane = tid() & 31;
+        for (int row = tid() >> 5; row < NE; row += size() >> 5) {
+            const uint16_t * __restrict__ wr = w + size_t(row) * D;
+            float sum[T] = {};
+            #pragma unroll 1
+            for (int base = 0; base < D; base += 256) {
+                const int off = base + lane * 8;
+                const uint4 w4 = *reinterpret_cast<const uint4 *>(wr + off);
+                const float w0 = __uint_as_float((w4.x & 0xffffu) << 16);
+                const float w1 = __uint_as_float(w4.x & 0xffff0000u);
+                const float w2 = __uint_as_float((w4.y & 0xffffu) << 16);
+                const float w3 = __uint_as_float(w4.y & 0xffff0000u);
+                const float w4f = __uint_as_float((w4.z & 0xffffu) << 16);
+                const float w5 = __uint_as_float(w4.z & 0xffff0000u);
+                const float w6 = __uint_as_float((w4.w & 0xffffu) << 16);
+                const float w7 = __uint_as_float(w4.w & 0xffff0000u);
+                #pragma unroll
+                for (int t = 0; t < T; ++t) {
+                    const float * xt = cycle_at(x, t) + off;
+                    const float4 x0 = *reinterpret_cast<const float4 *>(xt);
+                    const float4 x1 = *reinterpret_cast<const float4 *>(xt + 4);
+                    float s = sum[t];
+                    s = fmaf(w0, x0.x, s); s = fmaf(w1, x0.y, s);
+                    s = fmaf(w2, x0.z, s); s = fmaf(w3, x0.w, s);
+                    s = fmaf(w4f, x1.x, s); s = fmaf(w5, x1.y, s);
+                    s = fmaf(w6, x1.z, s); s = fmaf(w7, x1.w, s);
+                    sum[t] = s;
+                }
+            }
+            #pragma unroll
+            for (int t = 0; t < T; ++t) {
+                float s = sum[t];
+                for (int d = 16; d; d >>= 1) s += __shfl_xor(s, d, 32);
+                if (!lane) cycle_at(out, t)[row] = 1.f / (1.f + ref_scalar_exp(-s));
+            }
+        }
     }
 
     template<bool Sigmoid = false, class W>
@@ -1176,14 +1240,15 @@ struct cycle_grid {
 
     // Select one expert at a time. Only the comparison includes the
     // correction bias, and a tie always takes the lower expert ID.
-    __device__ __forceinline__ int route(cycle_activations & b, const float * bias, router_ties & ties) const {
+    // sp points to LDS-staged b.prob[0..NE-1] to avoid 20 dependent global loads.
+    __device__ __forceinline__ int route(cycle_activations & b, const float * bias, const float * sp, router_ties & ties) const {
         static_assert(order::cpu<order::router_sum>);
         const int lane = tx%WAVE;
         int id = -1;
         float scores[NE/WAVE];
         for (int j = 0; j < NE/WAVE; ++j) {
             const int e = j*WAVE+lane;
-            scores[j] = b.prob[e]+bias[j];
+            scores[j] = sp[e]+bias[j];
         }
         double sum = 0;
         float previous = INFINITY;
@@ -1196,14 +1261,14 @@ struct cycle_grid {
                 ++(r == USED ? ties.cutoff : ties.inside);
             if (r == USED) break;
             previous = best.score;
-            sum += b.prob[best.id];
+            sum += sp[best.id];
             if (lane == r) id = best.id;
             if (!lane) b.ids[r] = best.id;
             for (int j = 0; j < NE/WAVE; ++j)
                 if (best.id == j*WAVE+lane) scores[j] = -INFINITY;
         }
         if (!lane) for (int r = 0; r < USED; ++r) {
-            const float weight = b.prob[b.ids[r]]/fmaxf(float(sum), 0x1p-14f);
+            const float weight = sp[b.ids[r]]/fmaxf(float(sum), 0x1p-14f);
             b.scaled_weight[r] = weight*a.expert_scale;
         }
         return id;
@@ -1215,7 +1280,7 @@ struct cycle_grid {
     __device__ __forceinline__ void routed_head(const ref_layer & l, int layer) {
         static_assert(order::cpu<order::expert_sum>);
         auto & b = *p.b;
-        f32<true>(l.router, b.routed, b.prob, NE, 1.f);
+        router_proj(l.router, b.routed, b.prob);
         __syncthreads();
         #pragma unroll
         for (int t = 0; t < T; ++t) {
@@ -1235,42 +1300,50 @@ struct cycle_grid {
                           q8_bytes(l.latent_down.rows, D) +
                           uint64_t(T) * uint64_t(D + NE + LATENT) * 4ull);
         const int route_blk = gridDim.x > 3 ? 3 : 0;
-        if constexpr (T == 1) {
-            if (bx == route_blk && tx < WAVE) {
-                float bias[NE/WAVE];
-                for (int j = 0; j < NE/WAVE; ++j) bias[j] = l.bias[j*WAVE+tx];
-                route(b, bias, p.ties[layer]);
-            }
-        } else if (bx == route_blk) {
+        if (bx == route_blk) {
+            static_assert((1 + T) * NE * sizeof(float) <= sizeof(sh.fl.buf));
             float * bias = scratch();
-            for (int i = tx; i < NE; i += CYCLE_THREADS) bias[i] = l.bias[i];
+            float * sp = bias + NE;
+            for (int i = tx; i < NE; i += CYCLE_THREADS) {
+                bias[i] = l.bias[i];
+                #pragma unroll
+                for (int t = 0; t < T; ++t) sp[t * NE + i] = p.b[t].prob[i];
+            }
             __syncthreads();
-            __shared__ int second[USED];
-            __shared__ router_ties delta;
-            int id = -1;
-            const int lane = tx%WAVE, t = tx/WAVE;
-            if (t < T) {
-                float values[NE/WAVE];
-                for (int j = 0; j < NE/WAVE; ++j) values[j] = bias[j*WAVE+lane];
-                router_ties local{};
-                id = route(p.b[t], values, local);
-                if (t && lane < USED) second[lane] = id;
-                if (!lane) {
-                    if (t) delta = local;
-                    else {
-                        p.ties[layer].inside += local.inside;
-                        p.ties[layer].cutoff += local.cutoff;
+            if constexpr (T == 1) {
+                if (tx < WAVE) {
+                    float bv[NE/WAVE];
+                    for (int j = 0; j < NE/WAVE; ++j) bv[j] = bias[j*WAVE+tx];
+                    route(b, bv, sp, p.ties[layer]);
+                }
+            } else {
+                __shared__ int second[USED];
+                __shared__ router_ties delta;
+                int id = -1;
+                const int lane = tx%WAVE, t = tx/WAVE;
+                if (t < T) {
+                    float values[NE/WAVE];
+                    for (int j = 0; j < NE/WAVE; ++j) values[j] = bias[j*WAVE+lane];
+                    router_ties local{};
+                    id = route(p.b[t], values, sp + t * NE, local);
+                    if (t && lane < USED) second[lane] = id;
+                    if (!lane) {
+                        if (t) delta = local;
+                        else {
+                            p.ties[layer].inside += local.inside;
+                            p.ties[layer].cutoff += local.cutoff;
+                        }
                     }
                 }
-            }
-            __syncthreads();
-            if (!t) {
-                if (!lane) {
-                    auto & sum = verify.suffix->ties[layer];
-                    sum.inside = p.ties[layer].inside+delta.inside;
-                    sum.cutoff = p.ties[layer].cutoff+delta.cutoff;
+                __syncthreads();
+                if (!t) {
+                    if (!lane) {
+                        auto & sum = verify.suffix->ties[layer];
+                        sum.inside = p.ties[layer].inside+delta.inside;
+                        sum.cutoff = p.ties[layer].cutoff+delta.cutoff;
+                    }
+                    cycle_union(id, lane < USED ? second[lane] : -1, p.selected, tx);
                 }
-                cycle_union(id, lane < USED ? second[lane] : -1, p.selected, tx);
             }
         }
         pack(b.latent, LATENT, false, 1, phase::route);
@@ -1338,7 +1411,8 @@ struct cycle_grid {
 
         if (l.ffn.read) {
             read(l.ffn.read, l.ffn.norm, b.xn, phase::dense, true, false,
-                 merge_routed ? q8_bytes(l.latent_up.rows, LOCAL_LATENT) + uint64_t(T * (LATENT + D)) * 4ull : 0ull);
+                 merge_routed ? q8_bytes(l.latent_up.rows, LOCAL_LATENT) + uint64_t(T * (LATENT + D)) * 4ull : 0ull,
+                 merge_routed);
             project<D>(l.up, b.ff);
             bar(phase::dense, q8_bytes(l.up.rows, D) + uint64_t(T * l.up.rows) * 4ull);
             pack(b.ff, l.up.rows, true);

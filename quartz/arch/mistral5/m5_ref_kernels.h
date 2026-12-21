@@ -516,13 +516,34 @@ __device__ __forceinline__ float ref_load_f32(const uint16_t * p, int i) {
 template<order::kind O, class W = const float *>
 __global__ void ref_f32_project(W w, const float * x, float * y, float scale,
                                 int stride = 0, int * mismatch = nullptr) {
-    static_assert(order::cpu<O>);
+    static_assert(order::cpu<O> || O == order::kind::tree32_f32);
     const int row = blockIdx.x;
     x += blockIdx.y * stride;
     y += blockIdx.y * stride;
-    float dot = 0;
-    for (int i = threadIdx.x; i < D; i += 32) dot = fmaf(ref_load_f32(w, row * D + i), x[i], dot);
-    dot = ref_f32_dot_sum(dot);
+    float dot = 0.f;
+    if constexpr (O == order::kind::tree32_f32) {
+        static_assert(D % 256 == 0);
+        const int lane = threadIdx.x;
+        #pragma unroll 1
+        for (int base = 0; base < D; base += 256) {
+            const int off = base + lane * 8;
+            const uint4 w4 = *reinterpret_cast<const uint4 *>(w + size_t(row) * D + off);
+            const float4 x0 = *reinterpret_cast<const float4 *>(x + off);
+            const float4 x1 = *reinterpret_cast<const float4 *>(x + off + 4);
+            dot = fmaf(__uint_as_float((w4.x & 0xffffu) << 16), x0.x, dot);
+            dot = fmaf(__uint_as_float(w4.x & 0xffff0000u),     x0.y, dot);
+            dot = fmaf(__uint_as_float((w4.y & 0xffffu) << 16), x0.z, dot);
+            dot = fmaf(__uint_as_float(w4.y & 0xffff0000u),     x0.w, dot);
+            dot = fmaf(__uint_as_float((w4.z & 0xffffu) << 16), x1.x, dot);
+            dot = fmaf(__uint_as_float(w4.z & 0xffff0000u),     x1.y, dot);
+            dot = fmaf(__uint_as_float((w4.w & 0xffffu) << 16), x1.z, dot);
+            dot = fmaf(__uint_as_float(w4.w & 0xffff0000u),     x1.w, dot);
+        }
+        for (int d = 16; d; d >>= 1) dot += __shfl_xor(dot, d, 32);
+    } else {
+        for (int i = threadIdx.x; i < D; i += 32) dot = fmaf(ref_load_f32(w, row * D + i), x[i], dot);
+        dot = ref_f32_dot_sum(dot);
+    }
     if (!threadIdx.x) {
         if (!mismatch) y[row] = dot * scale;
         else if (__float_as_uint(dot * scale) != __float_as_uint(y[row]))

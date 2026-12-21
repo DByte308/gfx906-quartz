@@ -143,7 +143,7 @@ inline void ref_experts_row(activations * b, const ref_layer & l, exchange_row *
 
 inline void engine_card::experts(int i, const hparams & hp) {
     const auto & l = layers[i];
-    ref_f32_project<order::router_dot><<<NE, 32>>>(l.router, b->routed, b->prob, 1.f);
+    ref_f32_project<order::decode_router_dot><<<NE, 32>>>(l.router, b->routed, b->prob, 1.f);
     ref_route_row(b, l, hp, ties+i);
     quantize(b->routed, D);
     decode_project(l.latent_down, b->latent);
