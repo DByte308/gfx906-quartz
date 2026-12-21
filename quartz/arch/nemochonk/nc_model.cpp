@@ -266,6 +266,7 @@ struct nc_ctx final : qz_ctx {
                     prefix.forget_past(p_start);
                     prefix.restore(*best);
                     engine.pos_cur = p_start;
+                    engine.engram.restore_prefix(pkeys, p_start);
                     st.n_cached = p_start;
                 } else {
                     engine.reset();

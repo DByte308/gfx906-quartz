@@ -6,6 +6,7 @@
 #include "nc_cycle.h"
 #include "nc_decode_graph.h"
 #include "nc_mtp.h"
+#include "nc_engram.h"
 
 namespace nc {
 // Per-row FP16 -> INT8 weight quantization (load-time, 1 block/row)
@@ -462,6 +463,18 @@ struct nc_card {
     hipEvent_t ev_mb_ready[2] = {}, ev_mb_done[2] = {};
     hipEvent_t ev_dsa_done = nullptr, ev_dsa_ag = nullptr;
 
+    // NemoSand Layer-1 Engram sidecar (allocated only when QZ_NC_ENGRAM_DIR is set)
+    int8_t  * eng_kv_qv = nullptr;
+    __half  * eng_kv_qs = nullptr;
+    float   * eng_gate  = nullptr;
+    uint8_t * eng_raw_h = nullptr;
+    uint8_t * eng_raw_d = nullptr;
+    float   * eng_keep_h = nullptr;
+    float   * eng_keep_d = nullptr;
+    int8_t  * eng_aq = nullptr;
+    float   * eng_as = nullptr;
+    float   * eng_kv_out = nullptr;
+
     // Persistent megakernel & rocBLAS prefill state
     rocblas_handle rb = nullptr;
     uint16_t * a_bf16 = nullptr;
@@ -482,6 +495,7 @@ struct nc_engine {
 
     hparams hp;
     nc_card C[TP];
+    nc_engram_host engram;
     int capacity = 0;
     int kv_cap = 0;
     bool kv_sharded = false;
@@ -572,6 +586,11 @@ struct nc_engine {
             if (K.meta_h)    (void) hipHostFree(K.meta_h);
             if (K.argmax_vh) (void) hipHostFree(K.argmax_vh);
             if (K.argmax_ih) (void) hipHostFree(K.argmax_ih);
+            if (K.eng_raw_h)  (void) hipHostFree(K.eng_raw_h);
+            if (K.eng_keep_h) (void) hipHostFree(K.eng_keep_h);
+            void * eng_ptrs[] = { K.eng_kv_qv, K.eng_kv_qs, K.eng_gate, K.eng_raw_d, K.eng_keep_d,
+                                  K.eng_aq, K.eng_as, K.eng_kv_out };
+            for (void * p : eng_ptrs) if (p) (void) qz_dfree(p);
             if (K.sdma_out) (void) qz_dfree(K.sdma_out);
             for (int h = 0; h < 2; ++h) {
                 for (int s = 0; s < 2; ++s) {
@@ -1391,6 +1410,42 @@ struct nc_engine {
                 NC_CHECK(hipMemcpy(K.cy_args_d, &A, sizeof(nc_cy_args), hipMemcpyHostToDevice));
             }
         }
+        // Optional NemoSand Layer-1 Engram sidecar (zero-touch when QZ_NC_ENGRAM_DIR is unset)
+        if (engram.init_from_env(g)) {
+            const bool sm2 = engram.smask2_only();
+            const int eng_kv_rows = sm2 ? (2 * hp.n_embd) : NC_ENG_KV_ROWS;
+            const int eng_chunk = 2048;
+            for (int c = 0; c < TP; ++c) {
+                on(c);
+                auto & K = C[c];
+                qz_mem_scope mem("engram");
+                if (c == 0) {
+                    NC_CHECK(hipHostMalloc(&K.eng_raw_h,  (size_t) M_MAX * NC_ENG_TOK_BYTES, hipHostMallocDefault));
+                    NC_CHECK(hipHostMalloc(&K.eng_keep_h, (size_t) M_MAX * sizeof(float), hipHostMallocDefault));
+                }
+                NC_CHECK(qz_dmalloc(&K.eng_raw_d,  (size_t) M_MAX * NC_ENG_TOK_BYTES, "nc engram"));
+                NC_CHECK(qz_dmalloc(&K.eng_keep_d, (size_t) M_MAX * sizeof(float), "nc engram"));
+                NC_CHECK(qz_dmalloc(&K.eng_aq,     (size_t) eng_chunk * NC_ENG_ROW_DIM, "nc engram"));
+                NC_CHECK(qz_dmalloc(&K.eng_as,     (size_t) eng_chunk * (NC_ENG_ROW_DIM >> 5) * sizeof(float), "nc engram"));
+                NC_CHECK(qz_dmalloc(&K.eng_kv_out, (size_t) eng_chunk * eng_kv_rows * sizeof(float), "nc engram"));
+                NC_CHECK(qz_dmalloc(&K.eng_gate,   (size_t) NC_ENG_N_STREAM * hp.n_embd * sizeof(float), "nc engram"));
+                NC_CHECK(hipMemcpy(K.eng_gate, engram.gate_f32_host.data(),
+                                   (size_t) NC_ENG_N_STREAM * hp.n_embd * sizeof(float), hipMemcpyHostToDevice));
+                __half * tmp_kv = nullptr;
+                const size_t kv_bytes = (size_t) NC_ENG_KV_ROWS * NC_ENG_ROW_DIM * sizeof(__half);
+                NC_CHECK(qz_dmalloc(&tmp_kv, kv_bytes, "nc engram tmp"));
+                NC_CHECK(hipMemcpy(tmp_kv, engram.kv_f16_host.data(), kv_bytes, hipMemcpyHostToDevice));
+                NC_CHECK(qz_dmalloc(&K.eng_kv_qv, (size_t) NC_ENG_KV_ROWS * NC_ENG_ROW_DIM, "nc engram"));
+                NC_CHECK(qz_dmalloc(&K.eng_kv_qs, (size_t) NC_ENG_KV_ROWS * (NC_ENG_ROW_DIM >> 5) * sizeof(__half), "nc engram"));
+                const int n_eng_blks = NC_ENG_KV_ROWS * (NC_ENG_ROW_DIM >> 5);
+                k_nc_quant_f16_to_q8<<<(n_eng_blks + 7) / 8, 256, 0, K.st>>>(
+                    tmp_kv, K.eng_kv_qv, K.eng_kv_qs, n_eng_blks);
+                NC_CHECK(hipStreamSynchronize(K.st));
+                (void) qz_dfree(tmp_kv);
+            }
+            engram.kv_f16_host.clear(); engram.kv_f16_host.shrink_to_fit();
+            engram.gate_f32_host.clear(); engram.gate_f32_host.shrink_to_fit();
+        }
         reset();
         const char * pe = getenv("QZ_NC_PROF");
         if (pe && atoi(pe) > 0) { prof_left = atoi(pe); pf_prof_left = 1; }
@@ -1400,12 +1455,72 @@ struct nc_engine {
 
     void reset() {
         pos_cur = 0;
+        engram.reset();
         for (int c = 0; c < TP; ++c) {
             on(c);
             auto & K = C[c];
             if (K.recr_slab && K.recr_slab_bytes > 0)
                 NC_CHECK(hipMemsetAsync(K.recr_slab, 0, K.recr_slab_bytes, K.st));
             NC_CHECK(hipStreamSynchronize(K.st));
+        }
+    }
+
+    // Async H2D upload of already-prepared Engram host buffers [m] to all TP cards.
+    void upload_engram_h2d(int m) {
+        if (!engram.enabled || m <= 0) return;
+        const size_t rb = (size_t) m * NC_ENG_TOK_BYTES;
+        const size_t kb = (size_t) m * sizeof(float);
+        for (int c = 0; c < TP; ++c) {
+            on(c);
+            auto & K = C[c];
+            NC_CHECK(hipMemcpyAsync(K.eng_raw_d,  C[0].eng_raw_h,  rb, hipMemcpyHostToDevice, K.st));
+            NC_CHECK(hipMemcpyAsync(K.eng_keep_d, C[0].eng_keep_h, kb, hipMemcpyHostToDevice, K.st));
+        }
+    }
+
+    // Upload host-prepared Engram raw Q8_0 rows [m, 6528B] + keep[m] to all TP cards.
+    void upload_engram_tokens(const int32_t * toks, int p0, int m, const int32_t * irow = nullptr) {
+        if (!engram.enabled || m <= 0) return;
+        engram.prepare_tokens(toks, p0, m, C[0].eng_raw_h, C[0].eng_keep_h, irow);
+        upload_engram_h2d(m);
+    }
+
+    // Inject Layer-1 Engram residual into K.streams[off..off+len-1] on card c (graph-safe!).
+    void enqueue_engram_layer1(int c, int off, int len) {
+        if (!engram.enabled || len <= 0) return;
+        auto & K = C[c];
+        const int D = hp.n_embd;
+        const bool sm2 = engram.smask2_only();
+        const int kv_rows = sm2 ? (2 * D) : NC_ENG_KV_ROWS;
+        const int kv_row_off = sm2 ? (2 * D) : 0;
+        const int8_t * w_qv = K.eng_kv_qv + (size_t) kv_row_off * NC_ENG_ROW_DIM;
+        const __half * w_qs = K.eng_kv_qs + (size_t) kv_row_off * (NC_ENG_ROW_DIM >> 5);
+        for (int s0 = 0; s0 < len; s0 += 2048) {
+            const int n = std::min(2048, len - s0);
+            const int goff = off + s0;
+            k_nc_engram_unpack_q8_raw<<<n, 256, 0, K.st>>>(
+                K.eng_raw_d + (size_t) goff * NC_ENG_TOK_BYTES, K.eng_keep_d + goff, K.eng_aq, K.eng_as, n);
+            if (n == 1) {
+                k_nc_dec_gemv_q8_rpb4<false><<<(kv_rows + 3) / 4, 256, 0, K.st>>>(
+                    K.eng_aq, K.eng_as, w_qv, w_qs, K.eng_kv_out, NC_ENG_ROW_DIM, kv_rows);
+            } else if (n == 2) {
+                k_nc_engram_gemv_q8_rpb4_batch<2><<<(kv_rows + 3) / 4, 256, 0, K.st>>>(
+                    K.eng_aq, K.eng_as, w_qv, w_qs, K.eng_kv_out, NC_ENG_ROW_DIM, kv_rows);
+            } else if (n == 3) {
+                k_nc_engram_gemv_q8_rpb4_batch<3><<<(kv_rows + 3) / 4, 256, 0, K.st>>>(
+                    K.eng_aq, K.eng_as, w_qv, w_qs, K.eng_kv_out, NC_ENG_ROW_DIM, kv_rows);
+            } else if (n == 4) {
+                k_nc_engram_gemv_q8_rpb4_batch<4><<<(kv_rows + 3) / 4, 256, 0, K.st>>>(
+                    K.eng_aq, K.eng_as, w_qv, w_qs, K.eng_kv_out, NC_ENG_ROW_DIM, kv_rows);
+            } else {
+                const dim3 grid((kv_rows + 127) / 128, (n + 63) / 64);
+                k_nc_pf_gemm_q8_g32<<<grid, 256, 0, K.st>>>(
+                    K.eng_aq, K.eng_as, n, w_qv, w_qs, kv_rows, NC_ENG_ROW_DIM, K.eng_kv_out);
+            }
+            k_nc_engram_gate_apply<<<n, 256, 0, K.st>>>(
+                K.streams + (size_t) goff * 3 * D, K.eng_kv_out, K.eng_gate, K.eng_keep_d + goff,
+                engram.alpha, engram.tau, engram.smask[0], engram.smask[1], engram.smask[2],
+                hp.rms_eps, D, n, sm2);
         }
     }
 
@@ -1792,6 +1907,24 @@ struct nc_engine {
             }
         }
         for (int il = 0; il < hp.n_layer; ++il) {
+            if (il == 1 && engram.enabled) {
+                for (int c = 0; c < TP; ++c) {
+                    on(c); auto & K = C[c]; const auto & l = K.ly[1];
+                    enqueue_engram_layer1(c, 0, 1);
+                    if (l.hc_moe_read) {
+                        k_nc_hc_read2_rmsnorm<<<1, 256, 0, K.st>>>(
+                            K.streams, l.hc_attn_read, l.attn_norm, K.cur,
+                            l.hc_moe_read, l.ffn_pre_exp_norm, K.shortcut, D, hp.rms_eps, 1);
+                        if (use_q8) {
+                            k_nc_quant_q8<<<((D / 32) + 7) / 8, 256, 0, K.st>>>(K.cur, K.aq_cur, K.as_cur, D, 1);
+                            k_nc_quant_q8<<<((D / 32) + 7) / 8, 256, 0, K.st>>>(K.shortcut, K.aq_sh, K.as_sh, D, 1);
+                        }
+                    } else {
+                        k_nc_hc_read_rmsnorm<<<1, 256, 0, K.st>>>(K.streams, l.hc_attn_read, l.attn_norm, K.cur, D, hp.rms_eps, 1);
+                        if (use_q8) k_nc_quant_q8<<<((D / 32) + 7) / 8, 256, 0, K.st>>>(K.cur, K.aq_cur, K.as_cur, D, 1);
+                    }
+                }
+            }
             for (int c = 0; c < TP; ++c) {
                 on(c);
                 auto & K = C[c];
@@ -2187,6 +2320,7 @@ struct nc_engine {
         }
         const uint32_t base = ar_seq;
         ar_seq = base + 256u;
+        if (engram.enabled) upload_engram_tokens(&tok, p0, 1);
         for (int c = 0; c < TP; ++c) {
             on(c);
             auto & K = C[c];
@@ -2596,6 +2730,22 @@ struct nc_engine {
                     l0.hc_attn_read, l0.attn_norm, K.aq_cur, K.as_cur, D, hp.rms_eps);
             }
             for (int il = 0; il < hp.n_layer; ++il) {
+                if (il == 1 && engram.enabled) {
+                    for (int c = 0; c < TP; ++c) {
+                        on(c); auto & K = C[c]; const auto & l = K.ly[1];
+                        enqueue_engram_layer1(c, 0, T);
+                        if (l.hc_moe_read) {
+                            k_nc_hc_read2_rmsnorm<<<T, 256, 0, K.st>>>(
+                                K.streams, l.hc_attn_read, l.attn_norm, K.cur,
+                                l.hc_moe_read, l.ffn_pre_exp_norm, K.shortcut, D, hp.rms_eps, T);
+                            k_nc_quant_q8<<<dim3(((D / 32) + 7) / 8, T), 256, 0, K.st>>>(K.cur, K.aq_cur, K.as_cur, D, T);
+                            k_nc_quant_q8<<<dim3(((D / 32) + 7) / 8, T), 256, 0, K.st>>>(K.shortcut, K.aq_sh, K.as_sh, D, T);
+                        } else {
+                            k_nc_hc_read_rmsnorm<<<T, 256, 0, K.st>>>(K.streams, l.hc_attn_read, l.attn_norm, K.cur, D, hp.rms_eps, T);
+                            k_nc_quant_q8<<<dim3(((D / 32) + 7) / 8, T), 256, 0, K.st>>>(K.cur, K.aq_cur, K.as_cur, D, T);
+                        }
+                    }
+                }
                 for (int c = 0; c < TP; ++c) {
                     on(c); auto & K = C[c]; const auto & l = K.ly[il];
                     if (l.is_recr) {
@@ -2847,6 +2997,7 @@ struct nc_engine {
                 actual_k = d + 1;
                 if (d + 1 < mtp_k && gap_thr > 0.0f && gap < gap_thr) break;
             }
+            if (engram.enabled) upload_engram_tokens(draft_out, p0, actual_k + 1);
             run_verify_graph(draft_out, actual_k + 1, p0, pred_out, false);
             return actual_k;
         }
@@ -2860,11 +3011,19 @@ struct nc_engine {
             NC_CHECK(hipMemcpyAsync(K.meta_d, K.meta_h, 3 * sizeof(int32_t), hipMemcpyHostToDevice, K.st));
         }
         int actual_k = 0;
+        draft_out[0] = tok0;
         for (int d = 0; d < mtp_k; ++d) {
             const uint32_t aseq = ++am_seq;
             for (int c = 0; c < TP; ++c) {
                 on(c); auto & K = C[c];
                 NC_CHECK(hipGraphLaunch(sparse0 ? K.mtp_exec_sparse : K.mtp_exec, K.st));
+            }
+            // Overlap CPU Engram lookup for slot d with GPU MTP draft step d!
+            if (engram.enabled) {
+                engram.prepare_tokens(
+                    &draft_out[d], p0 + d, 1,
+                    C[0].eng_raw_h + (size_t) d * NC_ENG_TOK_BYTES,
+                    C[0].eng_keep_h + d);
             }
             // 4-card stream barrier before p2p_argmax_step is required on gfx906/ROCm 7.14 for both
             // dense and sparse captured graphs; still eliminates all D2H/H2D argmax and toks_d round-trips.
@@ -2879,24 +3038,36 @@ struct nc_engine {
                     aseq, K.meta_d, K.toks_d + d + 1);
             }
             actual_k = d + 1;
-            if (d + 1 < mtp_k && gap_thr > 0.0f) {
+            if (engram.enabled || (d + 1 < mtp_k && gap_thr > 0.0f)) {
                 int win = 0;
                 for (int c = 1; c < TP; ++c) {
                     if (C[c].argmax_vh[0] > C[win].argmax_vh[0] ||
                         (C[c].argmax_vh[0] == C[win].argmax_vh[0] && C[c].argmax_ih[0] < C[win].argmax_ih[0]))
                         win = c;
                 }
-                const float v1 = C[win].argmax_vh[0];
-                float v2 = C[win].argmax_vh[1];
-                for (int c = 0; c < TP; ++c) {
-                    if (c != win && C[c].argmax_vh[0] > v2) v2 = C[c].argmax_vh[0];
+                draft_out[d + 1] = C[win].argmax_ih[0];
+                if (d + 1 < mtp_k && gap_thr > 0.0f) {
+                    const float v1 = C[win].argmax_vh[0];
+                    float v2 = C[win].argmax_vh[1];
+                    for (int c = 0; c < TP; ++c) {
+                        if (c != win && C[c].argmax_vh[0] > v2) v2 = C[c].argmax_vh[0];
+                    }
+                    if ((v1 - v2) < gap_thr) break;
                 }
-                if ((v1 - v2) < gap_thr) break;
             }
         }
         // Copy draft[1..actual_k] back to host async while verify runs on GPU
         on(0);
         NC_CHECK(hipMemcpyAsync(C[0].toks_h + 1, C[0].toks_d + 1, (size_t) actual_k * sizeof(int32_t), hipMemcpyDeviceToHost, C[0].st));
+        if (engram.enabled) {
+            // Only prepare the final draft token (slots 0..actual_k-1 were already overlapped with GPU drafting!)
+            // ZERO extra hipStreamSynchronize needed!
+            engram.prepare_tokens(
+                &draft_out[actual_k], p0 + actual_k, 1,
+                C[0].eng_raw_h + (size_t) actual_k * NC_ENG_TOK_BYTES,
+                C[0].eng_keep_h + actual_k);
+            upload_engram_h2d(actual_k + 1);
+        }
         run_verify_graph(nullptr, actual_k + 1, p0, pred_out, true);
         draft_out[0] = tok0;
         for (int d = 0; d < actual_k; ++d) draft_out[d + 1] = C[0].toks_h[d + 1];
@@ -2975,6 +3146,7 @@ struct nc_engine {
     int run_decode_cycle(int32_t tok, int p0) {
         const uint32_t base = ar_seq;
         ar_seq = base + 256u;
+        if (engram.enabled) upload_engram_tokens(&tok, p0, 1);
         for (int c = 0; c < TP; ++c) {
             on(c);
             auto & K = C[c];
@@ -3095,6 +3267,27 @@ struct nc_engine {
             }
         } P;
         if (do_prof) { if (m == 1) --prof_left; P.init(C[0].dev, C[0].st, true); }
+        // Overlap CPU Engram lookup with Layer 0 on GPU (Engram is injected at Layer 1!)
+        std::thread eng_prep_thr;
+        bool eng_prep_pending = false;
+        if (engram.enabled) {
+            if (m >= 64) {
+                eng_prep_pending = true;
+                const int32_t * irow_p = has_img ? irow_host : nullptr;
+                eng_prep_thr = std::thread([this, toks, p0, m, irow_p]() {
+                    engram.prepare_tokens(toks, p0, m, C[0].eng_raw_h, C[0].eng_keep_h, irow_p);
+                });
+            } else {
+                upload_engram_tokens(toks, p0, m, has_img ? irow_host : nullptr);
+            }
+        }
+        auto flush_engram_prep = [&]() {
+            if (eng_prep_pending) {
+                eng_prep_thr.join();
+                eng_prep_pending = false;
+                upload_engram_h2d(m);
+            }
+        };
         for (int c = 0; c < TP; ++c) {
             on(c);
             auto & K = C[c];
@@ -3117,6 +3310,8 @@ struct nc_engine {
 
         // Factored microbatch helpers (shared by single-chunk and 2-microbatch Ping-Pong SDMA overlap!)
         auto run_mixer_mb = [&](int il, int p0_mb, int off, int len, bool need_head_hc, bool cur_preq = false) {
+            const bool do_engram = (il == 1 && engram.enabled);
+            if (do_engram) { flush_engram_prep(); need_head_hc = true; cur_preq = false; }
             for (int c = 0; c < TP; ++c) {
                 on(c);
                 auto & K = C[c];
@@ -3125,6 +3320,7 @@ struct nc_engine {
                 float * cur_mb      = K.cur      + (size_t) off * D;
                 float * shortcut_mb = K.shortcut + (size_t) off * D;
                 float * upd_mb      = K.upd      + (size_t) off * D;
+                if (do_engram) enqueue_engram_layer1(c, off, len);
                 if (need_head_hc) {
                     if (l.hc_moe_read) {
                         k_nc_hc_read2_rmsnorm<<<len, 256, 0, K.st>>>(
@@ -3769,7 +3965,7 @@ struct nc_engine {
 
         auto run_hc_after_ffn = [&](int il, int off, int len, bool quant_next_cur = false) -> bool {
             bool do_q = false;
-            if (quant_next_cur && il + 1 < hp.n_layer && D <= 3072 && len >= 128 && (D & 63) == 0) {
+            if (quant_next_cur && !(il == 0 && engram.enabled) && il + 1 < hp.n_layer && D <= 3072 && len >= 128 && (D & 63) == 0) {
                 const auto & ln0 = C[0].ly[il + 1];
                 const bool has_qkv_lora = (bool) ln0.lora_wq || (bool) ln0.lora_wk || (bool) ln0.lora_wv;
                 do_q = (ln0.is_recr && !has_qkv_lora && ln0.w_qkvgab_r8 &&
