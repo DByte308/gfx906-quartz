@@ -348,7 +348,7 @@ struct cycle_grid {
     }
 
     __device__ __forceinline__ void hc_read_row(int t, const float * w, const float * gain, float * dst,
-                                                bool pack_input = false, float * hidden_dst = nullptr) {
+                                                bool pack_input = false, float * hidden_dst = nullptr, bool shortcut = false) {
         static_assert(order::cpu<order::hc_read> && order::decode_rms == order::kind::tree_f64);
         static_assert(D % (4 * CYCLE_THREADS) == 0 && D * sizeof(float) <= sizeof(sh.fl.buf));
         float * out = cycle_at(dst, t);
@@ -387,8 +387,9 @@ struct cycle_grid {
             if (hidden_dst) hidden_dst[j] = v;
             if (pack_input) {
                 const float hi = qz_amax32(fabsf(v));
-                if (!(j%32)) p.b[t].input.scales[j/32] = __half2float(__float2half_rn(hi/127.f));
-                p.b[t].input.values[j] = int8_t(nearbyintf(v*(hi ? 127.f/hi : 0.f)));
+                auto & q = shortcut ? p.b[t].exp_input[0] : p.b[t].input;
+                if (!(j%32)) q.scales[j/32] = __half2float(__float2half_rn(hi/127.f));
+                q.values[j] = int8_t(nearbyintf(v*(hi ? 127.f/hi : 0.f)));
             }
         }
     }
@@ -435,32 +436,52 @@ struct cycle_grid {
                                                 float * __restrict__ out) const {
         static_assert(order::decode_router_dot == order::kind::tree32_f32 && D % 256 == 0);
         const int lane = tid() & 31;
-        for (int row = tid() >> 5; row < NE; row += size() >> 5) {
+        for (int row = ((int(gridDim.x)-1-bx)*CYCLE_THREADS + tx) >> 5; row < NE; row += size() >> 5) {
             const uint16_t * __restrict__ wr = w + size_t(row) * D;
             float sum[T] = {};
+            // Queue independent HBM loads before consuming any of them.
+            // Keep the 8 FMAs in each lane and the lane tree in R1 order.
+            typedef float vec4 __attribute__((ext_vector_type(4)));
+            typedef const vec4 __attribute__((address_space(1))) global4;
+            constexpr int batch = 2;
+            static_assert(D % (batch * 256) == 0);
             #pragma unroll 1
-            for (int base = 0; base < D; base += 256) {
-                const int off = base + lane * 8;
-                const uint4 w4 = *reinterpret_cast<const uint4 *>(wr + off);
-                const float w0 = __uint_as_float((w4.x & 0xffffu) << 16);
-                const float w1 = __uint_as_float(w4.x & 0xffff0000u);
-                const float w2 = __uint_as_float((w4.y & 0xffffu) << 16);
-                const float w3 = __uint_as_float(w4.y & 0xffff0000u);
-                const float w4f = __uint_as_float((w4.z & 0xffffu) << 16);
-                const float w5 = __uint_as_float(w4.z & 0xffff0000u);
-                const float w6 = __uint_as_float((w4.w & 0xffffu) << 16);
-                const float w7 = __uint_as_float(w4.w & 0xffff0000u);
+            for (int base = 0; base < D; base += batch * 256) {
+                qz_v4u weights[batch];
+                vec4 input[batch][T][2];
                 #pragma unroll
-                for (int t = 0; t < T; ++t) {
-                    const float * xt = cycle_at(x, t) + off;
-                    const float4 x0 = *reinterpret_cast<const float4 *>(xt);
-                    const float4 x1 = *reinterpret_cast<const float4 *>(xt + 4);
-                    float s = sum[t];
-                    s = fmaf(w0, x0.x, s); s = fmaf(w1, x0.y, s);
-                    s = fmaf(w2, x0.z, s); s = fmaf(w3, x0.w, s);
-                    s = fmaf(w4f, x1.x, s); s = fmaf(w5, x1.y, s);
-                    s = fmaf(w6, x1.z, s); s = fmaf(w7, x1.w, s);
-                    sum[t] = s;
+                for (int i = 0; i < batch; ++i) {
+                    const int off = base + i * 256 + lane * 8;
+                    weights[i] = *((qz_gu4 *)(wr + off));
+                    #pragma unroll
+                    for (int t = 0; t < T; ++t) {
+                        const auto * xt = (global4 *)(cycle_at(x, t) + off);
+                        input[i][t][0] = xt[0];
+                        input[i][t][1] = xt[1];
+                    }
+                }
+                asm volatile("" ::: "memory");
+                #pragma unroll
+                for (int i = 0; i < batch; ++i) {
+                    const qz_v4u w4 = weights[i];
+                    const float w0 = __uint_as_float((w4.x & 0xffffu) << 16);
+                    const float w1 = __uint_as_float(w4.x & 0xffff0000u);
+                    const float w2 = __uint_as_float((w4.y & 0xffffu) << 16);
+                    const float w3 = __uint_as_float(w4.y & 0xffff0000u);
+                    const float w4f = __uint_as_float((w4.z & 0xffffu) << 16);
+                    const float w5 = __uint_as_float(w4.z & 0xffff0000u);
+                    const float w6 = __uint_as_float((w4.w & 0xffffu) << 16);
+                    const float w7 = __uint_as_float(w4.w & 0xffff0000u);
+                    #pragma unroll
+                    for (int t = 0; t < T; ++t) {
+                        const vec4 x0 = input[i][t][0], x1 = input[i][t][1];
+                        float s = sum[t];
+                        s = fmaf(w0, x0.x, s); s = fmaf(w1, x0.y, s);
+                        s = fmaf(w2, x0.z, s); s = fmaf(w3, x0.w, s);
+                        s = fmaf(w4f, x1.x, s); s = fmaf(w5, x1.y, s);
+                        s = fmaf(w6, x1.z, s); s = fmaf(w7, x1.w, s);
+                        sum[t] = s;
+                    }
                 }
             }
             #pragma unroll
@@ -470,6 +491,28 @@ struct cycle_grid {
                 if (!lane) cycle_at(out, t)[row] = 1.f / (1.f + ref_scalar_exp(-s));
             }
         }
+    }
+
+    // The pre-mixer shortcut is independent of both mixer results. Use
+    // the high blocks during conv / layer norm for the router and the
+    // spare waves during output normalization for latent_down. The first
+    // expert pack is idle until after the up projection.
+    __device__ __forceinline__ uint64_t early_router(const ref_layer & l) {
+        if (!l.router) return 0;
+        if (int(gridDim.x)-1-bx < NE/(CYCLE_THREADS/32))
+            router_proj(l.router, p.b->routed, p.b->prob);
+        return uint64_t(NE) * D * sizeof(*l.router) + uint64_t(T * NE) * 4ull;
+    }
+
+    __device__ __forceinline__ uint64_t early_latent(const ref_layer & l, int busy) {
+        if (!l.router) return 0;
+        const int first = int(gridDim.x) >= busy + 32 ? busy : 0;
+        if (bx >= first) {
+            cycle_stage<D, true>(sh.sm, p.b, tx);
+            cycle_project<D>(sh.sm, l.latent_down, p.b->latent, sizeof(cycle_activations),
+                             nullptr, tx, bx - first, gridDim.x - first);
+        }
+        return q8_bytes(l.latent_down.rows, D) + uint64_t(T * LATENT) * 4ull;
     }
 
     template<bool Sigmoid = false, class W>
@@ -598,7 +641,7 @@ struct cycle_grid {
                 }
             }
         }
-        bar(phase::gdp, uint64_t(CHANNELS) * uint64_t((CONV-1)*4 + CONV*4 + T*(8 + (CONV-1)*4)));
+        bar(phase::gdp, early_router(l) + uint64_t(CHANNELS) * uint64_t((CONV-1)*4 + CONV*4 + T*(8 + (CONV-1)*4)));
 
         // One 32-lane group owns a contiguous 128-float column [head][value][key].
         // Four live values per lane, same stride-32 FMA tree as R1, 100% coalesced.
@@ -649,7 +692,7 @@ struct cycle_grid {
                 p.b[t].input.values[j] = int8_t(nearbyintf(v*(hi ? 127.f/hi : 0.f)));
             }
         }
-        bar(phase::gdp, uint64_t(T) * uint64_t(VO) * 9ull);
+        bar(phase::gdp, early_latent(l, (HEADS+3)/4) + uint64_t(T) * uint64_t(VO) * 9ull);
     }
 
     // Reuse flash_sm.buf (16 KB) as block-local scratch for radix hist and router bias.
@@ -1178,7 +1221,7 @@ struct cycle_grid {
             if (u + gridDim.x < T * LOCAL_Q) __syncthreads();
         }
         if constexpr (T > 1) kv<true>(l, layer);
-        bar(phase::mqa, uint64_t(total_tasks) * uint64_t(LOCAL_Q * FLASH_PART_STRIDE) * 4ull +
+        bar(phase::mqa, early_latent(l, T * LOCAL_Q) + uint64_t(total_tasks) * uint64_t(LOCAL_Q * FLASH_PART_STRIDE) * 4ull +
                         uint64_t(T * LOCAL_Q * HD) * 5ull);
     }
 
@@ -1226,7 +1269,7 @@ struct cycle_grid {
             auto & r = p.b[bx-T];
             layer_norm(r.xn, r.read, D, l.q_norm, l.q_bias, &r.input);
         }
-        bar(phase::mqa, uint64_t(T) * (uint64_t(IDX_DIM * 8) + (sparse ? uint64_t(D * 9) : 0ull)));
+        bar(phase::mqa, early_router(l) + uint64_t(T) * (uint64_t(IDX_DIM * 8) + (sparse ? uint64_t(D * 9) : 0ull)));
         kv<false>(l, layer);
         if (sparse) {
             project<D>(l.index_q, b.index_query);
@@ -1280,25 +1323,7 @@ struct cycle_grid {
     __device__ __forceinline__ void routed_head(const ref_layer & l, int layer) {
         static_assert(order::cpu<order::expert_sum>);
         auto & b = *p.b;
-        router_proj(l.router, b.routed, b.prob);
-        __syncthreads();
-        #pragma unroll
-        for (int t = 0; t < T; ++t) {
-            const float * x = p.b[t].routed;
-            for (int j = tx; j < D; j += CYCLE_THREADS) {
-                const float v = x[j];
-                const float hi = qz_amax32(fabsf(v));
-                if (!(j%32)) sh.sm[t].d[j/32] = __half2float(__float2half_rn(hi/127.f));
-                sh.sm[t].q[j] = (unsigned char)int8_t(nearbyintf(v*(hi ? 127.f/hi : 0.f)));
-            }
-            if (tx >= D/32 && tx < (D+1023)/1024*32) sh.sm[t].d[tx] = 0.f;
-        }
-        __syncthreads();
-        cycle_project<D>(sh.sm, l.latent_down, b.latent, sizeof(cycle_activations), nullptr, tx, bx);
-        bar(phase::route, q8_bytes(l.out.rows, l.state ? VO : LOCAL_Q*HD) +
-                          uint64_t(NE) * uint64_t(D) * sizeof(*l.router) +
-                          q8_bytes(l.latent_down.rows, D) +
-                          uint64_t(T) * uint64_t(D + NE + LATENT) * 4ull);
+        bar(phase::route, q8_bytes(l.out.rows, l.state ? VO : LOCAL_Q*HD) + uint64_t(T * D) * 4ull);
         const int route_blk = gridDim.x > 3 ? 3 : 0;
         if (bx == route_blk) {
             static_assert((1 + T) * NE * sizeof(float) <= sizeof(sh.fl.buf));
@@ -1396,7 +1421,7 @@ struct cycle_grid {
         const auto & l = a.layers[i];
         auto & b = *p.b;
         // Both consume the pre-mixer streams, with independent norms.
-        if (l.shortcut && bx >= T && bx < 2*T) hc_read_row(bx - T, l.shortcut, l.pre_exp_norm, b.routed);
+        if (l.shortcut && bx >= T && bx < 2*T) hc_read_row(bx - T, l.shortcut, l.pre_exp_norm, b.routed, true, nullptr, true);
         read(l.attn.read, l.attn.norm, b.xn, phase::dense, true, false,
              l.shortcut ? uint64_t(T) * uint64_t(HC * D * 4 + D * 12) : 0ull);
         if (l.state) gdp(l);

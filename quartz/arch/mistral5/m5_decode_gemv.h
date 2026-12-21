@@ -17,13 +17,13 @@ __device__ __forceinline__ F * cycle_at(F * p, int t, size_t stride = sizeof(cyc
 
 // Stage once per group of projections sharing a packed input. Pad just
 // the scale tail for the shared kernel's final (masked) 1024-byte load.
-template<int K, int T>
+template<int K, bool Shortcut = false, int T>
 __device__ __forceinline__ void cycle_stage(cycle_input (&sm)[T], const cycle_activations * b, int tx = threadIdx.x) {
     static_assert(K <= PACK_COLS && K%32 == 0);
     __syncthreads();
     #pragma unroll
     for (int t = 0; t < T; ++t) {
-        const auto & x = b[t].input;
+        const auto & x = Shortcut ? b[t].exp_input[0] : b[t].input;
         for (int i = tx; i < K/16; i += CYCLE_THREADS)
             __builtin_memcpy(sm[t].q+16*i, x.values+16*i, 16);
         if (tx < (K+1023)/1024*32)
@@ -59,11 +59,11 @@ __device__ __forceinline__ void cycle_dot(const cycle_input (&sm)[T], q8_matrix 
 template<int K, int T>
 __device__ __forceinline__ void cycle_project(const cycle_input (&sm)[T], q8_matrix w, float * dst,
                                              size_t stride = sizeof(cycle_activations), int * winners = nullptr,
-                                             int tx = threadIdx.x, int bx = blockIdx.x) {
+                                             int tx = threadIdx.x, int bx = blockIdx.x, int blocks = gridDim.x) {
     const int lane = tx%WAVE;
     const int wave = __builtin_amdgcn_readfirstlane(tx/WAVE);
     const int first = bx*(CYCLE_THREADS/WAVE)+wave;
-    const int waves = gridDim.x*(CYCLE_THREADS/WAVE);
+    const int waves = blocks*(CYCLE_THREADS/WAVE);
     ref_choice best[T];
     for (auto & b : best) b = {-INFINITY, w.rows};
     for (int i = first; i < w.rows; i += waves) {

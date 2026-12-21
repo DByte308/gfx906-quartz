@@ -71,7 +71,7 @@ m5_draft(cycle_args a, nextn_weights w, const float * previous, float * hidden) 
     if (blockIdx.x < 2) {
         const bool b1 = blockIdx.x == 1;
         nextn_norm_block(g, b.streams, b1 ? b.routed : b.xn, b1 ? l.pre_exp_norm : l.attn.norm,
-                         b1 ? nullptr : &b.input);
+                         b1 ? &b.exp_input[0] : &b.input);
     }
     g.bar(phase::norm);
     g.mqa(l, NL);
