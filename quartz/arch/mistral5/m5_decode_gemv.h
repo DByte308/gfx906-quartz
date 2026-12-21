@@ -79,6 +79,40 @@ __device__ __forceinline__ void cycle_project(const cycle_input (&sm)[T], q8_mat
         for (int t = 0; t < T; ++t) winners[t*waves+first] = best[t].id;
 }
 
+// Latent up uses only 24 lanes per row (12 on TP4). Group rows
+// within a wave. The omitted high XOR steps in the lane64 tree add
+// only zeros, and each pair still dots a contiguous block of 32.
+template<int T>
+__device__ __forceinline__ void cycle_latent_up(const cycle_input (&sm)[T], q8_matrix w,
+                                               float * dst, int tx, int bx, int blocks) {
+    static_assert(order::dense_decode == order::kind::lane64);
+    constexpr int K = LOCAL_LATENT, width = QZ_NC == 2 ? 32 : 16;
+    static_assert(K == 12*width);
+    const int lane = tx%width, at = min(lane, K/16-1);
+    constexpr int groups = CYCLE_THREADS/width;
+    for (int row = bx*groups + tx/width; row < D; row += blocks*groups) {
+        const auto v = ((qz_gu4 *)w.values)[row*(K/16)+at];
+        const auto wh = ((qz_gh *)w.scales)[row*(K/32)+at/2];
+        #pragma unroll
+        for (int t = 0; t < T; ++t) {
+            const auto a = ((const uint4 *)sm[t].q)[at];
+            int d = 0;
+            DOT4(d, v.x, a.x);
+            DOT4(d, v.y, a.y);
+            DOT4(d, v.z, a.z);
+            DOT4(d, v.w, a.w);
+            d += __builtin_amdgcn_update_dpp(0, d, 0xB1, 0xF, 0xF, true);
+            float x = lane < K/16 ? 0.f + float(d)*__half2float(__ushort_as_half(wh))*sm[t].d[at/2] : 0.f;
+            if constexpr (width == 32)
+                x += __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(x), 0x401F));
+            x += qz_dpp<0x128>(x);
+            x += qz_dpp<0x124>(x);
+            x += qz_dpp<0x4E>(x);
+            if (!lane) cycle_at(dst, t)[row] = x;
+        }
+    }
+}
+
 // A single wave compacts the union in router order in the idle index
 // tile. Keep both original ranks for scatter. A singleton may belong
 // to either row, a shared job always starts with row zero.

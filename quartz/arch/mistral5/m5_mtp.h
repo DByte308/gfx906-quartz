@@ -281,7 +281,7 @@ m5_advance_nextn(cycle_args a, verify_storage v, nextn_weights w, float * mtp_hi
     cycle_project<D>(sh.sm, l.index_k, b.index_key);
     qz_grid_barrier(&a.control[0].barrier, ++gen);
     if (blockIdx.x == 0) {
-        g.layer_norm(b.index_key, b.read, IDX_DIM, l.k_norm, l.k_bias);
+        g.layer_norm<IDX_DIM>(b.index_key, b.read, l.k_norm, l.k_bias);
         __syncthreads();
         const int at = l.cache.phys(a.pos);
         for (int j = threadIdx.x; j < HD; j += CYCLE_THREADS) {
