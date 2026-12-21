@@ -104,6 +104,61 @@ struct context final : qz_ctx {
                 res.yielded = yield_flag.load();
                 return finish(res.yielded ? 5 : -1);
             }
+            // Teacher-forced decode + quality dump hook (MTP off).
+            if (const char * fpath = !e.mtp ? qz_env_str("QZ_M5_FORCE_TOKENS") : nullptr) {
+                std::ifstream fin(fpath, std::ios::binary | std::ios::ate);
+                if (!fin) return fail("cannot open QZ_M5_FORCE_TOKENS");
+                const size_t nbytes = size_t(fin.tellg());
+                if (nbytes % sizeof(int32_t) != 0) return fail("invalid QZ_M5_FORCE_TOKENS size");
+                std::vector<int32_t> forced(nbytes / sizeof(int32_t));
+                fin.seekg(0);
+                fin.read(reinterpret_cast<char *>(forced.data()), nbytes);
+                const char * ddir = qz_env_str("QZ_M5_QUALITY_DUMP");
+                std::ofstream flog, frot, fidx;
+                if (ddir) {
+                    std::filesystem::create_directories(ddir);
+                    flog.open(std::filesystem::path(ddir) / "logits.f32", std::ios::binary);
+                    frot.open(std::filesystem::path(ddir) / "router.i32", std::ios::binary);
+                    fidx.open(std::filesystem::path(ddir) / "indexer.i32", std::ios::binary);
+                    if (!flog || !frot || !fidx) return fail("cannot open QZ_M5_QUALITY_DUMP outputs");
+                }
+                const int n_steps = std::min<int>(max_new, int(forced.size()));
+                std::vector<float> logits_buf(ddir ? VOCAB : 0);
+                int32_t rbuf[USED];
+                std::vector<int32_t> ibuf(ddir ? INDEX_K : 0);
+                for (int s = 0; s < n_steps; ++s) {
+                    const int pos = n_prompt + s;
+                    if (!win.grow(seq, pos, 1)) return fail("out of KV pages");
+                    next = launch_cycle(e, forced[s], pos, ddir != nullptr, nullptr);
+                    ++st.decode_cycles;
+                    ++st.decode_tok;
+                    ++st.n_gen;
+                    if (cb && !cb(user, &next, 1)) return finish(3);
+                    if (ddir) {
+                        for (int c = 0; c < QZ_NC; ++c) {
+                            e.card[c].on();
+                            ref_check(hipMemcpy(logits_buf.data() + c * LOCAL_VOCAB, e.card[c].logits,
+                                                LOCAL_VOCAB * sizeof(float), hipMemcpyDeviceToHost), "dump logits");
+                        }
+                        flog.write(reinterpret_cast<const char *>(logits_buf.data()), VOCAB * sizeof(float));
+                        e.card[0].on();
+                        for (int i = 0; i < NL; ++i) {
+                            if (e.hp.layers[i].n_ff_exp) {
+                                ref_check(hipMemcpy(rbuf, e.card[0].cycle_rows[i+1].ids,
+                                                    USED * sizeof(int32_t), hipMemcpyDeviceToHost), "dump router");
+                                frot.write(reinterpret_cast<const char *>(rbuf), USED * sizeof(int32_t));
+                            }
+                            if (!e.hp.layers[i].recurrent() && pos + 1 > INDEX_K) {
+                                ref_check(hipMemcpy(ibuf.data(), e.card[0].cycle_rows[i+1].index_ids,
+                                                    INDEX_K * sizeof(int32_t), hipMemcpyDeviceToHost), "dump indexer");
+                                fidx.write(reinterpret_cast<const char *>(ibuf.data()), INDEX_K * sizeof(int32_t));
+                            }
+                        }
+                    }
+                    if (aborted) return finish(2);
+                }
+                return finish(0);
+            }
             // Always expose exactly one committed target row per callback.
             // Only promote the second row after the first ID survived
             // stop, length, callback, cancellation and yield checks.

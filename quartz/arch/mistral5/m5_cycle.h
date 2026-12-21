@@ -1557,6 +1557,14 @@ struct cycle_grid {
         if (a.trace) for (int t = 0; t < T; ++t) {
             float * dst = T > 1 ? verify.trace+(t*NL+i)*HC*D : p.b[i+1].streams;
             for (int j = tid(); j < HC*D; j += size()) dst[j] = p.b[t].streams[j];
+            if constexpr (T == 1) {
+                if (l.shortcut) {
+                    for (int j = tid(); j < USED; j += size()) p.b[i+1].ids[j] = p.b[0].ids[j];
+                }
+                if (!l.state && a.pos + 1 > INDEX_K) {
+                    for (int j = tid(); j < INDEX_K; j += size()) p.b[i+1].index_ids[j] = p.selected[j];
+                }
+            }
         }
     }
 
