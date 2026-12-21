@@ -447,58 +447,104 @@ struct cycle_grid {
         static_assert(order::cpu<order::conv, order::state_dot>);
         auto & b = *p.b;
         cycle_stage<D>(sh.sm, p.b, tx);
-        cycle_project<D>(sh.sm, l.q, b.qkv, sizeof(cycle_activations), nullptr, tx, bx);
-        cycle_project<D>(sh.sm, l.k, b.qkv+Q, sizeof(cycle_activations), nullptr, tx, bx);
-        cycle_project<D>(sh.sm, l.v, b.qkv+QK, sizeof(cycle_activations), nullptr, tx, bx);
-        cycle_project<D>(sh.sm, l.alpha, b.alpha, sizeof(cycle_activations), nullptr, tx, bx);
-        cycle_project<D>(sh.sm, l.beta, b.beta, sizeof(cycle_activations), nullptr, tx, bx);
-        cycle_project<D>(sh.sm, l.gate, b.gate, sizeof(cycle_activations), nullptr, tx, bx);
-        bar(phase::gdp, q8_bytes(l.q.rows + l.k.rows + l.v.rows + l.alpha.rows + l.beta.rows + l.gate.rows, D) +
-                        uint64_t(T) * uint64_t(CHANNELS + HEADS + R*HEADS + VO) * 4ull);
-        for (int j = tid(); j < CHANNELS; j += size()) {
-            float history[CONV-1], filter[CONV];
-            for (int k = 0; k < CONV-1; ++k) history[k] = l.history[k*CHANNELS+j];
-            for (int k = 0; k < CONV; ++k) filter[k] = l.conv[j*CONV+k];
-            #pragma unroll
-            for (int t = 0; t < T; ++t) {
-                auto & r = p.b[t];
-                float sum = 0;
-                for (int k = 0; k < CONV-1; ++k) sum += history[k]*filter[k];
-                sum += r.qkv[j]*filter[CONV-1];
-                r.mixed[j] = sum/(1.f+ref_vec_exp(-sum));
-                for (int k = 0; k < CONV-2; ++k) history[k] = history[k+1];
-                history[CONV-2] = r.qkv[j];
-                float * dst = t ? verify.rollback+verify_storage::ns+(l.history-verify.history) : l.history;
-                for (int k = 0; k < CONV-1; ++k) dst[k*CHANNELS+j] = history[k];
+        // Unified dispatch across all 6 projections (q, k, v, alpha, beta, gate)
+        // so waves never idle on per-matrix tail remainders.
+        {
+            const int lane = tx % WAVE;
+            const int wave = __builtin_amdgcn_readfirstlane(tx / WAVE);
+            const int first = bx * (CYCLE_THREADS / WAVE) + wave;
+            const int waves = gridDim.x * (CYCLE_THREADS / WAVE);
+            const int o0 = l.q.rows;
+            const int o1 = o0 + l.k.rows;
+            const int o2 = o1 + l.v.rows;
+            const int o3 = o2 + l.alpha.rows;
+            const int o4 = o3 + l.beta.rows;
+            const int total = o4 + l.gate.rows;
+            for (int idx = first; idx < total; idx += waves) {
+                q8_matrix w;
+                float * dst;
+                int row;
+                if (idx < o0)      { w = l.q;     dst = b.qkv;      row = idx; }
+                else if (idx < o1) { w = l.k;     dst = b.qkv + Q;  row = idx - o0; }
+                else if (idx < o2) { w = l.v;     dst = b.qkv + QK; row = idx - o1; }
+                else if (idx < o3) { w = l.alpha; dst = b.alpha;    row = idx - o2; }
+                else if (idx < o4) { w = l.beta;  dst = b.beta;     row = idx - o3; }
+                else               { w = l.gate;  dst = b.gate;     row = idx - o4; }
+                float sum[T];
+                cycle_dot<D>(sh.sm, w, row, lane, sum);
+                #pragma unroll
+                for (int t = 0; t < T; ++t) if (!lane) cycle_at(dst, t)[row] = sum[t];
             }
         }
-        for (int t = 0; t < T; ++t) {
-            auto & r = p.b[t];
-            if (tid() < R*HEADS) r.beta[tid()] = 1.f/(1.f+ref_scalar_exp(-r.beta[tid()]));
-            if (tid() < HEADS) {
-                const int h = tid();
-                const float x = r.alpha[h]+l.dt[h];
-                float g = (x > 20.f ? x : ref_log1p(ref_scalar_exp(x)))*l.a[h];
-                if (a.minimum < 0) g = fmaxf(a.minimum, fminf(g, 0.f));
-                r.alpha[h] = ref_scalar_exp(g);
+        bar(phase::gdp, q8_bytes(l.q.rows + l.k.rows + l.v.rows + l.alpha.rows + l.beta.rows + l.gate.rows, D) +
+                        uint64_t(T) * uint64_t(CHANNELS + HEADS + R*HEADS + VO) * 4ull);
+        // Conv + SiLU fused with Q/K STATE=128 wave-norm in LDS (2 STATE slices per
+        // 256-thread block, exact same FP64 XOR 32..1 order), with alpha/beta on an
+        // idle block so all 4 scalars overlap with conv.
+        static_assert(CYCLE_THREADS == 2 * STATE && STATE == 2 * WAVE && ((R + 1) * HEADS * STATE) % CYCLE_THREADS == 0);
+        constexpr int conv_blocks = (CHANNELS + CYCLE_THREADS - 1) / CYCLE_THREADS;
+        constexpr int qk_blocks = ((R + 1) * HEADS * STATE) / CYCLE_THREADS;
+        if (bx < conv_blocks) {
+            const int j = bx * CYCLE_THREADS + tx;
+            if (j < CHANNELS) {
+                float history[CONV-1], filter[CONV];
+                for (int k = 0; k < CONV-1; ++k) history[k] = l.history[k*CHANNELS+j];
+                for (int k = 0; k < CONV; ++k) filter[k] = l.conv[j*CONV+k];
+                float * sm_mix = scratch();
+                #pragma unroll
+                for (int t = 0; t < T; ++t) {
+                    auto & r = p.b[t];
+                    float sum = 0;
+                    for (int k = 0; k < CONV-1; ++k) sum += history[k]*filter[k];
+                    sum += r.qkv[j]*filter[CONV-1];
+                    const float m = sum/(1.f+ref_vec_exp(-sum));
+                    if (bx < qk_blocks) sm_mix[t * CYCLE_THREADS + tx] = m;
+                    else r.mixed[j] = m;
+                    for (int k = 0; k < CONV-2; ++k) history[k] = history[k+1];
+                    history[CONV-2] = r.qkv[j];
+                    float * dst = t ? verify.rollback+verify_storage::ns+(l.history-verify.history) : l.history;
+                    for (int k = 0; k < CONV-1; ++k) dst[k*CHANNELS+j] = history[k];
+                }
+            }
+            if (bx < qk_blocks) {
+                __syncthreads();
+                float * sm_mix = scratch();
+                const int w = tx / WAVE, wl = tx % WAVE;
+                if (w < 2) {
+                    #pragma unroll
+                    for (int t = 0; t < T; ++t) {
+                        float * sx = sm_mix + t * CYCLE_THREADS + w * STATE;
+                        norm(sx, STATE, 1e-6f, 1.f/sqrtf(float(STATE)), false);
+                        float * gx = p.b[t].mixed + (bx * 2 + w) * STATE;
+                        gx[wl] = sx[wl];
+                        gx[wl + WAVE] = sx[wl + WAVE];
+                    }
+                }
+            }
+        } else if (bx == conv_blocks) {
+            for (int t = 0; t < T; ++t) {
+                auto & r = p.b[t];
+                if (tx < R*HEADS) r.beta[tx] = 1.f/(1.f+ref_scalar_exp(-r.beta[tx]));
+                if (tx < HEADS) {
+                    const int h = tx;
+                    const float x = r.alpha[h]+l.dt[h];
+                    float g = (x > 20.f ? x : ref_log1p(ref_scalar_exp(x)))*l.a[h];
+                    if (a.minimum < 0) g = fmaxf(a.minimum, fminf(g, 0.f));
+                    r.alpha[h] = ref_scalar_exp(g);
+                }
             }
         }
         bar(phase::gdp, uint64_t(CHANNELS) * uint64_t((CONV-1)*4 + CONV*4 + T*(8 + (CONV-1)*4)));
-        for (int i = tid()/WAVE; i < T*(R+1)*HEADS; i += size()/WAVE) {
-            float * x = p.b[i/((R+1)*HEADS)].mixed+i%((R+1)*HEADS)*STATE;
-            norm(x, STATE, 1e-6f, 1.f/sqrtf(float(STATE)), false);
-        }
-        bar(phase::gdp, uint64_t(T) * uint64_t((R+1)*HEADS*STATE) * 8ull);
 
-        // One 32-lane group owns a column through all three updates.
-        // Four live values per lane, same stride-32 FMA tree as R1.
+        // One 32-lane group owns a contiguous 128-float column [head][value][key].
+        // Four live values per lane, same stride-32 FMA tree as R1, 100% coalesced.
         static_assert(STATE == 128);
         const int lane = tid()%32;
         for (int v = tid()/32; v < VO; v += size()/32) {
             const int h = v/V;
-            float * col = l.state + h*STATE*V+v%V;
+            float * col = l.state + v*STATE;
             float z[4];
-            for (int j = 0; j < 4; ++j) z[j] = col[(lane+32*j)*V];
+            for (int j = 0; j < 4; ++j) z[j] = col[lane+32*j];
             #pragma unroll
             for (int t = 0; t < T; ++t) {
                 auto & r = p.b[t];
@@ -519,7 +565,7 @@ struct cycle_grid {
                     }
                 }
                 float * dst = t ? verify.rollback+(col-verify.state) : col;
-                for (int j = 0; j < 4; ++j) dst[(lane+32*j)*V] = z[j];
+                for (int j = 0; j < 4; ++j) dst[lane+32*j] = z[j];
             }
         }
         bar(phase::gdp, uint64_t(HEADS*STATE*V) * 4ull * uint64_t(1 + T) + uint64_t(T) * uint64_t(CHANNELS + 2*VO) * 4ull);

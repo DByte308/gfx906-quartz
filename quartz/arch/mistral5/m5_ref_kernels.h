@@ -316,24 +316,28 @@ __global__ void ref_decay(float * alpha, const float * dt, const float * a, floa
     alpha[h] = ref_scalar_exp(g);
 }
 
-// State [head][key][value]. Each thread owns one value column. Multiply
-// by the same decay for all 128 rows before the first of three updates.
+// State [head][value][key] (contiguous 128-float column per value). Each thread
+// owns one value column. Multiply by the same decay for all 128 rows before updates.
 __global__ void ref_decay_state(float * state, const float * decay) {
     const int h = blockIdx.x;
-    for (int i = 0; i < STATE; ++i) state[(h * STATE + i) * V + threadIdx.x] *= decay[h];
+    float * col = state + (h * V + threadIdx.x) * STATE;
+    #pragma unroll 1
+    for (int i = 0; i < STATE; ++i) col[i] *= decay[h];
 }
 
 // The R0 CPU's 128-term FP32 dot (ggml_vec_dot_f32, AVX). Each partial
 // visits j, j+32, j+64, j+96 by FMA, then combine offsets 16, 8, 4, 1, 2.
 __device__ inline float ref_state_dot(const float * col, const float * x) {
     static_assert(order::cpu<order::state_dot>);
-    float sums[32] = {};
-    for (int i = 0; i < STATE; i += 32)
-        for (int j = 0; j < 32; ++j)
-            sums[j] = fmaf(col[(i + j) * V], x[i + j], sums[j]);
-    for (int step = 16; step >= 4; step /= 2)
-        for (int j = 0; j < step; ++j) sums[j] += sums[j + step];
-    return (sums[0] + sums[1]) + (sums[2] + sums[3]);
+    auto term = [&](int j) {
+        float s = 0.f;
+        #pragma unroll 1
+        for (int i = 0; i < STATE; i += 32) s = fmaf(col[i + j], x[i + j], s);
+        return s;
+    };
+    auto sum4 = [&](int j) { return (term(j) + term(j + 16)) + (term(j + 8) + term(j + 24)); };
+    auto sum8 = [&](int j) { return sum4(j) + sum4(j + 4); };
+    return (sum8(0) + sum8(1)) + (sum8(2) + sum8(3));
 }
 
 // One Householder step per launch. Subtract the fixed-order state dot from
@@ -341,17 +345,18 @@ __device__ inline float ref_state_dot(const float * col, const float * x) {
 // observes the fully updated state.
 __global__ void ref_delta(float * state, const float * k, const float * v, const float * beta) {
     const int h = blockIdx.x, j = threadIdx.x;
-    float * col = state + h * STATE * V + j;
+    float * col = state + (h * V + j) * STATE;
     const float dot = ref_state_dot(col, k + h * STATE);
     const float delta = (v[h * V + j] - dot) * beta[h];
-    for (int i = 0; i < STATE; ++i) col[i * V] = fmaf(k[h * STATE + i], delta, col[i * V]);
+    #pragma unroll 1
+    for (int i = 0; i < STATE; ++i) col[i] = fmaf(k[h * STATE + i], delta, col[i]);
 }
 
 // After the third update, multiply the fixed-order state dot with q
 // by 1/sqrt(128) exactly once.
 __global__ void ref_query(const float * state, const float * q, float * y) {
     const int h = blockIdx.x, j = threadIdx.x;
-    const float dot = ref_state_dot(state + h * STATE * V + j, q + h * STATE);
+    const float dot = ref_state_dot(state + (h * V + j) * STATE, q + h * STATE);
     y[h * V + j] = dot * (1.f / sqrtf(float(STATE)));
 }
 

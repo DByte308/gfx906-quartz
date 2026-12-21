@@ -418,19 +418,19 @@ gdp_scan(const wy_tile<B> (* __restrict__ tiles)[HEADS], int n, int skip, bool f
     const int t32 = tid & 31, l = tid & 15, p = t32 >> 4, c = tid >> 5;
     const int h = blockIdx.y, v = blockIdx.x * Columns + c;
     const int d0 = t32 * 4;
-    float z0 = state[(h * STATE + d0 + 0) * V + v];
-    float z1 = state[(h * STATE + d0 + 1) * V + v];
-    float z2 = state[(h * STATE + d0 + 2) * V + v];
-    float z3 = state[(h * STATE + d0 + 3) * V + v];
+    float z0 = state[(h * V + v) * STATE + d0 + 0];
+    float z1 = state[(h * V + v) * STATE + d0 + 1];
+    float z2 = state[(h * V + v) * STATE + d0 + 2];
+    float z3 = state[(h * V + v) * STATE + d0 + 3];
 
     const int full_blocks = n / B, total_blocks = (n + B - 1) / B;
     // Both loops enter with the four FP32 state elements this lane
     // owns. Save them before applying any innovations, including when
     // the message and the prediction fall in the same WY group.
     auto store = [&](float * dst) {
-        const int base = (h * STATE + d0) * V + v;
-        dst[base] = z0; dst[base + V] = z1;
-        dst[base + 2 * V] = z2; dst[base + 3 * V] = z3;
+        const int base = (h * V + v) * STATE + d0;
+        dst[base + 0] = z0; dst[base + 1] = z1;
+        dst[base + 2] = z2; dst[base + 3] = z3;
     };
     auto snapshot = [&](int b) {
         if (b == group) store(checkpoint);

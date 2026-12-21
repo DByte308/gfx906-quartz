@@ -481,8 +481,8 @@ __global__ void ref_wy_step(const wy_tile<WY> * tile, float * state, activations
     __shared__ float diff[R*WY], incoming[STATE];
     const int h = blockIdx.x, v = blockIdx.y, i = threadIdx.x;
     const auto & f = tile[h];
-    float * col = state + h*STATE*V+v;
-    incoming[i] = col[i*V];
+    float * col = state + (h*V+v)*STATE;
+    incoming[i] = col[i];
     __syncthreads();
     if (i < R*count)
         diff[i] = f.u[v][i] - ref_wy_dot(incoming, 1, &f.wq[0][i], 4*WY);
@@ -495,7 +495,7 @@ __global__ void ref_wy_step(const wy_tile<WY> * tile, float * state, activations
     if (commit) {
         float z = incoming[i] * f.prefix[count-1];
         for (int j = 0; j < count*R; ++j) z = fmaf(f.kt[j][i], diff[j], z);
-        col[i*V] = z;
+        col[i] = z;
     }
 }
 
