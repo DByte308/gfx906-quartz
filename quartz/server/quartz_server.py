@@ -220,6 +220,7 @@ class ClientWatch:
 
     def __enter__(self):
         if self.sock is not None:
+            self.stop.clear()      # one watcher covers both parts of Engine.answer
             self.live = True
             self.thread = threading.Thread(target=self._run, daemon=True)
             self.thread.start()
@@ -603,6 +604,30 @@ class Engine:
         else:
             finish = "length"
         return state["text"], state["ids"], st, finish
+
+    def answer(self, prompt, max_new, on_text, *args, want_ids=False, special=False, record=None, **kw):
+        """generate for a chat turn. A model that ends its turn inside its thinking left
+        the user without an answer: close the thinking and let it go on, once. The prefix
+        cache holds everything up to there. Counts and times cover both parts."""
+        text, ids, st, finish = self.generate(prompt, max_new, on_text, *args, want_ids=True, special=special,
+                                              record=record, **kw)
+        close = self.dialect.left_thinking(text) if st.stop == 1 and finish == "stop" else None
+        left = max_new - len(ids) - 1
+        if not close or left < 1:
+            return text, ids, st, finish
+        log("#%d ended inside its thinking after %d tokens: closed it to get the answer" % (st.req_id, len(ids)))
+        tag = self.dialect.mark + close
+        if on_text(tag) is False:
+            return text, ids, st, finish
+        ids = ids + self.tokenize(close, special=True)
+        more, ids2, st2, finish = self.generate(list(prompt) + ids, left, on_text, *args, want_ids=True,
+                                                special=special, **kw)
+        for f in ("prefill_ms", "decode_ms", "prefill_cycles", "decode_cycles", "decode_tok", "wide_cycles"):
+            setattr(st2, f, getattr(st, f) + getattr(st2, f))
+        st2.n_prompt, st2.n_cached, st2.n_gen = st.n_prompt, st.n_cached, st.n_gen + 1 + st2.n_gen
+        if record is not None and finish != "error":
+            self.reuse_put(record, prompt, ids + ids2)
+        return text + tag + more, ids + ids2, st2, finish
 
     def sched_stats(self):
         """The engine's queue: (queued, running) from qz_sched_stats — the scheduler's
@@ -1826,9 +1851,10 @@ class Handler(BaseHTTPRequestHandler):
                                 req.get("tools") if chat else None, tr, imgs, notes)
         watch = ClientWatch(self.connection, None)   # bound to its own request id by generate
         with gen_slot():
-            text, ids, st, finish = self.eng.generate(prompt, max_new, lambda s: True, stop, want_ids or tr is not None, ign,
-                                                  sampling, imgs, chat and self.eng.dialect.output_specials(think_open, req.get("tools")), watch=watch,
-                                                  session=self.headers.get("x-session-id"), record=self.reuse_text)
+            text, ids, st, finish = (self.eng.answer if chat else self.eng.generate)(
+                prompt, max_new, lambda s: True, stop, want_ids=want_ids or tr is not None, ignore_eos=ign,
+                sampling=sampling, images=imgs, watch=watch, session=self.headers.get("x-session-id"), record=self.reuse_text,
+                special=chat and self.eng.dialect.output_specials(think_open, req.get("tools")))
         gone = watch.gone or st.stop == 2
         usage = self._usage(prompt, st)
         complete = finish == "stop"              # not cut at max_new
@@ -1978,9 +2004,10 @@ class Handler(BaseHTTPRequestHandler):
 
         watch = ClientWatch(self.connection, None)   # bound to its own request id by generate
         with gen_slot():
-            text, ids, st, finish = self.eng.generate(prompt, max_new, on_text, stop, want_ids or tr is not None, ign, sampling, imgs,
-                                                  chat and self.eng.dialect.output_specials(think_open, tools), watch=watch,
-                                                  session=self.headers.get("x-session-id"), record=self.reuse_text)
+            text, ids, st, finish = (self.eng.answer if chat else self.eng.generate)(
+                prompt, max_new, on_text, stop, want_ids=want_ids or tr is not None, ignore_eos=ign,
+                sampling=sampling, images=imgs, watch=watch, session=self.headers.get("x-session-id"), record=self.reuse_text,
+                special=chat and self.eng.dialect.output_specials(think_open, tools))
         gone = gone or watch.gone or st.stop == 2
         complete = finish == "stop"              # not cut at max_new
         if self.eng.arch == "nemochonk":

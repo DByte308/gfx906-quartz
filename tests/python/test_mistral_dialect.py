@@ -154,6 +154,12 @@ class MistralTest(unittest.TestCase):
         self.assertEqual((reason, content, len(calls)), (quote, quote, 1))
         self.assertEqual(json.loads(calls[0]["function"]["arguments"]), {"code": quote})
 
+    def test_left_thinking(self):
+        for raw, close in [("[THINK]a", "[/THINK]"), ("[THINK]a[/THINK]b[THINK]", "[/THINK]"),
+                           ("[THINK]a[/THINK]", None), ("[THINK]a[/THINK]b", None), ("b", None)]:
+            self.assertEqual(self.d.left_thinking(marked(raw)), close)
+        self.assertIsNone(self.d.left_thinking(marked("[THINK]a[/THINK]") + "the word [THINK]"))
+
 
 if __name__ == "__main__":
     unittest.main()

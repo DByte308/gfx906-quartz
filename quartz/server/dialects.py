@@ -34,6 +34,11 @@ class Dialect:
         """Control pieces to keep for parsing, or a bool for all or none."""
         return self.special_pieces
 
+    def left_thinking(self, text):
+        """The control token to add when the model ended its turn inside its thinking,
+        so that an answer can still come. None when the turn is whole."""
+        return None
+
     def think_open(self, rendered):
         """Whether the rendered prompt leaves the model inside its reasoning."""
         return False
@@ -356,6 +361,10 @@ class Mistral(Dialect):
 
     def output_specials(self, think_open, tools):
         return self._reason_tags | self._tool_tags if tools else self._reason_tags
+
+    def left_thinking(self, text):
+        opened, closed = (text.rfind(self.mark + tag) for tag in ("[THINK]", "[/THINK]"))
+        return "[/THINK]" if opened > closed else None
 
     @staticmethod
     def normalize(messages):

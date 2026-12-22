@@ -1,5 +1,6 @@
-// Chunk MQA. Included in namespace m5 after m5_gemm.h. All storage is
-// card-local. Only the subsequent output projection feeds an exchange.
+// Chunk MQA. Included in namespace m5 after m5_gemm.h. Each card
+// holds half of the K/V rows and pushes its partial heads to the peer. Above
+// P1_SPLIT_MIN the cards also split the index scan and swap the selected IDs.
 #pragma once
 #pragma clang fp contract(off)
 
@@ -528,8 +529,8 @@ __device__ __forceinline__ void dsa_qk_4x2_dot2(
         }
 }
 
-// Physical K/V rows of each query's selected positions on this card, in
-// ascending order. The padding of the last tile lies beyond the buffer,
+// Physical K/V rows of each query's selected positions on this card, in the
+// order of the selection: by position, then the ties at its cutoff. The padding of the last tile lies beyond the buffer,
 // where a raw load returns zero.
 constexpr int NO_ROW = 0x7fffff;
 __global__ void dsa_own_rows(ref_kv cache, const int32_t * ids, int32_t * own, int32_t * count) {
