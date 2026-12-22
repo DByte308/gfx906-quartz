@@ -10,10 +10,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
-#include <map>
 #include <queue>
 #include <set>
 #include <string>
+#include <string_view>
+#include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -57,10 +59,19 @@ const tok_pre TOK_PRES[] = {
     { "tekken-num3", { TEKKEN_NUM3_RE }, false, false },
 };
 
+struct sv_pair_hash {
+    size_t operator()(const std::pair<std::string_view, std::string_view> & p) const noexcept {
+        const size_t h1 = std::hash<std::string_view>{}(p.first);
+        const size_t h2 = std::hash<std::string_view>{}(p.second);
+        return h1 ^ (h2 + 0x9e3779b97f4a7c15ULL + (h1 << 6) + (h1 >> 2));
+    }
+};
+
 struct tok_vocab {
     std::vector<tok_data> toks;                    // by id
-    std::map<std::string, int32_t> text_to_id;     // like llama's token_to_id
-    std::map<std::pair<std::string, std::string>, int32_t> bpe_ranks;
+    std::vector<std::string> merge_storage;        // backing store for bpe_ranks string_views
+    std::unordered_map<std::string_view, int32_t> text_to_id;
+    std::unordered_map<std::pair<std::string_view, std::string_view>, int32_t, sv_pair_hash> bpe_ranks;
     bool add_bos = false;
     bool add_eos = false;
     int32_t bos_id = -1, eos_id = -1;
@@ -71,11 +82,11 @@ struct tok_vocab {
     bool gpt4o = false;             // gpt4o_split, for inkling2
     bool no_bos = false;
 
-    int32_t find_token(const std::string & s) const {
+    int32_t find_token(std::string_view s) const {
         auto it = text_to_id.find(s);
         return it == text_to_id.end() ? -1 : it->second;
     }
-    int32_t find_bpe_rank(const std::string & l, const std::string & r) const {
+    int32_t find_bpe_rank(std::string_view l, std::string_view r) const {
         auto it = bpe_ranks.find(std::make_pair(l, r));
         return it == bpe_ranks.end() ? -1 : it->second;
     }
@@ -258,6 +269,7 @@ static bool vocab_load(tok_vocab & v, const gguf_context * g) {
     }
 
     v.toks.resize(n);
+    v.text_to_id.reserve(n * 2);
     for (size_t i = 0; i < n; i++) {
         std::string word = gguf_get_arr_str(g, tok_id, i);
         if (word.empty()) word = "[EMPTY_" + std::to_string(i) + "]";
@@ -275,7 +287,7 @@ static bool vocab_load(tok_vocab & v, const gguf_context * g) {
         }
         v.toks[i].text = std::move(word);
         v.toks[i].attr = attr;
-        v.text_to_id[v.toks[i].text] = (int32_t) i;
+        v.text_to_id[std::string_view(v.toks[i].text)] = (int32_t) i;
     }
 
     const int64_t merge_id = gguf_find_key(g, "tokenizer.ggml.merges");
@@ -285,13 +297,16 @@ static bool vocab_load(tok_vocab & v, const gguf_context * g) {
         return false;
     }
     const size_t nm = gguf_get_arr_n(g, merge_id);
+    v.merge_storage.resize(nm);
+    v.bpe_ranks.reserve(nm * 2);
     for (size_t i = 0; i < nm; i++) {
-        const std::string word = gguf_get_arr_str(g, merge_id, i);
-        std::string first, second;   // empty pair if there is no space
+        v.merge_storage[i] = gguf_get_arr_str(g, merge_id, i);
+        const std::string & word = v.merge_storage[i];
+        std::string_view first, second;   // empty pair if there is no space
         const size_t pos = word.find(' ', 1);
         if (pos != std::string::npos) {
-            first = word.substr(0, pos);
-            second = word.substr(pos + 1);
+            first  = std::string_view(word.data(), pos);
+            second = std::string_view(word.data() + pos + 1, word.size() - pos - 1);
         }
         v.bpe_ranks.emplace(std::make_pair(first, second), (int32_t) i);
     }
@@ -377,7 +392,7 @@ struct sym {
 
 struct bigram {
     int left = -1, right = -1;
-    std::string text;
+    size_t n_left = 0, n_right = 0;
     int32_t rank = 0;
 };
 
@@ -582,14 +597,29 @@ static std::vector<std::string> gpt4o_split(const std::string & text) {
     return words;
 }
 
-// One raw fragment through llama.cpp's llm_tokenizer_bpe_session::tokenize, the
-// byte_encode BPE path.
-static void bpe_fragment(const std::string & text, const tok_vocab & v, std::vector<int32_t> & output) {
-    const std::string clean = utf8_sanitize(text);
-    const std::vector<std::string> words = v.gpt4o ? gpt4o_split(clean)
-                                                  : unicode_regex_split(clean, v.pre_re, true);
-    for (const std::string & word : words) {
-        std::vector<sym> symbols;
+// Zero-allocation BPE over a slice [w0, w1) of pre-tokenized words, with per-slice exact word cache.
+static void bpe_words_range(const std::vector<std::string> & words, size_t w0, size_t w1,
+                            const tok_vocab & v, std::vector<int32_t> & output) {
+    std::unordered_map<std::string_view, std::pair<size_t, size_t>> wcache;
+    if (w1 - w0 >= 32) wcache.reserve((w1 - w0) / 2);
+    std::vector<sym> symbols;
+    std::vector<bigram> q_buf;
+    for (size_t wi = w0; wi < w1; ++wi) {
+        const std::string & word = words[wi];
+        const std::string_view wsv(word);
+        if (w1 - w0 >= 32) {
+            auto cit = wcache.find(wsv);
+            if (cit != wcache.end()) {
+                const size_t off0 = cit->second.first;
+                const size_t cnt  = cit->second.second;
+                const size_t cur  = output.size();
+                output.resize(cur + cnt);
+                for (size_t k = 0; k < cnt; ++k) output[cur + k] = output[off0 + k];
+                continue;
+            }
+        }
+        const size_t out_start = output.size();
+        symbols.clear();
         size_t off = 0;
         while (off < word.size()) {
             const size_t cl = std::min(word.size() - off, unicode_len_utf8(word[off]));
@@ -601,14 +631,15 @@ static void bpe_fragment(const std::string & text, const tok_vocab & v, std::vec
             symbols.push_back(s);
             off += cl;
         }
-        std::priority_queue<bigram, std::vector<bigram>, bigram_cmp> queue;
+        q_buf.clear();
+        std::priority_queue<bigram, std::vector<bigram>, bigram_cmp> queue(bigram_cmp{}, std::move(q_buf));
         auto add = [&](int left, int right) {
             if (left < 0 || right < 0 || (size_t) right >= symbols.size()) return;
-            const std::string lt = word.substr((size_t) symbols[left].off, symbols[left].n);
-            const std::string rt = word.substr((size_t) symbols[right].off, symbols[right].n);
+            const std::string_view lt(word.data() + (size_t) symbols[left].off, symbols[left].n);
+            const std::string_view rt(word.data() + (size_t) symbols[right].off, symbols[right].n);
             const int32_t rank = v.find_bpe_rank(lt, rt);
             if (rank < 0) return;
-            queue.push(bigram{left, right, lt + rt, rank});
+            queue.push(bigram{left, right, symbols[left].n, symbols[right].n, rank});
         };
         for (size_t i = 1; i < symbols.size(); i++) add((int32_t) i - 1, (int32_t) i);
 
@@ -617,10 +648,7 @@ static void bpe_fragment(const std::string & text, const tok_vocab & v, std::vec
             queue.pop();
             sym & ls = symbols[b.left];
             sym & rs = symbols[b.right];
-            if (ls.n == 0 || rs.n == 0) continue;
-            const std::string lt = word.substr((size_t) ls.off, ls.n);
-            const std::string rt = word.substr((size_t) rs.off, rs.n);
-            if (lt + rt != b.text) continue;   // stale
+            if (ls.n != b.n_left || rs.n != b.n_right || ls.next != b.right) continue;   // stale
             ls.n += rs.n;
             rs.n = 0;
             ls.next = rs.next;
@@ -631,11 +659,11 @@ static void bpe_fragment(const std::string & text, const tok_vocab & v, std::vec
 
         for (const sym & s : symbols) {
             if (s.n == 0) continue;
-            const std::string str = word.substr((size_t) s.off, s.n);
-            int32_t tok = v.find_token(str);
+            const std::string_view sv(word.data() + (size_t) s.off, s.n);
+            int32_t tok = v.find_token(sv);
             if (tok < 0) {
                 for (size_t j = 0; j < s.n; j++) {   // one lookup per raw byte
-                    const std::string bs = word.substr((size_t) s.off + j, 1);
+                    const std::string_view bs(word.data() + (size_t) s.off + j, 1);
                     const int32_t tb = v.find_token(bs);
                     if (tb >= 0) output.push_back(tb);
                 }
@@ -643,7 +671,47 @@ static void bpe_fragment(const std::string & text, const tok_vocab & v, std::vec
                 output.push_back(tok);
             }
         }
+        if (w1 - w0 >= 32) {
+            wcache.emplace(wsv, std::make_pair(out_start, output.size() - out_start));
+        }
     }
+}
+
+// One raw fragment through llama.cpp's llm_tokenizer_bpe_session::tokenize, the
+// byte_encode BPE path.
+static void bpe_fragment(const std::string & text, const tok_vocab & v, std::vector<int32_t> & output) {
+    const std::string clean = utf8_sanitize(text);
+    const std::vector<std::string> words = v.gpt4o ? gpt4o_split(clean)
+                                                  : unicode_regex_split(clean, v.pre_re, true);
+    const size_t nw = words.size();
+    if (nw < 512) {
+        bpe_words_range(words, 0, nw, v, output);
+        return;
+    }
+    const size_t hw = std::max<size_t>(1, std::thread::hardware_concurrency());
+    const size_t n_thr = std::min<size_t>(std::min<size_t>(hw, 8), nw / 256);
+    if (n_thr <= 1) {
+        bpe_words_range(words, 0, nw, v, output);
+        return;
+    }
+    std::vector<std::vector<int32_t>> chunks(n_thr);
+    std::vector<std::thread> threads;
+    threads.reserve(n_thr - 1);
+    for (size_t t = 0; t < n_thr; ++t) {
+        const size_t w0 = (nw * t) / n_thr;
+        const size_t w1 = (nw * (t + 1)) / n_thr;
+        chunks[t].reserve(w1 - w0);
+        if (t + 1 < n_thr) {
+            threads.emplace_back([&, t, w0, w1]() { bpe_words_range(words, w0, w1, v, chunks[t]); });
+        } else {
+            bpe_words_range(words, w0, w1, v, chunks[t]);
+        }
+    }
+    for (auto & th : threads) th.join();
+    size_t add_tot = 0;
+    for (const auto & ch : chunks) add_tot += ch.size();
+    output.reserve(output.size() + add_tot);
+    for (const auto & ch : chunks) output.insert(output.end(), ch.begin(), ch.end());
 }
 
 // Byte-level decode of a NORMAL token, as llama.cpp's llama_decode_text does.
