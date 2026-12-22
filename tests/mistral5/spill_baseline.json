@@ -1061,14 +1061,14 @@
     "spills": 0,
     "vgpr": 41
   },
-  "_ZN2m58gdp_scanILi8ELi16EEEvPA12_KNS_7wy_tileIXT_EEEiibPfPNS_11activationsES6_iS6_": {
-    "lds": 26912,
-    "name": "void m5::gdp_scan<8, 16>(m5::wy_tile<8> const (*) [12], int, int, bool, float*, m5::activations*, float*, int, float*)",
+  "_ZN2m58gdp_scanILi8EEEvPA12_KNS_7wy_tileIXT_EEEiibPfPNS_11activationsES6_iS6_": {
+    "lds": 29440,
+    "name": "void m5::gdp_scan<8>(m5::wy_tile<8> const (*) [12], int, int, bool, float*, m5::activations*, float*, int, float*)",
     "reloads": 0,
     "scratch": 0,
     "sgpr": 98,
     "spills": 0,
-    "vgpr": 76
+    "vgpr": 71
   },
   "_ZN2m58m5_cycleENS_10cycle_argsE": {
     "lds": 25416,

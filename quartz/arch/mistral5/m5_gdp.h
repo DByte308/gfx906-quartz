@@ -391,209 +391,204 @@ gdp_prepare(const gdp_input (* __restrict__ in)[HEADS], int n, wy_tile<B> (* __r
     }
 }
 
-// Keep 16 value columns per 512-thread WG (32 threads/col: 16 lane-pairs x 2 parities).
-// Exact even/odd chain parity split combined via __shfl_xor(16), float2 ds_read2_b64 on wq,
-// float4 ds_read_b128 on kt & delta, parallel p=0/1 output y, and zero-scratch HBM prefetch
-// overlapping f.kt[b] behind wq*s and f.wq[b+1] behind kt*delta (72 VGPR, 26.9 KB LDS, 0 scratch).
-template<int B, int Columns>
-__global__ void __attribute__((amdgpu_flat_work_group_size(Columns * 32, Columns * 32)))
-__attribute__((amdgpu_waves_per_eu(1, 2)))
+// One value for lambdas that need a constant expression.
+template<int N> struct gdp_int { static constexpr int value = N; };
+template<int N, class F> __device__ __forceinline__ void gdp_each(F && f) {
+    if constexpr (N > 0) { gdp_each<N-1>(f); f(gdp_int<N-1>{}); }
+}
+// Within 32 lanes: lane i receives lane (i & And) | Or.
+template<int And, int Or> __device__ __forceinline__ float gdp_cast(float x) {
+    return __uint_as_float(__builtin_amdgcn_ds_swizzle(__float_as_uint(x), Or << 5 | And));
+}
+// y[c][x] = fma(q[c] of lane k in this group of 4, m[x][k], y[c][x]) for k = 0..3 in order. LLVM does
+// not fold the DPP move into v_fmac_f32. s_nop covers a VALU write of q just before (two wait states).
+#define GDP_DPP(y, q, m, k) "v_fmac_f32_dpp %" #y ", %" #q ", %" #m " quad_perm:[" #k "," #k "," #k "," #k "] row_mask:0xf bank_mask:0xf\n"
+template<int W> __device__ __forceinline__ void gdp_fma4(float (& y)[W], const float (& q)[W], const float (& m)[4]) {
+    #pragma unroll
+    for (int c = 0; c < W; c += 2)
+        asm("s_nop 1\n"
+            GDP_DPP(0, 2, 4, 0) GDP_DPP(1, 3, 4, 0) GDP_DPP(0, 2, 5, 1) GDP_DPP(1, 3, 5, 1)
+            GDP_DPP(0, 2, 6, 2) GDP_DPP(1, 3, 6, 2) GDP_DPP(0, 2, 7, 3) GDP_DPP(1, 3, 7, 3)
+            : "+v"(y[c]), "+v"(y[c+1]) : "v"(q[c]), "v"(q[c+1]), "v"(m[0]), "v"(m[1]), "v"(m[2]), "v"(m[3]));
+}
+template<int W> __device__ __forceinline__ void gdp_fma4x2(float (& y)[W][2], const float (& q)[W], const float (& m)[2][4]) {
+    #pragma unroll
+    for (int c = 0; c < W; c += 2)
+        asm("s_nop 1\n"
+            GDP_DPP(0, 4, 6, 0) GDP_DPP(1, 4, 10, 0) GDP_DPP(2, 5, 6, 0) GDP_DPP(3, 5, 10, 0)
+            GDP_DPP(0, 4, 7, 1) GDP_DPP(1, 4, 11, 1) GDP_DPP(2, 5, 7, 1) GDP_DPP(3, 5, 11, 1)
+            GDP_DPP(0, 4, 8, 2) GDP_DPP(1, 4, 12, 2) GDP_DPP(2, 5, 8, 2) GDP_DPP(3, 5, 12, 2)
+            GDP_DPP(0, 4, 9, 3) GDP_DPP(1, 4, 13, 3) GDP_DPP(2, 5, 9, 3) GDP_DPP(3, 5, 13, 3)
+            : "+v"(y[c][0]), "+v"(y[c][1]), "+v"(y[c+1][0]), "+v"(y[c+1][1]) : "v"(q[c]), "v"(q[c+1]),
+              "v"(m[0][0]), "v"(m[0][1]), "v"(m[0][2]), "v"(m[0][3]), "v"(m[1][0]), "v"(m[1][1]), "v"(m[1][2]), "v"(m[1][3]));
+}
+#undef GDP_DPP
+
+// 16 value columns per group, W = 2 per wave. A wave keeps its columns' state and
+// innovations in registers and shares them with swizzle and DPP, so LDS holds
+// only the two matrices, and a WY block needs two barriers.
+// Lane = 32p+i. State: dimensions 2i+p and 64+2i+p. Dots: chain p of step i
+// (i < 24) or of output token i-24. Both chains are added across the halves.
+template<int B>
+__global__ void __launch_bounds__(512, 2)
 gdp_scan(const wy_tile<B> (* __restrict__ tiles)[HEADS], int n, int skip, bool flush,
          float * __restrict__ state, activations * __restrict__ rows,
          float * final, int group, float * checkpoint) {
-    constexpr int L = R * B, T = 4 * B, NT = Columns * 32;
-    static_assert(B == 8 && Columns == 16 && order::wy_chains == 2);
-    __shared__ union alignas(16) {
-        float wq[STATE][T];
-        float kt[L][STATE];
-    } data;
-    __shared__ union alignas(16) {
-        float s[Columns][2][68];
-        float qk[B][L + 4];
-    } aux;
-    __shared__ alignas(16) float delta[Columns][28];
-    __shared__ float s_pref[B];
+    constexpr int L = R * B, T = 4 * B, W = 2, NT = 512, NW = STATE * T / 4 / NT, NK = (L * STATE / 4 + NT-1) / NT;
+    static_assert(B == 8 && order::wy_chains == 2 && STATE == 128);
+    __shared__ alignas(16) float wq[STATE][T];
+    __shared__ alignas(16) float kt[L][2][2][32]; // step, dimension/64, parity, dimension%64/2
+    __shared__ float qk[L][B];
 
-    const int tid = threadIdx.x;
-    const int t32 = tid & 31, l = tid & 15, p = t32 >> 4, c = tid >> 5;
-    const int h = blockIdx.y, v = blockIdx.x * Columns + c;
-    const int d0 = t32 * 4;
-    float z0 = state[(h * V + v) * STATE + d0 + 0];
-    float z1 = state[(h * V + v) * STATE + d0 + 1];
-    float z2 = state[(h * V + v) * STATE + d0 + 2];
-    float z3 = state[(h * V + v) * STATE + d0 + 3];
-
-    const int full_blocks = n / B, total_blocks = (n + B - 1) / B;
-    // Both loops enter with the four FP32 state elements this lane
-    // owns. Save them before applying any innovations, including when
-    // the message and the prediction fall in the same WY group.
+    const int tid = threadIdx.x, lane = tid & 63, i = lane & 31, p = lane >> 5, tok = i - L;
+    const int h = blockIdx.y, v = blockIdx.x * 16 + (tid >> 6) * W;
+    float z[W][2];
+    #pragma unroll
+    for (int c = 0; c < W; ++c)
+        #pragma unroll
+        for (int x = 0; x < 2; ++x) z[c][x] = state[(h * V + v + c) * STATE + 64 * x + 2 * i + p];
     auto store = [&](float * dst) {
-        const int base = (h * V + v) * STATE + d0;
-        dst[base + 0] = z0; dst[base + 1] = z1;
-        dst[base + 2] = z2; dst[base + 3] = z3;
+        #pragma unroll
+        for (int c = 0; c < W; ++c)
+            #pragma unroll
+            for (int x = 0; x < 2; ++x) dst[(h * V + v + c) * STATE + 64 * x + 2 * i + p] = z[c][x];
     };
-    auto snapshot = [&](int b) {
-        if (b == group) store(checkpoint);
-        if (final && b == total_blocks - 1) store(state); // live P-1
-    };
-    if (full_blocks > 0) {
-        const int u_idx = (p == 0 && l < 12) ? (2 * l) : 0;
-        const int qi = tid - 256;
-        const int qr = (qi >= 0 && qi < L * B) ? (qi >> 3) : 0;
-        const int qt = (qi >= 0 && qi < L * B) ? (qi & 7) : 0;
-        const bool qk_store = (qi >= 0 && qi < L * B && qr < (qt + 1) * R);
 
-        const gdp_v4f * wq0_g = (const gdp_v4f *)tiles[0][h].wq;
-        gdp_v4f pw0 = wq0_g[tid];
-        gdp_v4f pw1 = wq0_g[tid + 512];
-        gdp_v2f pu2 = *(const gdp_v2f *)&tiles[0][h].u[v][u_idx];
-        float ppr = tiles[0][h].prefix[tid & 7];
-
-        #pragma unroll 1
-        for (int b = 0; b < full_blocks; ++b) {
-            snapshot(b);
-            const auto & f = tiles[b][h];
-            *(gdp_v2f *)&aux.s[c][0][2 * t32] = gdp_v2f{z0, z2};
-            *(gdp_v2f *)&aux.s[c][1][2 * t32] = gdp_v2f{z1, z3};
-            ((gdp_v4f *)data.wq)[tid]       = pw0;
-            ((gdp_v4f *)data.wq)[tid + 512] = pw1;
-            if (tid < B) s_pref[tid] = ppr;
-            __syncthreads();
-
-            const gdp_v4f * kt_g = (const gdp_v4f *)f.kt;
-            pw0 = kt_g[tid];
-            pw1 = kt_g[(tid < 256) ? (tid + 512) : tid];
-            ppr = f.qk[qr][qt];
-
-            float a0 = 0.f, a1 = 0.f;
-            const float * wp = &data.wq[p][2 * l];
-            const gdp_v4f * sp = (const gdp_v4f *)aux.s[c][p];
-            #pragma unroll 1
-            for (int kg = 0; kg < 16; ++kg) {
-                const gdp_v4f sv = sp[kg];
-                const gdp_v2f w0 = *(const gdp_v2f *)(wp + 0 * 64);
-                const gdp_v2f w1 = *(const gdp_v2f *)(wp + 1 * 64);
-                const gdp_v2f w2 = *(const gdp_v2f *)(wp + 2 * 64);
-                const gdp_v2f w3 = *(const gdp_v2f *)(wp + 3 * 64);
-                a0 = fmaf(w0.x, sv.x, a0); a1 = fmaf(w0.y, sv.x, a1);
-                a0 = fmaf(w1.x, sv.y, a0); a1 = fmaf(w1.y, sv.y, a1);
-                a0 = fmaf(w2.x, sv.z, a0); a1 = fmaf(w2.y, sv.z, a1);
-                a0 = fmaf(w3.x, sv.w, a0); a1 = fmaf(w3.y, sv.w, a1);
-                wp += 256;
-            }
-            const float o0 = __shfl_xor(a0, 16), o1 = __shfl_xor(a1, 16);
-            const float dot0 = p ? (o0 + a0) : (a0 + o0);
-            const float dot1 = p ? (o1 + a1) : (a1 + o1);
-            if (p == 0 && l < 12) *(gdp_v2f *)&delta[c][2 * l] = gdp_v2f{pu2.x - dot0, pu2.y - dot1};
-            __syncthreads();
-
-            ((gdp_v4f *)data.kt)[tid] = pw0;
-            if (tid < 256) ((gdp_v4f *)data.kt)[tid + 512] = pw1;
-            if (qk_store) aux.qk[qt][qr] = ppr;
-            __syncthreads();
-
-            const int bn = (b + 1 < full_blocks) ? (b + 1) : b;
-            const auto & fn = tiles[bn][h];
-            const gdp_v4f * wqn = (const gdp_v4f *)fn.wq;
-            pw0 = wqn[tid];
-            pw1 = wqn[tid + 512];
-            pu2 = *(const gdp_v2f *)&fn.u[v][u_idx];
-            ppr = fn.prefix[tid & 7];
-
-            if (l >= 12) {
-                const int t = (l - 12) * 2 + p, row = b * B + t - skip;
-                if (row >= 0) {
-                    float y = s_pref[t] * (p ? dot1 : dot0);
-                    const float * qkp = aux.qk[t], * dp = delta[c];
-                    const int jend = (t + 1) * R;
-                    #pragma unroll 1
-                    for (int j = 0; j < jend; j += 3) {
-                        y = fmaf(qkp[j + 0], dp[j + 0], y);
-                        y = fmaf(qkp[j + 1], dp[j + 1], y);
-                        y = fmaf(qkp[j + 2], dp[j + 2], y);
-                    }
-                    rows[row].output[h * V + v] = y * (1.f / sqrtf(float(STATE)));
-                }
-            }
-
-            const float scale = s_pref[B - 1];
-            z0 *= scale; z1 *= scale; z2 *= scale; z3 *= scale;
-            const gdp_v4f * dp4 = (const gdp_v4f *)delta[c];
-            #pragma unroll 1
-            for (int jg = 0; jg < L / 4; ++jg) {
-                const gdp_v4f dv = dp4[jg];
-                const int j = jg * 4;
-                const gdp_v4f kt0 = *(const gdp_v4f *)&data.kt[j + 0][d0];
-                const gdp_v4f kt1 = *(const gdp_v4f *)&data.kt[j + 1][d0];
-                const gdp_v4f kt2 = *(const gdp_v4f *)&data.kt[j + 2][d0];
-                const gdp_v4f kt3 = *(const gdp_v4f *)&data.kt[j + 3][d0];
-                z0 = fmaf(kt0.x, dv.x, z0); z1 = fmaf(kt0.y, dv.x, z1); z2 = fmaf(kt0.z, dv.x, z2); z3 = fmaf(kt0.w, dv.x, z3);
-                z0 = fmaf(kt1.x, dv.y, z0); z1 = fmaf(kt1.y, dv.y, z1); z2 = fmaf(kt1.z, dv.y, z2); z3 = fmaf(kt1.w, dv.y, z3);
-                z0 = fmaf(kt2.x, dv.z, z0); z1 = fmaf(kt2.y, dv.z, z1); z2 = fmaf(kt2.z, dv.z, z2); z3 = fmaf(kt2.w, dv.z, z3);
-                z0 = fmaf(kt3.x, dv.w, z0); z1 = fmaf(kt3.y, dv.w, z1); z2 = fmaf(kt3.z, dv.w, z2); z3 = fmaf(kt3.w, dv.w, z3);
-            }
-            __syncthreads();
-        }
-    }
-    if (full_blocks < total_blocks) {
-        const int b = full_blocks;
-        snapshot(b);
+    gdp_v4f pw[NW], pk[NK];
+    float pu[W], pq, pp;
+    auto load = [&](int b) {
         const auto & f = tiles[b][h];
-        const int len = n - b * B, steps = R * len;
-        for (int i = tid; i < STATE * B; i += NT) ((gdp_v4f *)data.wq)[i] = ((const gdp_v4f *)f.wq)[i];
-        const float u0 = (p == 0 && 2*l+0 < steps) ? f.u[v][2*l+0] : 0.f;
-        const float u1 = (p == 0 && 2*l+1 < steps) ? f.u[v][2*l+1] : 0.f;
-        if (tid < len) s_pref[tid] = f.prefix[tid];
-        *(gdp_v2f *)&aux.s[c][0][2 * t32] = gdp_v2f{z0, z2};
-        *(gdp_v2f *)&aux.s[c][1][2 * t32] = gdp_v2f{z1, z3};
-        __syncthreads();
-        float a0 = 0.f, a1 = 0.f;
-        const float * wp = &data.wq[p][2 * l];
-        const gdp_v4f * sp = (const gdp_v4f *)aux.s[c][p];
-        for (int kg = 0; kg < 16; ++kg) {
-            const gdp_v4f sv = sp[kg];
-            const gdp_v2f w0 = *(const gdp_v2f *)(wp + 0*64), w1 = *(const gdp_v2f *)(wp + 1*64);
-            const gdp_v2f w2 = *(const gdp_v2f *)(wp + 2*64), w3 = *(const gdp_v2f *)(wp + 3*64);
-            a0 = fmaf(w0.x, sv.x, a0); a1 = fmaf(w0.y, sv.x, a1);
-            a0 = fmaf(w1.x, sv.y, a0); a1 = fmaf(w1.y, sv.y, a1);
-            a0 = fmaf(w2.x, sv.z, a0); a1 = fmaf(w2.y, sv.z, a1);
-            a0 = fmaf(w3.x, sv.w, a0); a1 = fmaf(w3.y, sv.w, a1);
-            wp += 256;
+        #pragma unroll
+        for (int k = 0; k < NW; ++k) pw[k] = ((const gdp_v4f *)f.wq)[tid + k * NT];
+        #pragma unroll
+        for (int k = 0; k < NK; ++k)
+            if (tid + k * NT < L * STATE / 4) pk[k] = ((const gdp_v4f *)f.kt)[tid + k * NT];
+        #pragma unroll
+        for (int c = 0; c < W; ++c) pu[c] = f.u[v + c][i < L ? i : 0];
+        if (tid < L * B) pq = f.qk[0][tid];
+        pp = f.prefix[tid & 7];
+    };
+
+    const int blocks = (n + B - 1) / B;
+    if (blocks) load(0);
+    auto step = [&](int b, int len, auto whole) {
+        constexpr bool Whole = decltype(whole)::value;
+        if (b == group) store(checkpoint);
+        if (final && b == blocks - 1) store(state); // live P-1
+        #pragma unroll
+        for (int k = 0; k < NW; ++k) ((gdp_v4f *)wq)[tid + k * NT] = pw[k];
+        #pragma unroll
+        for (int k = 0; k < NK; ++k) {
+            const int at = tid + k * NT, x = at >> 4 & 1, j = at >> 5;
+            if (at >= L * STATE / 4) continue;
+            *(gdp_v2f *)&kt[j][x][0][2 * (at & 15)] = gdp_v2f{pk[k].x, pk[k].z};
+            *(gdp_v2f *)&kt[j][x][1][2 * (at & 15)] = gdp_v2f{pk[k].y, pk[k].w};
         }
-        const float o0 = __shfl_xor(a0, 16), o1 = __shfl_xor(a1, 16);
-        const float dot0 = p ? (o0 + a0) : (a0 + o0), dot1 = p ? (o1 + a1) : (a1 + o1);
-        if (p == 0 && 2*l+0 < steps) delta[c][2*l+0] = u0 - dot0;
-        if (p == 0 && 2*l+1 < steps) delta[c][2*l+1] = u1 - dot1;
+        if (tid < L * B) qk[0][tid] = pq;
+        float delta[W], dot[W] = {};
+        #pragma unroll
+        for (int c = 0; c < W; ++c) delta[c] = pu[c];
+        const float prefix = pp;
         __syncthreads();
-        const int kt_cnt = steps * (STATE / 4);
-        for (int i = tid; i < kt_cnt; i += NT) ((gdp_v4f *)data.kt)[i] = ((const gdp_v4f *)f.kt)[i];
-        for (int i = tid; i < steps * B; i += NT) {
-            const int qr = i >> 3, qt = i & 7;
-            if (qt < len && qr < (qt + 1) * R) aux.qk[qt][qr] = f.qk[qr][qt];
+        if (b + 1 < blocks) load(b + 1);
+
+        // Reads run one group of 4 ahead of their use.
+        float s[17][W], w[17][4];
+        auto read = [&](auto g) {
+            constexpr int G = decltype(g)::value;
+            if constexpr (G < 16) {
+                #pragma unroll
+                for (int c = 0; c < W; ++c) s[G][c] = gdp_cast<3, G % 8 * 4>(z[c][G / 8]);
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) w[G][k] = wq[2 * (G * 4 + k)][lane];
+            }
+        };
+        read(gdp_int<0>{});
+        gdp_each<16>([&](auto g) {
+            constexpr int G = decltype(g)::value;
+            read(gdp_int<G + 1>{});
+            gdp_fma4<W>(dot, s[G], w[G]);
+        });
+        #pragma unroll
+        for (int c = 0; c < W; ++c) {
+            dot[c] += __uint_as_float(__builtin_amdgcn_ds_bpermute((lane ^ 32) * 4, __float_as_uint(dot[c])));
+            delta[c] -= dot[c];
         }
-        __syncthreads();
-        if (l >= 12) {
-            const int t = (l - 12) * 2 + p;
-            if (t < len) {
-                const int row = b * B + t - skip;
-                if (row >= 0) {
-                    float y = s_pref[t] * (p ? dot1 : dot0);
-                    for (int j = 0; j < (t + 1) * R; ++j) y = fmaf(aux.qk[t][j], delta[c][j], y);
-                    rows[row].output[h * V + v] = y * (1.f / sqrtf(float(STATE)));
-                }
+
+        // Outputs. Each half of the wave has half of its columns.
+        const int row = b * B + tok - skip;
+        const bool out = tok >= 0 && (Whole || tok < len) && row >= 0;
+        float y[W / 2], e[W / 2];
+        #pragma unroll
+        for (int c = 0; c < W / 2; ++c) {
+            y[c] = prefix * (p ? dot[W / 2 + c] : dot[c]);
+            e[c] = p ? delta[W / 2 + c] : delta[c];
+        }
+        gdp_each<B>([&](auto s) {
+            constexpr int J = decltype(s)::value * R;
+            float d[R][W / 2], q[R];
+            #pragma unroll
+            for (int r = 0; r < R; ++r) q[r] = qk[J + r][lane & 7];
+            gdp_each<R>([&](auto r) {
+                constexpr int K = decltype(r)::value;
+                #pragma unroll
+                for (int c = 0; c < W / 2; ++c) d[K][c] = gdp_cast<0, J + K>(e[c]);
+            });
+            if (out && J <= tok * R) {
+                #pragma unroll
+                for (int r = 0; r < R; ++r)
+                    #pragma unroll
+                    for (int c = 0; c < W / 2; ++c) y[c] = fmaf(q[r], d[r][c], y[c]);
+            }
+        });
+        if (out) {
+            #pragma unroll
+            for (int c = 0; c < W / 2; ++c)
+                rows[row].output[h * V + v + p * (W / 2) + c] = y[c] * (1.f / sqrtf(float(STATE)));
+        }
+
+        if (Whole || flush) {
+            const float scale = __uint_as_float(__builtin_amdgcn_readlane(__float_as_uint(prefix), Whole ? B - 1 : len - 1));
+            #pragma unroll
+            for (int c = 0; c < W; ++c) { z[c][0] *= scale; z[c][1] *= scale; }
+            if (!Whole) {
+                gdp_each<L>([&](auto j) {
+                    constexpr int J = decltype(j)::value;
+                    #pragma unroll
+                    for (int c = 0; c < W; ++c) {
+                        const float d = gdp_cast<0, J>(delta[c]);
+                        if (J < R * len) {
+                            z[c][0] = fmaf(d, kt[J][0][0][lane], z[c][0]);
+                            z[c][1] = fmaf(d, kt[J][1][0][lane], z[c][1]);
+                        }
+                    }
+                });
+            } else {
+                float d[L / 4 + 1][W], m[L / 4 + 1][2][4];
+                auto read = [&](auto g) {
+                    constexpr int G = decltype(g)::value;
+                    if constexpr (G < L / 4) {
+                        #pragma unroll
+                        for (int c = 0; c < W; ++c) d[G][c] = gdp_cast<3, G * 4>(delta[c]);
+                        #pragma unroll
+                        for (int k = 0; k < 4; ++k)
+                            #pragma unroll
+                            for (int x = 0; x < 2; ++x) m[G][x][k] = kt[G * 4 + k][x][0][lane];
+                    }
+                };
+                read(gdp_int<0>{});
+                gdp_each<L / 4>([&](auto g) {
+                    constexpr int G = decltype(g)::value;
+                    read(gdp_int<G + 1>{});
+                    gdp_fma4x2<W>(z, d[G], m[G]);
+                });
             }
         }
-        if (flush) {
-            const float scale = s_pref[len - 1];
-            z0 *= scale; z1 *= scale; z2 *= scale; z3 *= scale;
-            for (int j = 0; j < steps; ++j) {
-                const float dv = delta[c][j];
-                const gdp_v4f kv = *(const gdp_v4f *)&data.kt[j][d0];
-                z0 = fmaf(kv.x, dv, z0); z1 = fmaf(kv.y, dv, z1);
-                z2 = fmaf(kv.z, dv, z2); z3 = fmaf(kv.w, dv, z3);
-            }
-        }
-    }
+        __syncthreads();
+    };
+    #pragma unroll 1
+    for (int b = 0; b < n / B; ++b) step(b, B, gdp_int<1>{});
+    if (n % B) step(n / B, n % B, gdp_int<0>{});
     store(final ? final : state);
 }
 
@@ -610,8 +605,7 @@ inline void fast_gdp(engine_card & k, const ref_layer & l, const hparams & hp, i
     }
     if (!n) return;
     gdp_prepare<WY><<<dim3(HEADS, (n+WY-1)/WY), 256>>>(k.gdp_rows, n, k.wy);
-    constexpr int columns = 16, lanes = 4*WY;
-    gdp_scan<WY, columns><<<dim3(V/columns, HEADS), lanes*columns>>>(
+    gdp_scan<WY><<<dim3(V/16, HEADS), 512>>>(
         k.wy, n, skip, last, l.state, k.rows, stage ? k.final_state[slot] : nullptr,
         mid >= 0 ? (skip+mid)/WY : -1, mid >= 0 ? k.mid_state[slot] : nullptr);
     if (m) {
