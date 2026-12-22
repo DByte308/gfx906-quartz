@@ -14,6 +14,7 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <thread>
 #include <unordered_map>
 #include <utility>
@@ -37,26 +38,26 @@ struct tok_data {
 };
 
 // Pre-tokenizers, keyed by tokenizer.ggml.pre. qwen35's regex is llama.cpp's, split
-// through unicode.cpp's custom splitter; inkling2 (llama.cpp's gpt-4o pre-type) runs a
-// lookahead regex on std::regex there, which recurses once per character, so
-// gpt4o_split() does the same split iteratively.
+// through unicode.cpp's custom splitter. inkling2 (llama.cpp's gpt-4o pre-type) and
+// tekken-num3 use lookahead regexes on std::regex there, which recurses once per
+// character and overflows the stack on a long unbroken run, so iterative_split() does
+// the same splits without recursion (tests/tokenizer_split.cpp compares them).
 const char * const QWEN35_RE =
     "(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}| ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
 
-const char * const TEKKEN_NUM3_RE =
-    "[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}\\p{M}])([^a-z]))*((?=[\\p{L}\\p{M}])([^A-Z]))+|[^\\r\\n\\p{L}\\p{N}]?((?=[\\p{L}\\p{M}])([^a-z]))+((?=[\\p{L}\\p{M}])([^A-Z]))*|\\p{N}{1,3}(?=(?:\\p{N}{3})*(?!\\p{N}))|\\p{N}{1,2}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+enum class splitter { REGEX, GPT4O, TEKKEN };
 
 struct tok_pre {
     const char * name;                       // tokenizer.ggml.pre
     std::initializer_list<const char *> re;  // applied in order
     bool no_bos;                             // llama.cpp clears the bos id
-    bool gpt4o;                              // split by gpt4o_split, not the regex
+    splitter split;                          // the regex, or iterative_split
 };
 const tok_pre TOK_PRES[] = {
-    { "qwen35",   { QWEN35_RE }, false, false },
-    { "qwen4",    { QWEN35_RE }, false, false },   // llama.cpp: LLAMA_VOCAB_PRE_TYPE_QWEN35
-    { "inkling2", {}, true, true },
-    { "tekken-num3", { TEKKEN_NUM3_RE }, false, false },
+    { "qwen35",   { QWEN35_RE }, false, splitter::REGEX },
+    { "qwen4",    { QWEN35_RE }, false, splitter::REGEX },   // llama.cpp: LLAMA_VOCAB_PRE_TYPE_QWEN35
+    { "inkling2", {}, true, splitter::GPT4O },
+    { "tekken-num3", {}, false, splitter::TEKKEN },
 };
 
 struct sv_pair_hash {
@@ -79,7 +80,7 @@ struct tok_vocab {
     std::vector<int32_t> eog;       // ascending
     std::string chat_template;      // tokenizer.chat_template, empty when absent
     std::vector<std::string> pre_re;   // the pre-tokenizer's regexes
-    bool gpt4o = false;             // gpt4o_split, for inkling2
+    splitter split = splitter::REGEX;
     bool no_bos = false;
 
     int32_t find_token(std::string_view s) const {
@@ -246,7 +247,7 @@ static bool vocab_load(tok_vocab & v, const gguf_context * g) {
         }
         v.pre_re.assign(tp->re.begin(), tp->re.end());
         v.no_bos = tp->no_bos;
-        v.gpt4o = tp->gpt4o;
+        v.split = tp->split;
     }
     const int64_t tok_id = gguf_find_key(g, "tokenizer.ggml.tokens");
     if (tok_id < 0 || gguf_get_kv_type(g, tok_id) != GGUF_TYPE_ARRAY ||
@@ -523,25 +524,31 @@ static size_t g4_lower_tail(const std::string & s, size_t p) {
 }
 
 // the leading [^\r\n\p{L}\p{N}]? and the contraction, around one of the two runs
-static size_t g4_letters(const std::string & s, size_t i, bool head) {
+static size_t g4_letters(const std::string & s, size_t i, bool head, bool contraction) {
     size_t e = G4_NONE;
     if (i < s.size() && g4_stops((uint8_t) s[i]))
         e = head ? g4_upper_head(s, i + 1) : g4_lower_tail(s, i + 1);
     if (e == G4_NONE) e = head ? g4_upper_head(s, i) : g4_lower_tail(s, i);
-    return e == G4_NONE ? G4_NONE : e + g4_contraction(s, e);
+    return e == G4_NONE || !contraction ? e : e + g4_contraction(s, e);
 }
 
 // End of the leftmost match at i, as ECMAScript's first-alternative-wins order
-// gives it.
-static size_t g4_match(const std::string & s, size_t i) {
-    size_t e = g4_letters(s, i, true);
+// gives it. tekken-num3 is the gpt-4o pattern without contractions, and groups the
+// digits of a run in threes from its right end:
+//   \p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))
+// num_end caches the end of the current digit run (0 before the first one).
+static size_t g4_match(const std::string & s, size_t i, bool tekken, size_t & num_end) {
+    size_t e = g4_letters(s, i, true, !tekken);
     if (e != G4_NONE) return e;
-    e = g4_letters(s, i, false);
+    e = g4_letters(s, i, false, !tekken);
     if (e != G4_NONE) return e;
-    if (i < s.size() && g4_num((uint8_t) s[i])) {          // \p{N}{1,3}
-        size_t k = 1;
-        while (k < 3 && i + k < s.size() && g4_num((uint8_t) s[i + k])) k++;
-        return i + k;
+    if (i < s.size() && g4_num((uint8_t) s[i])) {
+        if (i >= num_end) {
+            num_end = i + 1;
+            while (num_end < s.size() && g4_num((uint8_t) s[num_end])) num_end++;
+        }
+        const size_t run = num_end - i;
+        return i + (tekken && run % 3 ? run % 3 : std::min<size_t>(run, 3));
     }
     const size_t p = i < s.size() && s[i] == ' ' ? i + 1 : i;   //  ?[^\s\p{L}\p{N}]+[\r\n/]*
     if (p < s.size() && g4_other((uint8_t) s[p])) {
@@ -563,9 +570,9 @@ static size_t g4_match(const std::string & s, size_t i) {
     return i + 1;   // never taken (the alternation covers every byte): keeps the split loop moving
 }
 
-// The gpt-4o pre-tokenizer split, each word byte-encoded as
-// unicode_regex_split(text, <the gpt-4o regex>, true) returns it.
-static std::vector<std::string> gpt4o_split(const std::string & text) {
+// The gpt-4o or tekken-num3 pre-tokenizer split, each word byte-encoded as
+// unicode_regex_split(text, <that regex>, true) returns it.
+static std::vector<std::string> iterative_split(const std::string & text, bool tekken) {
     const std::vector<uint32_t> cpts = unicode_cpts_from_utf8(text);
     std::vector<size_t> off(cpts.size() + 1);
     for (size_t i = 0, o = 0; i < cpts.size(); i++) {
@@ -589,8 +596,8 @@ static std::vector<std::string> gpt4o_split(const std::string & text) {
         }
     }
     std::vector<std::string> words;
-    for (size_t i = 0; i < cpts.size();) {
-        const size_t e = std::min(g4_match(col, i), cpts.size());
+    for (size_t i = 0, num_end = 0; i < cpts.size();) {
+        const size_t e = std::min(g4_match(col, i, tekken, num_end), cpts.size());
         words.push_back(byte_encode(text.substr(off[i], off[e] - off[i])));
         i = e;
     }
@@ -681,8 +688,9 @@ static void bpe_words_range(const std::vector<std::string> & words, size_t w0, s
 // byte_encode BPE path.
 static void bpe_fragment(const std::string & text, const tok_vocab & v, std::vector<int32_t> & output) {
     const std::string clean = utf8_sanitize(text);
-    const std::vector<std::string> words = v.gpt4o ? gpt4o_split(clean)
-                                                  : unicode_regex_split(clean, v.pre_re, true);
+    const std::vector<std::string> words = v.split == splitter::REGEX
+        ? unicode_regex_split(clean, v.pre_re, true)
+        : iterative_split(clean, v.split == splitter::TEKKEN);
     const size_t nw = words.size();
     if (nw < 512) {
         bpe_words_range(words, 0, nw, v, output);
@@ -695,19 +703,28 @@ static void bpe_fragment(const std::string & text, const tok_vocab & v, std::vec
         return;
     }
     std::vector<std::vector<int32_t>> chunks(n_thr);
+    std::vector<std::exception_ptr> errors(n_thr);
+    auto work = [&](size_t t) noexcept {
+        try {
+            const size_t w0 = (nw * t) / n_thr;
+            const size_t w1 = (nw * (t + 1)) / n_thr;
+            chunks[t].reserve(w1 - w0);
+            bpe_words_range(words, w0, w1, v, chunks[t]);
+        } catch (...) {
+            errors[t] = std::current_exception();
+        }
+    };
     std::vector<std::thread> threads;
     threads.reserve(n_thr - 1);
-    for (size_t t = 0; t < n_thr; ++t) {
-        const size_t w0 = (nw * t) / n_thr;
-        const size_t w1 = (nw * (t + 1)) / n_thr;
-        chunks[t].reserve(w1 - w0);
-        if (t + 1 < n_thr) {
-            threads.emplace_back([&, t, w0, w1]() { bpe_words_range(words, w0, w1, v, chunks[t]); });
-        } else {
-            bpe_words_range(words, w0, w1, v, chunks[t]);
-        }
+    size_t started = 0;
+    try {
+        for (; started + 1 < n_thr; ++started) threads.emplace_back(work, started);
+    } catch (const std::system_error &) {
+        // No more threads: the rest runs here.
     }
+    for (size_t t = started; t < n_thr; ++t) work(t);
     for (auto & th : threads) th.join();
+    for (const auto & e : errors) if (e) std::rethrow_exception(e);
     size_t add_tot = 0;
     for (const auto & ch : chunks) add_tot += ch.size();
     output.reserve(output.size() + add_tot);
