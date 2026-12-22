@@ -93,6 +93,20 @@ frozen build itself gives its first choice 50%. Without it the mean is 1.61e-3, 
 1.56e-3 for two prefill controls. The split build with one more harmless reordering gives 1.70e-3 with
 all tokens. On the first attention layer, keys, selection and the last row's output equal the old build's.
 
+**Against exact attention.** Layer 3 (the first MQA layer), one text, 16,384 prompt rows and 64 forced
+decode steps, MTP off. Queries, K, V and selected positions are byte-identical to the previous build. Each
+head's output was compared with the same attention computed in FP64 on the CPU (relative L2 error):
+
+| Rows | Previous, median / max | Split, median / max | Split vs previous, max |
+|---|---:|---:|---:|
+| Prefill, dense (2,048) | 4.9e-7 / 3.2e-6 | 2.8e-7 / 1.9e-6 | 2.7e-6 |
+| Prefill, sparse (14,336) | 6.5e-7 / 4.4e-6 | 3.5e-7 / 2.3e-6 | 2.9e-6 |
+| Decode, sparse (64) | 6.9e-5 / 4.7e-4 | 6.8e-5 / 4.8e-4 | 6.9e-5 |
+
+A build that drops one selected key per row on card 1 reaches 1.1 in sparse prefill and 0.86 in decode, so
+the test sees such a bug there. The dense path had no broken control. Not covered: the other MQA layers,
+the MTP verify and draft kernels, and dense decode.
+
 ### Step 4 (later): split the index keys too. Open
 Only if the remaining copy matters (2.25 KiB per position per card with MTP). Scoring is already
 split by key range, so the change is mainly ownership: each card keeps only the keys it scores.
