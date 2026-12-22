@@ -108,6 +108,26 @@ class MistralTest(unittest.TestCase):
                 self.assertEqual(stream.close(complete), calls)
                 check("".join(reason) or None, "".join(content), calls)
 
+    def test_stray_quotes(self):
+        # Both calls as the model wrote them, at 286,733 and 471,878 tokens.
+        head = "[TOOL_CALLS]codemode[ARGS]"
+        def call(code):
+            return head + '{"code": "' + code + '"}'
+        for code in ["return await tools.read({ path: 'm5_order.h', offset\": 14, limit\": 14 });",
+                     "return await tools.read({ path: 'qwen4_tp.h', offset: 1, limit\": 80 });"]:
+            for raw, n in [(call(code), 1), (call(code) + call("return 1;"), 2), (call("return 1;") + call(code), 2)]:
+                _, content, calls = self.d.parse(raw, False, self.tools)
+                self.assertEqual((content, len(calls)), ("", n))
+                self.assertIn({"code": code}, [json.loads(c["function"]["arguments"]) for c in calls])
+        # Escapes that are already right stay as they are.
+        _, _, calls = self.d.parse(call(r'a(\"x\", \\\\, b": 1)\n'), False, self.tools)
+        self.assertEqual(json.loads(calls[0]["function"]["arguments"]), {"code": 'a("x", \\\\, b": 1)\n'})
+        # Cut off, trailing text, or more than one reading: still shown as text.
+        for raw, complete in [(call('f({ a": 1 })'), False), (call('f({ a": 1 })') + " more", True),
+                              (call('f({ "a": "x", "b": "y" })'), True), (head + '{"code": "f({ a": 1', True),
+                              (head + '{"code": "f(a": 1)", "path": "x"}', True), (head + '{"n": 1, "code": "f(a": 1)"}', True)]:
+            self.assertEqual(self.d.parse(raw, False, self.tools, complete), (None, raw, []))
+
 
 if __name__ == "__main__":
     unittest.main()

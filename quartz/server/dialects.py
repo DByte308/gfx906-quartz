@@ -3,6 +3,7 @@ reasoning, content and tool calls, whole or streamed, keyed on the GGUF
 general.architecture."""
 import json
 import re
+import sys
 import uuid
 
 
@@ -399,8 +400,28 @@ class Mistral(Dialect):
             turns.insert(0, {"role": "system", "content": system})
         return turns
 
+    _one_string = re.compile(r'(\{\s*"\w+"\s*:\s*")(.*?)("\s*\})\s*(?=\[TOOL_CALLS\]|$)', re.S)
+    _next_key = re.compile(r'"\s*,\s*"\w+"\s*:')
+    _stray_quote = re.compile(r'(\\.)|"', re.S)
+
     @classmethod
-    def parse_calls(cls, tail):
+    def escape_quotes(cls, tail, start):
+        """The arguments at start with stray quotes escaped, and their end, or None.
+
+        At long contexts the model can write a JSON-style key in the code it passes
+        as a string: {"code": "read({ offset": 14 })"}. The lone quote ends the
+        string early. With a single string argument only the last quote can be the
+        closing one, so every other one is text. Anything that could be read as two
+        arguments stays invalid. Nothing is dropped or guessed: the tool gets what
+        the model wrote and can report the error to it.
+        """
+        m = cls._one_string.match(tail, start)
+        if not m or cls._next_key.search(m[2]):
+            return None
+        return m[1] + cls._stray_quote.sub(lambda q: q[1] or '\\"', m[2]) + m[3], m.end()
+
+    @classmethod
+    def parse_calls(cls, tail, complete=True):
         # Lines 92-104 repeat a prefix and a JSON object for each call.
         # Decode by JSON extent so a marker inside a string stays data.
         def invalid_constant(value):
@@ -414,11 +435,20 @@ class Mistral(Dialect):
                 break
             try:
                 args, end = decoder.raw_decode(tail, match.end())
+                text = tail[match.end():end]
             except (ValueError, RecursionError):
-                break
+                fixed = cls.escape_quotes(tail, match.end()) if complete else None
+                if not fixed:
+                    break
+                text, end = fixed
+                try:
+                    args = json.loads(text, parse_constant=invalid_constant)
+                except (ValueError, RecursionError):
+                    break
+                print("quartz: escaped a stray quote in a %s call" % match[1], file=sys.stderr, flush=True)
             if not isinstance(args, dict):
                 break
-            calls.append(_call(match[1], tail[match.end():end]))
+            calls.append(_call(match[1], text))
             tail = tail[end:].lstrip()
         return calls, tail  # incomplete or malformed suffix stays visible
 
@@ -476,7 +506,7 @@ class _MistralStream:
     def close(self, complete=True):
         if self.buf:
             (self.send_r if self.think else self.send_c)(self.buf)
-        calls, raw = self.dialect.parse_calls("".join(self.tail))
+        calls, raw = self.dialect.parse_calls("".join(self.tail), complete)
         if raw and not self.send_c(raw):
             return []
         if calls:
