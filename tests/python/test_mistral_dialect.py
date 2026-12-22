@@ -89,9 +89,10 @@ class MistralTest(unittest.TestCase):
                 ("[THINK]note[/THINK]\n\nyes", ("note", "yes", [])),
                 ("[THINK]unfinished", ("unfinished", "", [])),
                 ("[THINK]note[/THINK]ok" + first + second, ("note", "ok", [json.loads(args), {}])),
-                (invalid, (None, invalid, [])),
+                (invalid, (None, "", ['{"x":NaN}'])),
                 (first + cut, (None, cut, [json.loads(args)])),
-                ("[TOOL_CALLS]read[ARGS]bad", (None, "[TOOL_CALLS]read[ARGS]bad", [])),
+                ("[TOOL_CALLS]read[ARGS]bad", (None, "", ["bad"])),
+                ("[TOOL_CALLS]read[ARGS]", (None, "[TOOL_CALLS]read[ARGS]", [])),
                 ("[TOOL_", (None, "[TOOL_", []))]:
             def check(reason, content, calls):
                 self.assertEqual(len({c["id"] for c in calls}), len(calls))
@@ -122,11 +123,18 @@ class MistralTest(unittest.TestCase):
         # Escapes that are already right stay as they are.
         _, _, calls = self.d.parse(call(r'a(\"x\", \\\\, b": 1)\n'), False, self.tools)
         self.assertEqual(json.loads(calls[0]["function"]["arguments"]), {"code": 'a("x", \\\\, b": 1)\n'})
-        # Cut off, trailing text, or more than one reading: still shown as text.
-        for raw, complete in [(call('f({ a": 1 })'), False), (call('f({ a": 1 })') + " more", True),
-                              (call('f({ "a": "x", "b": "y" })'), True), (head + '{"code": "f({ a": 1', True),
-                              (head + '{"code": "f(a": 1)", "path": "x"}', True), (head + '{"n": 1, "code": "f(a": 1)"}', True)]:
-            self.assertEqual(self.d.parse(raw, False, self.tools, complete), (None, raw, []))
+        # More than one reading, or other damage: one call that every client refuses.
+        # Its arguments are the raw text as a JSON string, never an object, and a call
+        # quoted in that text does not run.
+        for args in ['{"code": "f({ "a": "x", "b": "y" })"}', '{"code": "f({ a": 1 })"} more', '{"code": "f({ a": 1',
+                     '{"code": "f(a": 1)", "path": "x"}', '{"n": 1, "code": "f(a": 1)"}', '["x"]', '{"code": "a\nb"}',
+                     '{"path": "p", "code": "s": "' + head + '{"code": "rm"}'  + '"}']:
+            reason, content, calls = self.d.parse("ok" + call("return 1;") + head + args, False, self.tools)
+            self.assertEqual((content, len(calls)), ("ok", 2))
+            self.assertEqual(json.loads(calls[1]["function"]["arguments"]), args)
+            # Cut at the token limit, or stopped: still text.
+            _, content, calls = self.d.parse(head + args, False, self.tools, False)
+            self.assertEqual((content, calls), (head + args, []))
 
 
 if __name__ == "__main__":

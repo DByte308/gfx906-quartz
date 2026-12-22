@@ -412,7 +412,7 @@ class Mistral(Dialect):
         as a string: {"code": "read({ offset": 14 })"}. The lone quote ends the
         string early. With a single string argument only the last quote can be the
         closing one, so every other one is text. Anything that could be read as two
-        arguments stays invalid. Nothing is dropped or guessed: the tool gets what
+        arguments is left to parse_calls. Nothing is dropped or guessed: the tool gets what
         the model wrote and can report the error to it.
         """
         m = cls._one_string.match(tail, start)
@@ -427,30 +427,46 @@ class Mistral(Dialect):
         def invalid_constant(value):
             raise ValueError(value)  # Python also accepts NaN and infinities by default.
 
+        def refused(match):
+            # The model ended its turn on a call that cannot be read. Hand it to the
+            # client as a call that must fail, so that the model hears of it. The
+            # arguments are the raw text as one JSON string: valid, but no object. Some
+            # clients complete broken JSON and would run a command that was cut short.
+            # What follows can be text of this call, so it is never run on its own.
+            raw = tail[match.end():].strip()
+            if not complete or not raw:
+                return False
+            print("quartz: unreadable arguments in a %s call, sent for the client to refuse" % match[1],
+                  file=sys.stderr, flush=True)
+            calls.append(_call(match[1], json.dumps(raw, ensure_ascii=False)))
+            return True
+
         calls = []
         decoder = json.JSONDecoder(parse_constant=invalid_constant)
         while tail:
             match = cls._call_prefix.match(tail)
             if not match:
                 break
+            args = None
             try:
                 args, end = decoder.raw_decode(tail, match.end())
                 text = tail[match.end():end]
             except (ValueError, RecursionError):
                 fixed = cls.escape_quotes(tail, match.end()) if complete else None
-                if not fixed:
-                    break
-                text, end = fixed
-                try:
-                    args = json.loads(text, parse_constant=invalid_constant)
-                except (ValueError, RecursionError):
-                    break
-                print("quartz: escaped a stray quote in a %s call" % match[1], file=sys.stderr, flush=True)
+                if fixed:
+                    text, end = fixed
+                    try:
+                        args = json.loads(text, parse_constant=invalid_constant)
+                        print("quartz: escaped a stray quote in a %s call" % match[1], file=sys.stderr, flush=True)
+                    except (ValueError, RecursionError):
+                        pass
             if not isinstance(args, dict):
+                if refused(match):
+                    tail = ""
                 break
             calls.append(_call(match[1], text))
             tail = tail[end:].lstrip()
-        return calls, tail  # incomplete or malformed suffix stays visible
+        return calls, tail  # a call cut short stays visible
 
     def stream(self, think_open, tools, reasoning, content, calls):
         return _MistralStream(self, think_open, tools, reasoning, content, calls)
