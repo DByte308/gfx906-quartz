@@ -126,6 +126,11 @@ server log, not a dropped connection.
   at `max_tokens` keeps `length` and returns only the calls that were closed; a
   half-written call stays in `content`. Each architecture parses its own format
   (`quartz/server/dialects.py`).
+- Tags a model writes about are not tags it uses. Control words in a message reach the
+  model as plain text, and only real control tokens count in its answer. Qwen can quote with
+  the real tokens: a tool call inside a code fence and a `</think>` in inline code stay text.
+- A Qwen or NemoChonk turn that ends inside its thinking gets the thinking closed and goes
+  on once, so that an answer comes; the log says so.
 - Images must be base64 `data:` URLs and need `--mmproj`; otherwise HTTP 400. A
   request carries at most `QZ_IMG_CACHE` images (default 128), the size of the
   engine's image cache. Its encode and its generate hold the image lock together:

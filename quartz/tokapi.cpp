@@ -776,7 +776,8 @@ void * qz_tok_open(const char * model) {
     } TOK_GUARD("open", nullptr)
 }
 
-// Returns the token count, or -(needed) when out is too small.
+// Returns the token count, or -(needed) when out is too small. parse_special: 1 finds every
+// special token in the text, 0 only the user-defined ones (as llama.cpp does), -1 none.
 int qz_tok_encode(void * m, const char * text, int add_special, int parse_special, int32_t * out, int max) {
     if (!m) return -1;
     try {
@@ -785,7 +786,7 @@ int qz_tok_encode(void * m, const char * text, int add_special, int parse_specia
         std::vector<frag> frags;
         if (!raw.empty()) {
             frags.push_back(frag{false, -1, 0, (int64_t) raw.size()});
-            st_partition(frags, raw, v, parse_special != 0);
+            if (parse_special >= 0) st_partition(frags, raw, v, parse_special != 0);
         }
         std::vector<int32_t> output;
         if (add_special && v.add_bos && v.bos_id >= 0) output.push_back(v.bos_id);

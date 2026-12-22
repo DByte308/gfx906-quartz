@@ -5,6 +5,7 @@ import argparse
 import base64
 import codecs
 import ctypes
+import functools
 import hmac
 import json
 import re
@@ -328,6 +329,10 @@ class Engine:
         self.chat_special_re = re.compile(
             r"(<\|[^<>|\s]+\|>|" + "|".join(map(re.escape, tags)) + ")"
         ) if tags else _SPECIAL_RE
+        self.control = {ids[0]: t.encode() for t in self.dialect.control
+                        if len(ids := self.tokenize(t, special=True)) == 1}
+        if len(self.control) != len(self.dialect.control):
+            raise RuntimeError("the tokenizer lacks a control token of the %s chat format" % self.arch)
         self.img_pad = self.info.img_pad
         self.img_cache = self.info.img_cache or IMAGE_CACHE   # QZ_IMG_CACHE, default 128
         # Requests run one at a time on the engine's queue, so text-only generates need
@@ -428,13 +433,15 @@ class Engine:
         return self.template.render(**args)
 
     def tokenize(self, text, special=True):
+        """special: True for every control token in the text, False for the user-defined
+        ones only, -1 for none."""
         cap = len(text) + 16
         buf = (ctypes.c_int32 * cap)()
-        n = self.L.qz_tok_encode(self.tok, text.encode("utf-8"), 0, 1 if special else 0, buf, cap)
+        n = self.L.qz_tok_encode(self.tok, text.encode("utf-8"), 0, int(special), buf, cap)
         if n < 0:
             cap = -n
             buf = (ctypes.c_int32 * cap)()
-            n = self.L.qz_tok_encode(self.tok, text.encode("utf-8"), 0, 1 if special else 0, buf, cap)
+            n = self.L.qz_tok_encode(self.tok, text.encode("utf-8"), 0, int(special), buf, cap)
         return list(buf[:n])
 
     # Prompt token reuse (QZ_PROMPT_REUSE, on): a chat turn's history holds the previous
@@ -487,7 +494,9 @@ class Engine:
             del self.reuse[self.REUSE_N:]
 
     def tokenize_chat(self, text):
-        """Tokenize a rendered prompt: control tokens only where the template wrote them."""
+        """Tokenize a rendered prompt: control tokens only where the template wrote them. A
+        dialect with template_tags has its messages escaped, so there the rest is plain text."""
+        plain = -1 if self.dialect.template_tags else 0
         out = []
         for i, seg in enumerate(self.chat_special_re.split(text)):
             if not seg:
@@ -495,25 +504,22 @@ class Engine:
             if i % 2:
                 out += self.tokenize(seg, special=True)
             else:
-                out += self.tokenize(unescape_specials(seg, self.dialect.template_tags), special=False)
+                out += self.tokenize(unescape_specials(seg, self.dialect.template_tags), special=plain)
         return out
 
     def piece(self, t, special=False):
         # its own buffer: the emit callback runs on the engine thread, next to other
         # threads' calls (detok, the trace)
         pb = ctypes.create_string_buffer(512)
+        if special and t in self.control:        # a token the parser acts on, not its spelling
+            return self.dialect.mark.encode() + self.control[t] if special is True or self.control[t] in special else b""
         if isinstance(special, frozenset):
-            n = self.L.qz_tok_piece(self.tok, t, pb, 512, 0)
-            if n > 0 or not special:
-                return pb.raw[:n] if n > 0 else b""
-            n = self.L.qz_tok_piece(self.tok, t, pb, 512, 1)
-            piece = pb.raw[:n] if n > 0 else b""
-            return self.dialect.mark.encode() + piece if piece in special else b""
+            special = False
         n = self.L.qz_tok_piece(self.tok, t, pb, 512, 1 if special else 0)
         return pb.raw[:n] if n > 0 else b""
 
     def detok(self, ids, special=True):
-        return b"".join(self.piece(t, special) for t in ids).decode("utf-8", "replace")
+        return b"".join(self.piece(t, special) for t in ids).decode("utf-8", "replace").replace(self.dialect.mark, "")
 
     def generate(self, prompt, max_new, on_text, stop_strings=(), want_ids=False, ignore_eos=False, sampling=None,
                  images=(), special=False, watch=None, session=None, record=None):
@@ -605,13 +611,13 @@ class Engine:
             finish = "length"
         return state["text"], state["ids"], st, finish
 
-    def answer(self, prompt, max_new, on_text, *args, want_ids=False, special=False, record=None, **kw):
+    def answer(self, prompt, max_new, on_text, *args, think_open=False, want_ids=False, special=False, record=None, **kw):
         """generate for a chat turn. A model that ends its turn inside its thinking left
         the user without an answer: close the thinking and let it go on, once. The prefix
         cache holds everything up to there. Counts and times cover both parts."""
         text, ids, st, finish = self.generate(prompt, max_new, on_text, *args, want_ids=True, special=special,
                                               record=record, **kw)
-        close = self.dialect.left_thinking(text) if st.stop == 1 and finish == "stop" else None
+        close = self.dialect.left_thinking(text, think_open) if st.stop == 1 and finish == "stop" else None
         left = max_new - len(ids) - 1
         if not close or left < 1:
             return text, ids, st, finish
@@ -1851,15 +1857,13 @@ class Handler(BaseHTTPRequestHandler):
                                 req.get("tools") if chat else None, tr, imgs, notes)
         watch = ClientWatch(self.connection, None)   # bound to its own request id by generate
         with gen_slot():
-            text, ids, st, finish = (self.eng.answer if chat else self.eng.generate)(
+            text, ids, st, finish = (functools.partial(self.eng.answer, think_open=think_open) if chat else self.eng.generate)(
                 prompt, max_new, lambda s: True, stop, want_ids=want_ids or tr is not None, ignore_eos=ign,
                 sampling=sampling, images=imgs, watch=watch, session=self.headers.get("x-session-id"), record=self.reuse_text,
                 special=chat and self.eng.dialect.output_specials(think_open, req.get("tools")))
         gone = watch.gone or st.stop == 2
         usage = self._usage(prompt, st)
-        complete = finish == "stop"              # not cut at max_new
-        if self.eng.arch == "nemochonk":
-            complete = st.stop == 1              # nor by a stop string: the model ended on its own
+        complete = st.stop == 1                  # the model ended on its own: not cut at max_new or a stop string
         if chat:
             reasoning, content, calls = self.eng.dialect.parse(text, think_open, req.get("tools"), complete)
             msg = {"role": "assistant", "content": content if (content or not calls) else None}
@@ -2004,14 +2008,12 @@ class Handler(BaseHTTPRequestHandler):
 
         watch = ClientWatch(self.connection, None)   # bound to its own request id by generate
         with gen_slot():
-            text, ids, st, finish = (self.eng.answer if chat else self.eng.generate)(
+            text, ids, st, finish = (functools.partial(self.eng.answer, think_open=think_open) if chat else self.eng.generate)(
                 prompt, max_new, on_text, stop, want_ids=want_ids or tr is not None, ignore_eos=ign,
                 sampling=sampling, images=imgs, watch=watch, session=self.headers.get("x-session-id"), record=self.reuse_text,
                 special=chat and self.eng.dialect.output_specials(think_open, tools))
         gone = gone or watch.gone or st.stop == 2
-        complete = finish == "stop"              # not cut at max_new
-        if self.eng.arch == "nemochonk":
-            complete = st.stop == 1              # nor by a stop string: the model ended on its own
+        complete = st.stop == 1                  # the model ended on its own: not cut at max_new or a stop string
         if chat:
             calls = ps.close(complete)
             finish = tool_finish(finish, calls)

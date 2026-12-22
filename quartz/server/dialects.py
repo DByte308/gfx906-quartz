@@ -22,19 +22,25 @@ def _param_types(tools):
     return types
 
 
+MARK = "\ufdd0"
+
+
 class Dialect:
     """The interface. A stream gets the callbacks reasoning(s), content(s) and
     calls(list), each returning bool, where False means the client is gone."""
     special_pieces = False      # decode control tokens into the text (the parser reads them)
     template_tags = ()
+    control = ()                # the control tokens the parser acts on
 
-    mark = ""  # text the server puts before each control piece it keeps
+    # The server puts this noncharacter before the text of each token in `control`. The
+    # same words written out in an answer, as when the model quotes a prompt, stay text.
+    mark = MARK
 
     def output_specials(self, think_open, tools):
         """Control pieces to keep for parsing, or a bool for all or none."""
         return self.special_pieces
 
-    def left_thinking(self, text):
+    def left_thinking(self, text, think_open):
         """The control token to add when the model ended its turn inside its thinking,
         so that an answer can still come. None when the turn is whole."""
         return None
@@ -65,43 +71,71 @@ class Dialect:
 
 class Qwen(Dialect):
     """Reasoning sits between the <think> and </think> tags the template opens, and
-    tool calls come in XML or JSON <tool_call> blocks."""
-    TOOL_OPEN = "<tool_call>"
+    tool calls come in XML or JSON <tool_call> blocks.
+
+    Qwen quotes its own tags with the real tokens, so the mark alone does not tell a
+    quoted tag from a used one: see quoted_close and _OPEN."""
+    control = ("<think>", "</think>", "<tool_call>", "</tool_call>")
+    _tags = frozenset(t.encode() for t in control)
+    THINK, THINK_END, CALL, CALL_END = (MARK + t for t in control)
+    _OPEN = re.compile(CALL + r"\s*(?:<function=|\{)")      # a mention is not followed by a call
+    _BLOCK = re.compile(CALL + "(.*?)(" + CALL_END + r"\s*(?=" + CALL + "|$)|$)", re.S)
+    _QUOTE_END = re.compile(CALL_END + r"\s*`")
+
+    # Qwen3.8's tokenizer has the tags as user-defined tokens, Qwen4's as control tokens.
+    template_tags = (*control, "<tool_response>", "</tool_response>")
+
+    def output_specials(self, think_open, tools):
+        return self._tags
 
     def think_open(self, rendered):
         return rendered.rstrip(" ").endswith("<think>\n")
 
     @staticmethod
-    def split_reasoning(text, think_open):
-        """With thinking open, the text up to </think> is reasoning, all of it if the
-        tag never comes."""
+    def quoted_close(before):
+        """Whether a </think> after this reasoning is quoted: its line has just opened
+        inline code, as in: the server waits for `</think>` and then ..."""
+        line = before.rstrip().rsplit("\n", 1)[-1]
+        return line.endswith("`") and re.sub("```+", "", line).count("`") % 2 == 1
+
+    @classmethod
+    def find_close(cls, text):
+        """Index of the </think> that ends the reasoning, or -1, and of the last quoted one, or -1."""
+        i, quoted = text.find(cls.THINK_END), -1
+        while i >= 0 and cls.quoted_close(text[:i]):
+            quoted, i = i, text.find(cls.THINK_END, i + 1)
+        return i, quoted
+
+    def left_thinking(self, text, think_open):
         if not think_open:
-            return None, text
-        if "</think>" in text:
-            r, c = text.split("</think>", 1)
-            return r.replace("<think>", "").strip(), c.lstrip("\n")
-        return text.replace("<think>", "").strip(), ""
+            return None
+        close, quoted = self.find_close(text)
+        # words after a quoted tag can be the answer: _QwenStream.close sends them
+        if close >= 0 or (quoted >= 0 and text[quoted + len(self.THINK_END):].strip()):
+            return None
+        return "</think>"
+
+    @staticmethod
+    def in_code(before):
+        """Whether the text ends inside a code fence or right after a backtick."""
+        return before.endswith("`") or len(re.findall(r"(?m)^\s*```", before)) % 2 == 1
 
     @classmethod
     def parse_tool_calls(cls, text, tools, complete=True):
-        """Split XML or JSON tool calls off the text, giving the content before the first
-        call, OpenAI tool_calls and the raw text of a call cut short (empty when none);
-        values parse as JSON unless the schema says string."""
-        i = text.find(cls.TOOL_OPEN)
-        if i < 0:
-            return text, [], ""
-        content = text[:i].rstrip()
+        """Parse text that starts with a tool call, giving OpenAI tool_calls and the raw
+        text of the calls that were cut short or cannot be read (empty when none); values
+        parse as JSON unless the schema says string."""
         types = _param_types(tools)
         calls, raw = [], ""
         # </tool_call> closes the element only when the next <tool_call> or the end
         # follows, so values that contain the tag itself (code, docs) survive
-        for blk in re.finditer(r"<tool_call>(.*?)(</tool_call>\s*(?=<tool_call>|$)|$)", text[i:], re.S):
+        for blk in cls._BLOCK.finditer(text):
             body = blk.group(1)
             is_json = body.strip().startswith("{")
             # a cut answer keeps only the calls the model closed: </function> ends the XML
             # form, </tool_call> the JSON one, which group 2 holds when it ended the block
-            if not complete and not (blk.group(2) or ("</tool_call>" if is_json else "</function>") in body):
-                raw = text[i + blk.start():]
+            if not complete and not (blk.group(2) or (cls.CALL_END if is_json else "</function>") in body):
+                raw += text[blk.start():]
                 break
             name, args = None, {}
             fm = (re.search(r"<function=([^>\n]+)>(.*)</function>\s*$", body, re.S)
@@ -111,7 +145,7 @@ class Qwen(Dialect):
                 pt = types.get(name, {})
                 for pm in re.finditer(r"<parameter=([^>\n]+)>(.*?)</parameter>\s*(?=<parameter=[^>\n]+>|$)",
                                       fm.group(2), re.S):
-                    k, v = pm.group(1).strip(), pm.group(2)
+                    k, v = pm.group(1).strip(), pm.group(2).replace(MARK, "")
                     if v.startswith("\n"):
                         v = v[1:]
                     if v.endswith("\n"):
@@ -124,7 +158,8 @@ class Qwen(Dialect):
                     args[k] = v
             elif is_json:
                 try:
-                    j, _ = json.JSONDecoder().raw_decode(body.strip())   # text after the call is not ours
+                    # text after the call is not ours
+                    j, _ = json.JSONDecoder().raw_decode(body.strip().replace(MARK, ""))
                     name, args = j.get("name"), j.get("arguments") or {}
                     if isinstance(args, str):
                         args = json.loads(args)
@@ -132,102 +167,129 @@ class Qwen(Dialect):
                     name = None
             if name:
                 calls.append(_call(name, args))
-        return content, calls, raw
+            else:
+                raw += blk.group(0)
+        return calls, raw
 
     def parse(self, text, think_open, tools, complete=True):
-        reasoning, content = self.split_reasoning(text, think_open)
-        calls = []
-        if tools:
-            content, calls, raw = self.parse_tool_calls(content, tools, complete)
-            if raw:                                  # a call cut short stays text
-                content = (content + "\n" + raw) if content else raw
-        return reasoning, content, calls
+        reasoning, content = [], []
+        s = self.stream(think_open, tools, lambda x: reasoning.append(x) or True,
+                        lambda x: content.append(x) or True, lambda _: True)
+        s.feed(text)
+        calls = s.close(complete)
+        content = "".join(content)
+        return "".join(reasoning).strip() if think_open else None, content.rstrip() if calls else content, calls
 
     def stream(self, think_open, tools, reasoning, content, calls):
         return _QwenStream(self, think_open, tools, reasoning, content, calls)
 
     def flags(self, text, think_open, content, calls):
         f = []
-        if think_open and "</think>" not in text:
+        if think_open and self.find_close(text)[0] < 0:
             f.append("think never closed")
         if not calls and ("<tool_call" in (content or "") or "<function=" in (content or "")):
             f.append("unparsed tool call text")
         return f
 
 
+def _held(buf, tags):
+    """Length of the longest end of buf that can start one of the tags."""
+    return max((n for t in tags for n in range(1, len(t)) if buf.endswith(t[:n])), default=0)
+
+
 class _QwenStream:
     def __init__(self, d, think_open, tools, reasoning, content, calls):
         self.d, self.tools = d, tools
-        self.send_r, self.send_c, self.send_calls = reasoning, content, calls
-        self.think, self.buf = think_open, ""                # reasoning until </think>
-        self.on, self.pend, self.tail = False, "", ""        # tools: content up to <tool_call> is sent, the rest held
+        self.send_r, self.send_c = (lambda s, f=f: f(s.replace(MARK, "")) for f in (reasoning, content))
+        self.send_calls = calls
+        self.think, self.buf = think_open, ""   # reasoning until </think>
+        self.sent = ""                          # what went out of the current part, reasoning or content
+        self.quoted = -1                        # where in the reasoning the text after a quoted </think> starts
+        self.lead = False                       # drop the newlines between </think> and the answer
+        self.scan = 0                           # a call is held in buf: where to look for its end
 
-    def _content(self, s):
-        if not self.tools:
-            return self.send_c(s)
-        if self.on:
-            self.tail += s
-            return True
-        T = self.d.TOOL_OPEN
-        buf = self.pend + s
-        i = buf.find(T)
-        if i >= 0:
-            self.on, self.pend, self.tail = True, "", buf[i:]
-            out = buf[:i]
-        else:                                    # hold a suffix that may open a call
-            k = next((n for n in range(min(len(T) - 1, len(buf)), 0, -1) if T.startswith(buf[-n:])), 0)
-            out, self.pend = (buf[:-k], buf[-k:]) if k else (buf, "")
-        return self.send_c(out) if out else True
+    def _out(self, n):
+        out, self.buf = self.buf[:n], self.buf[n:]
+        self.sent += out
+        return (self.send_r if self.think else self.send_c)(out) if out else True
+
+    def _reason(self):
+        """Send the reasoning in buf. True when it ended and the rest of buf is the answer."""
+        d = self.d
+        if not self.sent and self.buf.startswith(d.THINK):
+            self.buf = self.buf[len(d.THINK):]
+        while True:
+            i = self.buf.find(d.THINK_END)
+            if i < 0:
+                self.ok = self._out(len(self.buf) - _held(self.buf, (d.THINK, d.THINK_END)))
+                return False
+            self.ok = self._out(i)
+            if not d.quoted_close(self.sent):
+                self.buf = self.buf[len(d.THINK_END):]
+                self.think, self.sent, self.lead = False, "", True
+                return True
+            self.ok = self._out(len(d.THINK_END))
+            self.quoted = len(self.sent)
 
     def feed(self, s):
-        if not self.think:
-            return self._content(s)
+        d = self.d
         self.buf += s
-        if "</think>" in self.buf:
-            r, c = self.buf.split("</think>", 1)
-            self.think = False
-            ok = True
-            r = r.replace("<think>", "")
-            if r:
-                ok = self.send_r(r)
-            c = c.lstrip("\n")
-            if c and ok:
-                ok = self._content(c)
-            return ok
-        keep = len("</think>") - 1              # a split closing tag stays buffered
-        out, self.buf = self.buf[:-keep] if len(self.buf) > keep else "", \
-            self.buf[-keep:] if len(self.buf) > keep else self.buf
-        out = out.replace("<think>", "")
-        return self.send_r(out) if out else True
+        self.ok = True
+        if self.think and not self._reason():
+            return self.ok
+        if self.lead:
+            self.buf = self.buf.lstrip("\n")
+            if not self.buf:
+                return self.ok
+            self.lead = False
+        while self.ok and self.buf:
+            if not self.tools:
+                return self._out(len(self.buf))
+            i = self.buf.find(d.CALL)
+            if i < 0:
+                return self._out(len(self.buf) - _held(self.buf, (d.CALL,)))
+            if i:
+                self.ok = self._out(i)
+                continue
+            if not d._OPEN.match(self.buf):
+                rest = self.buf[len(d.CALL):].lstrip()
+                if "<function=".startswith(rest):    # too short to tell
+                    return True
+                self.ok = self._out(len(d.CALL))     # a mention of the tag
+                continue
+            # A call ends the answer, so the rest is held. One quoted as code goes on as text.
+            m = d.in_code(self.sent) and d._QUOTE_END.search(self.buf, self.scan)
+            if not m:
+                self.scan = max(0, self.buf.rfind(d.CALL_END))
+                return True
+            self.scan = 0
+            self.ok = self._out(m.end())
+        return self.ok
 
     def close(self, complete=True):
-        if self.think and self.buf:
-            self.send_r(self.buf.replace("<think>", ""))
-        if self.tools and self.pend and not self.on:
-            self.send_c(self.pend)
-        calls = []
-        if self.tools and self.on:
-            _, calls, raw = self.d.parse_tool_calls(self.tail, self.tools, complete)
-            if raw:                              # a call cut short stays text
-                self.send_c(raw)
-            elif not calls:                      # no parsable call: the text goes out as content
-                self.send_c(self.tail)
-            if calls:
-                self.send_calls(calls)
+        if self.think:
+            tail = self.sent[self.quoted:] + self.buf if self.quoted >= 0 and complete else ""
+            self._out(len(self.buf))
+            if not tail.strip():
+                return []
+            # The model never ended its reasoning after a tag taken as quoted: that tag
+            # was the end, and what followed it is the answer.
+            self.think, self.sent, self.lead = False, "", True
+            self.feed(tail)
+        calls, raw = [], self.buf
+        if self.tools and self.d._OPEN.match(self.buf):
+            calls, raw = self.d.parse_tool_calls(self.buf, self.tools, complete)
+        self.buf = ""
+        if raw:                                  # a call cut short or unreadable stays text
+            self.send_c(raw)
+        if calls:
+            self.send_calls(calls)
         return calls
 
 
 class Qwen4(Qwen):
-    template_tags = ("<think>", "</think>", "<tool_call>", "</tool_call>")
-    _reason_tags = frozenset((b"<think>", b"</think>"))
-    _tool_tags = frozenset((b"<tool_call>", b"</tool_call>"))
-
     def think_open(self, rendered):
         return rendered.rstrip().endswith("<think>")
-
-    def output_specials(self, think_open, tools):
-        tags = self._reason_tags if think_open else frozenset()
-        return tags | self._tool_tags if tools else tags
 
 
 class Inkling(Dialect):
@@ -238,10 +300,9 @@ class Inkling(Dialect):
     special_pieces = True
     _KIND = {"<|content_thinking|>": "think", "<|content_text|>": "text",
              "<|content_invoke_tool_json|>": "tool_json", "<|content_invoke_tool_text|>": "tool_text"}
-    _ENDS = ("<|message_model|>", "<|end_message|>", "<|content_model_end_sampling|>")
-    _MARKS = list(_KIND) + list(_ENDS)
-    _TOK = re.compile("|".join(re.escape(m) for m in _MARKS))   # other <|..|> text stays text
-    _HOLD = max(len(m) for m in _MARKS) - 1
+    control = (*_KIND, "<|message_model|>", "<|end_message|>", "<|content_model_end_sampling|>")
+    _MARKS = [MARK + t for t in control]
+    _TOK = re.compile(MARK + "(" + "|".join(map(re.escape, control)) + ")")   # other <|..|> text stays text
 
     def answer_open(self, rendered):
         # the template has no generation prompt: the model writes <|message_model|> itself and
@@ -297,7 +358,9 @@ class _InklingStream:
                 self.calls.append(_call(j.get("name") or name, j.get("args") or j.get("arguments") or {}))
                 return
             except (ValueError, AttributeError):
-                pass
+                # Not readable: one JSON string of the raw text, which the client must
+                # refuse. Some clients complete broken JSON and run what they get.
+                body = json.dumps(body, ensure_ascii=False)
         if name:
             self.calls.append(_call(name, body))
 
@@ -324,12 +387,11 @@ class _InklingStream:
             if not m:
                 break
             ok = self._text(self.buf[:m.start()])
-            self._marker(m.group(0))
+            self._marker(m.group(1))
             self.buf = self.buf[m.end():]
         # a marker split across deltas stays buffered
-        i = self.buf.rfind("<", max(0, len(self.buf) - Inkling._HOLD))
-        hold = i >= 0 and any(m.startswith(self.buf[i:]) for m in Inkling._MARKS)
-        out, self.buf = (self.buf[:i], self.buf[i:]) if hold else (self.buf, "")
+        n = len(self.buf) - _held(self.buf, Inkling._MARKS)
+        out, self.buf = self.buf[:n], self.buf[n:]
         return self._text(out) and ok
 
     def close(self, complete=True):
@@ -354,15 +416,13 @@ class Mistral(Dialect):
                      "[TOOL_RESULTS]", "[/TOOL_RESULTS]")
     _reason_tags = frozenset((b"[THINK]", b"[/THINK]"))
     _tool_tags = frozenset((b"[TOOL_CALLS]", b"[ARGS]"))
-    # The server puts this noncharacter before a control token's text. The same words
-    # written out in an answer, as when the model quotes a prompt, stay plain text.
-    mark = "\ufdd0"
-    _call_prefix = re.compile(mark + r"\[TOOL_CALLS\]\s*([^\[\]\s]+?)\s*" + mark + r"\[ARGS\]\s*")
+    control = ("[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]")
+    _call_prefix = re.compile(MARK + r"\[TOOL_CALLS\]\s*([^\[\]\s]+?)\s*" + MARK + r"\[ARGS\]\s*")
 
     def output_specials(self, think_open, tools):
         return self._reason_tags | self._tool_tags if tools else self._reason_tags
 
-    def left_thinking(self, text):
+    def left_thinking(self, text, think_open):
         opened, closed = (text.rfind(self.mark + tag) for tag in ("[THINK]", "[/THINK]"))
         return "[/THINK]" if opened > closed else None
 
@@ -520,8 +580,7 @@ class _MistralStream:
             i, tag = min(((self.buf.index(t), t) for t in markers if t in self.buf), default=(-1, None))
             if tag is None:
                 # Hold only the longest suffix that can start a split marker.
-                keep = max((n for t in markers for n in range(1, len(t)) if self.buf.endswith(t[:n])), default=0)
-                n = len(self.buf) - keep
+                n = len(self.buf) - _held(self.buf, markers)
                 out, self.buf = self.buf[:n], self.buf[n:]
                 return send(out) if out else True
             if i and not send(self.buf[:i]):

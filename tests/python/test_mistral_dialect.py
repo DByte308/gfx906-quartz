@@ -157,8 +157,8 @@ class MistralTest(unittest.TestCase):
     def test_left_thinking(self):
         for raw, close in [("[THINK]a", "[/THINK]"), ("[THINK]a[/THINK]b[THINK]", "[/THINK]"),
                            ("[THINK]a[/THINK]", None), ("[THINK]a[/THINK]b", None), ("b", None)]:
-            self.assertEqual(self.d.left_thinking(marked(raw)), close)
-        self.assertIsNone(self.d.left_thinking(marked("[THINK]a[/THINK]") + "the word [THINK]"))
+            self.assertEqual(self.d.left_thinking(marked(raw), False), close)
+        self.assertIsNone(self.d.left_thinking(marked("[THINK]a[/THINK]") + "the word [THINK]", False))
 
 
 if __name__ == "__main__":
