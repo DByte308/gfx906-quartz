@@ -507,7 +507,7 @@ class Engine:
                 return pb.raw[:n] if n > 0 else b""
             n = self.L.qz_tok_piece(self.tok, t, pb, 512, 1)
             piece = pb.raw[:n] if n > 0 else b""
-            return piece if piece in special else b""
+            return self.dialect.mark.encode() + piece if piece in special else b""
         n = self.L.qz_tok_piece(self.tok, t, pb, 512, 1 if special else 0)
         return pb.raw[:n] if n > 0 else b""
 
@@ -1831,7 +1831,9 @@ class Handler(BaseHTTPRequestHandler):
                                                   session=self.headers.get("x-session-id"), record=self.reuse_text)
         gone = watch.gone or st.stop == 2
         usage = self._usage(prompt, st)
-        complete = finish == "stop"              # the model ended on its own, not cut at max_new
+        complete = finish == "stop"              # not cut at max_new
+        if self.eng.arch == "nemochonk":
+            complete = st.stop == 1              # nor by a stop string: the model ended on its own
         if chat:
             reasoning, content, calls = self.eng.dialect.parse(text, think_open, req.get("tools"), complete)
             msg = {"role": "assistant", "content": content if (content or not calls) else None}
@@ -1980,7 +1982,9 @@ class Handler(BaseHTTPRequestHandler):
                                                   chat and self.eng.dialect.output_specials(think_open, tools), watch=watch,
                                                   session=self.headers.get("x-session-id"), record=self.reuse_text)
         gone = gone or watch.gone or st.stop == 2
-        complete = finish == "stop"              # the model ended on its own, not cut at max_new
+        complete = finish == "stop"              # not cut at max_new
+        if self.eng.arch == "nemochonk":
+            complete = st.stop == 1              # nor by a stop string: the model ended on its own
         if chat:
             calls = ps.close(complete)
             finish = tool_finish(finish, calls)

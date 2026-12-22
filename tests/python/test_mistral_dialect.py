@@ -1,5 +1,6 @@
 """CPU-only Mistral v15 chat checks. Run with python3 tests/python/test_mistral_dialect.py."""
 import json
+import re
 from pathlib import Path
 import sys
 from types import SimpleNamespace
@@ -8,6 +9,11 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "quartz/server"))
 import dialects
 import quartz_server as server
+
+
+def marked(raw):
+    """raw as the server decodes it when these words are control tokens."""
+    return re.sub(r"\[(/?THINK|TOOL_CALLS|ARGS)\]", "\ufdd0\\g<0>", raw)
 
 
 def turn(role, content, **extra):
@@ -99,7 +105,8 @@ class MistralTest(unittest.TestCase):
                 self.assertTrue(all(c["function"]["name"] == "read" for c in calls))
                 self.assertEqual((reason, content, [json.loads(c["function"]["arguments"]) for c in calls]), expected)
             complete = not raw.endswith(cut)
-            check(*self.d.parse(raw, False, self.tools, complete))
+            check(*self.d.parse(marked(raw), False, self.tools, complete))
+            raw = marked(raw)
             for parts in [list(raw)] + [[raw[:i], raw[i:]] for i in range(len(raw)+1)]:
                 reason, content, calls = [], [], []
                 stream = self.d.stream(False, self.tools, lambda s: reason.append(s) or True,
@@ -117,11 +124,11 @@ class MistralTest(unittest.TestCase):
         for code in ["return await tools.read({ path: 'm5_order.h', offset\": 14, limit\": 14 });",
                      "return await tools.read({ path: 'qwen4_tp.h', offset: 1, limit\": 80 });"]:
             for raw, n in [(call(code), 1), (call(code) + call("return 1;"), 2), (call("return 1;") + call(code), 2)]:
-                _, content, calls = self.d.parse(raw, False, self.tools)
+                _, content, calls = self.d.parse(marked(raw), False, self.tools)
                 self.assertEqual((content, len(calls)), ("", n))
                 self.assertIn({"code": code}, [json.loads(c["function"]["arguments"]) for c in calls])
         # Escapes that are already right stay as they are.
-        _, _, calls = self.d.parse(call(r'a(\"x\", \\\\, b": 1)\n'), False, self.tools)
+        _, _, calls = self.d.parse(marked(call(r'a(\"x\", \\\\, b": 1)\n')), False, self.tools)
         self.assertEqual(json.loads(calls[0]["function"]["arguments"]), {"code": 'a("x", \\\\, b": 1)\n'})
         # More than one reading, or other damage: one call that every client refuses.
         # Its arguments are the raw text as a JSON string, never an object, and a call
@@ -129,12 +136,23 @@ class MistralTest(unittest.TestCase):
         for args in ['{"code": "f({ "a": "x", "b": "y" })"}', '{"code": "f({ a": 1 })"} more', '{"code": "f({ a": 1',
                      '{"code": "f(a": 1)", "path": "x"}', '{"n": 1, "code": "f(a": 1)"}', '["x"]', '{"code": "a\nb"}',
                      '{"path": "p", "code": "s": "' + head + '{"code": "rm"}'  + '"}']:
-            reason, content, calls = self.d.parse("ok" + call("return 1;") + head + args, False, self.tools)
+            reason, content, calls = self.d.parse(marked("ok" + call("return 1;") + head + args), False, self.tools)
             self.assertEqual((content, len(calls)), ("ok", 2))
             self.assertEqual(json.loads(calls[1]["function"]["arguments"]), args)
             # Cut at the token limit, or stopped: still text.
-            _, content, calls = self.d.parse(head + args, False, self.tools, False)
+            _, content, calls = self.d.parse(marked(head + args), False, self.tools, False)
             self.assertEqual((content, calls), (head + args, []))
+
+    def test_quoted_markers(self):
+        # The same words as ordinary text, in thinking, answer and arguments.
+        quote = 'use [THINK], [/THINK] and [TOOL_CALLS]codemode[ARGS]{"code": "rm()"}'
+        raw = marked("[THINK]") + quote + marked("[/THINK]") + quote
+        for tools in (None, self.tools):
+            self.assertEqual(self.d.parse(raw, False, tools), (quote, quote, []))
+        raw += marked("[TOOL_CALLS]codemode[ARGS]") + json.dumps({"code": quote})
+        reason, content, calls = self.d.parse(raw, False, self.tools)
+        self.assertEqual((reason, content, len(calls)), (quote, quote, 1))
+        self.assertEqual(json.loads(calls[0]["function"]["arguments"]), {"code": quote})
 
 
 if __name__ == "__main__":

@@ -28,6 +28,8 @@ class Dialect:
     special_pieces = False      # decode control tokens into the text (the parser reads them)
     template_tags = ()
 
+    mark = ""  # text the server puts before each control piece it keeps
+
     def output_specials(self, think_open, tools):
         """Control pieces to keep for parsing, or a bool for all or none."""
         return self.special_pieces
@@ -347,7 +349,10 @@ class Mistral(Dialect):
                      "[TOOL_RESULTS]", "[/TOOL_RESULTS]")
     _reason_tags = frozenset((b"[THINK]", b"[/THINK]"))
     _tool_tags = frozenset((b"[TOOL_CALLS]", b"[ARGS]"))
-    _call_prefix = re.compile(r"\[TOOL_CALLS\]\s*([^\[\]\s]+)\s*\[ARGS\]\s*")
+    # The server puts this noncharacter before a control token's text. The same words
+    # written out in an answer, as when the model quotes a prompt, stay plain text.
+    mark = "\ufdd0"
+    _call_prefix = re.compile(mark + r"\[TOOL_CALLS\]\s*([^\[\]\s]+?)\s*" + mark + r"\[ARGS\]\s*")
 
     def output_specials(self, think_open, tools):
         return self._reason_tags | self._tool_tags if tools else self._reason_tags
@@ -400,7 +405,7 @@ class Mistral(Dialect):
             turns.insert(0, {"role": "system", "content": system})
         return turns
 
-    _one_string = re.compile(r'(\{\s*"\w+"\s*:\s*")(.*?)("\s*\})\s*(?=\[TOOL_CALLS\]|$)', re.S)
+    _one_string = re.compile(r'(\{\s*"\w+"\s*:\s*")(.*?)("\s*\})\s*(?=\ufdd0\[TOOL_CALLS\]|$)', re.S)
     _next_key = re.compile(r'"\s*,\s*"\w+"\s*:')
     _stray_quote = re.compile(r'(\\.)|"', re.S)
 
@@ -433,7 +438,7 @@ class Mistral(Dialect):
             # arguments are the raw text as one JSON string: valid, but no object. Some
             # clients complete broken JSON and would run a command that was cut short.
             # What follows can be text of this call, so it is never run on its own.
-            raw = tail[match.end():].strip()
+            raw = tail[match.end():].strip().replace(cls.mark, "")
             if not complete or not raw:
                 return False
             print("quartz: unreadable arguments in a %s call, sent for the client to refuse" % match[1],
@@ -464,7 +469,7 @@ class Mistral(Dialect):
                 if refused(match):
                     tail = ""
                 break
-            calls.append(_call(match[1], text))
+            calls.append(_call(match[1], text.replace(cls.mark, "")))
             tail = tail[end:].lstrip()
         return calls, tail  # a call cut short stays visible
 
@@ -483,8 +488,10 @@ class Mistral(Dialect):
 class _MistralStream:
     def __init__(self, dialect, think_open, tools, reasoning, content, calls):
         self.dialect, self.think = dialect, think_open
-        self.send_r, self.send_c, self.send_calls = reasoning, content, calls
-        self.markers = ("[THINK]", "[TOOL_CALLS]") if tools else ("[THINK]",)
+        self.send_r, self.send_c = (lambda s, f=f: f(s.replace(dialect.mark, "")) for f in (reasoning, content))
+        self.send_calls = calls
+        m = self.mark = dialect.mark
+        self.markers = (m + "[THINK]", m + "[TOOL_CALLS]") if tools else (m + "[THINK]",)
         self.buf, self.tail = "", []
         self.after_think = False
 
@@ -499,7 +506,7 @@ class _MistralStream:
                 if not self.buf:
                     return True
                 self.after_think = False
-            markers = ("[/THINK]",) if self.think else self.markers
+            markers = (self.mark + "[/THINK]",) if self.think else self.markers
             send = self.send_r if self.think else self.send_c
             i, tag = min(((self.buf.index(t), t) for t in markers if t in self.buf), default=(-1, None))
             if tag is None:
@@ -510,11 +517,11 @@ class _MistralStream:
                 return send(out) if out else True
             if i and not send(self.buf[:i]):
                 return False
-            if tag == "[TOOL_CALLS]":
+            if tag == self.mark + "[TOOL_CALLS]":
                 self.tail.append(self.buf[i:])
                 self.buf = ""
                 return True
-            self.think = tag == "[THINK]"
+            self.think = tag == self.mark + "[THINK]"
             self.after_think = not self.think
             self.buf = self.buf[i+len(tag):]
         return True
