@@ -1,6 +1,10 @@
 // NemoChonk (Mistral 5 Nano 95B-A7B) C API entry point (qz_nemochonk_create).
 #include "arch.h"
+#include "core/batch.h"
 #include "core/prefix_cache.h"
+#include "core/seq_store.h"
+#include "core/seq_swap.h"
+#include "core/seq_rows.h"
 #include "vision/pixtral.h"
 #include "nc_engine.h"
 
@@ -19,8 +23,22 @@ struct nc_ctx final : qz_ctx {
     static constexpr int IMG_PAD = 10;   // [IMG]
     nc::nc_engine engine;
     qz_pcache prefix;
+    qz_seq_store seq;
+    qz_seq_resident res;
+    qz_seq_swap_hooks swap_hk;
     std::string model_name;
     std::atomic<int> aborted{0};
+
+    // Continuous multi-stream batch state (core/batch.h)
+    struct batch_slot {
+        std::vector<int> tab;
+        std::vector<int32_t> eng_hist;
+    };
+    batch_slot bslots[nc::nc_card::NC_MAX_BATCH];
+    int cap_slot = -1;
+    int32_t cap_tok = 0;
+    int cap_pos = 0;
+    bool cap_ok = false;
 
     // Pixtral vision encoder (--mmproj): encoded rows cached on host by content hash,
     // uploaded to all TP cards for the active prompt.
@@ -34,6 +52,7 @@ struct nc_ctx final : qz_ctx {
 
     int sys_end_tok = -1;
     int inst_tok = -1;
+    int inst_end_tok = -1;
     bool prefix_has_mtp = false;
 
     void init_prefix() {
@@ -51,6 +70,52 @@ struct nc_ctx final : qz_ctx {
         hipStream_t streams[QZ_NC_MAX] = {};
         for (int c = 0; c < nc::nc_engine::TP; ++c) streams[c] = engine.C[c].st;
         prefix.init(blobs, 16, streams, nc::nc_engine::TP);
+
+        swap_hk.boundary = (inst_tok >= 0) ? inst_tok : (sys_end_tok >= 0 ? sys_end_tok : 0);
+        swap_hk.min_host_rows = 256;
+        swap_hk.images = false;
+        swap_hk.restore_blob = [this](int c, const char * blob, int /*pos*/, qz_pcache::slot & sn) {
+            size_t off = 0;
+            for (size_t j = 0; j < prefix.blobs.size(); ++j) {
+                std::memcpy(sn.host[c][j], blob + off, prefix.blobs[j].bytes);
+                off += prefix.blobs[j].bytes;
+            }
+        };
+
+        qz_seq_store::hooks shk{};
+        shk.kv_page_bytes = [this](int) { return engine.kv_page_bytes(); };
+        shk.kv_buffers    = [](int) { return 1; };
+        shk.kv_copy       = [this](int c, const int * phys, int np, void * host, int dir, hipStream_t stm) {
+            engine.kv_copy_pages(c, phys, np, host, dir, stm);
+        };
+        shk.page_dup      = [this](int c, int src, int dst, hipStream_t stm) {
+            engine.kv_page_dup(c, src, dst, stm);
+        };
+        shk.bind          = [this](const std::vector<int> & tab) { engine.bind_ptab(tab); };
+        shk.blob_bytes    = [this](int) {
+            size_t b = 0;
+            for (const auto & bl : prefix.blobs) b += bl.bytes;
+            return b;
+        };
+        shk.blob_copy     = [this](int c, void * host, int dir, hipStream_t stm) {
+            (void) hipSetDevice(qz_dev_of(c));
+            char * hp = (char *) host;
+            const hipMemcpyKind kind = (dir == qz_seq_store::D2H) ? hipMemcpyDeviceToHost : hipMemcpyHostToDevice;
+            for (const auto & bl : prefix.blobs) {
+                if (dir == qz_seq_store::D2H) (void) hipMemcpyAsync(hp, bl.live[c], bl.bytes, kind, stm);
+                else                          (void) hipMemcpyAsync(bl.live[c], hp, bl.bytes, kind, stm);
+                hp += bl.bytes;
+            }
+        };
+        shk.invalidate_drafter = [](int) {};
+
+        if (seq.init(shk, nc::nc_engine::TP, streams)) {
+            seq.live_keys = &prefix.keys;
+            if (qz_env_int("QZ_KV_POOL", 1) && engine.pool_pages > 1) {
+                seq.init_pool(engine.pool_pages - 1, engine.n_kv_pages);
+                engine.kv_keep = true;
+            }
+        }
     }
 
     ~nc_ctx() override {
@@ -199,13 +264,179 @@ struct nc_ctx final : qz_ctx {
     }
 
     void kv_stats(int & resident_tokens, int & total_ctx_tokens) const override {
-        resident_tokens = (int) prefix.keys.size();
+        resident_tokens = seq.on ? seq.resident_rows() : (int) prefix.keys.size();
         total_ctx_tokens = engine.capacity;
     }
 
     int max_ctx() const override { return engine.capacity; }
     void abort() override { aborted.store(1); }
     void clear_abort() override { aborted.store(0); }
+    bool supports_yield() const override { return seq.on; }
+    int max_batch() const override {
+        return (seq.npg > 0 && engine.can_batch()) ? nc::nc_card::NC_MAX_BATCH : 1;
+    }
+    bool batchable(const qz_req & r) const override {
+        return max_batch() > 1 && r.n_images == 0 && r.n_prompt >= 2 && r.max_new >= 1 &&
+               r.n_prompt + r.max_new <= engine.capacity;
+    }
+
+    void batch_slot_clear(int s) {
+        for (int ph : bslots[s].tab) if (ph >= 0) seq.page_drop(ph);
+        bslots[s].tab.clear();
+        bslots[s].eng_hist.clear();
+    }
+
+    bool batch_ensure_private(int s, int pos) {
+        const int lp = pos >> 6;
+        if (lp < 0 || lp >= engine.n_kv_pages) return false;
+        if ((int) bslots[s].tab.size() < engine.n_kv_pages)
+            bslots[s].tab.resize(engine.n_kv_pages, -1);
+        const int old_ph = bslots[s].tab[lp];
+        if (old_ph >= 0 && seq.ref[old_ph] == 1) return true;
+        const int new_ph = seq.page_fresh();
+        if (new_ph < 0) return false;
+        if (old_ph >= 0) {
+            if ((pos & 63) != 0) {
+                for (int c = 0; c < nc::nc_engine::TP; ++c) {
+                    engine.kv_page_dup(c, old_ph, new_ph, engine.C[c].st);
+                }
+                for (int c = 0; c < nc::nc_engine::TP; ++c) {
+                    (void) hipSetDevice(qz_dev_of(c));
+                    (void) hipStreamSynchronize(engine.C[c].st);
+                }
+                (void) hipSetDevice(qz_dev_of(0));
+            }
+            seq.page_drop(old_ph);
+        }
+        bslots[s].tab[lp] = new_ph;
+        engine.batch_upload_slot_ptab(s, bslots[s].tab);
+        return true;
+    }
+
+    void decode_batch(qz_req * const * rs, int n) override {
+        if (!engine.init_batch_slots()) {
+            for (int k = 0; k < n; ++k) sched.batch_requeue(rs[k]);
+            return;
+        }
+        const int cfg_mtp_k = []() {
+            const char * e = getenv("QZ_NC_MTP");
+            if (!e) return -1;
+            int v = atoi(e);
+            return v < 0 ? 0 : (v > (nc::NC_MTP_MAX_T - 1) ? (nc::NC_MTP_MAX_T - 1) : v);
+        }();
+        const bool sync_mtp = ((cfg_mtp_k < 0 || cfg_mtp_k > 0) && engine.has_mtp());
+        int oop_before = 0;
+        std::vector<qz_bstream> B;
+        qz_batch_ops<qz_bstream> ops{};
+        ops.min_round = 2;
+        ops.no_pages = [&]() { return seq.out_of_pages > oop_before; };
+        ops.enter = [&](qz_bstream & b, int j) -> bool {
+            oop_before = seq.out_of_pages;
+            cap_slot = j;
+            cap_ok = false;
+            qz_stats st{};
+            const int rc = qz_batch_generate(this, *b.r, st);
+            cap_slot = -1;
+            if (!cap_ok) {
+                batch_slot_clear(j);
+                b.r->st = st;
+                b.r->rc = rc;
+                b.stop = st.stop;
+                return false;
+            }
+            b.n_cached = st.n_cached;
+            b.pos = cap_pos;
+            b.anchor = cap_tok;
+            b.rows = 1;
+            qz_bemit(b, &cap_tok, 1);
+            if (b.end) {
+                const bool can_park = (seq.npg > 0 && !bslots[j].tab.empty());
+                qz_seq_park(seq, swap_hk, b.r->prompt, b.r->owner, b.rid, b.gen, b.stop, b.stop_id,
+                            can_park, bslots[j].tab,
+                            [this, j](int c, void * host) { engine.batch_slot_blob_d2h(c, j, host); });
+                batch_slot_clear(j);
+                b.r->st = st;
+                b.r->st.n_gen = (int) b.gen.size();
+                b.r->st.decode_tok = 1;
+                b.r->st.stop = b.stop;
+                b.r->rc = 0;
+                return false;
+            }
+            return true;
+        };
+        ops.begin = [&]() {
+            if (seq.npg > 0) seq.release_live(0);
+            prefix.drop();
+            res = {};
+        };
+        ops.room = [&](qz_bstream & b) -> bool {
+            if (b.pos + 2 > engine.capacity) return false;
+            if (sync_mtp && b.pos > 0 && (b.pos & 63) == 0 && !batch_ensure_private(b.slot, b.pos - 1)) return false;
+            if (!batch_ensure_private(b.slot, b.pos)) return false;
+            if (((b.pos + 1) >> 6) != (b.pos >> 6) && !batch_ensure_private(b.slot, b.pos + 1)) return false;
+            return true;
+        };
+        ops.round = [&](std::vector<qz_bstream *> & L) {
+            const int nb = (int) L.size();
+            int32_t toks[nc::nc_card::NC_MAX_BATCH];
+            int32_t pos[nc::nc_card::NC_MAX_BATCH];
+            int     slots[nc::nc_card::NC_MAX_BATCH];
+            int32_t pred[nc::nc_card::NC_MAX_BATCH];
+            for (int s = 0; s < nb; ++s) {
+                toks[s]  = L[s]->anchor;
+                pos[s]   = L[s]->pos;
+                slots[s] = L[s]->slot;
+            }
+            if (engine.engram.enabled) {
+                std::vector<int32_t> saved_hist;
+                saved_hist.swap(engine.engram.hist);
+                for (int s = 0; s < nb; ++s) {
+                    const int sl = slots[s];
+                    engine.engram.hist.swap(bslots[sl].eng_hist);
+                    engine.engram.prepare_tokens(
+                        &toks[s], pos[s], 1,
+                        engine.C[0].eng_raw_h + (size_t) s * nc::NC_ENG_TOK_BYTES,
+                        engine.C[0].eng_keep_h + s);
+                    engine.engram.hist.swap(bslots[sl].eng_hist);
+                }
+                engine.engram.hist.swap(saved_hist);
+                for (int c = 0; c < nc::nc_engine::TP; ++c) {
+                    (void) hipSetDevice(qz_dev_of(c));
+                    auto & K = engine.C[c];
+                    (void) hipMemcpyAsync(K.eng_raw_d, engine.C[0].eng_raw_h, (size_t) nb * nc::NC_ENG_TOK_BYTES, hipMemcpyHostToDevice, K.st);
+                    (void) hipMemcpyAsync(K.eng_keep_d, engine.C[0].eng_keep_h, (size_t) nb * sizeof(float), hipMemcpyHostToDevice, K.st);
+                }
+                (void) hipSetDevice(qz_dev_of(0));
+            }
+            engine.run_batch_graph(toks, pos, slots, nb, pred, sync_mtp);
+            for (int s = 0; s < nb; ++s) {
+                L[s]->tpos = L[s]->pos;
+                L[s]->tn = 1;
+                L[s]->pos += 1;
+                L[s]->anchor = pred[s];
+                L[s]->rounds += 1;
+                L[s]->rows += 1;
+                qz_bemit(*L[s], &pred[s], 1);
+            }
+        };
+        ops.leave = [&](qz_bstream & b) {
+            const int s = b.slot;
+            const bool can_park = (seq.npg > 0 && !bslots[s].tab.empty() && b.stop != 2 && b.stop != -1);
+            qz_seq_park(seq, swap_hk, b.r->prompt, b.r->owner, b.rid, b.gen, b.stop, b.stop_id,
+                        can_park, bslots[s].tab,
+                        [this, s](int c, void * host) { engine.batch_slot_blob_d2h(c, s, host); });
+            batch_slot_clear(s);
+        };
+        ops.swap = [&](int a, int b) {
+            std::swap(bslots[a], bslots[b]);
+            engine.batch_swap_slots(a, b);
+        };
+        ops.restore = [&]() {
+            if (seq.npg > 0) engine.bind_ptab(seq.tab);
+        };
+        ops.tag = [&]() { return std::string(sync_mtp ? "batched+mtp_sync" : "batched"); };
+        qz_batch_run(this, rs, n, B, ops, [this]() { return aborted.load() != 0; });
+    }
 
     int generate(const int32_t * prompt, int n_prompt, const int * images, int n_images,
                  int max_new, const int32_t * stop, int n_stop, qz_emit_cb cb, void * user,
@@ -251,17 +482,21 @@ struct nc_ctx final : qz_ctx {
             const bool can_mtp = (mtp_enabled && n_prompt >= 2);
             const bool need_mtp = mtp_enabled;
 
+            if (req_slice == 0) res.y_prev = -1;
+            if (seq.on) {
+                seq.live_rows = (int) prefix.keys.size();
+                qz_seq_begin(seq, prefix, swap_hk, res, pkeys, req_id);
+                qz_seq_enter(seq, prefix, swap_hk, pkeys, n_prompt, owner_req);
+            }
+
+            qz_seq_window win;
+            bool mapped = false;
+            win.init(n_prompt, max_new, nc::NC_MTP_MAX_T + 2, engine.capacity);
+
             int p_start = 0;
             if (!prefix.slots.empty() && (!need_mtp || prefix_has_mtp)) {
-                int common = 0;
-                while (common < (int) prefix.keys.size() && common < n_prompt && prefix.keys[common] == pkeys[common])
-                    ++common;
-                qz_pcache::slot * best = nullptr;
-                for (auto & sn : prefix.slots) {
-                    if (sn.pos <= 0 || sn.pos > common || sn.pos >= n_prompt) continue;
-                    if (!best || sn.pos > best->pos) best = &sn;
-                }
-                if (best) {
+                qz_pcache::slot * best = prefix.match(pkeys, n_prompt);
+                if (best && best->pos > 0) {
                     p_start = best->pos;
                     prefix.forget_past(p_start);
                     prefix.restore(*best);
@@ -277,10 +512,15 @@ struct nc_ctx final : qz_ctx {
                 if (!prefix.slots.empty()) prefix.forget_all();
             }
             if (p_start == 0 || !need_mtp) prefix_has_mtp = need_mtp;
+            if (seq.npg > 0 && !win.map(seq, mapped, p_start)) {
+                fprintf(stderr, "nemochonk: out of KV pages at p_start=%d (wend=%d)\n", p_start, win.wend);
+                return finish(-1);
+            }
 
             // Pin a snapshot right after the system prompt / before the first user turn
             // so multi-turn chats and agent loops reuse the shared system prefix.
             int head_cut = -1;
+            int tail_cut = -1;
             if (!prefix.slots.empty()) {
                 if (sys_end_tok >= 0) {
                     for (int i = 0; i < n_prompt - 1; ++i) {
@@ -294,32 +534,89 @@ struct nc_ctx final : qz_ctx {
                 }
                 if (head_cut < 64) head_cut = -1;
                 if (head_cut >= 64 && head_cut < n_prompt) prefix.head = head_cut;
+                // Also pin a snapshot at the last [/INST] (just before [THINK]) so multi-turn
+                // reasoning chats (which strip [THINK] from prior turns) bind 99.9% of Turn 1!
+                if (inst_end_tok >= 0) {
+                    for (int i = n_prompt - 1; i >= 256; --i) {
+                        if (prompt[i] == inst_end_tok) { tail_cut = i; break; }
+                    }
+                }
+                if (tail_cut <= std::max(head_cut, 0) + 256) tail_cut = -1;
             }
 
             int next_tok = 0;
             const float * const * img_ptrs = n_images > 0 ? img_dev : nullptr;
+            std::vector<float> tick_mtph;
             for (int p0 = p_start; p0 < n_prompt; ) {
-                if (aborted.load()) {
+                const bool ab = aborted.load() || (enter_abort && enter_abort->load());
+                const bool yl = !ab && (cap_slot < 0) && yield_flag.load();
+                if (ab || yl) {
                     if (!prefix.slots.empty() && p0 > 0) {
                         prefix.forget_past(p0);
-                        prefix.keys.assign(pkeys.begin(), pkeys.begin() + p0);
+                        prefix.keys.assign(pkeys.begin(), pkeys.begin() + p0 + 1);
                     } else {
                         prefix.drop();
                     }
+                    if (seq.on) seq.live_rows = (int) prefix.keys.size();
+                    if (yl) {
+                        res.yielded = true;
+                        res.live_ok = false;
+                        return finish(5);
+                    }
                     return finish(2);
                 }
-                int m = std::min(nc::nc_engine::M_MAX, n_prompt - p0);
+                if (batch_tick && p0 > p_start) {
+                    const size_t mb = (size_t) engine.hp.n_embd;
+                    if (need_mtp && engine.C[0].mtp_h) {
+                        tick_mtph.resize(mb);
+                        (void) hipSetDevice(qz_dev_of(0));
+                        (void) hipStreamSynchronize(engine.C[0].st);
+                        (void) hipMemcpy(tick_mtph.data(), engine.C[0].mtp_h, mb * sizeof(float), hipMemcpyDeviceToHost);
+                    }
+                    std::vector<int32_t> saved_eng;
+                    if (engine.engram.enabled) saved_eng.swap(engine.engram.hist);
+                    batch_tick();
+                    if (engine.engram.enabled) saved_eng.swap(engine.engram.hist);
+                    if (need_mtp && engine.C[0].mtp_h && !tick_mtph.empty()) {
+                        for (int c = 0; c < nc::nc_engine::TP; ++c) {
+                            (void) hipSetDevice(qz_dev_of(c));
+                            (void) hipMemcpyAsync(engine.C[c].mtp_h, tick_mtph.data(), mb * sizeof(float), hipMemcpyHostToDevice, engine.C[c].st);
+                        }
+                        (void) hipSetDevice(qz_dev_of(0));
+                    }
+                }
+                int m = std::min(batch_tick ? 1024 : nc::nc_engine::M_MAX, n_prompt - p0);
                 if (head_cut > p0 && head_cut < p0 + m) m = head_cut - p0;
+                if (tail_cut > p0 && tail_cut < p0 + m) m = tail_cut - p0;
                 const bool last = (p0 + m == n_prompt);
                 next_tok = engine.forward_chunk(prompt + p0, m, p0, last, img_ptrs,
                                                 n_images > 0 ? (irow.data() + p0) : nullptr, need_mtp);
                 ++st.prefill_cycles;
                 p0 += m;
-                if (!prefix.slots.empty()) prefix.take(p0);
+                if (!prefix.slots.empty() && !(last && tail_cut > 0)) prefix.take(p0);
             }
             if (!prefix.slots.empty()) prefix.keys = pkeys;
+            if (seq.on) seq.live_rows = (int) prefix.keys.size();
             const auto t1 = std::chrono::steady_clock::now();
             st.prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+
+            // Capture into batch slot if entered from decode_batch (core/batch.h)
+            if (cap_slot >= 0) {
+                const int last_lp = std::min(n_prompt, engine.capacity - 1) >> 6;
+                batch_slot_clear(cap_slot);
+                bslots[cap_slot].tab.assign(engine.n_kv_pages, -1);
+                for (int lp = 0; lp <= last_lp; ++lp) {
+                    const int ph = seq.tab[lp];
+                    bslots[cap_slot].tab[lp] = ph;
+                    if (ph >= 0) seq.ref[ph]++;
+                }
+                engine.batch_copy_live_to_slot(cap_slot, bslots[cap_slot].tab);
+                if (engine.engram.enabled) bslots[cap_slot].eng_hist = engine.engram.hist;
+                cap_tok = next_tok;
+                cap_pos = n_prompt;
+                cap_ok = true;
+                return finish(0);
+            }
 
             int why = 0;
             const bool gap_adaptive = (engine.mtp_draft_gap() > 0.0f || engine.mtp_draft_cump() > 0.0f);
@@ -340,6 +637,8 @@ struct nc_ctx final : qz_ctx {
             int32_t cur_tok = next_tok;
             while (why == 0 && st.n_gen < max_new) {
                 if (aborted.load()) { why = 2; break; }
+                if (yield_flag.load()) { why = 5; break; }
+                if (seq.npg > 0 && !win.grow(seq, cur_pos, nc::NC_MTP_MAX_T + 2)) { why = 5; break; }
                 const int rem = max_new - st.n_gen;
                 const int max_k_ctx = engine.capacity - cur_pos - 2;
                 if (mtp_auto && gap_adaptive) cur_mtp_k = (cur_pos >= 8192) ? 2 : auto_k_hi;
@@ -382,7 +681,7 @@ struct nc_ctx final : qz_ctx {
                     }
                 } else {
                     const int32_t tok = cur_tok;
-                    cur_tok = engine.forward_chunk(&tok, 1, cur_pos, true, nullptr, nullptr, false);
+                    cur_tok = engine.forward_chunk(&tok, 1, cur_pos, true, nullptr, nullptr, need_mtp);
                     if (!prefix.slots.empty()) prefix.keys.push_back((uint32_t) tok);
                     ++cur_pos;
                     ++st.decode_cycles;
@@ -392,15 +691,33 @@ struct nc_ctx final : qz_ctx {
                     if (cb && !cb(user, &cur_tok, 1)) { why = 3; break; }
                 }
             }
+            auto commit_tail = [&]() -> bool {
+                if (prefix.slots.empty() || max_new == 0) return false;
+                if (cur_pos < engine.capacity) {
+                    prefix.keys.push_back((uint64_t) (uint32_t) cur_tok);
+                    prefix.take(cur_pos);
+                    return true;
+                }
+                return false;
+            };
             if (!prefix.slots.empty()) {
-                if (why == 2) prefix.drop();
-                else if (cur_pos > n_prompt) prefix.take(cur_pos);
+                if (why == 5) {
+                    qz_seq_yield(prefix, res, commit_tail);
+                } else if (why == 0 || why == 1) {
+                    res.live_ok = commit_tail();
+                } else {
+                    res.live_ok = false;
+                    if (!seq.on && why == 2) prefix.drop();
+                }
+                if (seq.on) seq.live_rows = (int) prefix.keys.size();
             }
             const auto t2 = std::chrono::steady_clock::now();
             st.decode_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();
             return finish(why);
         } catch (const nc::nc_error &) {
+            res.live_ok = false;
             prefix.drop();
+            if (seq.on) seq.live_rows = 0;
             return finish(-1);
         }
     }
@@ -421,7 +738,8 @@ qz_ctx * qz_nemochonk_create(const char * path, const qz_create_opts & o) {
                     if (!piece) continue;
                     if (ctx->sys_end_tok < 0 && strcmp(piece, "[/SYSTEM_PROMPT]") == 0) ctx->sys_end_tok = (int) id;
                     else if (ctx->inst_tok < 0 && strcmp(piece, "[INST]") == 0) ctx->inst_tok = (int) id;
-                    if (ctx->sys_end_tok >= 0 && ctx->inst_tok >= 0) break;
+                    else if (ctx->inst_end_tok < 0 && strcmp(piece, "[/INST]") == 0) ctx->inst_end_tok = (int) id;
+                    if (ctx->sys_end_tok >= 0 && ctx->inst_tok >= 0 && ctx->inst_end_tok >= 0) break;
                 }
             }
         }

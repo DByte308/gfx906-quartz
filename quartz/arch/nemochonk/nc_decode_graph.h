@@ -2733,7 +2733,8 @@ __global__ __launch_bounds__(256, 4) void k_nc_dec_dsa_score_m1(
         uint32_t * __restrict__ g_hist,     // [4096] pre-zeroed coarse histogram
         const int32_t * __restrict__ p0_d,
         int pos_off = 0,
-        int kv_rank = 0, int kv_tp = 1) {
+        int kv_rank = 0, int kv_tp = 1,
+        const int32_t * __restrict__ ptab = nullptr) {
     const int gpos = *p0_d + pos_off;
     const int pos = (kv_tp > 1) ? ((gpos >= kv_rank) ? ((gpos - kv_rank) / kv_tp) : -1) : gpos;
     const int tid = threadIdx.x, lane = tid & 63, sub = lane & 7;
@@ -2759,8 +2760,9 @@ __global__ __launch_bounds__(256, 4) void k_nc_dec_dsa_score_m1(
                           nc_dg_pack4_i8(v2, id), nc_dg_pack4_i8(v3, id));
     }
     for (int p = k_id; p <= pos; p += n_keys) {
-        const int4 kv = ((const int4 *) (ikc_q8 + (size_t) p * 128))[sub];
-        const float ksc = ikc_qs[p];
+        const int pp = nc_kv_phys(ptab, p, kv_tp);
+        const int4 kv = ((const int4 *) (ikc_q8 + (size_t) pp * 128))[sub];
+        const float ksc = ikc_qs[pp];
         int32_t d0 = nc_dg_sdot4_16(qv[0], kv);
         int32_t d1 = nc_dg_sdot4_16(qv[1], kv);
         int32_t d2 = nc_dg_sdot4_16(qv[2], kv);
@@ -2905,7 +2907,8 @@ __global__ __launch_bounds__(256, 4) void k_nc_dec_mqa_splitk_part(
         const int32_t * __restrict__ p0_d,
         int top_k,
         int pos_off = 0,
-        int kv_rank = 0, int kv_tp = 1) {
+        int kv_rank = 0, int kv_tp = 1,
+        const int32_t * __restrict__ ptab = nullptr) {
     __shared__ float sm[4], sl[4], sa[4][4][64];
     const int h = blockIdx.x, s = blockIdx.y;
     const int tid = threadIdx.x, wave = tid >> 6, lane = tid & 63;
@@ -2934,9 +2937,10 @@ __global__ __launch_bounds__(256, 4) void k_nc_dec_mqa_splitk_part(
         i_cur += 4;
     }
     if (t_cur >= 0) {
-        int32_t kp_cur = ((const int32_t *) (kc_q8 + (size_t) t_cur * 256))[lane];
-        uint32_t vp_cur = (uint32_t) ((const int32_t *) (vc_q8 + (size_t) t_cur * 256))[lane];
-        float ks_cur = kc_qs[t_cur], vs_cur = vc_qs[t_cur];
+        const int p_cur = nc_kv_phys(ptab, t_cur, kv_tp);
+        int32_t kp_cur = ((const int32_t *) (kc_q8 + (size_t) p_cur * 256))[lane];
+        uint32_t vp_cur = (uint32_t) ((const int32_t *) (vc_q8 + (size_t) p_cur * 256))[lane];
+        float ks_cur = kc_qs[p_cur], vs_cur = vc_qs[p_cur];
         for (;;) {
             int i_nxt = i_cur + 4;
             int t_nxt = -1;
@@ -2947,9 +2951,10 @@ __global__ __launch_bounds__(256, 4) void k_nc_dec_mqa_splitk_part(
             }
             int32_t kp_nxt = 0; uint32_t vp_nxt = 0; float ks_nxt = 0.0f, vs_nxt = 0.0f;
             if (t_nxt >= 0) {
-                kp_nxt = ((const int32_t *) (kc_q8 + (size_t) t_nxt * 256))[lane];
-                vp_nxt = (uint32_t) ((const int32_t *) (vc_q8 + (size_t) t_nxt * 256))[lane];
-                ks_nxt = kc_qs[t_nxt]; vs_nxt = vc_qs[t_nxt];
+                const int p_nxt = nc_kv_phys(ptab, t_nxt, kv_tp);
+                kp_nxt = ((const int32_t *) (kc_q8 + (size_t) p_nxt * 256))[lane];
+                vp_nxt = (uint32_t) ((const int32_t *) (vc_q8 + (size_t) p_nxt * 256))[lane];
+                ks_nxt = kc_qs[p_nxt]; vs_nxt = vc_qs[p_nxt];
             }
             int32_t idot = __builtin_amdgcn_sdot4(q_pack, kp_cur, 0, false);
             #pragma unroll
@@ -3184,10 +3189,12 @@ __global__ __launch_bounds__(256, 2) void k_nc_dec_mqa_fused_q8(
         int8_t * __restrict__ kc_q8 = nullptr,
         float * __restrict__ kc_qs = nullptr,
         int8_t * __restrict__ vc_q8 = nullptr,
-        float * __restrict__ vc_qs = nullptr) {
+        float * __restrict__ vc_qs = nullptr,
+        const int32_t * __restrict__ ptab = nullptr) {
     __shared__ float sm[4], sl[4], sa[4][4][64];
     const int h = blockIdx.x, tid = threadIdx.x, wave = tid >> 6, lane = tid & 63;
     const int pos = *p0_d;
+    const int ppos = nc_kv_phys(ptab, pos, 1);
     float k0 = 0.0f, k1 = 0.0f, k2 = 0.0f, k3 = 0.0f;
     float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
     if (!dsa_sel && wave == 0) {
@@ -3195,8 +3202,8 @@ __global__ __launch_bounds__(256, 2) void k_nc_dec_mqa_fused_q8(
         v0 = V_cur[lane +   0]; v1 = V_cur[lane +  64]; v2 = V_cur[lane + 128]; v3 = V_cur[lane + 192];
         if (h == 0) {
             if (kc && vc) {
-                __half * kdst = kc + (size_t) pos * 256;
-                __half * vdst = vc + (size_t) pos * 256;
+                __half * kdst = kc + (size_t) ppos * 256;
+                __half * vdst = vc + (size_t) ppos * 256;
                 kdst[lane +   0] = __float2half_rn(k0); kdst[lane +  64] = __float2half_rn(k1);
                 kdst[lane + 128] = __float2half_rn(k2); kdst[lane + 192] = __float2half_rn(k3);
                 vdst[lane +   0] = __float2half_rn(v0); vdst[lane +  64] = __float2half_rn(v1);
@@ -3213,18 +3220,18 @@ __global__ __launch_bounds__(256, 2) void k_nc_dec_mqa_fused_q8(
                 const float idk = amk > 0.0f ? (127.0f / amk) : 0.0f;
                 const float idv = amv > 0.0f ? (127.0f / amv) : 0.0f;
                 auto cl = [](float x) -> int8_t { int i = __float2int_rn(x); return (int8_t)(i < -127 ? -127 : (i > 127 ? 127 : i)); };
-                int8_t * kq = kc_q8 + (size_t) pos * 256;
-                int8_t * vq = vc_q8 + (size_t) pos * 256;
+                int8_t * kq = kc_q8 + (size_t) ppos * 256;
+                int8_t * vq = vc_q8 + (size_t) ppos * 256;
                 kq[lane +   0] = cl(k0 * idk); kq[lane +  64] = cl(k1 * idk); kq[lane + 128] = cl(k2 * idk); kq[lane + 192] = cl(k3 * idk);
                 vq[lane +   0] = cl(v0 * idv); vq[lane +  64] = cl(v1 * idv); vq[lane + 128] = cl(v2 * idv); vq[lane + 192] = cl(v3 * idv);
-                if (lane == 0) { kc_qs[pos] = amk / 127.0f; vc_qs[pos] = amv / 127.0f; }
+                if (lane == 0) { kc_qs[ppos] = amk / 127.0f; vc_qs[ppos] = amv / 127.0f; }
             }
             if (ikc && idx_k && idx_k_norm) {
                 const float ik0 = idx_k[lane], ik1 = idx_k[lane + 64];
                 const float mu = nc_wsum64(ik0 + ik1) * (1.0f / 128.0f);
                 const float d0 = ik0 - mu, d1 = ik1 - mu;
                 const float inv = rsqrtf(nc_wsum64(d0 * d0 + d1 * d1) * (1.0f / 128.0f) + ln_eps);
-                __half * idst = ikc + (size_t) pos * 128;
+                __half * idst = ikc + (size_t) ppos * 128;
                 const float nv0 = d0 * inv * idx_k_norm[lane]      + (idx_k_norm_b ? idx_k_norm_b[lane]      : 0.0f);
                 const float nv1 = d1 * inv * idx_k_norm[lane + 64] + (idx_k_norm_b ? idx_k_norm_b[lane + 64] : 0.0f);
                 idst[lane]      = __float2half_rn(nv0);
@@ -3237,9 +3244,9 @@ __global__ __launch_bounds__(256, 2) void k_nc_dec_mqa_fused_q8(
                     const float sc = am / 127.0f, id = am > 0.0f ? (127.0f / am) : 0.0f;
                     int i0 = __float2int_rn(nv0 * id); i0 = i0 < -127 ? -127 : (i0 > 127 ? 127 : i0);
                     int i1 = __float2int_rn(nv1 * id); i1 = i1 < -127 ? -127 : (i1 > 127 ? 127 : i1);
-                    ikc_q8[(size_t) pos * 128 + lane]      = (int8_t) i0;
-                    ikc_q8[(size_t) pos * 128 + lane + 64] = (int8_t) i1;
-                    if (lane == 0) ikc_qs[pos] = sc;
+                    ikc_q8[(size_t) ppos * 128 + lane]      = (int8_t) i0;
+                    ikc_q8[(size_t) ppos * 128 + lane + 64] = (int8_t) i1;
+                    if (lane == 0) ikc_qs[ppos] = sc;
                 }
             }
         }
@@ -3279,17 +3286,18 @@ __global__ __launch_bounds__(256, 2) void k_nc_dec_mqa_fused_q8(
             const float q_id = am > 0.0f ? (127.0f / am) : 0.0f;
             const int32_t q_pack = nc_dg_pack4_i8(qv, q_id);
             for (int t = wave; t < pos; t += 4) {
-                const int32_t kp = ((const int32_t *) (kc_q8 + (size_t) t * 256))[lane];
+                const int pt = nc_kv_phys(ptab, t, 1);
+                const int32_t kp = ((const int32_t *) (kc_q8 + (size_t) pt * 256))[lane];
                 int32_t idot = __builtin_amdgcn_sdot4(q_pack, kp, 0, false);
                 #pragma unroll
                 for (int off = 1; off < 64; off <<= 1) idot += __shfl_xor(idot, off, 64);
-                const float dot = (float) idot * (q_sc * kc_qs[t]);
+                const float dot = (float) idot * (q_sc * kc_qs[pt]);
                 const float m_new = fmaxf(m_max, dot);
                 const float alpha = exp2f(m_max - m_new);
                 const float w     = exp2f(dot - m_new);
                 l_sum = l_sum * alpha + w;
-                const float wv = w * vc_qs[t];
-                const uint32_t vp = (uint32_t) ((const int32_t *) (vc_q8 + (size_t) t * 256))[lane];
+                const float wv = w * vc_qs[pt];
+                const uint32_t vp = (uint32_t) ((const int32_t *) (vc_q8 + (size_t) pt * 256))[lane];
                 a0 = __builtin_fmaf(wv, (float)(int8_t)(vp & 0xFFu), a0 * alpha);
                 a1 = __builtin_fmaf(wv, (float)(int8_t)((vp >> 8) & 0xFFu), a1 * alpha);
                 a2 = __builtin_fmaf(wv, (float)(int8_t)((vp >> 16) & 0xFFu), a2 * alpha);

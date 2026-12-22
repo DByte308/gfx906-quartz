@@ -2721,6 +2721,25 @@ __global__ void __launch_bounds__(256) k_nc_gdp_out_norm_q8_row(
 
 // ---- MQA NoPE Attention + DSA Lightning Indexer ----
 
+// Map local KV index `p_loc` through optional 64-position page table `ptab` (16 local slots/page when kv_tp==4).
+__device__ __forceinline__ int nc_kv_phys(const int32_t * __restrict__ ptab, int p_loc, int kv_tp = 1) {
+    if (!ptab) return p_loc;
+    return (kv_tp == 4) ? ((ptab[p_loc >> 4] << 4) | (p_loc & 15))
+                        : ((ptab[p_loc >> 6] << 6) | (p_loc & 63));
+}
+
+// Gather paged FP16 ikc[n_vis_loc][128] into contiguous buffer for rocBLAS prefill DSA when ptab is non-identity.
+// Grid: <<<n_vis_loc, 64>>>
+__global__ void __launch_bounds__(64) k_nc_ikc_gather_f16(
+        const __half * __restrict__ src, const int32_t * __restrict__ ptab,
+        __half * __restrict__ dst, int n_vis_loc, int kv_tp) {
+    const int p = blockIdx.x;
+    if (p >= n_vis_loc) return;
+    const int pp = nc_kv_phys(ptab, p, kv_tp);
+    const int lane = threadIdx.x;
+    ((uint32_t *) (dst + (size_t) p * 128))[lane] = ((const uint32_t *) (src + (size_t) pp * 128))[lane];
+}
+
 // Store K[m][HD], V[m][HD], IK[m][idx_d] as FP16 (+ optional Q8 ikc_q8/ikc_qs and kc_q8/vc_q8 for fast sdot4!)
 __global__ void k_nc_kv_store(const float * __restrict__ K,
                               const float * __restrict__ V,
@@ -2735,13 +2754,14 @@ __global__ void k_nc_kv_store(const float * __restrict__ K,
                               float * __restrict__ kc_qs = nullptr,
                               int8_t * __restrict__ vc_q8 = nullptr,
                               float * __restrict__ vc_qs = nullptr,
-                              int kv_rank = 0, int kv_tp = 1) {
+                              int kv_rank = 0, int kv_tp = 1,
+                              const int32_t * __restrict__ ptab = nullptr) {
     __shared__ float s_amk[4], s_amv[4], s_ami[2];
     const int row = blockIdx.x;
     if (row >= m) return;
     const int gp = (p0_d ? *p0_d : p0) + row;
     if (kv_tp > 1 && (gp % kv_tp) != kv_rank) return;
-    const int p = (kv_tp > 1) ? (gp / kv_tp) : gp;
+    const int p = nc_kv_phys(ptab, (kv_tp > 1) ? (gp / kv_tp) : gp, kv_tp);
     const int tid = threadIdx.x;
     if (kc_q8 && kc_qs && vc_q8 && vc_qs && HD == 256 && blockDim.x == 256) {
         const float kv = K[(size_t) row * 256 + tid];
@@ -2843,7 +2863,8 @@ __global__ void __launch_bounds__(256, 3) k_nc_dsa_score_pf16(
         const float * __restrict__ iw,   // [m][4] (already scaled by 1/sqrt(512))
         const __half * __restrict__ ikc, // [max_ctx][128]
         float * __restrict__ scores,     // [m][stride]
-        int p0, int stride, int m) {
+        int p0, int stride, int m,
+        const int32_t * __restrict__ ptab = nullptr) {
     __shared__ __half2 s_Q[16][4][64];   // 16 KB: pairs (d, d+64) for coalesced lane access
     __shared__ float   s_W[16][4];
     const int tid = threadIdx.x, wave = tid >> 6, lane = tid & 63;
@@ -2861,7 +2882,8 @@ __global__ void __launch_bounds__(256, 3) k_nc_dsa_score_pf16(
     if (tid < nq * 4) s_W[tid >> 2][tid & 3] = iw[(size_t) q0 * 4 + tid];
     __syncthreads();
     if (p > p0 + q0 + nq - 1) return;
-    const __half * kp = ikc + (size_t) p * 128;
+    const int pp = nc_kv_phys(ptab, p, 1);
+    const __half * kp = ikc + (size_t) pp * 128;
     const float k0 = __half2float(kp[lane]);
     const float k1 = __half2float(kp[lane + 64]);
     for (int r = 0; r < nq; ++r) {
@@ -3002,7 +3024,8 @@ __global__ void __launch_bounds__(256, 3) k_nc_mqa_attn_sparse4(
         const float * __restrict__ vc_qs,   // [max_ctx]
         const int32_t * __restrict__ sel,   // [m][top_k]
         float * __restrict__ out,           // [m][h_loc][256]
-        int p0, int top_k, int m, int h_loc = 4) {
+        int p0, int top_k, int m, int h_loc = 4,
+        const int32_t * __restrict__ ptab = nullptr) {
     __shared__ int32_t s_K[2][16][64];      // 8 KB double-buffered
     __shared__ int32_t s_V[2][16][64];      // 8 KB double-buffered
     __shared__ float   s_ks[2][16], s_vs[2][16];
@@ -3037,7 +3060,7 @@ __global__ void __launch_bounds__(256, 3) k_nc_mqa_attn_sparse4(
     {
         const int nb0 = (16 <= n_it) ? 16 : n_it;
         if (r < nb0) {
-            const int p = sparse ? srow[r] : r;
+            const int p = nc_kv_phys(ptab, sparse ? srow[r] : r, 1);
             ((uint4 *) s_K[0][r])[c] = ((const uint4 *) (kc_q8 + (size_t) p * 256))[c];
             ((uint4 *) s_V[0][r])[c] = ((const uint4 *) (vc_q8 + (size_t) p * 256))[c];
             if (c == 0) { s_ks[0][r] = kc_qs[p]; s_vs[0][r] = vc_qs[p]; }
@@ -3054,7 +3077,7 @@ __global__ void __launch_bounds__(256, 3) k_nc_mqa_attn_sparse4(
         uint4 pk = make_uint4(0,0,0,0), pv = make_uint4(0,0,0,0);
         float pks = 0.0f, pvs = 0.0f;
         if (r < nb_nxt) {
-            const int pn = sparse ? srow[b_nxt + r] : (b_nxt + r);
+            const int pn = nc_kv_phys(ptab, sparse ? srow[b_nxt + r] : (b_nxt + r), 1);
             pk = ((const uint4 *) (kc_q8 + (size_t) pn * 256))[c];
             pv = ((const uint4 *) (vc_q8 + (size_t) pn * 256))[c];
             if (c == 0) { pks = kc_qs[pn]; pvs = vc_qs[pn]; }
@@ -3104,7 +3127,8 @@ __global__ void __launch_bounds__(256, 4) k_nc_mqa_attn_dense4_q8(
         const int8_t * __restrict__ vc_q8,  // [max_ctx][256]
         const float * __restrict__ vc_qs,   // [max_ctx]
         float * __restrict__ out,           // [m][h_loc][256]
-        int p0, int m, int h_loc = 4) {
+        int p0, int m, int h_loc = 4,
+        const int32_t * __restrict__ ptab = nullptr) {
     __shared__ int32_t s_K[16][64];         // 4 KB
     __shared__ int32_t s_V[16][64];         // 4 KB
     __shared__ float   s_ks[16], s_vs[16];
@@ -3144,7 +3168,7 @@ __global__ void __launch_bounds__(256, 4) k_nc_mqa_attn_dense4_q8(
     for (int p_base = 0; p_base < max_vis; p_base += 16) {
         const int n_kv = min(16, max_vis - p_base);
         if (r < n_kv) {
-            const int p = p_base + r;
+            const int p = nc_kv_phys(ptab, p_base + r, 1);
             ((uint4 *) s_K[r])[c] = ((const uint4 *) (kc_q8 + (size_t) p * 256))[c];
             ((uint4 *) s_V[r])[c] = ((const uint4 *) (vc_q8 + (size_t) p * 256))[c];
             if (c == 0) { s_ks[r] = kc_qs[p]; s_vs[r] = vc_qs[p]; }
@@ -3254,7 +3278,8 @@ __global__ void __launch_bounds__(256, 2) k_nc_mqa_attn_sp16_q8(
         float * __restrict__ dst1,          // card 1 sp_oml_pf
         float * __restrict__ dst2,          // card 2 sp_oml_pf
         float * __restrict__ dst3,          // card 3 sp_oml_pf
-        int p0, int top_k_loc, int len, int kv_rank, int kv_tp) {
+        int p0, int top_k_loc, int len, int kv_rank, int kv_tp,
+        const int32_t * __restrict__ ptab = nullptr) {
     __shared__ int32_t s_K[2][16][64];      // 8 KB double-buffered
     __shared__ int32_t s_V[2][16][64];      // 8 KB double-buffered
     __shared__ float   s_ks[2][16], s_vs[2][16];
@@ -3300,7 +3325,7 @@ __global__ void __launch_bounds__(256, 2) k_nc_mqa_attn_sp16_q8(
     {
         const int nb0 = (16 <= n_it) ? 16 : n_it;
         if (r < nb0) {
-            const int p = sparse ? srow[r] : r;
+            const int p = nc_kv_phys(ptab, sparse ? srow[r] : r, kv_tp);
             ((uint4 *) s_K[0][r])[c] = ((const uint4 *) (kc_q8 + (size_t) p * 256))[c];
             ((uint4 *) s_V[0][r])[c] = ((const uint4 *) (vc_q8 + (size_t) p * 256))[c];
             if (c == 0) { s_ks[0][r] = kc_qs[p]; s_vs[0][r] = vc_qs[p]; }
@@ -3316,7 +3341,7 @@ __global__ void __launch_bounds__(256, 2) k_nc_mqa_attn_sp16_q8(
         uint4 pk = make_uint4(0,0,0,0), pv = make_uint4(0,0,0,0);
         float pks = 0.0f, pvs = 0.0f;
         if (r < nb_nxt) {
-            const int pn = sparse ? srow[b_nxt + r] : (b_nxt + r);
+            const int pn = nc_kv_phys(ptab, sparse ? srow[b_nxt + r] : (b_nxt + r), kv_tp);
             pk = ((const uint4 *) (kc_q8 + (size_t) pn * 256))[c];
             pv = ((const uint4 *) (vc_q8 + (size_t) pn * 256))[c];
             if (c == 0) { pks = kc_qs[pn]; pvs = vc_qs[pn]; }
@@ -3513,7 +3538,8 @@ __global__ void __launch_bounds__(64) k_nc_mqa_attn(
         const int8_t * __restrict__ kc_q8 = nullptr,
         const float * __restrict__ kc_qs = nullptr,
         const int8_t * __restrict__ vc_q8 = nullptr,
-        const float * __restrict__ vc_qs = nullptr) {
+        const float * __restrict__ vc_qs = nullptr,
+        const int32_t * __restrict__ ptab = nullptr) {
     const int row = blockIdx.y;
     const int h = blockIdx.x;
     const int lane = threadIdx.x; // 0..63 -> handles 4 dims: lane, lane+64, lane+128, lane+192
@@ -3549,7 +3575,7 @@ __global__ void __launch_bounds__(64) k_nc_mqa_attn(
         const int32_t q_pack = (int32_t) (((uint32_t)(uint8_t)(int8_t)i0) | (((uint32_t)(uint8_t)(int8_t)i1) << 8) |
                                           (((uint32_t)(uint8_t)(int8_t)i2) << 16) | (((uint32_t)(uint8_t)(int8_t)i3) << 24));
         for (int i = 0; i < n_it; ++i) {
-            const int p = sparse ? srow[i] : i;
+            const int p = nc_kv_phys(ptab, sparse ? srow[i] : i, 1);
             const int32_t kp = ((const int32_t *) (kc_q8 + (size_t) p * 256))[lane];
             int32_t idot = __builtin_amdgcn_sdot4(q_pack, kp, 0, false);
             #pragma unroll
