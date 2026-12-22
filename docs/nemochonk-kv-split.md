@@ -1,10 +1,8 @@
 # NemoChonk: splitting the KV cache across tensor-parallel cards
 
-Status: **not implemented.** Steps 1 and 2 below are done in quartz's own engine
-(`quartz/arch/mistral5/`); the split itself (steps 3 and 4) is still open and listed in stage 10
-of [mistral5-plan.md](mistral5-plan.md). These notes began as a review of PR #48 (`refs/pr/48`,
-`576d6fd`), revised after a read-only review by the Codex session from the mxfp4-mi50 work. The
-PR #48 line references are kept as history: quartz did not adopt the PR's engine.
+Status: **steps 1 to 3 done** in quartz's own engine (`quartz/arch/mistral5/`), TP2 only. TP4 still
+replicates the cache. Step 4 (index keys) is open. These notes began as a review of PR #48
+(`refs/pr/48`, `576d6fd`); its line references are history, since quartz did not adopt its engine.
 
 ## The model's attention, in brief
 
@@ -16,15 +14,15 @@ PR #48 line references are kept as history: quartz did not adopt the PR's engine
 - Indexer (sparse attention selection): 4 heads, dimension 128, with its own key cache, 1 key per
   token per layer. It picks the **top 2,048** positions per query; attention reads only those.
   While the context is at most 2,048, attention is dense and the indexer is skipped.
-- Cache per position per card, FP16: 8 × (256 K + 256 V) × 2 B = 8 KiB of K/V and
+- Cache per position, FP16: 8 × (256 K + 256 V) × 2 B = 8 KiB of K/V and
   8 × 128 × 2 B = 2 KiB of index keys, 10 KiB in all; **11.25 KiB with the MTP layer**.
 
 ## Where quartz stands
 
-- **Every card holds the whole cache.** K, V and index keys for all positions live in core's page
-  pool (64-row pages, identical page tables on both cards). Only the Q heads are split.
-- **Capacity:** 536,576 positions with MTP (default 499,712), 695,296 without (default 640,000).
-  With MTP the cache is 11.25 KiB per position per card, about 5.4 GiB at 499,712 positions.
+- **K/V are split, index keys are not.** Position p's K/V row is on card `p % 2`; index keys are on
+  both. Everything lives in core's page pool (64-row pages, identical page tables on both cards).
+- **Capacity:** 867,328 positions with MTP (default 805,888; before the split 536,576), and the full
+  1,048,576 without (before: 695,296). A position costs 6,912 bytes per card with MTP, 6,144 without.
 - **Score scratch is tiled** (step 1): 16 MiB per card (step 04d).
 - **Top-k is deterministic** (step 2): full-key radix select, ties go to the lower position
   (step 04d). Decode merges the two cards' candidates with a grid-wide radix merge (ISA round 5).
@@ -48,28 +46,52 @@ Every card must reach the same selection before any split. PR #48's selectors re
 upper 24 bits of the key and filled ties with atomics, so tie order varied between runs. Quartz
 selects on the full key, and the lower position wins ties.
 
-### Step 3: split K/V by page; keep index keys on every card. Open
-Recommended intermediate design:
-- **K/V split by page**, round-robin (page p → card p % TP). Pages keep memory access
-  contiguous; round-robin keeps the cards balanced as the context grows. Quartz's pages are 64
-  rows already.
-- **Index keys stay on every card** for now. Every card computes the same global top-2,048 as
-  today, filters the selected positions down to the pages it owns, and attends over those.
-- **Partial-softmax merge across cards** (flash-decoding): `m = max_c m_c`,
-  `o = Σ exp(m_c − m)·o_c / Σ exp(m_c − m)·l_c`. Round 6's split-K attention already produces
-  `(max, sum, numerator[256])` partials per split; the merge extends its fixed-order combine across
-  the two cards.
-- **Writes:** the K/V projections are small. Every card computes K/V for the new rows and only
-  the owner stores them. MTP rollback stays a position reset, because the owner is a function of
-  the position.
-- **Q heads:** each card needs all 16 for its pages. Replicate `wq` or all-gather q
-  (16 × 256 floats per token).
-- **Traffic:** decode partials are tiny. Prefill is about 34 MB per layer per 2,048-row chunk;
-  measure over P2P.
-- **Balance:** the selected positions are not spread evenly across cards. This is bounded in
-  decode (at most 2,048); watch long-context prefill.
-- **Gain:** K/V is 9 of the 11.25 KiB, so a TP2 split saves about 4.5 KiB per position per card,
-  about 2.1 GiB at 499,712 positions: the same cache memory would hold about 1.67× the positions.
+### Step 3: split K/V, keep index keys on every card. **Done** (2026-12-22)
+
+- **Ownership by row, not page.** The first plan was page p → card p % TP. With `position % 2`, every
+  64-row page has 32 K/V rows on each card, so page tables, copy-on-write, host parking and the
+  prefix store did not change, and a cluster of selected neighbours is shared evenly.
+- **Query heads:** `attn_q.weight` of the MQA layers is on both cards (57 MiB more per card). Each card
+  scores all 16 heads against its own rows and keeps the projection order it had for the output.
+- **Merge:** each head gives `(maximum, sum, numerator[256])` per card, not normalized. The card that
+  owns the head joins the two with rank 0 first. A card without visible rows has weight zero.
+- **Decode** (`cycle_grid::attention`): each block compacts the ascending selection to its own rows in
+  LDS, and splits of 64 keys cut that list. Splits depend on the row alone, not on the verify width
+  or grid. The peer's heads go out with one flag per head, so there is no extra grid barrier, only
+  one more exchange ticket per MQA layer.
+- **Prefill:** `dsa_own_rows` compacts the selection, the attention kernels write the peer's heads
+  straight into its inbox, and `dsa_join` merges once per chunk (about 17 MB per layer per direction).
+- **R1** follows the same split and merge. The two-pass diagnostic tap needs all keys on one card and
+  is only written on TP4.
+
+**Cost at 16K, 110 W, MTP on:**
+
+| | Before | Split |
+|---|---:|---:|
+| Greedy round | 10.41 ms | 10.62 ms |
+| Sampled round | 10.48 ms | 10.65 ms |
+| Prefill | 2,064 tok/s | 2,027 tok/s |
+
+**Exactness:** MTP on = off, host = P2P and prefix resume = recompute, greedy and sampled, at 29 / 2,040 /
+4,080 / 16,384. Strict `QZ_M5_MSCHK` at 29, 2,040 (across the dense switch) and 16,384.
+`QZ_M5_DSA_MODE=check` at 4,080. NextN seed 72/72.
+
+**Quality.** Output is not bit-equal to the previous build, since sums run in another order. The gate
+as saved (control: one decode-only sum reversed) **fails**: mean KL 1.77× / 4.36× / 2.39× control at
+2K / 16K / 54K. That control never changes prefill, so it leaves every cached row and GDP state
+untouched. A second control, the frozen build with the same expert sum reversed in prefill as well,
+fails the saved gate too (1.77× / 1.64× / 2.11×). Against that control:
+
+| Length | Mean KL | p99 KL | Top-1 miss | Router miss | Index miss | dNLL |
+|---:|---:|---:|---:|---:|---:|---:|
+| 2,048 | 1.00× | 0.99× | 0.96× | 1.06× | 1.04× | +0.0029 ± 0.0030 |
+| 16,384 | **2.66×** | 1.06× | 0.95× | 1.00× | 1.00× | +0.0042 ± 0.0038 |
+| 54,000 | 1.13× | 0.79× | 1.36× | 1.05× | 1.03× | −0.0009 ± 0.0036 |
+
+The 16K mean is over the 1.5× limit because of one token of 1,024 (text 3, step 230, KL 2.8), where the
+frozen build itself gives its first choice 50%. Without it the mean is 1.61e-3, against 1.52e-3 and
+1.56e-3 for two prefill controls. The split build with one more harmless reordering gives 1.70e-3 with
+all tokens. On the first attention layer, keys, selection and the last row's output equal the old build's.
 
 ### Step 4 (later): split the index keys too. Open
 Only if the remaining copy matters (2.25 KiB per position per card with MTP). Scoring is already
@@ -88,9 +110,9 @@ The decode and prefill candidate merges exist (ISA rounds 4 and 5).
 ## Other constraints
 
 - **MTP cache:** quartz's draft layer has its own K/V and index cache (the 9th, step 07a). The
-  split must cover it too.
+  split covers it too.
 - **Prefix cache and sequence store:** snapshots hold the recurrent state, conv state, WY pending
-  rows and the MTP slot; K/V stays in the page pool. Fixed ownership by page keeps that model.
+  rows and the MTP slot; K/V stays in the page pool. Fixed ownership by position keeps that model.
 - **Q8_0 cache:** halves K/V and index bytes. Independent of the split. Opt-in only, with indexer
   overlap, logit drift and long-range retrieval measured first (SYNC "KV cache capacity").
 
@@ -107,7 +129,4 @@ The decode and prefill candidate merges exist (ISA rounds 4 and 5).
 
 ## Open questions
 
-1. Replicate `wq` or all-gather q?
-2. Is about 1.67× the context worth the cross-card merge per attention layer in decode? Measure the
-   exchange cost against round 6's attention time first.
-3. FP16 or opt-in Q8_0 cache?
+1. FP16 or opt-in Q8_0 cache?

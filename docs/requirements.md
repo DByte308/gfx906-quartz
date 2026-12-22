@@ -81,13 +81,14 @@ size plus 1 GB per card, so a 262,144-token start may need a smaller context.
 
 **NemoChonk-Nano-95B-A7B**, per card: 26.4 GB of weights (27.3 GB with the MTP
 block, the default), the K/V and indexer keys of the 8 attention layers (and the
-MTP block's): 10,240 bytes per position without MTP, 11,520 with it, so 5.8 GB at
-the default 499,712 positions (6.6 GB at 640,000 without MTP), and one 0.54 GB
+MTP block's), and one 0.54 GB
 workspace that the prefill stages and decode share. The two cards hold the same
-amounts. The token embedding (0.86 GB, Q8_0) is one copy in pinned host RAM for
-both cards, and the prefix checkpoints take about 0.14 GB per card more. The
-start computes the largest context that fits (695,296 positions without MTP,
-536,576 with it on 32 GB cards) and refuses a larger `--max-ctx`.
+amounts. K/V rows alternate between the two cards by position and the indexer keys
+are on both: 6,144 bytes per position per card without MTP, 6,912 with it, so
+5.6 GB at the default 805,888 positions (6.4 GB at 1,048,576 without MTP). The
+token embedding (0.86 GB, Q8_0) is one copy in pinned host RAM for both cards, and the prefix checkpoints take about 0.14 GB per card more. The
+start computes the largest context that fits (the full 1,048,576 positions
+without MTP, 867,328 with it on 32 GB cards) and refuses a larger `--max-ctx`.
 
 With four cards each card holds about a quarter of the weights (Qwen 8.3 GB,
 Inkling 7.4 GB) plus its own share of the KV cache and the buffers, which do not
