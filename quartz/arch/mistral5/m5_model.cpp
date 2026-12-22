@@ -224,15 +224,24 @@ struct context final : qz_ctx {
 qz_ctx * qz_mistral5_create(const char * path, const qz_create_opts & o) {
     try {
         auto c = std::make_unique<m5::context>();
-        c->chunk = qz_env_int("QZ_M5_TEST_CHUNK", m5::CHUNK);
-        if (c->chunk < 1 || c->chunk > m5::CHUNK) throw std::runtime_error("invalid QZ_M5_TEST_CHUNK");
+        int chunk = 0;
+        if (const char * v = qz_env_str("QZ_M5_CHUNK"); v && strcmp(v, "auto")) {
+            if (!strcmp(v, "4096")) chunk = m5::CHUNK;
+            else if (!strcmp(v, "2048")) chunk = m5::SMALL_CHUNK;
+            else throw std::runtime_error("QZ_M5_CHUNK must be auto, 2048 or 4096");
+        }
+        if (qz_env_str("QZ_M5_TEST_CHUNK")) {
+            chunk = qz_env_int("QZ_M5_TEST_CHUNK", 0);
+            if (chunk < 1 || chunk > m5::CHUNK) throw std::runtime_error("invalid QZ_M5_TEST_CHUNK");
+        }
         if (const char * dir = qz_env_str("QZ_M5_TAP")) {
             c->e.tap_dir = dir;
             c->e.prompt = "generate";
             std::filesystem::create_directories(dir);
         }
         const char * mtp = qz_env_str("QZ_M5_MTP");
-        c->e.load(path, o.max_ctx, c->chunk, !mtp || strcmp(mtp, "0") != 0);
+        c->e.load(path, o.max_ctx, chunk, !mtp || strcmp(mtp, "0") != 0);
+        c->chunk = c->e.chunk_limit;
         c->store_init();
         return c.release();
     } catch (const std::exception & ex) {

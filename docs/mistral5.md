@@ -103,7 +103,7 @@ The draft for token t + 1, as llama.cpp builds it:
   into the other's memory, never reads it. The Q8_0 embedding is one copy in
   pinned host memory for both cards. Four cards (`make tp4`) split everything
   four ways, with `(p0 + p1) + (p2 + p3)` sums in two hops.
-- **Prefill:** 2,048-row chunks.
+- **Prefill:** 4,096-row chunks, or 2,048 when the context needs the VRAM (`QZ_M5_CHUNK`).
   - Dense weights: hand-scheduled int8 GEMMs.
   - Experts: grouped Low2-MXFP4 GEMMs, sorted and packed on the GPU without a
     host read.

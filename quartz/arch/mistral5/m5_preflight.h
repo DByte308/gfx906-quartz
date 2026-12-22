@@ -101,23 +101,23 @@ static bool ledger(const qz_gguf & g, qz_loader & L, int card, card_plan & p) {
     return p.weights == p.q8 + p.payload + p.e8m0 + p.f32;
 }
 
-// Use the same typed allocation list for preflight and device placement.
-// This includes the visible-prefix scratch and the arena space left by the weights.
-static int preflight(const card_plan * plans, int requested, int limit, int64_t per_pos) {
-    // Keep HIP dispatch scratch available after creation. The resident
-    // cycle alone uses 120 x 256 lanes with private storage on gfx906.
-    // This headroom is free at create, not a tracked allocation.
-    constexpr int64_t dispatch = 32LL << 20;
-    // Two virtual ranks draw from one hipMemGetInfo budget. Charge
-    // each its own arena, queues and dispatch reserve conservatively.
-    auto physical_need = [&](int c, int ctx) {
-        int64_t bytes = 0;
-        for (int r = 0; r < QZ_NC; ++r)
-            if (qz_card_same_gpu(c,r)) bytes += plans[r].need(ctx);
-        return bytes;
-    };
+// Keep HIP dispatch scratch available after creation. The resident
+// cycle alone uses 120 x 256 lanes with private storage on gfx906.
+// This headroom is free at create, not a tracked allocation.
+constexpr int64_t dispatch_reserve = 32LL << 20;
+
+// Two virtual ranks draw from one hipMemGetInfo budget. Charge
+// each its own arena, queues and dispatch reserve conservatively.
+static int64_t physical_need(const card_plan * plans, int c, int ctx) {
+    int64_t bytes = 0;
+    for (int r = 0; r < QZ_NC; ++r)
+        if (qz_card_same_gpu(c,r)) bytes += plans[r].need(ctx);
+    return bytes;
+}
+
+// The largest context that fits every card.
+static int context_fit(const card_plan * plans, int limit, size_t * avail) {
     int fit = limit;
-    size_t avail[QZ_NC];
     for (int c = 0; c < QZ_NC; ++c) {
         size_t total;
         if (hipSetDevice(qz_dev_of(c)) != hipSuccess || hipMemGetInfo(&avail[c], &total) != hipSuccess)
@@ -125,31 +125,60 @@ static int preflight(const card_plan * plans, int requested, int limit, int64_t 
         int lo = 0, hi = fit;
         while (lo < hi) {
             const int mid = lo + (hi - lo + 1) / 2;
-            if (physical_need(c, mid) + dispatch*qz_virt <= (int64_t) avail[c]) lo = mid;
+            if (physical_need(plans, c, mid) + dispatch_reserve*qz_virt <= (int64_t) avail[c]) lo = mid;
             else hi = mid - 1;
         }
         fit = lo;
     }
+    return fit;
+}
+
+// Leave room for other uses by default. An explicit context can
+// still use the full fit of the more constrained card.
+static int default_context(const card_plan & p, int fit) {
+    return std::min(KV_NC > 1 ? (p.mtp ? 805888 : 1048576) : p.mtp ? 499712 : 640000, fit);
+}
+
+// The larger chunk prefills faster but takes VRAM from the context, so
+// the automatic choice uses it only when the context is not reduced.
+static int choose_chunk(card_plan * plans, int requested, int limit, int chunk) {
+    size_t avail[QZ_NC];
+    auto fit = [&](int rows) {
+        for (int c = 0; c < QZ_NC; ++c) plans[c].chunk = rows;
+        return context_fit(plans, limit, avail);
+    };
+    const bool automatic = chunk == 0;
+    const int small = fit(SMALL_CHUNK), large = fit(CHUNK);
+    if (automatic) chunk = large >= (requested > 0 ? requested : default_context(plans[0], small)) ? CHUNK : SMALL_CHUNK;
+    for (int c = 0; c < QZ_NC; ++c) plans[c].chunk = chunk;
+    fprintf(stderr, "mistral5: prefill chunk %d rows (%s), largest context %d with %d rows, %d with %d rows\n",
+            chunk, automatic ? "auto" : "set", large, CHUNK, small, SMALL_CHUNK);
+    return chunk;
+}
+
+// Use the same typed allocation list for preflight and device placement.
+// This includes the visible-prefix scratch and the arena space left by the weights.
+static int preflight(const card_plan * plans, int requested, int limit, int64_t per_pos) {
+    size_t avail[QZ_NC];
+    const int fit = context_fit(plans, limit, avail);
     if (!fit) throw std::runtime_error("insufficient VRAM for weights, workspace and one position");
     if (requested > fit)
         throw std::runtime_error("requested context " + std::to_string(requested) +
-                                 " is too large, --max-ctx " + std::to_string(fit) + " fits");
-    // Leave room for other uses by default. An explicit context can
-    // still use the full fit of the more constrained card.
-    const int preferred = KV_NC > 1 ? (plans[0].mtp ? 805888 : 1048576) : plans[0].mtp ? 499712 : 640000;
-    const int ctx = requested > 0 ? requested : std::min(preferred, fit);
+                                 " is too large, --max-ctx " + std::to_string(fit) + " fits" +
+                                 (plans[0].chunk > SMALL_CHUNK ? " (QZ_M5_CHUNK=2048 leaves room for more)" : ""));
+    const int ctx = requested > 0 ? requested : default_context(plans[0], fit);
     for (int c = 0; c < QZ_NC; ++c) {
         const auto & p = plans[c];
         const auto need = p.need(ctx);
         buffers layout;
         const auto workspace = layout.layout(ctx, p.chunk, p.mtp);
-        const auto gpu = physical_need(c, ctx);
+        const auto gpu = physical_need(plans, c, ctx);
         fprintf(stderr, "mistral5: card %d bytes: Q8_0=%" PRId64 " Low2=%" PRId64 " E8M0=%" PRId64
                 " F32=%" PRId64 " weights=%" PRId64 " host=%" PRId64 " cache=%" PRId64
                 " workspace=%zu need=%" PRId64 " gpu=%" PRId64 " free=%zu after=%" PRId64
                 " dispatch=%" PRId64 " fit=%d\n",
                 c, p.q8, p.payload, p.e8m0, p.f32, p.weights, p.host, page_count(ctx) * PAGE * per_pos,
-                workspace, need, gpu, avail[c], int64_t(avail[c])-gpu, dispatch*qz_virt, fit);
+                workspace, need, gpu, avail[c], int64_t(avail[c])-gpu, dispatch_reserve*qz_virt, fit);
     }
     return ctx;
 }

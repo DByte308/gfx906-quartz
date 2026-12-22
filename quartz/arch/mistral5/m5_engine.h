@@ -3,7 +3,8 @@
 #pragma once
 #include "kernels/dev.h"
 
-constexpr int CHUNK = 2048, MQA_LAYERS = 8, GDP_LAYERS = NL - MQA_LAYERS;
+// Prefill rows per step: CHUNK at most, SMALL_CHUNK when the context needs the memory.
+constexpr int CHUNK = 4096, SMALL_CHUNK = 2048, MQA_LAYERS = 8, GDP_LAYERS = NL - MQA_LAYERS;
 constexpr int NS = HEADS * STATE * V, NH = (CONV - 1) * CHANNELS;
 
 // GDP scan storage is local to each card. Keep the prepared rows of an
@@ -365,8 +366,8 @@ struct engine {
             }
     }
 
+    // chunk 0: chosen from the free VRAM and the requested context.
     void load(const char * path, int requested, int chunk, bool draft) {
-        chunk_limit = chunk;
         qz_gguf g;
         if (!g.open(path) || !parse(g, hp) || !check_tensors(g, hp))
             throw std::runtime_error("invalid Mistral5 GGUF");
@@ -382,11 +383,11 @@ struct engine {
         for (int c = 0; c < QZ_NC; ++c) {
             hooks(w.cards[c], hp, c, mtp);
             if (!ledger(g, w.cards[c], c, plans[c])) throw std::runtime_error("cannot plan weights");
-            plans[c].chunk = chunk;
             plans[c].mtp = mtp;
             if (qz_link == QZ_LINK_P2P)
                 plans[c].arena.direct += allocation_plan::charged(inbox_bytes);
         }
+        chunk = chunk_limit = choose_chunk(plans, requested, hp.ctx_train, chunk);
         capacity = preflight(plans, requested, hp.ctx_train, position_bytes(hp, mtp));
         if (!w.load(path, g)) throw std::runtime_error("cannot load weights");
         fprintf(stderr, "mistral5: %s, TP%d, context=%d, MTP storage=%s\n",

@@ -97,6 +97,7 @@ requests by continuous batching ([concurrent serving](concurrent-serving.md)).
 | `QZ_INK_SLOTS` | `8` | Inkling: batch slots allocated at start (2048-row SWA rings, 160 MB per slot and card), the most requests one batch takes; the start-up memory check counts them. `0` or `1`: no batching, and that memory left to the context |
 | `QZ_M5_MTP` | on (when the GGUF has `blk.40`) | NemoChonk: the MTP block drafts one token per round and the target verifies it in one 2-row pass; greedy output is bit-identical to `0`, sampled output keeps the sampler's distribution. `0` turns it off, which frees the MTP weights and cache: default context 640,000 instead of 499,712 |
 | `QZ_M5_KEYED` | `1` | NemoChonk sampling keyed by seed and position, as `QZ_Q4_KEYED`: the same seed gives the same tokens with MTP on or off and after a park. `0`: stateful RNGs |
+| `QZ_M5_CHUNK` | `auto` | NemoChonk: prompt rows per prefill step. `4096` prefills 3-5% faster on prompts over 2,048 tokens and takes 0.5 GB more VRAM per card, about 80,000 tokens of context. `auto` uses it only when the requested (or default) context still fits, otherwise `2048`; the choice and both context limits are printed at startup |
 | `QZ_M5_PREFIX` | `1` | NemoChonk: prefix checkpoints and the sequence store. `0` off |
 
 ### Testing and logs
@@ -137,7 +138,7 @@ requests by continuous batching ([concurrent serving](concurrent-serving.md)).
 | `QZ_M5_GDP_MODE`, `QZ_M5_DSA_MODE`, `QZ_M5_MOE_MODE` | `fast` | NemoChonk prefill: `r1` runs the reference GDP scan / sparse attention and indexer / routed experts, `check` runs both and compares. GDP also takes `seq` and `local` |
 | `QZ_M5_GEMM_CHECK` | off | NemoChonk: compares the dense prefill projections, router and head with the reference |
 | `QZ_M5_TAP` | unset | NemoChonk: directory for per-layer, state, cache and logit dumps (with `QZ_M5_GDP_TAP`, `QZ_M5_DSA_TAP`, `QZ_M5_MOE_TAP`, `QZ_M5_MTP_TAP` for more) used by the CPU replays in `tests/mistral5` |
-| `QZ_M5_TEST_CHUNK` | `2048` | NemoChonk: prefill chunk limit (1..2048) for the chunk-invariance tests |
+| `QZ_M5_TEST_CHUNK` | unset | NemoChonk: prefill chunk limit (1..4096), over `QZ_M5_CHUNK`, for the chunk-invariance tests |
 | `QZ_M5_TEST_DRAFT` | `0` | NemoChonk greedy MTP: a positive value forces every draft to be accepted, a negative one forces it to be rejected (rollback tests) |
 | `QZ_M5_PROFILE` | off | NemoChonk: per prefill chunk, the time of each stage (dense, GDP, MQA + indexer, MoE, exchange) with a sync between them; `QZ_M5_GEMM_PROFILE`, `QZ_M5_GDP_PROFILE`, `QZ_M5_DSA_PROFILE`, `QZ_M5_MOE_PROFILE` time one stage. Decode phases: build with `-DQZ_M5_CYCLE_PROFILE` and set `QZ_M5_PROFILE_POS` |
 | `QZ_SCHED_LOG` | off | One `qz_sched:` line per prefill, stop for a joiner (`yield`), `resume`, batch, hand-off and finished request, with ids, positions and times |
