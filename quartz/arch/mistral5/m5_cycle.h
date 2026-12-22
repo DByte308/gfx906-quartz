@@ -565,21 +565,20 @@ struct cycle_grid {
             const int o3 = o2 + l.alpha.rows;
             const int o4 = o3 + l.beta.rows;
             const int total = o4 + l.gate.rows;
-            for (int idx = first; idx < total; idx += waves) {
-                q8_matrix w;
-                float * dst;
-                int row;
-                if (idx < o0)      { w = l.q;     dst = b.qkv;      row = idx; }
-                else if (idx < o1) { w = l.k;     dst = b.qkv + Q;  row = idx - o0; }
-                else if (idx < o2) { w = l.v;     dst = b.qkv + QK; row = idx - o1; }
-                else if (idx < o3) { w = l.alpha; dst = b.alpha;    row = idx - o2; }
-                else if (idx < o4) { w = l.beta;  dst = b.beta;     row = idx - o3; }
-                else               { w = l.gate;  dst = b.gate;     row = idx - o4; }
-                float sum[T];
-                cycle_dot<D>(sh.sm, w, row, lane, sum);
-                #pragma unroll
-                for (int t = 0; t < T; ++t) if (!lane) cycle_at(dst, t)[row] = sum[t];
-            }
+            auto select = [&](int idx, q8_matrix & w, int & row) {
+                if (idx < o0)      { w = l.q;     row = idx; }
+                else if (idx < o1) { w = l.k;     row = idx - o0; }
+                else if (idx < o2) { w = l.v;     row = idx - o1; }
+                else if (idx < o3) { w = l.alpha; row = idx - o2; }
+                else if (idx < o4) { w = l.beta;  row = idx - o3; }
+                else               { w = l.gate;  row = idx - o4; }
+            };
+            auto store = [&](int t, int idx, float y) {
+                auto & r = p.b[t];
+                (idx < o2 ? r.qkv + idx : idx < o3 ? r.alpha + (idx-o2) :
+                 idx < o4 ? r.beta + (idx-o3) : r.gate + (idx-o4))[0] = y;
+            };
+            cycle_rows<D>(sh.sm, first, total, waves, lane, select, store);
         }
         bar(phase::gdp, q8_bytes(l.q.rows + l.k.rows + l.v.rows + l.alpha.rows + l.beta.rows + l.gate.rows, D) +
                         uint64_t(T) * uint64_t(CHANNELS + HEADS + R*HEADS + VO) * 4ull);

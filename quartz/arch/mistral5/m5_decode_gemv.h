@@ -56,6 +56,90 @@ __device__ __forceinline__ void cycle_dot(const cycle_input (&sm)[T], q8_matrix 
     }
 }
 
+// Two verify rows against one weight row. Both halves of a block end up
+// with its exact integer dot, so even lanes can carry row zero and odd
+// lanes row one through a single scale chain and XOR 32,16,8,4,2 tree.
+// The inputs stay in registers, instead of two LDS reads per 1024 bytes.
+template<int K>
+struct cycle_pair {
+    static_assert(order::dense_decode == order::kind::lane64);
+    static constexpr int U = K/32, C = (U+31)/32;
+    static_assert(C <= 3);
+    int lane;
+    qz_v4u x[2][C];
+    float scale[C];
+
+    __device__ __forceinline__ cycle_pair(const cycle_input (&sm)[2], int lane) : lane(lane) {
+        #pragma unroll
+        for (int c = 0; c < C; ++c) {
+            const int at = c*1024+lane*16;
+            #pragma unroll
+            for (int t = 0; t < 2; ++t) x[t][c] = *(const qz_v4u *)(sm[t].q+min(at,K-16));
+            scale[c] = sm[lane&1].d[c*32+lane/2];  // cycle_stage pads the tail
+        }
+    }
+
+    // Lane t returns the sum for row t.
+    __device__ __forceinline__ float dot(q8_matrix w, int row) const {
+        const int at = __builtin_amdgcn_readfirstlane(row);
+        const auto rv = __builtin_amdgcn_make_buffer_rsrc((void *)(qz_sptr((const char *)w.values)+size_t(at)*K), (short)0, K, 0x27000);
+        const auto rs = __builtin_amdgcn_make_buffer_rsrc((void *)(qz_sptr(w.scales)+size_t(at)*U), (short)0, U*2, 0x27000);
+        qz_v4u v[C];
+        unsigned short h[C];
+        #pragma unroll
+        for (int c = 0; c < C; ++c) {
+            v[c] = __builtin_bit_cast(qz_v4u, __builtin_amdgcn_raw_buffer_load_b128(rv, lane*16, c*1024, 3));
+            h[c] = __builtin_amdgcn_raw_buffer_load_b16(rs, lane/2*2, c*64, 3);
+        }
+        asm volatile("" : "+v"(v[0]) : "v"(v[C-1]), "v"(h[C-1]));
+        const bool odd = lane&1;
+        // Even and odd chunks have separate accumulators, as in the walker.
+        float sum[2] = {};
+        #pragma unroll
+        for (int c = 0; c < C; ++c) {
+            int d[2];
+            #pragma unroll
+            for (int t = 0; t < 2; ++t) {
+                DOT4Z(d[t], v[c].x, x[t][c].x);
+                DOT4(d[t], v[c].y, x[t][c].y);
+                DOT4(d[t], v[c].z, x[t][c].z);
+                DOT4(d[t], v[c].w, x[t][c].w);
+            }
+            int mine = odd ? d[1] : d[0];
+            mine += __builtin_amdgcn_update_dpp(0, odd ? d[0] : d[1], 0xB1, 0xF, 0xF, true);
+            sum[c&1] += float(mine)*__half2float(__ushort_as_half(h[c]))*scale[c];
+        }
+        return qz_wsum_even32_exact(sum[0]+sum[1]);
+    }
+};
+
+// Visit rows first, first+step, ... of one or more matrices. pick(i,w,row)
+// names the weights, put(t,i,value) runs on the one lane that owns it.
+template<int K, int T, class Pick, class Put>
+__device__ __forceinline__ void cycle_rows(const cycle_input (&sm)[T], int first, int total, int step,
+                                          int lane, Pick pick, Put put) {
+    if constexpr (T == 2 && K <= 3072) {
+        const cycle_pair<K> pair(sm, lane);
+        for (int i = first; i < total; i += step) {
+            q8_matrix w;
+            int row;
+            pick(i, w, row);
+            const float y = pair.dot(w, row);
+            if (lane < 2) put(lane, i, y);
+        }
+    } else {
+        for (int i = first; i < total; i += step) {
+            q8_matrix w;
+            int row;
+            pick(i, w, row);
+            float y[T];
+            cycle_dot<K>(sm, w, row, lane, y);
+            #pragma unroll
+            for (int t = 0; t < T; ++t) if (!lane) put(t, i, y[t]);
+        }
+    }
+}
+
 template<int K, int T>
 __device__ __forceinline__ void cycle_project(const cycle_input (&sm)[T], q8_matrix w, float * dst,
                                              size_t stride = sizeof(cycle_activations), int * winners = nullptr,
@@ -64,19 +148,20 @@ __device__ __forceinline__ void cycle_project(const cycle_input (&sm)[T], q8_mat
     const int wave = __builtin_amdgcn_readfirstlane(tx/WAVE);
     const int first = bx*(CYCLE_THREADS/WAVE)+wave;
     const int waves = blocks*(CYCLE_THREADS/WAVE);
+    // Paired rows live on different lanes, and each lane keeps its own.
+    constexpr bool paired = T == 2 && K <= 3072;
     ref_choice best[T];
     for (auto & b : best) b = {-INFINITY, w.rows};
-    for (int i = first; i < w.rows; i += waves) {
-        float sum[T];
-        cycle_dot<K>(sm,w,i,lane,sum);
-        #pragma unroll
-        for (int t = 0; t < T; ++t) if (!lane) {
-            cycle_at(dst,t,stride)[i] = sum[t];
-            if (winners) best[t] = better(best[t], {sum[t], i});
-        }
+    cycle_rows<K>(sm, first, w.rows, waves, lane,
+        [&](int i, q8_matrix & m, int & row) { m = w; row = i; },
+        [&](int t, int i, float y) {
+            qz_gp(cycle_at(dst,t,stride))[i] = y;
+            if (winners) best[paired ? 0 : t] = better(best[paired ? 0 : t], {y, i});
+        });
+    if (winners) {
+        if constexpr (paired) { if (lane < 2) winners[lane*waves+first] = best[0].id; }
+        else if (!lane) for (int t = 0; t < T; ++t) winners[t*waves+first] = best[t].id;
     }
-    if (winners && !lane)
-        for (int t = 0; t < T; ++t) winners[t*waves+first] = best[t].id;
 }
 
 // Latent up uses only 24 lanes per row (12 on TP4). Group rows
