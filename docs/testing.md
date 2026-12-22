@@ -81,6 +81,10 @@ decode gather (`QZ_QWEN4_GATHER`) is not: past position 2,051 it can take the
 other token at a near tie, so check a change there by recall on a long prompt
 (a fact placed early in 30-70K tokens of text) rather than token for token.
 
+A greedy answer must not depend on the request before it. `tests/python/resume_check.py
+[port]` asks a running server the same prompts after different ones, resuming from a shared
+prefix, and compares the tokens (any model, a few seconds).
+
 ## Concurrent requests
 
 Send the prompts concurrently (each from its own client): they batch, a new one

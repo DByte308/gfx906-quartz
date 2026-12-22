@@ -4528,6 +4528,9 @@ struct q4p_engine : q4c_engine {
             Ts[nr++] = T;
             left -= T;
         }
+        // The rounds run on their own stream (v8_st). A restored snapshot or a reset is queued on
+        // P[c].st: without this wait the first round starts from the previous request's state.
+        sync_prefill();
         int q = p0, n_rep = 0;
         int vbest[Q4_TMAX];
         for (int i = 0; i < nr; ++i) {
