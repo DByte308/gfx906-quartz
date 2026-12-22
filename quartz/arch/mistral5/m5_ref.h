@@ -28,7 +28,11 @@ inline void engine_card::mixer(int i, int pos, const hparams & hp) {
     quantize(b->xn, D);
     if (l.cache.key) mqa(l, pos, hp.ln_eps);
     else gdp(l, hp);
-    decode_project(l.out, x->part);
+    if (KV_NC == 1 || !l.cache.key) decode_project(l.out, x->part); // else after join_heads()
+}
+
+inline float * engine_card::parts() const {
+    return reinterpret_cast<float *>(stripes) + size_t(MQ)*FLASH_MAX_SPLITS*FLASH_PART_STRIDE;
 }
 
 inline void ref_attend_row(engine_card & k, activations * b, ref_kv cache, int pos) {
@@ -38,12 +42,13 @@ inline void ref_attend_row(engine_card & k, activations * b, ref_kv cache, int p
         ref_index_scores<<<n, 16>>>(cache, b->index_query, b->index_weight, k.index_scores);
         ref_index_select<<<1, 1>>>(k.index_scores, n, k.index_ids, k.keep);
     }
-    const int count = sparse ? INDEX_K : n;
+    // An upper bound for a split cache. Splits past the end stay empty.
+    const int count = sparse ? INDEX_K : cache.owned(n);
     const int ntiles = (count + FLASH_TP - 1) / FLASH_TP;
     const int nsplits = (ntiles + FLASH_TILES_PER_SPLIT - 1) / FLASH_TILES_PER_SPLIT;
     float * partials = reinterpret_cast<float *>(k.stripes);
-    ref_flash_split<<<dim3(nsplits, LOCAL_Q), 32>>>(cache, b->query, sparse ? k.index_ids : nullptr, n, partials);
-    ref_flash_combine<<<LOCAL_Q, HD>>>(partials, nsplits, b->heads);
+    if (nsplits) ref_flash_split<<<dim3(nsplits, MQ), 32>>>(cache, b->query, sparse ? k.index_ids : nullptr, n, partials);
+    ref_flash_combine<<<MQ, HD>>>(partials, nsplits, KV_NC > 1 ? k.parts() : b->heads);
 }
 
 // build_mqa sends plain Q/K/V projections into attention. No RoPE.
@@ -63,7 +68,7 @@ inline void engine_card::mqa(const ref_layer & l, int pos, float eps) {
         ref_f32_project<order::index_proj><<<IDX_HEADS, 32>>>(l.index_proj, b->xn, b->index_weight, 1.f / sqrtf(float(IDX_DIM * IDX_HEADS)));
     }
     ref_attend_row(*this, b, l.cache, pos);
-    quantize(b->heads, LOCAL_Q * HD);
+    if (KV_NC == 1) quantize(b->heads, LOCAL_Q * HD);
 }
 
 template<bool Decode = false>
@@ -181,6 +186,28 @@ struct ref_engine : engine {
         sync();
     }
 
+    // Swap the partial softmaxes through the host, then merge them in
+    // rank order and project the joined heads.
+    void join_heads(int layer) {
+        if constexpr (KV_NC > 1) {
+            std::vector<float> data(PART);
+            for (int c = 0; c < QZ_NC; ++c) {
+                card[c].on();
+                M5_HIP(hipMemcpy(data.data(), card[c].parts()+(c^1)*PART, PART*sizeof(float), hipMemcpyDeviceToHost));
+                card[c^1].on();
+                M5_HIP(hipMemcpy(card[c^1].parts()+2*PART, data.data(), PART*sizeof(float), hipMemcpyHostToDevice));
+            }
+            for (int c = 0; c < QZ_NC; ++c) {
+                auto & k = card[c];
+                k.on();
+                const float * mine = k.parts()+c*PART, * peer = k.parts()+2*PART;
+                ref_heads_merge<<<LOCAL_Q, HD>>>(c ? peer : mine, c ? mine : peer, k.b->heads);
+                k.quantize(k.b->heads, LOCAL_Q*HD);
+                k.decode_project(k.layers[layer].out, k.x->part);
+            }
+        }
+    }
+
     void write(int layer, bool ffn) {
         reduce(D);
         for (auto & k : card) {
@@ -263,8 +290,22 @@ struct ref_engine : engine {
                 }
                 if (traced(row) || qz_env_on("QZ_M5_DSA_TAP")) save(row, i, name, data);
             };
-            gather("key", &ref_kv::key, HD);
-            gather("value", &ref_kv::value, HD);
+            // Interleave a split plane back into logical order.
+            auto collect = [&](const char * name, auto member) {
+                if constexpr (KV_NC == 1) return gather(name, member, HD);
+                std::vector<__half> data((pos+1)*HD);
+                for (int c = 0; c < QZ_NC; ++c) {
+                    card[c].on();
+                    auto src = card[c].layers[i].cache.*member;
+                    card[c].kv_runs(pos+1, [&](int k, int p, int n) {
+                        M5_HIP(hipMemcpy2D(data.data()+(k*KV_NC+c)*HD, KV_NC*sizeof(*src), src+p, sizeof(*src),
+                                           sizeof(*src), n, hipMemcpyDeviceToHost));
+                    });
+                }
+                if (traced(row) || qz_env_on("QZ_M5_DSA_TAP")) save(row, i, name, data);
+            };
+            collect("key", &ref_kv::key);
+            collect("value", &ref_kv::value);
             gather("indexer_key", &ref_kv::index, IDX_DIM);
             if (pos + 1 > INDEX_K) {
                 auto scores = [&](engine_card & k) { return stride ? k.dsa_scores+slot*stride : k.index_scores; };
@@ -290,6 +331,7 @@ struct ref_engine : engine {
             constexpr int width = LOCAL_Q * HD;
             std::vector<float> data(QZ_NC*width);
             for (bool old : {false, true}) {
+                if (old && KV_NC > 1) continue; // two-pass needs all the keys on one card
                 for (int c = 0; c < QZ_NC; ++c) {
                     auto & k = card[c];
                     k.on();
@@ -382,6 +424,7 @@ struct ref_engine : engine {
                 if (hp.layers[i].recurrent()) recurrent_taps(row, i, true);
             }
             for (auto & k : card) { k.on(); k.mixer(i, pos, hp); }
+            if (!hp.layers[i].recurrent()) join_heads(i);
             write(i, false);
             if (tap) mixer_taps(row, i, pos);
             if (hp.layers[i].n_ff_exp) {
@@ -541,41 +584,59 @@ __global__ void ref_prefill_index(ref_kv cache, const activations * b, int n, fl
 // Thread zero performs the online recurrence explicitly. The other
 // threads accumulate two independent value dimensions in list order.
 __global__ void ref_online(ref_kv cache, const activations * rows, const int32_t * ids,
-                           int start, float * out) {
+                           int start, float * out, float * part, float * peer) {
     static_assert(order::mqa_prefill == order::kind::online_f32 && order::online_keys == 4);
     const int h = blockIdx.x, t = blockIdx.y, j = threadIdx.x, lane = j%32;
     const int n = ids ? INDEX_K : start+t+1;
     if (ids) ids += t*INDEX_K;
-    __shared__ float prob[4], scale, inv;
+    __shared__ float prob[4], scale, total, top;
     float hi = -INFINITY, sum = 0, y[2] = {};
-    for (int base = 0; base < n; base += 4) {
-        const int a = base + j/32;
-        const int pos = a < n ? (ids ? ids[a] : a) : 0;
+    int next = 0;
+    if (!j) { total = 0.f; top = -INFINITY; }
+    __syncthreads();
+    // Every thread walks the same list and keeps this card's entries.
+    for (bool first = true;; first = false) {
+        int at[4], live = 0;
+        for (; next < n && live < 4; ++next) {
+            const int pos = ids ? ids[next] : next;
+            if (cache.owns(pos)) at[live++] = cache.row(pos);
+        }
+        if (!live) break;
         float z = 0;
+        const int a = at[j/32 < live ? j/32 : 0];
         for (int i = lane; i < HD; i += 32)
-            z = fmaf(rows[t].query[h*HD+i], __half2float(cache.key[cache.phys(pos)][i]), z);
+            z = fmaf(rows[t].query[h*HD+i], __half2float(cache.key[a][i]), z);
         for (int step : {1, 16, 8, 4, 2}) z += __shfl_xor(z, step, 32);
-        if (!lane) prob[j/32] = a < n ? z*(1.f/16.f) : -INFINITY;
+        if (!lane) prob[j/32] = j/32 < live ? z*(1.f/16.f) : -INFINITY;
         __syncthreads();
         if (!j) {
             const float old = hi;
             for (int r = 0; r < 4; ++r) hi = fmaxf(hi, prob[r]);
-            scale = base ? ref_vec_exp(old-hi) : 0.f;
-            for (int r = 0; r < 4; ++r) prob[r] = base+r < n ? ref_vec_exp(prob[r]-hi) : 0.f;
+            scale = first ? 0.f : ref_vec_exp(old-hi);
+            for (int r = 0; r < 4; ++r) prob[r] = r < live ? ref_vec_exp(prob[r]-hi) : 0.f;
             sum = fmaf(sum, scale, (prob[0]+prob[2])+(prob[1]+prob[3]));
-            if (base+4 >= n) inv = 1.f/sum;
+            total = sum;
+            top = hi;
         }
         __syncthreads();
         for (int d = 0; d < 2; ++d) {
             y[d] *= scale;
-            for (int r = 0; r < 4 && base+r < n; ++r) {
-                const int p = ids ? ids[base+r] : base+r;
-                y[d] = fmaf(__half2float(cache.value[cache.phys(p)][j+128*d]), prob[r], y[d]);
-            }
+            for (int r = 0; r < live; ++r)
+                y[d] = fmaf(__half2float(cache.value[at[r]][j+128*d]), prob[r], y[d]);
         }
         __syncthreads();
     }
-    out += t*(sizeof(activations)/sizeof(float)) + h*HD + j;
-    out[0] = y[0]*inv;
-    out[128] = y[1]*inv;
+    if constexpr (KV_NC > 1) {
+        float * dst = (h/LOCAL_Q == cache.rank ? part : peer) + size_t(t)*PART;
+        const int g = h%LOCAL_Q;
+        dst[g*HD+j] = y[0];
+        dst[g*HD+j+128] = y[1];
+        if (!j) { dst[LOCAL_Q*HD+2*g] = top; dst[LOCAL_Q*HD+2*g+1] = total; }
+        __threadfence_system();
+    } else {
+        const float inv = 1.f/total;
+        out += t*(sizeof(activations)/sizeof(float)) + h*HD + j;
+        out[0] = y[0]*inv;
+        out[128] = y[1]*inv;
+    }
 }

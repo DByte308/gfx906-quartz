@@ -182,18 +182,21 @@ nextn_project(const nextn_q8 * panel, int n, activations * rows, q8_matrix w,
 __global__ void nextn_store(const activations * rows, int start, ref_kv cache, ref_kv peer,
                             const float * weight, const float * bias, float eps) {
     static_assert(HD == order::decode_rms_threads && IDX_DIM <= HD);
-    const int t = blockIdx.x, i = threadIdx.x, at = cache.phys(start+t);
+    const int t = blockIdx.x, i = threadIdx.x, pos = start+t;
+    const int at = cache.phys(pos), row = cache.row(pos);
     const float x = i < IDX_DIM ? rows[t].index_key[i] : 0.f;
     const float mean = float(nextn_sum(x)) / IDX_DIM;
     const float v = i < IDX_DIM ? x-mean : 0.f;
     const float inv = 1.f/sqrtf(float(nextn_sum(double(v*v))/IDX_DIM)+eps);
     const __half key = __float2half_rn(rows[t].key[i]);
     const __half val = __float2half_rn(rows[t].value[i]);
-    cache.key[at][i] = key;
-    cache.value[at][i] = val;
-    if (peer.key) {
-        peer.key[at][i] = key;
-        peer.value[at][i] = val;
+    if (cache.owns(pos)) {
+        cache.key[row][i] = key;
+        cache.value[row][i] = val;
+    }
+    if (peer.key && peer.owns(pos)) {
+        peer.key[row][i] = key;
+        peer.value[row][i] = val;
     }
     if (i < IDX_DIM) {
         const __half idx = __float2half_rn((v*inv)*weight[i]+bias[i]);
@@ -263,8 +266,9 @@ inline int ref_engine::nextn(int id, int pos, int tap) {
         ref_decode_norm<<<1,WAVE>>>(b->streams, b->routed, D, eps, l.pre_exp_norm);
         k.quantize(b->xn, D);
         k.mqa(l, pos, hp.ln_eps);
-        k.decode_project(l.out, k.x->part);
+        if (KV_NC == 1) k.decode_project(l.out, k.x->part);
     }
+    join_heads(NL);
     reduce(D);
     if (tap >= 0) mixer_taps(tap, NL, pos);
     for (auto & k : card) {

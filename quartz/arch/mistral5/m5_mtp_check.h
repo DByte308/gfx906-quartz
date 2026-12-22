@@ -24,22 +24,26 @@ struct mtp_check : cycle_check {
         const auto & cache = k.layers[i].cache;
         if (!cache.key) return;
         const int at = k.table.at(pos/PAGE)*PAGE + pos%PAGE;
-        auto transfer = [&](auto * dev, auto & host) {
+        auto transfer = [&](auto * dev, auto & host, int at) {
             if (load) ref_check(hipMemcpy(dev+at, host, sizeof(host), hipMemcpyHostToDevice), "MSCHK rewind KV");
             else ref_check(hipMemcpy(host, dev+at, sizeof(host), hipMemcpyDeviceToHost), "MSCHK save KV");
         };
-        transfer(cache.key, f.kv[i].key);
-        transfer(cache.value, f.kv[i].value);
-        transfer(cache.index, f.kv[i].index);
+        transfer(cache.index, f.kv[i].index, at);
+        if (!cache.owns(pos)) return;
+        const int row = at/PAGE*KV_PAGE + pos%PAGE/KV_NC;
+        transfer(cache.key, f.kv[i].key, row);
+        transfer(cache.value, f.kv[i].value, row);
     }
 
     void compare_kv(const engine_card & k, int c, int i, const frame & f) const {
         const auto & cache = k.layers[i].cache;
         if (!cache.key) return;
         const int at = k.table.at(pos/PAGE)*PAGE + pos%PAGE;
-        compare(i,c,"key",cache.key[at],f.kv[i].key,sizeof(cache.key[at]));
-        compare(i,c,"value",cache.value[at],f.kv[i].value,sizeof(cache.value[at]));
         compare(i,c,"index",cache.index[at],f.kv[i].index,sizeof(cache.index[at]));
+        if (!cache.owns(pos)) return;
+        const int row = at/PAGE*KV_PAGE + pos%PAGE/KV_NC;
+        compare(i,c,"key",cache.key[row],f.kv[i].key,sizeof(cache.key[row]));
+        compare(i,c,"value",cache.value[row],f.kv[i].value,sizeof(cache.value[row]));
     }
 
     mtp_round check(ref_engine & e, int id, int start, int force, int tap, sampling * draws = nullptr) {
@@ -131,7 +135,12 @@ struct mtp_check : cycle_check {
                             streams[t].data()+(i*QZ_NC+c)*HC*D,HC*D*sizeof(float));
                     if (!k.layers[i].cache.key) continue;
                     compare_kv(k,c,i,t ? unused[c] : f);
-                    if (t) compare(i,c,"candidate KV",k.suffix->kv+i,f.kv+i,sizeof(f.kv[i]));
+                    if (!t) continue;
+                    const auto & kv = k.suffix->kv[i];
+                    compare(i,c,"candidate index",kv.index,f.kv[i].index,sizeof(kv.index));
+                    if (!k.layers[i].cache.owns(pos)) continue;
+                    compare(i,c,"candidate key",kv.key,f.kv[i].key,sizeof(kv.key));
+                    compare(i,c,"candidate value",kv.value,f.kv[i].value,sizeof(kv.value));
                 }
             }
         }

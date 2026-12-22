@@ -55,7 +55,7 @@ struct cycle_activations {
     float mixed[CHANNELS], gate[VO], alpha[HEADS], beta[R * HEADS];
     float output[VO], ff[LOCAL_FF];
     q8_input input;
-    float query[LOCAL_Q * HD], key[HD], value[HD], heads[LOCAL_Q * HD];
+    float query[MQ * HD], key[HD], value[HD], heads[LOCAL_Q * HD];
     float index_key[IDX_DIM], index_query[IDX_HEADS * IDX_DIM], index_weight[IDX_HEADS];
     float routed[D], prob[NE], norm_weight[USED], scaled_weight[USED];
     int32_t ids[USED];
@@ -81,7 +81,7 @@ struct alignas(16) activations {
         struct {
             // HC reads finish before projection. Only MQA still needs
             // this vector during the mixer, for the indexer norms.
-            float read[D], query[LOCAL_Q * HD], key[HD], value[HD], heads[LOCAL_Q * HD];
+            float read[D], query[MQ * HD], key[HD], value[HD], heads[LOCAL_Q * HD];
             float index_key[IDX_DIM], index_query[IDX_HEADS * IDX_DIM], index_weight[IDX_HEADS];
             float two_pass[LOCAL_Q * HD], online[LOCAL_Q * HD];
         };
@@ -218,6 +218,15 @@ struct engine_card : buffers {
         }
     }
 
+    // The same prefix for K and V: (k-th owned row, physical row, rows).
+    // Every run starts on a page, so it holds owned(length) local rows.
+    template<class F> void kv_runs(int n, F visit) const {
+        const ref_kv own{nullptr, nullptr, nullptr, nullptr, rank};
+        runs(n, [&](int t, int p, int len) {
+            if (own.owned(len)) visit(t/KV_NC, p/KV_NC, own.owned(len));
+        });
+    }
+
     void on() const { M5_HIP(hipSetDevice(dev)); }
 
     void bind(const hparams & hp, const qz_loader & loader, int ctx, int chunk, bool mtp) {
@@ -287,7 +296,7 @@ struct engine_card : buffers {
             } else {
                 if (slot >= MQA_LAYERS + mtp) throw std::runtime_error("too many MQA layers");
                 const size_t offset = size_t(slot++) * page_count(ctx)*PAGE;
-                l.cache = {keys + offset, values + offset, i == NL ? draft_index : index_keys + offset, pages};
+                l.cache = {keys + offset/KV_NC, values + offset/KV_NC, i == NL ? draft_index : index_keys + offset, pages, rank};
                 l.index_k = q("indexer.attn_k.weight"); l.index_q = q("indexer.attn_q_b.weight");
                 l.k_norm = f("indexer.k_norm.weight"); l.k_bias = f("indexer.k_norm.bias");
                 l.q_norm = f("indexer.q_norm.weight"); l.q_bias = f("indexer.q_norm.bias");
@@ -318,6 +327,7 @@ struct engine_card : buffers {
     void decode_project(q8_matrix w, float * y);
     void mixer(int i, int pos, const hparams & hp);
     void mqa(const ref_layer & l, int pos, float eps);
+    float * parts() const;  // R1: [rank of the heads][PART], then the peer's part
     void gdp(const ref_layer & l, const hparams & hp);
     void dense(const ref_layer & l, float eps);
     void experts(int i, const hparams & hp);

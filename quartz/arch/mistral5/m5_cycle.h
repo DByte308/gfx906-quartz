@@ -134,16 +134,18 @@ struct verify_storage {
     static constexpr int ns = GDP_LAYERS*NS, nh = GDP_LAYERS*NH;
 };
 
+template<int T>
 struct flash_sm {
     __half buf[FLASH_TP * HD];       // 16,384 B: XOR-swizzled K tile, reused for paired V tile
     __half pw[LOCAL_Q * FLASH_TP];   // <= 512 B: FP16 online softmax probabilities
-    float ws[FLASH_MAX_SPLITS + 1];  // 132 B: combine weights + 1/L
+    float ws[FLASH_MAX_SPLITS + 3];  // 140 B: combine weights, 1/L, maximum, L
+    uint16_t own[KV_NC > 1 ? T : 1][KV_NC > 1 ? INDEX_K : 2]; // selected entries on this card
 };
 
 template<int T>
 union alignas(16) cycle_shared {
     cycle_input sm[T];
-    flash_sm fl;
+    flash_sm<T> fl;
 };
 
 template<int T = 1>
@@ -217,6 +219,19 @@ struct cycle_grid {
     __device__ __forceinline__ void wait_flag(int slot_idx) const {
         const auto f = make_flags<Hop>();
         qz_xwait_slot(f, ticket, slot_idx);
+    }
+
+    // One flag per head of the split-cache join. A block that merges a
+    // head waits only for the peer's partial of that head.
+    __device__ __forceinline__ cycle_flags head_flags() const {
+        const auto path = a.links.path[0];
+        auto flag = [&](pair_inbox * side) {
+            auto & s = side->slot[ticket&1];
+            return draft ? s.draft_kv : s.verify_kv;
+        };
+        cycle_flags f{a.rank, flag(path.mine), {}, a.control[0].result.error};
+        f.xflag_px[0] = flag(path.peer);
+        return f;
     }
 
     template<int Hop>
@@ -1040,26 +1055,49 @@ struct cycle_grid {
         static_assert(HD == 256 && CYCLE_THREADS == 256 && LOCAL_Q <= 8);
         constexpr float SC = 0.0625f * 1.4426950408889634f; // (1/sqrt(256)) * log2(e)
         constexpr float FBIG = -1e30f;
-        flash_sm & fl = sh.fl;
+        auto & fl = sh.fl;
 
         float * partials = reinterpret_cast<float *>(p.stripes);
+        constexpr int halves = MQ/LOCAL_Q; // a task scores LOCAL_Q heads
         int nsplits[T], count_r[T], ntiles_r[T];
         bool sparse_r[T];
-        int total_tasks = 0;
+        int total_tasks = 0, owned[T] = {};
+        // With a split cache, list this card's share of each selection.
+        // Splits cut that list, so they depend on the row alone.
+        if constexpr (KV_NC > 1) if (a.pos+T > INDEX_K) {
+            int * waves = reinterpret_cast<int *>(fl.buf);
+            #pragma unroll
+            for (int t = 0; t < T; ++t) if (a.pos+t+1 > INDEX_K) {
+                __syncthreads();
+                const kv_scan scan(l.cache, selection(t), tx);
+                if (!(tx%WAVE)) waves[tx/WAVE] = scan.total;
+                __syncthreads();
+                int at = scan.at;
+                #pragma unroll
+                for (int w = 0; w < CYCLE_THREADS/WAVE; ++w) {
+                    if (w < tx/WAVE) at += waves[w];
+                    owned[t] += waves[w];
+                }
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) if (l.cache.owns(scan.id[j])) fl.own[t][at++] = uint16_t(8*tx+j);
+            }
+            __syncthreads();
+        }
         #pragma unroll
         for (int t = 0; t < T; ++t) {
             const int n = a.pos + t + 1;
             sparse_r[t] = n > INDEX_K;
-            count_r[t] = sparse_r[t] ? INDEX_K : n;
+            count_r[t] = KV_NC > 1 ? (sparse_r[t] ? owned[t] : l.cache.owned(n)) : sparse_r[t] ? INDEX_K : n;
             ntiles_r[t] = (count_r[t] + FLASH_TP - 1) / FLASH_TP;
             nsplits[t] = (ntiles_r[t] + FLASH_TILES_PER_SPLIT - 1) / FLASH_TILES_PER_SPLIT;
-            total_tasks += nsplits[t];
+            total_tasks += halves*nsplits[t];
         }
 
         #pragma unroll 1
         for (int task = bx; task < total_tasks; task += gridDim.x) {
-            const int t = (T == 2 && task >= nsplits[0]) ? 1 : 0;
-            const int sp = t ? (task - nsplits[0]) : task;
+            const int t = (T == 2 && task >= halves*nsplits[0]) ? 1 : 0;
+            const int local = t ? (task - halves*nsplits[0]) : task;
+            const int sp = local/halves, h0 = local%halves*LOCAL_Q;
             const int count = count_r[t];
             const int ntiles = ntiles_r[t];
             const bool sparse = sparse_r[t];
@@ -1071,10 +1109,14 @@ struct cycle_grid {
             float ac[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 
             uint4 r0, r1, r2, r3;
+            auto place = [&](int ki) {
+                if constexpr (KV_NC > 1) return l.cache.row(sparse ? sel[fl.own[t][ki]] : l.cache.nth(ki));
+                else return l.cache.phys(sparse ? sel[ki] : ki);
+            };
             auto load_k = [&](int tl) {
                 const int kp = tx >> 3, kc = tx & 7;
                 const int ki = min(tl * FLASH_TP + kp, count - 1);
-                const int phys = l.cache.phys(sparse ? sel[ki] : ki);
+                const int phys = place(ki);
                 const __half * src = &l.cache.key[phys][kc * 8];
                 r0 = *(const uint4 *)(src);
                 r1 = *(const uint4 *)(src + 64);
@@ -1095,13 +1137,13 @@ struct cycle_grid {
                 const int p0 = tl * FLASH_TP + 2 * vk;
                 {
                     const int ki0 = min(p0, count - 1);
-                    const __half * s0 = &l.cache.value[l.cache.phys(sparse ? sel[ki0] : ki0)][vc * 8];
+                    const __half * s0 = &l.cache.value[place(ki0)][vc * 8];
                     r0 = *(const uint4 *)(s0);
                     r2 = *(const uint4 *)(s0 + 128);
                 }
                 {
                     const int ki1 = min(p0 + 1, count - 1);
-                    const __half * s1 = &l.cache.value[l.cache.phys(sparse ? sel[ki1] : ki1)][vc * 8];
+                    const __half * s1 = &l.cache.value[place(ki1)][vc * 8];
                     r1 = *(const uint4 *)(s1);
                     r3 = *(const uint4 *)(s1 + 128);
                 }
@@ -1131,7 +1173,7 @@ struct cycle_grid {
                 // QK via v_dot2_f32_f16 from XOR-swizzled FP16 K LDS tile and L1-cached query.
                 float s0 = 0.f, s1 = 0.f;
                 const __half * kr = fl.buf + lane * HD;
-                const float * qr = p.b[t].query + h * HD;
+                const float * qr = p.b[t].query + (h0 + h) * HD;
                 const int swz = lane & 7;
                 #pragma unroll 1
                 for (int c = 0; c < 32; ++c) {
@@ -1202,7 +1244,7 @@ struct cycle_grid {
                     float l_sum = l_ln;
                     #pragma unroll
                     for (int d = 16; d; d >>= 1) l_sum += __shfl_xor(l_sum, d, 32);
-                    float * dst = partials + ((size_t(t * LOCAL_Q + sw) * FLASH_MAX_SPLITS) + sp) * FLASH_PART_STRIDE;
+                    float * dst = partials + ((size_t(t * MQ + h0 + sw) * FLASH_MAX_SPLITS) + sp) * FLASH_PART_STRIDE;
                     *(float4 *)(dst + lane * 8)     = make_float4(ac[0], ac[1], ac[2], ac[3]);
                     *(float4 *)(dst + lane * 8 + 4) = make_float4(ac[4], ac[5], ac[6], ac[7]);
                     if (!lane) {
@@ -1215,11 +1257,11 @@ struct cycle_grid {
         }
         bar(phase::mqa, uint64_t(T) * uint64_t(count_r[0]) * uint64_t(2 * HD * 2) +
                         uint64_t(total_tasks) * uint64_t(LOCAL_Q * FLASH_PART_STRIDE) * 4ull);
-        // fusing Q8_0 packing of b.heads into b.input.
-        for (int u = bx; u < T * LOCAL_Q; u += gridDim.x) {
-            const int t = u / LOCAL_Q, hh = u % LOCAL_Q;
+        // Sum the splits in ascending order, without normalization. Leaves
+        // [1/L, maximum, L] after the weights.
+        auto combine = [&](int t, int hh) {
             const int ns = nsplits[t];
-            const float * base = partials + (size_t(t * LOCAL_Q + hh) * FLASH_MAX_SPLITS) * FLASH_PART_STRIDE;
+            const float * base = partials + (size_t(t * MQ + hh) * FLASH_MAX_SPLITS) * FLASH_PART_STRIDE;
             if (tx < 32) {
                 const float mi = tx < ns ? base[tx * FLASH_PART_STRIDE + HD] : FBIG;
                 float M = mi;
@@ -1230,7 +1272,11 @@ struct cycle_grid {
                 float lsum = tx < ns ? wgt * base[tx * FLASH_PART_STRIDE + HD + 1] : 0.f;
                 #pragma unroll
                 for (int d = 16; d; d >>= 1) lsum += __shfl_xor(lsum, d, 32);
-                if (!tx) fl.ws[FLASH_MAX_SPLITS] = lsum > 0.f ? 1.f / lsum : 0.f;
+                if (!tx) {
+                    fl.ws[FLASH_MAX_SPLITS] = lsum > 0.f ? 1.f / lsum : 0.f;
+                    fl.ws[FLASH_MAX_SPLITS+1] = M;
+                    fl.ws[FLASH_MAX_SPLITS+2] = lsum;
+                }
             }
             __syncthreads();
             float os = 0.f;
@@ -1247,16 +1293,58 @@ struct cycle_grid {
                     if (w > 0.f) os += w * part[j];
                 }
             }
-            os *= fl.ws[FLASH_MAX_SPLITS];
-            const int idx = hh * HD + tx;
-            p.b[t].heads[idx] = os;
-            const float hi = qz_amax32(fabsf(os));
+            return os;
+        };
+        // Fuse the Q8_0 packing of b.heads into b.input.
+        auto finish = [&](int t, int h, float x) {
+            const int idx = h * HD + tx;
+            p.b[t].heads[idx] = x;
+            const float hi = qz_amax32(fabsf(x));
             if (!(idx % 32)) p.b[t].input.scales[idx / 32] = __half2float(__float2half_rn(hi / 127.f));
-            p.b[t].input.values[idx] = int8_t(nearbyintf(os * (hi ? 127.f / hi : 0.f)));
-            if (u + gridDim.x < T * LOCAL_Q) __syncthreads();
+            p.b[t].input.values[idx] = int8_t(nearbyintf(x * (hi ? 127.f / hi : 0.f)));
+        };
+        constexpr int units = T * LOCAL_Q;
+        if constexpr (KV_NC > 1) {
+            // The first units push the peer's heads, the rest merge ours.
+            // Every block sends before it waits, on any grid size.
+            static_assert(T*PART <= SMALL_SUM-2*D && PART <= 2*D && units <= (T == 1 ? HQ : 2*HQ));
+            ++ticket;
+            const int slot = ticket&1, offset = draft ? SMALL_SUM-2*D : 0;
+            const auto path = a.links.path[0];
+            #pragma unroll 1
+            for (int u = bx; u < 2*units; u += gridDim.x) {
+                const bool mine = u >= units;
+                const int unit = u%units, t = unit/LOCAL_Q, h = unit%LOCAL_Q, meta = LOCAL_Q*HD + 2*h;
+                const float x = combine(t, (mine ? a.rank : a.rank^1)*LOCAL_Q + h);
+                if (!mine) {
+                    float * dst = path.peer->slot[slot].data + offset + t*PART;
+                    QZ_XCK(qz_xck_store(a.rank, peer_k(a.rank,1), XS_PUSH));
+                    dst[h*HD+tx] = x;
+                    if (tx < 2) dst[meta+tx] = fl.ws[FLASH_MAX_SPLITS+1+tx];
+                    __threadfence_system();
+                    QZ_XCK(qz_xck_end(a.rank));
+                    __syncthreads();
+                    if (!tx) qz_xflag_b(head_flags(), ticket, unit);
+                } else {
+                    if (!tx) qz_xwait_slot(head_flags(), ticket, unit);
+                    __syncthreads();
+                    const float * src = path.mine->slot[slot].data + offset + t*PART;
+                    const float y = __builtin_nontemporal_load(src+h*HD+tx);
+                    const float m = __builtin_nontemporal_load(src+meta), n = __builtin_nontemporal_load(src+meta+1);
+                    const float M = fl.ws[FLASH_MAX_SPLITS+1], L = fl.ws[FLASH_MAX_SPLITS+2];
+                    const bool r = a.rank;
+                    const kv_weights w(r ? m : M, r ? n : L, r ? M : m, r ? L : n, FBIG, m5_exp2_f32);
+                    finish(t, h, r ? w(y, x) : w(x, y));
+                }
+                if (u + gridDim.x < 2*units) __syncthreads();
+            }
+        } else for (int u = bx; u < units; u += gridDim.x) {
+            const int t = u / LOCAL_Q, h = u % LOCAL_Q;
+            finish(t, h, combine(t, h) * fl.ws[FLASH_MAX_SPLITS]);
+            if (u + gridDim.x < units) __syncthreads();
         }
         if constexpr (T > 1) kv<true>(l, layer);
-        bar(phase::mqa, early_latent(l, T * LOCAL_Q) + uint64_t(total_tasks) * uint64_t(LOCAL_Q * FLASH_PART_STRIDE) * 4ull +
+        bar(phase::mqa, early_latent(l, halves * units) + uint64_t(total_tasks) * uint64_t(LOCAL_Q * FLASH_PART_STRIDE) * 4ull +
                         uint64_t(T * LOCAL_Q * HD) * 5ull);
     }
 
@@ -1267,9 +1355,8 @@ struct cycle_grid {
         for (int i = tid(); i < T*HD; i += size()) {
             const int t = i/HD, j = i%HD;
             if (Restore && !t) continue;
-            const int at = l.cache.phys(a.pos+t);
             auto & b = p.b[t];
-            auto store = [&](auto & plane, float * src, __half * shadow) {
+            auto store = [&](auto & plane, int at, float * src, __half * shadow) {
                 auto & live = plane[at][j];
                 const __half candidate = __float2half_rn(src[j]);
                 if constexpr (Restore) {
@@ -1281,9 +1368,12 @@ struct cycle_grid {
                 }
             };
             auto * backup = t ? &verify.suffix->kv[layer] : nullptr;
-            store(l.cache.key, b.key, t ? backup->key : nullptr);
-            store(l.cache.value, b.value, t ? backup->value : nullptr);
-            if (j < IDX_DIM) store(l.cache.index, b.index_key, t ? backup->index : nullptr);
+            if (l.cache.owns(a.pos+t)) {
+                const int row = l.cache.row(a.pos+t);
+                store(l.cache.key, row, b.key, t ? backup->key : nullptr);
+                store(l.cache.value, row, b.value, t ? backup->value : nullptr);
+            }
+            if (j < IDX_DIM) store(l.cache.index, l.cache.phys(a.pos+t), b.index_key, t ? backup->index : nullptr);
         }
     }
 
@@ -1303,7 +1393,7 @@ struct cycle_grid {
         }
         bar(phase::mqa, (sparse ? uint64_t(IDX_HEADS * D) * sizeof(*l.index_proj) : 0ull) +
                         q8_bytes(l.q.rows + l.k.rows + l.v.rows + l.index_k.rows, D) +
-                        uint64_t(T) * uint64_t(LOCAL_Q*HD + 2*HD + IDX_DIM) * 4ull);
+                        uint64_t(T) * uint64_t(MQ*HD + 2*HD + IDX_DIM) * 4ull);
         if (bx < T) {
             auto & r = p.b[bx];
             layer_norm<IDX_DIM>(r.index_key, r.index_key, l.k_norm, l.k_bias);
@@ -1667,7 +1757,7 @@ inline int launch_cycle(ref_engine & e, int id, int pos, bool trace, sampling * 
     }
     e.resident_boundary(true);
     cycle_result out[QZ_NC];
-    const unsigned expected = 73u + ((QZ_NC == 2 && pos + 1 >= 2 * INDEX_K) ? unsigned(MQA_LAYERS) : 0u);
+    const unsigned expected = 73u + (KV_NC > 1 ? unsigned(MQA_LAYERS) : 0u) + ((QZ_NC == 2 && pos + 1 >= 2 * INDEX_K) ? unsigned(MQA_LAYERS) : 0u);
     for (int c = 0; c < QZ_NC; ++c) {
         auto & k = e.card[c];
         k.on();
@@ -1712,12 +1802,17 @@ struct cycle_check {
     static void restore(void * device, const bytes & data) {
         ref_check(hipMemcpy(device, data.data(), data.size(), hipMemcpyHostToDevice), "MSCHK restore");
     }
-    template<class T> bytes cache(const engine_card & k, T * rows) const {
-        bytes data((pos+1)*sizeof(T));
-        k.runs(pos+1, [&](int t, int p, int n) {
+    template<bool Split = false, class T> bytes cache(const engine_card & k, T * rows) const {
+        const ref_kv own{nullptr, nullptr, nullptr, nullptr, k.rank};
+        bytes data((Split ? own.owned(pos+1) : pos+1)*sizeof(T));
+        auto copy = [&](int t, int p, int n) {
             ref_check(hipMemcpy(data.data()+t*sizeof(T), rows+p, n*sizeof(T), hipMemcpyDeviceToHost), "MSCHK KV");
-        });
-        const int dst = k.table[pos/PAGE]*PAGE + pos%PAGE;
+        };
+        if (Split) k.kv_runs(pos+1, copy);
+        else k.runs(pos+1, copy);
+        if (Split && !own.owns(pos)) return data;
+        const int part = Split ? KV_NC : 1;
+        const int dst = k.table[pos/PAGE]*(PAGE/part) + pos%PAGE/part;
         ref_check(hipMemset(rows+dst, 0xff, sizeof(T)), "MSCHK invalidate new KV row");
         return data;
     }
@@ -1759,7 +1854,7 @@ struct cycle_check {
             rewind(k.ties, s.ties);
             for (int i = 0; i < NL; ++i) {
                 const auto & kv = k.layers[i].cache;
-                if (kv.key) s.cache[i] = {cache(k, kv.key), cache(k, kv.value), cache(k, kv.index)};
+                if (kv.key) s.cache[i] = {cache<true>(k, kv.key), cache<true>(k, kv.value), cache(k, kv.index)};
             }
             s.logits = read(k.logits, LOCAL_VOCAB*sizeof(float));
             ref_check(hipMemset(k.logits, 0xff, s.logits.size()), "MSCHK invalidate logits");
@@ -1784,14 +1879,14 @@ struct cycle_check {
                 compare(i, c, "state", l.state, s.state.data()+slot*sizeof(*k.state), sizeof(*k.state));
                 compare(i, c, "history", l.history, s.history.data()+slot*sizeof(*k.history), sizeof(*k.history));
             } else {
-                k.runs(pos+1, [&](int t, int p, int n) {
-                    auto part = [&](const char * name, auto rows, const bytes & data) {
+                auto part = [&](const char * name, auto rows, const bytes & data) {
+                    return [=, &data](int t, int p, int n) {
                         compare(i, c, name, rows+p, data.data()+t*sizeof(*rows), n*sizeof(*rows));
                     };
-                    part("keys", l.cache.key, s.cache[i].key);
-                    part("values", l.cache.value, s.cache[i].value);
-                    part("index keys", l.cache.index, s.cache[i].index);
-                });
+                };
+                k.kv_runs(pos+1, part("keys", l.cache.key, s.cache[i].key));
+                k.kv_runs(pos+1, part("values", l.cache.value, s.cache[i].value));
+                k.runs(pos+1, part("index keys", l.cache.index, s.cache[i].index));
             }
             compare(i, c, "ties", k.ties+i, s.ties.data()+i*sizeof(router_ties), sizeof(router_ties));
         }

@@ -8,6 +8,7 @@ struct alignas(128) pair_slot {
     float data[SMALL_SUM];
     unsigned ready, draft_ready;
     unsigned verify_ready[D/256]; // independent paired slices in the slot's existing padding
+    unsigned draft_kv[HQ], verify_kv[2*HQ]; // one per joined query head
 };
 struct pair_inbox {
     pair_slot slot[2];

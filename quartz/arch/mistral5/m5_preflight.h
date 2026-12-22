@@ -1,12 +1,13 @@
 // Mistral5 weight and context ledger, in bytes per card. Included inside namespace m5.
 #pragma once
 
-// Replicated FP16 keys, values and index keys for each loaded MQA layer.
+// FP16 keys and values (one card's share) and index keys (all of them)
+// for each loaded MQA layer.
 static int64_t position_bytes(const hparams & h, bool mtp) {
     int64_t elements = 0;
     for (int i = 0; i < NL + mtp; ++i) {
         const layer & l = h.layers[i];
-        if (!l.recurrent()) elements += l.n_head_kv * (h.key_length + h.value_length) + h.idx_dim;
+        if (!l.recurrent()) elements += l.n_head_kv * (h.key_length + h.value_length) / KV_NC + h.idx_dim;
     }
     return 2 * elements;
 }
@@ -135,7 +136,7 @@ static int preflight(const card_plan * plans, int requested, int limit, int64_t 
                                  " is too large, --max-ctx " + std::to_string(fit) + " fits");
     // Leave room for other uses by default. An explicit context can
     // still use the full fit of the more constrained card.
-    const int preferred = plans[0].mtp ? 499712 : 640000;
+    const int preferred = KV_NC > 1 ? (plans[0].mtp ? 805888 : 1048576) : plans[0].mtp ? 499712 : 640000;
     const int ctx = requested > 0 ? requested : std::min(preferred, fit);
     for (int c = 0; c < QZ_NC; ++c) {
         const auto & p = plans[c];

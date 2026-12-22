@@ -13,6 +13,9 @@ constexpr int Q = HEADS * STATE, VO = HEADS * V;
 constexpr int QK = (1 + R) * Q, CHANNELS = QK + R * VO;
 constexpr int LOCAL_FF = FF / QZ_NC, WAVE = 64;
 constexpr int LOCAL_EXP = FF_EXP / QZ_NC, USED = 10, LOCAL_Q = HQ / QZ_NC;
+// Query heads each card scores. With a split cache that is all of them,
+// and the partial softmax of the peer's heads crosses the link.
+constexpr int MQ = KV_NC > 1 ? HQ : LOCAL_Q, PART = LOCAL_Q * (HD + 2);
 constexpr int INDEX_K = 2048, LOCAL_VOCAB = VOCAB / QZ_NC;
 
 constexpr int LOCAL_LATENT = LATENT / QZ_NC;
@@ -425,25 +428,60 @@ __global__ void ref_sum(const float * a, const float * b, float * y, int n) {
 constexpr int PAGE = 64;
 inline int page_count(int n) { return (n + PAGE-1)/PAGE; }
 
+constexpr int KV_PAGE = PAGE / KV_NC;
+static_assert(PAGE % (32 * KV_NC) == 0);
+
 // Scores, masks and radix ties always refer to logical time. Only the
-// final address of a replicated half row uses the local physical page.
+// final address of a half row uses the local physical page. Index keys
+// live at phys(t) on every card, K and V at row(t) on the owner only.
 struct ref_kv {
     __half (*key)[HD], (*value)[HD], (*index)[IDX_DIM];
     const int * pages;
+    int rank;
+
+    __host__ __device__ __forceinline__ bool owns(int t) const { return KV_NC == 1 || t % KV_NC == rank; }
+    // Owned rows among the first n, and the position of the k-th one.
+    __host__ __device__ __forceinline__ int owned(int n) const {
+        return KV_NC == 1 ? n : (n + KV_NC-1 - rank) / KV_NC;
+    }
+    __host__ __device__ __forceinline__ int nth(int k) const { return KV_NC == 1 ? k : k*KV_NC + rank; }
+    __device__ __forceinline__ int row(unsigned t) const {
+        return pages[t / PAGE]*KV_PAGE + int(t % PAGE) / KV_NC;
+    }
 
     __device__ __forceinline__ int phys(unsigned t) const {
         return pages[t / PAGE]*PAGE + int(t % PAGE);
     }
 };
 
-// The sole KV head is replicated. Round each unrotated component to FP16
+// Compact the ascending selection into this card's own entries. Thread
+// tx of 256 holds eight consecutive IDs, and at is the number of owned
+// IDs in lower lanes of its wave. Add the totals of the lower waves.
+struct kv_scan {
+    int id[8], at = 0, total = 0;
+    __device__ __forceinline__ kv_scan(const ref_kv & cache, const int32_t * ids, int tx) {
+        *reinterpret_cast<int4 *>(id)   = *reinterpret_cast<const int4 *>(ids + 8*tx);
+        *reinterpret_cast<int4 *>(id+4) = *reinterpret_cast<const int4 *>(ids + 8*tx + 4);
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const uint64_t mask = __ballot(cache.owns(id[j]));
+            total += __popcll(mask);
+            at += int(__builtin_amdgcn_mbcnt_hi(unsigned(mask >> 32), __builtin_amdgcn_mbcnt_lo(unsigned(mask), 0u)));
+        }
+    }
+};
+
+// The sole KV head serves every query head. Round each unrotated component to FP16
 // (nearest even) before this position participates in attention.
 __global__ void ref_store_kv(ref_kv cache, int pos, const float * k, const float * v, const float * index) {
     const int j = threadIdx.x;
-    if (cache.pages) pos = cache.phys(pos); // null only for a one-row diagnostic copy
-    cache.key[pos][j] = __float2half_rn(k[j]);
-    cache.value[pos][j] = __float2half_rn(v[j]);
-    if (j < IDX_DIM) cache.index[pos][j] = __float2half_rn(index[j]);
+    const bool copy = !cache.pages; // a one-row diagnostic copy
+    if (copy || cache.owns(pos)) {
+        const int at = copy ? pos : cache.row(pos);
+        cache.key[at][j] = __float2half_rn(k[j]);
+        cache.value[at][j] = __float2half_rn(v[j]);
+    }
+    if (j < IDX_DIM) cache.index[copy ? pos : cache.phys(pos)][j] = __float2half_rn(index[j]);
 }
 
 // Indexer LayerNorm. ggml_vec_sum_f32 sums in double, then rounds before
@@ -620,9 +658,11 @@ __device__ inline uint32_t ref_index_key(float score) {
 }
 
 // One thread owns P0's four histograms, most significant byte first.
-// Rank is one-based within the matching prefix. Emit strict winners,
-// then cutoff ties, each in position order. Keep the original time axis
-// for attention so a masked entry never shifts a reduction lane.
+// Rank is one-based within the matching prefix. Decode lists the winners
+// in position order. Prefill lists strict winners, then the cutoff ties,
+// each in position order. Keep the original time axis for two-pass
+// attention so a masked entry never shifts a reduction lane.
+template<bool TiesLast = false>
 __global__ void ref_index_select(const float * scores, int n, int32_t * ids, uint8_t * keep) {
     __shared__ int count[256];
     uint32_t cutoff = 0, mask = 0;
@@ -638,13 +678,13 @@ __global__ void ref_index_select(const float * scores, int n, int32_t * ids, uin
         cutoff |= uint32_t(byte) << shift;
         mask |= 255u << shift;
     }
-    int at = 0, rem = rank;
+    int at = 0, rem = rank, tie = INDEX_K-rank;
     for (int t = 0; t < n; ++t) {
         const uint32_t key = ref_index_key(scores[t]);
         const bool live = key > cutoff || (key == cutoff && rem > 0);
         if (key == cutoff && rem > 0) --rem;
         keep[t] = live;
-        if (live) ids[at++] = t;
+        if (live) ids[TiesLast && key == cutoff ? tie++ : at++] = t;
     }
 }
 
@@ -710,7 +750,21 @@ __global__ void ref_flash_split(ref_kv cache, const float * q, const int32_t * s
     constexpr float FBIG = -1e30f;
     const int sp = blockIdx.x, h = blockIdx.y, lane = threadIdx.x;
     const bool sparse = n > INDEX_K;
-    const int count = sparse ? INDEX_K : n;
+    // The split covers 64 consecutive entries of this card's own list.
+    constexpr int span = FLASH_TP * FLASH_TILES_PER_SPLIT;
+    __shared__ int rows[span], total;
+    if (!lane) {
+        int at = 0;
+        for (int i = 0; i < (sparse ? INDEX_K : n); ++i) {
+            const int pos = sparse ? sel[i] : i;
+            if (!cache.owns(pos)) continue;
+            if (at / span == sp) rows[at % span] = cache.row(pos);
+            ++at;
+        }
+        total = at;
+    }
+    __syncthreads();
+    const int count = total;
     const int ntiles = (count + FLASH_TP - 1) / FLASH_TP;
     const int tl0 = sp * FLASH_TILES_PER_SPLIT;
     const int tl1 = min(ntiles, tl0 + FLASH_TILES_PER_SPLIT);
@@ -722,8 +776,7 @@ __global__ void ref_flash_split(ref_kv cache, const float * q, const int32_t * s
 
     for (int tl = tl0; tl < tl1; ++tl) {
         const int ki = tl * FLASH_TP + lane;
-        const int phys = cache.phys(sparse ? sel[min(ki, count - 1)] : min(ki, count - 1));
-        const __half * kr = cache.key[phys];
+        const __half * kr = cache.key[rows[min(ki, count - 1) % span]];
         float s0 = 0.f, s1 = 0.f;
         for (int c = 0; c < 32; ++c) {
             const uint4 k4 = *reinterpret_cast<const uint4 *>(kr + c * 8);
@@ -763,8 +816,8 @@ __global__ void ref_flash_split(ref_kv cache, const float * q, const int32_t * s
             const m5_h2 p2 = m5_to_h2(*reinterpret_cast<const unsigned *>(pw + k2 * 2));
             const int p0 = tl * FLASH_TP + k2 * 2;
             const int p1 = p0 + 1;
-            const __half * v0 = cache.value[cache.phys(sparse ? sel[min(p0, count - 1)] : min(p0, count - 1))] + d0;
-            const __half * v1 = cache.value[cache.phys(sparse ? sel[min(p1, count - 1)] : min(p1, count - 1))] + d0;
+            const __half * v0 = cache.value[rows[min(p0, count - 1) % span]] + d0;
+            const __half * v1 = cache.value[rows[min(p1, count - 1) % span]] + d0;
             const uint16_t m0 = p0 < count ? 0xffffu : 0u;
             const uint16_t m1 = p1 < count ? 0xffffu : 0u;
             #pragma unroll
@@ -789,6 +842,31 @@ __global__ void ref_flash_split(ref_kv cache, const float * q, const int32_t * s
     }
 }
 
+// Joining two cards' partial softmaxes. Rank zero is always the first
+// operand, whichever card computes it. A card with no visible row has
+// the floor as its maximum and gets weight zero.
+struct kv_weights {
+    float a, b, inv;
+    template<class Exp>
+    __device__ __forceinline__ kv_weights(float ma, float la, float mb, float lb, float floor, Exp exp) {
+        const float m = fmaxf(ma, mb);
+        a = ma == m ? 1.f : ma > floor ? exp(ma - m) : 0.f;
+        b = mb == m ? 1.f : mb > floor ? exp(mb - m) : 0.f;
+        const float sum = a * la + b * lb;
+        inv = sum > 0.f ? 1.f / sum : 0.f;
+    }
+    __device__ __forceinline__ float operator()(float x, float y) const { return (a * x + b * y) * inv; }
+};
+
+// Values of the eight heads, then [maximum, sum] of each. No normalization.
+__global__ void ref_heads_merge(const float * zero, const float * one, float * out) {
+    const int h = blockIdx.x, j = h * HD + threadIdx.x, m = LOCAL_Q * HD + 2 * h;
+    const kv_weights w(zero[m], zero[m+1], one[m], one[m+1], -1e30f, m5_exp2_f32);
+    out[j] = w(zero[j], one[j]);
+}
+
+// With a split cache, leave the sums unnormalized. Heads of rank c fill
+// part c, in the layout that ref_heads_merge reads.
 __global__ void ref_flash_combine(const float * partials, int nsplits, float * out) {
     constexpr float FBIG = -1e30f;
     const int hh = blockIdx.x, tx = threadIdx.x;
@@ -805,6 +883,11 @@ __global__ void ref_flash_combine(const float * partials, int nsplits, float * o
         #pragma unroll
         for (int d = 16; d; d >>= 1) lsum += __shfl_xor(lsum, d, 32);
         if (!tx) ws[FLASH_MAX_SPLITS] = lsum > 0.f ? 1.f / lsum : 0.f;
+        if (KV_NC > 1 && !tx) {
+            float * meta = out + hh / LOCAL_Q * PART + LOCAL_Q * HD + 2 * (hh % LOCAL_Q);
+            meta[0] = M;
+            meta[1] = lsum;
+        }
     }
     __syncthreads();
     float os = 0.f;
@@ -812,7 +895,8 @@ __global__ void ref_flash_combine(const float * partials, int nsplits, float * o
         const float w = ws[s];
         if (w > 0.f) os += w * base[s * FLASH_PART_STRIDE + tx];
     }
-    out[hh * HD + tx] = os * ws[FLASH_MAX_SPLITS];
+    if (KV_NC > 1) out[hh / LOCAL_Q * PART + hh % LOCAL_Q * HD + tx] = os;
+    else out[hh * HD + tx] = os * ws[FLASH_MAX_SPLITS];
 }
 
 // FP32 sigmoid: negate, scalar exp, add one, reciprocal. Keep the

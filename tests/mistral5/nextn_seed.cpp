@@ -80,8 +80,8 @@ __global__ void init(activations * rows, float * hidden, int start) {
 void prepare(engine_card & k, int start, int n) {
     k.on();
     const auto & kv = k.layers[NL].cache;
-    ref_check(hipMemset(kv.key, 0x5a, ctx*sizeof(*kv.key)), "clear K");
-    ref_check(hipMemset(kv.value, 0x5a, ctx*sizeof(*kv.value)), "clear V");
+    ref_check(hipMemset(kv.key, 0x5a, ctx/KV_NC*sizeof(*kv.key)), "clear K");
+    ref_check(hipMemset(kv.value, 0x5a, ctx/KV_NC*sizeof(*kv.value)), "clear V");
     ref_check(hipMemset(kv.index, 0x5a, ctx*sizeof(*kv.index)), "clear index");
     ref_check(hipMemset(k.rows, 0xff, n*sizeof(*k.rows)), "poison workspace");
     ref_check(hipMemset(k.mtp_hidden, 0x5a, VERIFY_ROWS*D*sizeof(float)), "clear hidden");
@@ -101,8 +101,8 @@ struct snapshot {
         };
         // Compare every physical page, including guards on both sides of
         // the logical range, and the live, mid and staged hidden slots.
-        get(key, kv.key, ctx*sizeof(*kv.key));
-        get(value, kv.value, ctx*sizeof(*kv.value));
+        get(key, kv.key, ctx/KV_NC*sizeof(*kv.key));
+        get(value, kv.value, ctx/KV_NC*sizeof(*kv.value));
         get(index, kv.index, ctx*sizeof(*kv.index));
         get(hidden, k.mtp_hidden, VERIFY_ROWS*D*sizeof(float));
     }

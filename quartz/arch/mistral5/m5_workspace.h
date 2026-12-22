@@ -90,6 +90,8 @@ struct buffers {
     float * gdp_snapshot = nullptr;
     float * scores = nullptr, * index_scores = nullptr, * logits = nullptr;
     float * dsa_scores = nullptr;
+    int32_t * dsa_own = nullptr, * dsa_count = nullptr;  // selected rows on this card
+    float * kv_part = nullptr, * kv_inbox = nullptr;     // [row][PART], own and from the peer
     int32_t * dsa_ids = nullptr, * stripes = nullptr;
     uint8_t * keep = nullptr;
     int32_t * index_ids = nullptr;
@@ -171,9 +173,19 @@ struct buffers {
             w.put(tile, dsa_scores, std::min<int64_t>(int64_t(m)*ctx, std::max(ctx, DSA_FLOATS)),
                   "dsa-score-tile", W::mqa);
         }
+        if (KV_NC > 1) {
+            size_t tile = w.end[1];
+            if (ctx > INDEX_K) {
+                w.put(tile, dsa_own, size_t(n)*INDEX_K, "dsa-own-rows", W::mqa);
+                w.put(tile, dsa_count, n, "dsa-own-counts", W::mqa);
+            }
+            w.put(tile, kv_part, size_t(n)*PART, "mqa-part", W::mqa);
+            w.put(tile, kv_inbox, size_t(n)*PART, "mqa-inbox", W::mqa);
+        }
         // Radix histograms (8 KB) during index(), reused as flash-attention partials
-        // (VERIFY_ROWS * LOCAL_Q * 32 * (HD + 2) floats = 528 KB) during attention().
-        const size_t flash_words = std::max<size_t>(32*(INDEX_K+1), size_t(VERIFY_ROWS)*LOCAL_Q*32*(HD+2));
+        // (VERIFY_ROWS * MQ * 32 * (HD + 2) floats) during attention(). Two rows are
+        // live, so the joined parts of a split cache fit behind them.
+        const size_t flash_words = std::max<size_t>(32*(INDEX_K+1), size_t(VERIFY_ROWS)*MQ*32*(HD+2));
         w.put(at, stripes, flash_words, "decode-stripes", token);
         // Only the fused prediction needs the state after the last
         // row while the live state still holds P-1. It lives across
@@ -218,8 +230,8 @@ struct buffers {
         f(state, GDP_LAYERS, "gdp-state", false);
         f(history, GDP_LAYERS, "conv-history", false);
         f(ties, NL + mtp, "router-ties", false);
-        f(keys, positions, "keys-f16", false);
-        f(values, positions, "values-f16", false);
+        f(keys, positions/KV_NC, "keys-f16", false);
+        f(values, positions/KV_NC, "values-f16", false);
         f(index_keys, rows*MQA_LAYERS, "index-keys-f16", false);
         if (mtp) f(draft_index, rows, "mtp-index-keys-f16", rows*sizeof(*draft_index) <= QZ_ARENA_CHUNK);
     }

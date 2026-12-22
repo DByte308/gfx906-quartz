@@ -22,7 +22,7 @@ int main() {
     // Each physical plane must include the whole final page. The
     // loader places the draft index separately, but it is part of that
     // same page for COW and host transfers.
-    for (bool draft : {false,true}) for (int n : {1,63,64,65,2048,2049,536576,695296}) {
+    for (bool draft : {false,true}) for (int n : {1,63,64,65,2048,2049,536576,867328}) {
         size_t planes = 0, entries = 0;
         buffers b;
         b.visit(n, draft, [&](auto & p, size_t count, const char * role, bool) {
@@ -31,7 +31,7 @@ int main() {
             if (!strcmp(role, "kv-pages")) entries = count;
             if (strstr(role, "-f16")) planes += count*sizeof(*p);
         });
-        if (entries != (n+63u)/64 || planes != entries*64*(draft ? 11520 : 10240)) return 1;
+        if (entries != (n+63u)/64 || planes != entries*64*(KV_NC == 2 ? (draft ? 6912 : 6144) : draft ? 11520 : 10240)) return 1;
     }
     engine_card k;
     k.table = {3,4,0,2};
@@ -85,7 +85,14 @@ int main() {
                 end(b.final_state, GDP_LAYERS) > b.arena + size ||
                 end(b.snapshots, n) > end(b.moe_errors, 0) ||
                 end(b.moe_errors, 10) > b.arena + size ||
-                bool(b.dsa_ids) != (ctx > INDEX_K) || bool(b.stripes) != (ctx > INDEX_K) ||
+                bool(b.dsa_ids) != (ctx > INDEX_K) || !b.stripes ||
+                (KV_NC > 1 && (end(b.index_ids, INDEX_K) > end(b.kv_part, 0) ||
+                               (b.dsa_own && (end(b.dsa_scores, std::min<int64_t>(int64_t(tile_rows)*ctx, std::max(ctx, DSA_FLOATS)))
+                                                  > end(b.dsa_own, 0) ||
+                                              end(b.dsa_own, size_t(n)*INDEX_K) > end(b.dsa_count, 0) ||
+                                              end(b.dsa_count, n) > end(b.kv_part, 0))) ||
+                               end(b.kv_part, size_t(n)*PART) > end(b.kv_inbox, 0) ||
+                               end(b.kv_inbox, size_t(n)*PART) > end(b.final_state, 0))) ||
                 bool(b.rollback) != mtp ||
                 (mtp && (end(b.mtp_hidden, 4*D) > end(b.exchange, 0) ||
                          end(b.draft_hidden, D) > end(b.draft_logits, 0) ||

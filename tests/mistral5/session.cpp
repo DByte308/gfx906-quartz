@@ -11,14 +11,14 @@ int main() {
         // Each layer contributes one K, V and index slice, including
         // blk.40. The gathered host page has no holes or overlap.
         engine_card k;
-        const size_t width = PAGE*(2*HD+IDX_DIM);
+        const size_t width = 2*KV_PAGE*HD + PAGE*IDX_DIM;
         std::vector<__half> page((MQA_LAYERS+draft)*width);
         for (int i = 0; i < MQA_LAYERS+draft; ++i) {
             auto * base = page.data()+i*width;
             auto & kv = k.layers[i == MQA_LAYERS ? NL : i].cache;
             kv.key = reinterpret_cast<__half (*)[HD]>(base);
-            kv.value = reinterpret_cast<__half (*)[HD]>(base+PAGE*HD);
-            kv.index = reinterpret_cast<__half (*)[IDX_DIM]>(base+2*PAGE*HD);
+            kv.value = reinterpret_cast<__half (*)[HD]>(base+KV_PAGE*HD);
+            kv.index = reinterpret_cast<__half (*)[IDX_DIM]>(base+2*KV_PAGE*HD);
         }
         size_t end = 0;
         page_slices(k, [&](char * base, size_t off, size_t bytes) {
@@ -26,7 +26,7 @@ int main() {
                 throw std::logic_error("host page slice mismatch");
             end += bytes;
         });
-        if (end != (draft ? 737280 : 655360)) return 1;
+        if (end != (KV_NC == 2 ? (draft ? 442368 : 393216) : draft ? 737280 : 655360)) return 1;
     }
 
     // Every live page is shared by a parked entry. Use a synthetic page

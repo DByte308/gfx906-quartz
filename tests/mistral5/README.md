@@ -10,8 +10,8 @@ with no model load or GPU.
 ## MTP and context defaults
 
 The server and C API enable MTP when the GGUF contains the complete
-`blk.40` NextN block. The default context is 499,712 positions.
-Set `QZ_M5_MTP=0` for plain decode and a 640,000-position default.
+`blk.40` NextN block. The default context is 805,888 positions on TP2.
+Set `QZ_M5_MTP=0` for plain decode and a 1,048,576-position default.
 A GGUF without `blk.40` loads in plain mode with one notice. A partial
 block is invalid. Preflight caps both defaults to the available memory.
 `qz_model_info_get` reports the loaded mode in `dspine` (1 for MTP,

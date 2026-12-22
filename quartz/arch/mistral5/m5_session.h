@@ -16,15 +16,15 @@ inline context::~context() {
 // draft index allocation. COW and both DMA directions walk the same list.
 template<class F> inline void page_slices(engine_card & k, F visit) {
     size_t off = 0;
-    auto add = [&](auto p) {
-        const size_t bytes = PAGE*sizeof(*p);
+    auto add = [&](auto p, int rows) {
+        const size_t bytes = rows*sizeof(*p);
         visit(reinterpret_cast<char *>(p), off, bytes);
         off += bytes;
     };
     for (auto & l : k.layers) if (l.cache.key) {
-        add(l.cache.key);
-        add(l.cache.value);
-        add(l.cache.index);
+        add(l.cache.key, KV_PAGE);
+        add(l.cache.value, KV_PAGE);
+        add(l.cache.index, PAGE);
     }
 }
 

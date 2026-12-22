@@ -3,7 +3,7 @@
 #pragma once
 #pragma clang fp contract(off)
 
-constexpr int DRAFT_SENDS = 3, TARGET_SENDS = 73;
+constexpr int DRAFT_SENDS = 3 + (KV_NC > 1), TARGET_SENDS = 73 + (KV_NC > 1)*MQA_LAYERS;
 
 // Every stripe repeats the original 256-lane RMS tree. Its output
 // groups are disjoint, and x stays immutable until the next barrier.
@@ -127,8 +127,10 @@ __global__ void promote_row(verify_storage v, const ref_layer * layers, router_t
         if (!kv.key) continue;
         const int at = kv.phys(pos);
         const auto & src = v.suffix->kv[layer];
-        kv.key[at][j] = src.key[j];
-        kv.value[at][j] = src.value[j];
+        if (kv.owns(pos)) {
+            kv.key[kv.row(pos)][j] = src.key[j];
+            kv.value[kv.row(pos)][j] = src.value[j];
+        }
         if (j < IDX_DIM) kv.index[at][j] = src.index[j];
     }
     for (int i = tid; i < LOCAL_VOCAB; i += size) logits[i] = logits[LOCAL_VOCAB+i];
@@ -257,8 +259,10 @@ m5_advance_nextn(cycle_args a, verify_storage v, nextn_weights w, float * mtp_hi
             if (!kv.key) continue;
             const int at = kv.phys(a.pos);
             const auto & src = v.suffix->kv[layer];
-            kv.key[at][j] = src.key[j];
-            kv.value[at][j] = src.value[j];
+            if (kv.owns(a.pos)) {
+                kv.key[kv.row(a.pos)][j] = src.key[j];
+                kv.value[kv.row(a.pos)][j] = src.value[j];
+            }
             if (j < IDX_DIM) kv.index[at][j] = src.index[j];
         }
     }
@@ -285,8 +289,11 @@ m5_advance_nextn(cycle_args a, verify_storage v, nextn_weights w, float * mtp_hi
         __syncthreads();
         const int at = l.cache.phys(a.pos);
         for (int j = threadIdx.x; j < HD; j += CYCLE_THREADS) {
-            l.cache.key[at][j] = __float2half_rn(b.key[j]);
-            l.cache.value[at][j] = __float2half_rn(b.value[j]);
+            if (l.cache.owns(a.pos)) {
+                const int row = l.cache.row(a.pos);
+                l.cache.key[row][j] = __float2half_rn(b.key[j]);
+                l.cache.value[row][j] = __float2half_rn(b.value[j]);
+            }
             if (j < IDX_DIM) l.cache.index[at][j] = __float2half_rn(b.read[j]);
         }
     }

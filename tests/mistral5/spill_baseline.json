@@ -166,7 +166,7 @@
     "name": "m5::ref_attend(m5::ref_kv, float const*, int, float*)",
     "reloads": 0,
     "scratch": 0,
-    "sgpr": 17,
+    "sgpr": 16,
     "spills": 0,
     "vgpr": 9
   },
@@ -224,14 +224,14 @@
     "spills": 0,
     "vgpr": 16
   },
-  "_ZN2m510ref_onlineENS_6ref_kvEPKNS_11activationsEPKiiPf": {
-    "lds": 24,
-    "name": "m5::ref_online(m5::ref_kv, m5::activations const*, int const*, int, float*)",
+  "_ZN2m510ref_onlineENS_6ref_kvEPKNS_11activationsEPKiiPfS6_S6_": {
+    "lds": 28,
+    "name": "m5::ref_online(m5::ref_kv, m5::activations const*, int const*, int, float*, float*, float*)",
     "reloads": 0,
     "scratch": 0,
-    "sgpr": 30,
+    "sgpr": 37,
     "spills": 0,
-    "vgpr": 32
+    "vgpr": 35
   },
   "_ZN2m510ref_scoresENS_6ref_kvEPKfPKhPfi": {
     "lds": 0,
@@ -364,7 +364,7 @@
     "name": "m5::nextn_store(m5::activations const*, int, m5::ref_kv, m5::ref_kv, float const*, float const*, float)",
     "reloads": 0,
     "scratch": 0,
-    "sgpr": 26,
+    "sgpr": 25,
     "spills": 0,
     "vgpr": 20
   },
@@ -373,9 +373,9 @@
     "name": "m5::promote_row(m5::verify_storage, m5::ref_layer const*, m5::router_ties*, int, float*)",
     "reloads": 0,
     "scratch": 0,
-    "sgpr": 20,
+    "sgpr": 21,
     "spills": 0,
-    "vgpr": 19
+    "vgpr": 22
   },
   "_ZN2m511ref_sigmoidEPf": {
     "lds": 0,
@@ -411,7 +411,7 @@
     "scratch": 0,
     "sgpr": 22,
     "spills": 0,
-    "vgpr": 45
+    "vgpr": 44
   },
   "_ZN2m511router_gemmEPKtPKfPfi": {
     "lds": 32768,
@@ -421,6 +421,15 @@
     "sgpr": 61,
     "spills": 3,
     "vgpr": 64
+  },
+  "_ZN2m512dsa_own_rowsENS_6ref_kvEPKiPiS3_": {
+    "lds": 16,
+    "name": "m5::dsa_own_rows(m5::ref_kv, int const*, int*, int*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 28,
+    "spills": 0,
+    "vgpr": 18
   },
   "_ZN2m512dsa_push_idsEPKiPii": {
     "lds": 0,
@@ -439,6 +448,15 @@
     "sgpr": 14,
     "spills": 0,
     "vgpr": 15
+  },
+  "_ZN2m512m5_topk_rowsEPKfiP15HIP_vector_typeIfLj2EE": {
+    "lds": 4184,
+    "name": "m5::m5_topk_rows(float const*, int, HIP_vector_type<float, 2u>*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 61,
+    "spills": 0,
+    "vgpr": 56
   },
   "_ZN2m512moe_weightedEPKNS_11activationsEPNS_12exchange_rowEPf": {
     "lds": 0,
@@ -481,7 +499,7 @@
     "name": "m5::ref_store_kv(m5::ref_kv, int, float const*, float const*, float const*)",
     "reloads": 0,
     "scratch": 0,
-    "sgpr": 20,
+    "sgpr": 22,
     "spills": 0,
     "vgpr": 4
   },
@@ -548,14 +566,14 @@
     "spills": 0,
     "vgpr": 33
   },
-  "_ZN2m514dsa_attn_denseENS_6ref_kvEPNS_11activationsEiii": {
-    "lds": 55296,
-    "name": "m5::dsa_attn_dense(m5::ref_kv, m5::activations*, int, int, int)",
+  "_ZN2m514dsa_attn_denseENS_6ref_kvEPNS_11activationsEiiiNS_6kv_outE": {
+    "lds": 55168,
+    "name": "m5::dsa_attn_dense(m5::ref_kv, m5::activations*, int, int, int, m5::kv_out)",
     "reloads": 0,
     "scratch": 0,
     "sgpr": 98,
     "spills": 0,
-    "vgpr": 122
+    "vgpr": 124
   },
   "_ZN2m514dsa_index_fastILi32ELi128ELb0EEEvNS_6ref_kvEPKNS_11activationsEiiPf": {
     "lds": 16896,
@@ -647,9 +665,9 @@
     "spills": 0,
     "vgpr": 40
   },
-  "_ZN2m515dsa_attn_sparseENS_6ref_kvEPNS_11activationsEPKii": {
-    "lds": 27328,
-    "name": "m5::dsa_attn_sparse(m5::ref_kv, m5::activations*, int const*, int)",
+  "_ZN2m515dsa_attn_sparseENS_6ref_kvEPNS_11activationsEPKiiS4_NS_6kv_outE": {
+    "lds": 27296,
+    "name": "m5::dsa_attn_sparse(m5::ref_kv, m5::activations*, int const*, int, int const*, m5::kv_out)",
     "reloads": 0,
     "scratch": 0,
     "sgpr": 98,
@@ -661,9 +679,9 @@
     "name": "m5::dsa_cache_check(m5::ref_kv, int, m5::activations const*, int*)",
     "reloads": 0,
     "scratch": 0,
-    "sgpr": 18,
+    "sgpr": 22,
     "spills": 0,
-    "vgpr": 8
+    "vgpr": 6
   },
   "_ZN2m515dsa_heads_checkEPKNS_11activationsEPi": {
     "lds": 0,
@@ -717,7 +735,7 @@
     "scratch": 0,
     "sgpr": 8,
     "spills": 0,
-    "vgpr": 8
+    "vgpr": 5
   },
   "_ZN2m515ref_decode_normEPKfPfifS1_i": {
     "lds": 0,
@@ -746,6 +764,33 @@
     "spills": 0,
     "vgpr": 12
   },
+  "_ZN2m515ref_f32_projectILNS_5order4kindE10EPKtEEvT0_PKfPffiPi": {
+    "lds": 0,
+    "name": "void m5::ref_f32_project<(m5::order::kind)10, unsigned short const*>(unsigned short const*, float const*, float*, float, int, int*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 16,
+    "spills": 0,
+    "vgpr": 22
+  },
+  "_ZN2m515ref_flash_splitENS_6ref_kvEPKfPKiiPf": {
+    "lds": 324,
+    "name": "m5::ref_flash_split(m5::ref_kv, float const*, int const*, int, float*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 28,
+    "spills": 0,
+    "vgpr": 64
+  },
+  "_ZN2m515ref_heads_mergeEPKfS1_Pf": {
+    "lds": 0,
+    "name": "m5::ref_heads_merge(float const*, float const*, float*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 16,
+    "spills": 0,
+    "vgpr": 12
+  },
   "_ZN2m516gdp_copy_outputsEPNS_11activationsEb": {
     "lds": 0,
     "name": "m5::gdp_copy_outputs(m5::activations*, bool)",
@@ -754,6 +799,15 @@
     "sgpr": 8,
     "spills": 0,
     "vgpr": 4
+  },
+  "_ZN2m516m5_advance_nextnENS_10cycle_argsENS_14verify_storageENS_13nextn_weightsEPfPKfbi": {
+    "lds": 21248,
+    "name": "m5::m5_advance_nextn(m5::cycle_args, m5::verify_storage, m5::nextn_weights, float*, float const*, bool, int)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 98,
+    "spills": 0,
+    "vgpr": 75
   },
   "_ZN2m516pf_gemm_sm_multiILi16ELi16ELi4EEEvPKaPKfiNS_7pf_segsEiii": {
     "lds": 4736,
@@ -796,18 +850,27 @@
     "name": "m5::ref_index_scores(m5::ref_kv, float const*, float const*, float*)",
     "reloads": 0,
     "scratch": 0,
-    "sgpr": 21,
+    "sgpr": 12,
     "spills": 0,
-    "vgpr": 21
+    "vgpr": 18
   },
-  "_ZN2m516ref_index_selectEPKfiPiPh": {
+  "_ZN2m516ref_index_selectILb0EEEvPKfiPiPh": {
     "lds": 1024,
-    "name": "m5::ref_index_select(float const*, int, int*, unsigned char*)",
+    "name": "void m5::ref_index_select<false>(float const*, int, int*, unsigned char*)",
     "reloads": 0,
     "scratch": 0,
     "sgpr": 22,
     "spills": 0,
     "vgpr": 6
+  },
+  "_ZN2m516ref_index_selectILb1EEEvPKfiPiPh": {
+    "lds": 1024,
+    "name": "void m5::ref_index_select<true>(float const*, int, int*, unsigned char*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 22,
+    "spills": 0,
+    "vgpr": 8
   },
   "_ZN2m517index_weight_gemmEPKfS1_Pffi": {
     "lds": 5120,
@@ -826,6 +889,15 @@
     "sgpr": 98,
     "spills": 0,
     "vgpr": 83
+  },
+  "_ZN2m517ref_flash_combineEPKfiPf": {
+    "lds": 132,
+    "name": "m5::ref_flash_combine(float const*, int, float*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 14,
+    "spills": 0,
+    "vgpr": 11
   },
   "_ZN2m517ref_prefill_indexENS_6ref_kvEPKNS_11activationsEiPf": {
     "lds": 0,
@@ -854,6 +926,15 @@
     "spills": 0,
     "vgpr": 127
   },
+  "_ZN2m520ref_decode_wave_normEPKfPfifS1_ii": {
+    "lds": 0,
+    "name": "m5::ref_decode_wave_norm(float const*, float*, int, float, float const*, int, int)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 22,
+    "spills": 0,
+    "vgpr": 16
+  },
   "_ZN2m520ref_dense_activationEPfii": {
     "lds": 0,
     "name": "m5::ref_dense_activation(float*, int, int)",
@@ -862,6 +943,15 @@
     "sgpr": 26,
     "spills": 0,
     "vgpr": 16
+  },
+  "_ZN2m521ref_decode_layer_normEPKfPfifS1_S1_i": {
+    "lds": 0,
+    "name": "m5::ref_decode_layer_norm(float const*, float*, int, float, float const*, float const*, int)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 24,
+    "spills": 0,
+    "vgpr": 24
   },
   "_ZN2m57moe_mmqILb0ELi4ELi64ELi1ELi2EEEvNS_9mx_matrixENS_8moe_planENS_8mx_panelEPNS_11activationsE": {
     "lds": 9792,
@@ -953,6 +1043,15 @@
     "spills": 0,
     "vgpr": 9
   },
+  "_ZN2m58dsa_joinEPNS_11activationsEPKfS3_ib": {
+    "lds": 0,
+    "name": "m5::dsa_join(m5::activations*, float const*, float const*, int, bool)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 20,
+    "spills": 0,
+    "vgpr": 14
+  },
   "_ZN2m58gdp_convEPKNS_11activationsEPKfS4_PA12_NS_9gdp_inputEi": {
     "lds": 11840,
     "name": "m5::gdp_conv(m5::activations const*, float const*, float const*, m5::gdp_input (*) [12], int)",
@@ -972,22 +1071,22 @@
     "vgpr": 76
   },
   "_ZN2m58m5_cycleENS_10cycle_argsE": {
-    "lds": 23512,
+    "lds": 25416,
     "name": "m5::m5_cycle(m5::cycle_args)",
     "reloads": 0,
     "scratch": 40,
     "sgpr": 98,
     "spills": 0,
-    "vgpr": 126
+    "vgpr": 123
   },
   "_ZN2m58m5_draftENS_10cycle_argsENS_13nextn_weightsEPKfPf": {
-    "lds": 23512,
+    "lds": 25416,
     "name": "m5::m5_draft(m5::cycle_args, m5::nextn_weights, float const*, float*)",
     "reloads": 0,
     "scratch": 40,
-    "sgpr": 100,
+    "sgpr": 98,
     "spills": 0,
-    "vgpr": 85
+    "vgpr": 89
   },
   "_ZN2m58moe_act4EPKNS_11activationsENS_8moe_planENS_8mx_panelE": {
     "lds": 0,
@@ -1102,14 +1201,14 @@
     "name": "m5::dsa_store(m5::ref_kv, int, m5::activations const*)",
     "reloads": 0,
     "scratch": 0,
-    "sgpr": 16,
+    "sgpr": 20,
     "spills": 0,
     "vgpr": 7
   },
   "_ZN2m59m5_verifyILi2EEEvNS_10cycle_argsENS_14verify_storageEi": {
-    "lds": 30472,
+    "lds": 25440,
     "name": "void m5::m5_verify<2>(m5::cycle_args, m5::verify_storage, int)",
-    "reloads": 8,
+    "reloads": 1,
     "scratch": 40,
     "sgpr": 98,
     "spills": 1,
@@ -1165,9 +1264,9 @@
     "name": "m5::ref_delta(float*, float const*, float const*, float const*)",
     "reloads": 0,
     "scratch": 0,
-    "sgpr": 28,
+    "sgpr": 16,
     "spills": 0,
-    "vgpr": 43
+    "vgpr": 39
   },
   "_ZN2m59ref_embedENS_9q8_matrixEiPf": {
     "lds": 0,
@@ -1192,9 +1291,9 @@
     "name": "m5::ref_query(float const*, float const*, float*)",
     "reloads": 0,
     "scratch": 0,
-    "sgpr": 24,
+    "sgpr": 13,
     "spills": 0,
-    "vgpr": 40
+    "vgpr": 37
   },
   "_ZN2m59ref_writeEPfPKfS2_S2_ii": {
     "lds": 0,

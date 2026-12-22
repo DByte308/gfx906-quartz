@@ -525,6 +525,26 @@ struct prefill_chunk {
         }
         const bool batch_sparse = (dsa == dsa_mode::fast && !dsa_tap && !tap);
         const bool split_sparse = (QZ_NC == 2 && batch_sparse && qz_link != QZ_LINK_HOST);
+        // The inbox overlays other stages of the peer. Hold the first push
+        // until it is idle, and join after both cards have delivered.
+        // The fast path swaps once per chunk, diagnostics once per tile.
+        const bool whole = dsa == dsa_mode::fast && !dsa_tap && !tap;
+        auto peer = [&](const engine_card & k) -> float * {
+            if (KV_NC == 1) return nullptr;
+            const int c = k.rank^1;
+            return qz_link == QZ_LINK_HOST ? (float *)(e.link.inbox[c]+1) : e.card[c].kv_inbox;
+        };
+        auto open = [&] { if (KV_NC > 1) e.link.barrier(e.link.available); };
+        auto join = [&](int first, int n, bool online = false) {
+            if (KV_NC == 1) return;
+            e.link.barrier(e.link.delivered);
+            for (auto & k : e.card) {
+                k.on();
+                const float * in = qz_link == QZ_LINK_HOST ? (const float *)(e.link.inbox[k.rank]+1) : k.kv_inbox;
+                dsa_join<<<n, HD>>>(k.rows+first, k.kv_part + size_t(first)*PART, in + size_t(first)*PART, k.rank, online);
+            }
+        };
+        if (whole) open();
         for (int first = 0; first < m;) {
             if (aborted) throw cancelled{};
             const int n = dsa_tile(start+first, m-first, batch_sparse, split_sparse);
@@ -543,15 +563,28 @@ struct prefill_chunk {
                     e.link.barrier(e.link.delivered);
                     for (auto & k : e.card) {
                         k.on();
-                        dsa_attn_sparse<<<n, 256>>>(k.layers[i].cache, k.rows + first, k.dsa_ids, int(k.table.size()) * PAGE);
+                        dsa_attend(k, k.layers[i].cache, first, start+first, n, peer(k));
                     }
                     first += n;
                     continue;
                 }
             }
-            for (auto & k : e.card) {
-                k.on();
-                dsa_run(k, k.layers[i].cache, first, start+first, n, dsa, dsa_tap);
+            if (dsa != dsa_mode::r1) {
+                if (!whole) open();
+                for (auto & k : e.card) {
+                    k.on();
+                    dsa_run(k, k.layers[i].cache, first, start+first, n, peer(k));
+                }
+                if (!whole) join(first, n);
+            }
+            if (dsa != dsa_mode::fast) {
+                const bool check = dsa == dsa_mode::check;
+                open();
+                for (auto & k : e.card) {
+                    k.on();
+                    dsa_reference(k, k.layers[i].cache, first, start+first, n, check, dsa_tap, peer(k));
+                }
+                join(first, n, check);
             }
             if (dsa_tap) e.mqa_taps(i, start, first, n, dsa == dsa_mode::check);
             else if (tap && first+n == m) {
@@ -560,6 +593,7 @@ struct prefill_chunk {
             }
             first += n;
         }
+        if (whole) join(0, m);
         if (dsa == dsa_mode::check) for (auto & k : e.card) {
             k.on();
             dsa_heads_check<<<dim3(LOCAL_Q, m), HD>>>(k.rows, k.rows->ids);
