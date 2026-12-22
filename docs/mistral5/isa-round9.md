@@ -224,3 +224,37 @@ results before and after.
 | 2,040 | `3f005a4d` | `8b65fff9` | 26 / 31 | 1.85 / 1.55 |
 | 16,384 | `88d52c10` | `88d52c10` | 25 / 26 | 1.92 / 1.85 |
 | 54,000 | `dab13a60` | `de34bd24` | 28 / 29 | 1.71 / 1.66 |
+
+## Independent check before merge (2026-12-22)
+
+Rebuilt at `4108206` in a separate worktree. `make lib tp4` gave 0 warnings
+and the spill check passed for 136 kernels. GPU runs used the lock and idle
+checks. The first steps ran at 178 W. The user lowered both caps to 110 W
+partway through, from `mschk_54k` on, so every prefill figure below is at
+110 W.
+
+- **Seed byte test:** 72 cases on both cards, P2P and host.
+- **Tap gate:** passed on P2P and host.
+- **Decode invariance (`dec6.py`, 48 tokens, greedy and keyed sampling, at
+  29/2,040/4,080/16,384/54,000):** MTP on = MTP off = host. Cached repeats
+  match fresh runs. All 12 hashes and tok/round match the round 8 library on
+  the same prompts.
+- **Prefix extension (fixed offset):** extending a cached 4,092-token prefix
+  to 9,001 tokens matches a fresh 9,001-token prefill and the round 8 library,
+  on P2P and host. The resume starts at an unaligned position.
+- **Strict MSCHK with MTP on:** rc 0 at 2,040/4,088/16,384/54,000.
+- **Kernel review:** the bit-reversed group order reproduces the lane64 tree
+  (XOR 32, 16, 8 across groups, then 4/2/1 by swizzle and DPP). The old path
+  also wrote `rows[].read` and the normalized `routed` values. Nothing reads
+  them after the seed step, which now runs last in the chunk.
+
+Cold prefill, alternating libraries, 110 W:
+
+| Prompt | Round 8 | Round 9 | Gain |
+|---:|---:|---:|---:|
+| 4,096 | 1,945 | 2,124 | +9.2% |
+| 16,384 | 1,889 | 2,050 | +8.5% |
+| 131,072 | 1,717 | 1,847 | +7.6% |
+
+Decode tokens and tok/round are identical in these runs. Merged into main
+as a fast-forward.
