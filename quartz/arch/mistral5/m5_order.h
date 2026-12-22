@@ -5,7 +5,7 @@
 #include "../../core/nc.h"
 
 namespace m5::order {
-enum class kind { llama_cpu, block32_fma, wy_f32, serial_fma, online_f32, lane32, lane64, tree_f64, flash_f16, dot2_f16, tree32_f32 };
+enum class kind { llama_cpu, block32_fma, wy_f32, serial_fma, online_f32, lane32, lane64, tree_f64, flash_f16, dot2_f16, serial_dot2, tree32_f32 };
 
 // pf_gemm and pf_gemm_sm visit K in ascending 32-element blocks. Sum
 // each signed byte dot exactly, multiply the two widened half scales,
@@ -61,14 +61,15 @@ inline constexpr kind gdp_prefill    = kind::wy_f32;
 inline constexpr int wy_tokens = 8, wy_chains = 2;
 inline constexpr kind layer_norm     = kind::llama_cpu;
 inline constexpr kind index_proj     = kind::llama_cpu;
-// Prompt index GEMM: a single FMA chain in increasing dimension,
+// Prompt index GEMM: FP16 query and key, one chain of 64 v_dot2_f32_f16
+// over ascending pairs of dimensions (each rounds its 3-term sum once),
 // followed by the same four uncontracted weighted ReLUs as decode.
 // Prompt QK: stride-32 FMA chains, then XOR 1,16,8,4,2. Scale by 1/16.
 // Four consecutive entries (time or selected-ID order) per online step.
 // Use ggml vector exp, add probabilities (0+2)+(1+3), FMA the old
 // denominator by the rescale into this sum. Rescale the numerator,
 // FMA values in order and multiply by one FP32 reciprocal at the end.
-inline constexpr kind index_prefill  = kind::serial_fma;
+inline constexpr kind index_prefill  = kind::serial_dot2;
 inline constexpr kind mqa_prefill    = kind::online_f32;
 inline constexpr int online_keys = 4;
 

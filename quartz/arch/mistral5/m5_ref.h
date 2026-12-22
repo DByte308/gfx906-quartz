@@ -567,14 +567,19 @@ inline void ref_gdp_chunk(engine_card & k, const ref_layer & l, const hparams & 
 // Prefill-only R1. One thread per visible key, no matrix tiles. The
 // indexer accumulates each head left-to-right before weighting its ReLU.
 __global__ void ref_prefill_index(ref_kv cache, const activations * b, int n, float * scores) {
-    static_assert(order::index_prefill == order::kind::serial_fma && order::cpu<order::index_sum>);
+    static_assert(order::index_prefill == order::kind::serial_dot2 && order::cpu<order::index_sum>);
     const int p = blockIdx.x * blockDim.x + threadIdx.x;
     if (p >= n) return;
     float score = 0;
     for (int h = 0; h < IDX_HEADS; ++h) {
         float dot = 0;
-        for (int i = 0; i < IDX_DIM; ++i)
-            dot = fmaf(b->index_query[h*IDX_DIM+i], __half2float(cache.index[cache.phys(p)][i]), dot);
+        const float * q = b->index_query + h*IDX_DIM;
+        const auto * key = reinterpret_cast<const uint32_t *>(cache.index[cache.phys(p)]);
+        for (int i = 0; i < IDX_DIM; i += 2) {
+            const uint32_t pair = uint32_t(__half_as_ushort(__float2half(q[i])))
+                                | uint32_t(__half_as_ushort(__float2half(q[i+1]))) << 16;
+            dot = __builtin_amdgcn_fdot2(m5_to_h2(pair), m5_to_h2(key[i/2]), dot, false);
+        }
         score += fmaxf(dot, 0.f) * b->index_weight[h];
     }
     scores[p] = score + 0.f;

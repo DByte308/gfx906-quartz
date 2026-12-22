@@ -13,65 +13,57 @@ __global__ void dsa_store(ref_kv cache, int start, const activations * rows) {
     if (j < IDX_DIM) cache.index[cache.phys(start+t)][j] = __float2half_rn(rows[t].read[j]);
 }
 
-// Tiled + prefetched + uint4-vectorized indexer GEMM (32 queries x 128 keys, B=16).
-// 256 threads = 16 (M/2) x 16 (N/8). Causal upper-triangle tiles exit early.
-// Exact d=0..127 ascending FMA chain, bit-identical to dsa_index<16,64,16>.
+// Indexer GEMM, 32 queries x 128 keys (order::index_prefill = kind::serial_dot2). 256 threads =
+// 16 (M/2) x 16 (N/8), each with 2 queries x 4 heads x 8 keys. Both sides are FP16 pairs, so one
+// v_dot2_f32_f16 takes two dimensions. Each step stages 32 of them while the next 32 load.
+// Tiles past every visible prefix exit early.
 template<int BM, int BN, bool SwapXY = false>
 __global__ void __launch_bounds__(256, 2)
 dsa_index_fast(ref_kv cache, const activations * __restrict__ rows, int start, int m, float * __restrict__ scores) {
-    static_assert(order::index_prefill == order::kind::serial_fma && order::cpu<order::index_sum>);
+    static_assert(order::index_prefill == order::kind::serial_dot2 && order::cpu<order::index_sum>);
     static_assert(IDX_HEADS == 4 && BM == 32 && BN == 128);
-    constexpr int B = 16, TM = 2, TN = 8;
+    constexpr int B = 32, P = B/2, TM = 2, TN = 8;
     using u32x4 = unsigned int __attribute__((ext_vector_type(4)));
 
     const int first = (SwapXY ? blockIdx.x : blockIdx.y) * BM;
     const int base  = (SwapXY ? blockIdx.y : blockIdx.x) * BN;
     if (base > start + min(m - 1, first + BM - 1)) return;
 
-    __shared__ float sq[B][BM * 4 + 4]; // 8448 B
-    __shared__ float sk[B][BN + 4];     // 8448 B (total = 16896 B)
+    // Rows of 512 bytes, so ds_write2st64 reaches every pair from one base register.
+    __shared__ uint32_t sq[P][BM * 4]; // 8 KB, [pair][query][head]
+    __shared__ uint32_t sk[P][BN];     // 8 KB, [pair][key]
 
     const int tid = threadIdx.x;
     __builtin_assume((unsigned)tid < 256);
     const int tm = tid >> 4, tn = tid & 15;
-    const int krow = tid >> 1, j8 = (tid & 1) << 3;
+    const int strip = tid >> 1, part = (tid & 1) << 4;
     const int stride = start + m;
 
-    // A tile spans two independently mapped 64-row pages.
-    const int physical = base + krow < stride ? cache.phys(base + krow) : 0;
-    float4 pq[2];
-    u32x4 pk;
+    // Every thread loads 16 consecutive dimensions of one query head and of one key. Padding
+    // rows repeat the last real one, since no score of theirs is stored. A tile spans two
+    // independently mapped 64-row pages.
+    const float * qp = rows[min(first + (strip >> 2), m - 1)].index_query + (strip & 3) * IDX_DIM + part;
+    const __half * kp = cache.index[cache.phys(min(base + strip, stride - 1))] + part;
+    float4 pq[4];
+    u32x4 pk[2];
 
     auto prefetch = [&](int d) {
         #pragma unroll
-        for (int i = 0; i < 2; ++i) {
-            const int idx = tid + i * 256;
-            const int row4 = idx >> 2, j4 = (idx & 3) << 2;
-            const int qrow = first + (row4 >> 2), qh = row4 & 3;
-            pq[i] = qrow < m ? *(const float4 *)(rows[qrow].index_query + qh * IDX_DIM + d + j4)
-                             : make_float4(0.f, 0.f, 0.f, 0.f);
-        }
-        pk = (base + krow < stride) ? *(const u32x4 *)&cache.index[physical][d + j8]
-                                    : u32x4{0, 0, 0, 0};
+        for (int i = 0; i < 4; ++i) pq[i] = reinterpret_cast<const float4 *>(qp + d)[i];
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) pk[i] = reinterpret_cast<const u32x4 *>(kp + d)[i];
     };
-
+    auto pair = [](float a, float b) {
+        return uint32_t(__half_as_ushort(__float2half(a))) | uint32_t(__half_as_ushort(__float2half(b))) << 16;
+    };
     auto stage = [&]() {
         #pragma unroll
-        for (int i = 0; i < 2; ++i) {
-            const int idx = tid + i * 256;
-            const int row4 = idx >> 2, j4 = (idx & 3) << 2;
-            sq[j4 + 0][row4] = pq[i].x;
-            sq[j4 + 1][row4] = pq[i].y;
-            sq[j4 + 2][row4] = pq[i].z;
-            sq[j4 + 3][row4] = pq[i].w;
+        for (int i = 0; i < 4; ++i) {
+            sq[(part >> 1) + 2*i + 0][strip] = pair(pq[i].x, pq[i].y);
+            sq[(part >> 1) + 2*i + 1][strip] = pair(pq[i].z, pq[i].w);
         }
         #pragma unroll
-        for (int r = 0; r < 4; ++r) {
-            const uint32_t w32 = pk[r];
-            const float2 f2 = __half22float2(*reinterpret_cast<const __half2 *>(&w32));
-            sk[j8 + r * 2 + 0][krow] = f2.x;
-            sk[j8 + r * 2 + 1][krow] = f2.y;
-        }
+        for (int i = 0; i < 8; ++i) sk[(part >> 1) + i][strip] = pk[i >> 2][i & 3];
     };
 
     float acc[TM][TN][4] = {};
@@ -82,21 +74,18 @@ dsa_index_fast(ref_kv cache, const activations * __restrict__ rows, int start, i
         __syncthreads();
         if (d + B < IDX_DIM) prefetch(d + B);
         #pragma unroll
-        for (int j = 0; j < B; ++j) {
-            float qv[TM][4];
+        for (int j = 0; j < P; ++j) {
+            u32x4 qv[TM];
             #pragma unroll
-            for (int im = 0; im < TM; ++im) {
-                const float4 q4 = *(const float4 *)&sq[j][(tm + im * 16) * 4];
-                qv[im][0] = q4.x; qv[im][1] = q4.y; qv[im][2] = q4.z; qv[im][3] = q4.w;
-            }
+            for (int im = 0; im < TM; ++im) qv[im] = *(const u32x4 *)&sq[j][(tm + im * 16) * 4];
             #pragma unroll
             for (int in = 0; in < TN; ++in) {
-                const float kv = sk[j][tn + in * 16];
+                const m5_h2 kv = m5_to_h2(sk[j][tn + in * 16]);
                 #pragma unroll
                 for (int im = 0; im < TM; ++im)
                     #pragma unroll
                     for (int h = 0; h < 4; ++h)
-                        acc[im][in][h] = fmaf(qv[im][h], kv, acc[im][in][h]);
+                        acc[im][in][h] = __builtin_amdgcn_fdot2(m5_to_h2(qv[im][h]), kv, acc[im][in][h], false);
             }
         }
         __syncthreads();
@@ -1089,12 +1078,14 @@ static int dsa_tile(int start, int left, bool batch_sparse = false, bool split_s
     return std::min(limit, std::max(1, DSA_FLOATS/(start+limit)));
 }
 
-static void dsa_index_slice(engine_card & k, ref_kv cache, int first, int start, int row_off, int row_count) {
+// floats: score space. More rows per launch keep every CU busy, above all in the select, which
+// has one block per row.
+static void dsa_index_slice(engine_card & k, ref_kv cache, int first, int start, int row_off, int row_count, size_t floats) {
     if (row_count <= 0) return;
     auto * b = k.rows + first + row_off;
     const int slice_start = start + row_off;
     const int slice_stride = slice_start + row_count;
-    const int sub_cap = std::max(1, DSA_FLOATS / slice_stride);
+    const int sub_cap = int(std::max<size_t>(1, floats / slice_stride));
     const int sub_m = (sub_cap < row_count && sub_cap >= 32) ? (sub_cap & ~31) : std::min(row_count, sub_cap);
     for (int off = 0; off < row_count; off += sub_m) {
         const int cur = std::min(sub_m, row_count - off);
@@ -1127,8 +1118,8 @@ static void dsa_attend(engine_card & k, ref_kv cache, int first, int start, int 
     dsa_attn_sparse<<<dim3(MQ/LOCAL_Q, m), 256>>>(cache, b, KV_NC > 1 ? k.dsa_own : k.dsa_ids, capacity, k.dsa_count, dst);
 }
 
-static void dsa_run(engine_card & k, ref_kv cache, int first, int start, int m, float * peer) {
-    if (start >= INDEX_K) dsa_index_slice(k, cache, first, start, 0, m);
+static void dsa_run(engine_card & k, ref_kv cache, int first, int start, int m, float * peer, size_t floats) {
+    if (start >= INDEX_K) dsa_index_slice(k, cache, first, start, 0, m, floats);
     dsa_attend(k, cache, first, start, m, peer);
 }
 

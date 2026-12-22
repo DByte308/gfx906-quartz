@@ -92,6 +92,10 @@ int main() {
                                               end(b.dsa_own, size_t(n)*INDEX_K) > end(b.dsa_count, 0) ||
                                               end(b.dsa_count, n) > end(b.kv_part, 0))) ||
                                end(b.kv_part, size_t(n)*PART) > end(b.kv_inbox, 0) ||
+                               // A scan may use everything up to the parts, or up to the inbox.
+                               (b.dsa_scores && (end(b.dsa_scores, b.dsa_floats_part) > end(b.kv_part, 0) ||
+                                                 end(b.dsa_scores, b.dsa_floats_inbox) > end(b.kv_inbox, 0) ||
+                                                 b.dsa_floats_part < b.dsa_floats)) ||
                                end(b.kv_inbox, size_t(n)*PART) > end(b.final_state, 0))) ||
                 bool(b.rollback) != mtp ||
                 (mtp && (end(b.mtp_hidden, 4*D) > end(b.exchange, 0) ||

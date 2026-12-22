@@ -576,22 +576,22 @@
     "vgpr": 124
   },
   "_ZN2m514dsa_index_fastILi32ELi128ELb0EEEvNS_6ref_kvEPKNS_11activationsEiiPf": {
-    "lds": 16896,
+    "lds": 16384,
     "name": "void m5::dsa_index_fast<32, 128, false>(m5::ref_kv, m5::activations const*, int, int, float*)",
     "reloads": 0,
     "scratch": 0,
     "sgpr": 98,
     "spills": 0,
-    "vgpr": 108
+    "vgpr": 126
   },
   "_ZN2m514dsa_index_fastILi32ELi128ELb1EEEvNS_6ref_kvEPKNS_11activationsEiiPf": {
-    "lds": 16896,
+    "lds": 16384,
     "name": "void m5::dsa_index_fast<32, 128, true>(m5::ref_kv, m5::activations const*, int, int, float*)",
     "reloads": 0,
     "scratch": 0,
     "sgpr": 98,
     "spills": 0,
-    "vgpr": 108
+    "vgpr": 126
   },
   "_ZN2m514m5_gemm_128x64ILi4ELb0ELb0EEEvPKaPKfiPKcPK6__halfiPfiiiS4_iSA_": {
     "lds": 28544,
@@ -764,9 +764,9 @@
     "spills": 0,
     "vgpr": 12
   },
-  "_ZN2m515ref_f32_projectILNS_5order4kindE10EPKtEEvT0_PKfPffiPi": {
+  "_ZN2m515ref_f32_projectILNS_5order4kindE11EPKtEEvT0_PKfPffiPi": {
     "lds": 0,
-    "name": "void m5::ref_f32_project<(m5::order::kind)10, unsigned short const*>(unsigned short const*, float const*, float*, float, int, int*)",
+    "name": "void m5::ref_f32_project<(m5::order::kind)11, unsigned short const*>(unsigned short const*, float const*, float*, float, int, int*)",
     "reloads": 0,
     "scratch": 0,
     "sgpr": 16,
@@ -906,7 +906,7 @@
     "scratch": 0,
     "sgpr": 28,
     "spills": 0,
-    "vgpr": 16
+    "vgpr": 23
   },
   "_ZN2m518layer_norm_pack_q8EPKffS1_S1_iiPaPf": {
     "lds": 13832,

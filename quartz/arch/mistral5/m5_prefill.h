@@ -551,10 +551,12 @@ struct prefill_chunk {
             if constexpr (QZ_NC == 2) {
                 if (split_sparse && start+first >= P1_SPLIT_MIN && n >= 2) {
                     const int n0 = n >= 64 ? ((n/2 + 31) & ~31) : (n/2), n1 = n - n0;
+                    // Parts of earlier tiles wait for the chunk's join. The first tile has none.
+                    const size_t floats = first ? e.card[0].dsa_floats_part : e.card[0].dsa_floats_inbox;
                     e.card[0].on();
-                    dsa_index_slice(e.card[0], e.card[0].layers[i].cache, first, start+first, 0, n0);
+                    dsa_index_slice(e.card[0], e.card[0].layers[i].cache, first, start+first, 0, n0, floats);
                     e.card[1].on();
-                    dsa_index_slice(e.card[1], e.card[1].layers[i].cache, first, start+first, n0, n1);
+                    dsa_index_slice(e.card[1], e.card[1].layers[i].cache, first, start+first, n0, n1, floats);
                     e.link.barrier(e.link.available);
                     e.card[0].on();
                     dsa_push_ids<<<n0, 256>>>(e.card[0].dsa_ids, e.card[1].dsa_ids, n0);
@@ -573,7 +575,7 @@ struct prefill_chunk {
                 if (!whole) open();
                 for (auto & k : e.card) {
                     k.on();
-                    dsa_run(k, k.layers[i].cache, first, start+first, n, peer(k));
+                    dsa_run(k, k.layers[i].cache, first, start+first, n, peer(k), whole ? k.dsa_floats_part : DSA_FLOATS);
                 }
                 if (!whole) join(first, n);
             }

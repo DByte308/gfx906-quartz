@@ -90,6 +90,8 @@ struct buffers {
     float * gdp_snapshot = nullptr;
     float * scores = nullptr, * index_scores = nullptr, * logits = nullptr;
     float * dsa_scores = nullptr;
+    // Floats a scan may use from dsa_scores on: its own tile, up to kv_part, up to kv_inbox.
+    size_t dsa_floats = 0, dsa_floats_part = 0, dsa_floats_inbox = 0;
     int32_t * dsa_own = nullptr, * dsa_count = nullptr;  // selected rows on this card
     float * kv_part = nullptr, * kv_inbox = nullptr;     // [row][PART], own and from the peer
     int32_t * dsa_ids = nullptr, * stripes = nullptr;
@@ -170,17 +172,29 @@ struct buffers {
             size_t tile = at;
             const int m = std::min(n, DSA_ROWS);
             w.put(tile, dsa_ids, size_t(n)*INDEX_K, "dsa-id-tile", W::mqa);
-            w.put(tile, dsa_scores, std::min<int64_t>(int64_t(m)*ctx, std::max(ctx, DSA_FLOATS)),
-                  "dsa-score-tile", W::mqa);
+            dsa_floats = std::min<int64_t>(int64_t(m)*ctx, std::max(ctx, DSA_FLOATS));
+            w.put(tile, dsa_scores, dsa_floats, "dsa-score-tile", W::mqa);
+            dsa_floats_part = dsa_floats_inbox = dsa_floats;
         }
         if (KV_NC > 1) {
+            // The scan ends before this card writes its own rows and parts, so its scores may run
+            // over them. The peer can write the inbox earlier: keep that at the top of the space
+            // the other stages already take, clear of the scores.
             size_t tile = w.end[1];
+            const size_t scan = tile/sizeof(float);
+            auto room = [&](size_t end) { return dsa_floats + (end/sizeof(float) - scan); };
             if (ctx > INDEX_K) {
                 w.put(tile, dsa_own, size_t(n)*INDEX_K, "dsa-own-rows", W::mqa);
                 w.put(tile, dsa_count, n, "dsa-own-counts", W::mqa);
             }
             w.put(tile, kv_part, size_t(n)*PART, "mqa-part", W::mqa);
+            const size_t inbox = size_t(n)*PART*sizeof(float), part = tile - inbox;
+            if (w.bytes > inbox) tile = std::max(tile, (w.bytes - inbox) & ~size_t(255));
             w.put(tile, kv_inbox, size_t(n)*PART, "mqa-inbox", W::mqa);
+            if (ctx > INDEX_K) {
+                dsa_floats_part = room(part);
+                dsa_floats_inbox = room(tile - inbox);
+            }
         }
         // Radix histograms (8 KB) during index(), reused as flash-attention partials
         // (VERIFY_ROWS * MQ * 32 * (HD + 2) floats) during attention(). Two rows are

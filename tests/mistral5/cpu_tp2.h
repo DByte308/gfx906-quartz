@@ -341,18 +341,23 @@ inline void wy_prefill(tensor * dst, int ith, int nth, void *) {
 extern "C" double ggml_vec_soft_max_f32(int, float *, const float *, float);
 
 inline void prefill_index(tensor * dst, int ith, int nth, void *) {
-    static_assert(order::index_prefill == order::kind::serial_fma && order::cpu<order::index_sum>);
+    static_assert(order::index_prefill == order::kind::serial_dot2 && order::cpu<order::index_sum>);
     const int n = dst->ne[0], m = dst->ne[1];
     auto * keys = static_cast<const ggml_fp16_t *>(dst->src[1]->data);
     for (int j = ith; j < m*n; j += nth) {
         const int t = j/n, p = j%n;
         const float * q = ggml_get_data_f32(dst->src[0])+t*IDX_HEADS*IDX_DIM;
         const float * w = ggml_get_data_f32(dst->src[2])+t*IDX_HEADS;
-        float k[IDX_DIM], score = 0;
+        float k[IDX_DIM], qh[IDX_HEADS*IDX_DIM], score = 0;
+        ggml_fp16_t half[IDX_HEADS*IDX_DIM];
         ggml_fp16_to_fp32_row(keys+p*IDX_DIM, k, IDX_DIM);
+        ggml_fp32_to_fp16_row(q, half, IDX_HEADS*IDX_DIM);
+        ggml_fp16_to_fp32_row(half, qh, IDX_HEADS*IDX_DIM);
         for (int h = 0; h < IDX_HEADS; ++h) {
             float dot = 0;
-            for (int i = 0; i < IDX_DIM; ++i) dot = std::fma(q[h*IDX_DIM+i], k[i], dot);
+            // v_dot2_f32_f16: the exact 3-term sum, rounded once (fdot2_test.cpp).
+            for (int i = 0; i < IDX_DIM; i += 2)
+                dot = float(__float128(qh[h*IDX_DIM+i])*k[i] + __float128(qh[h*IDX_DIM+i+1])*k[i+1] + dot);
             score += std::max(0.f, dot)*w[h];
         }
         ggml_get_data_f32(dst)[j] = score + ggml_get_data_f32(dst->src[3])[j];
