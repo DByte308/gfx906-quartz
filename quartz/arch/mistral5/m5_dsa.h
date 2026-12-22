@@ -598,30 +598,31 @@ __global__ void dsa_join(activations * rows, const float * part, const float * i
 // half in the peer's inbox. Offsets are rows of the chunk.
 struct kv_out { float * part, * peer; };
 
-// 3-phase register-tiled exact sparse MQA attention (256 threads, BK=32, 2 WG/CU = 8 waves/CU).
-// Phase 1: 4x2 oct-lane exact QK with KSTR=HD+16 (8-bank stride -> 0 LDS bank conflicts).
-// Phase 2: 32-thread quad-DPP 4-key online softmax across all 8 heads in parallel.
-// Phase 3: 4-wave 2x4 PV with wave-uniform sScale/sP and unioned sKV (27.4 KB LDS, 0 scratch).
+// Sparse MQA attention over a selection, 256 threads, 2 groups per CU, H heads x BK keys per tile.
+// A split cache has all 16 heads in one block, so each key and value is loaded once.
+// Phase 1: 4x2 QK tiles, 8 lanes each. KSTR = HD+16 avoids LDS bank conflicts.
+// Phase 2: online softmax, one thread per head and key. The running maximum is a prefix maximum
+//          over the tile's steps of 4 keys, so all exponentials are independent.
+// Phase 3: PV. Each wave takes the heads whose weights it computed, straight from its registers.
 __global__ void __launch_bounds__(256, 2)
 dsa_attn_sparse(ref_kv cache, activations * __restrict__ rows, const int32_t * __restrict__ ids, int kv_cap,
                 const int32_t * counts, kv_out dst) {
-    // A split cache reads the compacted physical rows, with half of the
-    // query heads per block. Otherwise ids are logical positions.
+    // A split cache reads the compacted physical rows. Otherwise ids are
+    // logical positions.
     constexpr bool Split = KV_NC > 1;
     static_assert(HD == 256 && WAVE == 64 && (LOCAL_Q == 8 || LOCAL_Q == 4) && INDEX_K % 32 == 0);
     static_assert(order::mqa_prefill == order::kind::online_f32 && order::online_keys == 4);
     using u32x4 = unsigned int __attribute__((ext_vector_type(4)));
-    constexpr int BK = 32, QSTR = HD + 4, KSTR = HD + 16;
-    __shared__ float sQ[8][QSTR];
+    constexpr int H = Split ? HQ : 8, BK = 256 / H, WH = H / 4, QSTR = HD + 4, KSTR = HD + 16;
+    static_assert(H % 4 == 0 && BK % 8 == 0 && WH * BK == WAVE);
+    __shared__ float sQ[H][QSTR];
     __shared__ __half sKV[BK][KSTR];
-    __shared__ float sP[8][BK + 1];
-    __shared__ float sScale[8][BK / 4];
+    __shared__ float sP[H][BK + 1];
     __shared__ int32_t s_ids[2][BK];
-    __shared__ float sInv[8];
 
     const int tid = threadIdx.x;
     __builtin_assume((unsigned)tid < 256);
-    const int t = blockIdx.y, half = blockIdx.x;
+    const int t = blockIdx.x;
     const int count = Split ? counts[t] : INDEX_K, stop = (count + BK-1)/BK*BK;
     auto place = [&](int id) { return Split ? id : cache.phys(id); };
     const auto rIDs = m5_buf_rsrc(ids + size_t(t) * INDEX_K, uint32_t(INDEX_K * 4));
@@ -632,21 +633,21 @@ dsa_attn_sparse(ref_kv cache, activations * __restrict__ rows, const int32_t * _
         s_ids[0][tid] = stop ? place(__builtin_amdgcn_raw_buffer_load_b32(rIDs, unsigned(tid) * 4u, 0u, 0)) : NO_ROW;
 
     #pragma unroll
-    for (int it = 0; it < 2; ++it) {
+    for (int it = 0; it < H / 4; ++it) {
         const int idx = tid + it * 256;
         const int h = idx >> 6, qc4 = (idx & 63) << 2;
-        *(float4 *)&sQ[h][qc4] = *(const float4 *)(rows[t].query + (half * LOCAL_Q + h % LOCAL_Q) * HD + qc4);
+        *(float4 *)&sQ[h][qc4] = *(const float4 *)(rows[t].query + (h % MQ) * HD + qc4);
     }
     __syncthreads();
 
     const int kv_c8 = tid & 31, kv_k0 = tid >> 5;
     const unsigned col_off = unsigned(kv_c8) * 16u;
-    u32x4 pk[4];
+    u32x4 pk[BK / 8];
     int next_id = (tid < BK && stop > BK) ? (int)__builtin_amdgcn_raw_buffer_load_b32(rIDs, unsigned(tid) * 4u, BK * 4u, 0) : 0;
 
     auto prefetch_kv = [&](const auto & rBuf, int id_buf) {
         #pragma unroll
-        for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < BK / 8; ++i) {
             const int p = s_ids[id_buf][kv_k0 + i * 8];
             pk[i] = __builtin_amdgcn_raw_buffer_load_b128(rBuf, unsigned(p) * 512u + col_off, 0u, 0);
         }
@@ -655,19 +656,19 @@ dsa_attn_sparse(ref_kv cache, activations * __restrict__ rows, const int32_t * _
     prefetch_kv(rK, 0);
     if (tid < BK) s_ids[1][tid] = stop > BK ? place(next_id) : NO_ROW;
 
-    const int qk_h0 = (tid >> 7) * 4;
-    const int qk_k0 = ((tid >> 3) & 15) * 2;
+    const int qk_h0 = tid / (BK * 4) * 4;
+    const int qk_k0 = (tid >> 3) % (BK / 2) * 2;
     const int qk_l8 = tid & 7;
-    const int pv_h0 = (__builtin_amdgcn_readfirstlane(tid) >> 6) * 2;
+    const int pv_h0 = (__builtin_amdgcn_readfirstlane(tid) >> 6) * WH;
     const int pv_d0 = (tid & 63) * 4;
-    float out[2][4] = {};
-    float hi = -INFINITY, sum = 0.f;
+    float out[WH][4] = {};
+    float hi = -INFINITY, sum[WH] = {};  // hi: this lane's head in phase 2
     int id_buf = 0;
 
     #pragma unroll 1
     for (int base0 = 0; base0 < stop; base0 += BK) {
         #pragma unroll
-        for (int i = 0; i < 4; ++i) *(u32x4 *)&sKV[kv_k0 + i * 8][kv_c8 * 8] = pk[i];
+        for (int i = 0; i < BK / 8; ++i) *(u32x4 *)&sKV[kv_k0 + i * 8][kv_c8 * 8] = pk[i];
         __syncthreads();
         prefetch_kv(rV, id_buf);
         if (base0 + 2 * BK < stop && tid < BK)
@@ -686,52 +687,41 @@ dsa_attn_sparse(ref_kv cache, activations * __restrict__ rows, const int32_t * _
         __syncthreads();
 
         #pragma unroll
-        for (int i = 0; i < 4; ++i) *(u32x4 *)&sKV[kv_k0 + i * 8][kv_c8 * 8] = pk[i];
+        for (int i = 0; i < BK / 8; ++i) *(u32x4 *)&sKV[kv_k0 + i * 8][kv_c8 * 8] = pk[i];
         const int nid_buf = id_buf ^ 1;
         if (base0 + BK < stop) prefetch_kv(rK, nid_buf);
 
-        if (tid < 32) {
-            const int h = tid >> 2, k4 = tid & 3;
-            #pragma unroll 1
-            for (int step = 0; step < 8; ++step) {
-                const int base = base0 + step * 4;
-                if (Split && base >= count) {
-                    if (!k4) sScale[h][step] = 1.f;
-                    sP[h][step * 4 + k4] = 0.f;
-                    continue;
-                }
-                const bool live = !Split || base + k4 < count;
-                const float z = live ? sP[h][step * 4 + k4] : -INFINITY;
-                float mx = fmaxf(z, __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(z), 0x4e, 0xf, 0xf, true)));
-                mx = fmaxf(mx, __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(mx), 0xb1, 0xf, 0xf, true)));
-                const float next = fmaxf(hi, mx);
-                const float p = live ? ref_vec_exp(z - next) : 0.f;
-                sP[h][step * 4 + k4] = p;
-                float total = p + __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(p), 0x4e, 0xf, 0xf, true));
-                total += __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(total), 0xb1, 0xf, 0xf, true));
-                float scale = 1.f;
-                if (base0 == 0 && step == 0) {
-                    sum = total;
-                } else if (hi == next) {
-                    sum = fmaf(1.f, sum, total);
-                } else {
-                    scale = ref_vec_exp(hi - next);
-                    sum = fmaf(scale, sum, total);
-                }
-                if (!k4) sScale[h][step] = scale;
-                hi = next;
-            }
+        // Lanes of one wave: WH heads x BK/4 steps x 4 keys.
+        const int key = tid % BK;
+        const bool live = !Split || base0 + key < count;
+        const float z = live ? sP[tid / BK][key] : -INFINITY;
+        float mx = fmaxf(z, __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(z), 0x4e, 0xf, 0xf, true)));
+        mx = fmaxf(mx, __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(mx), 0xb1, 0xf, 0xf, true)));
+        #pragma unroll
+        for (int s = 4; s < BK; s *= 2) {
+            const float below = __shfl_up(mx, s, BK);
+            if (key >= s) mx = fmaxf(mx, below);
         }
+        const float next = fmaxf(hi, mx), below = __shfl_up(next, 4, BK);
+        const float old = key < 4 ? hi : below;
+        const float p = live ? ref_vec_exp(z - next) : 0.f;
+        float total = p + __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(p), 0x4e, 0xf, 0xf, true));
+        total += __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(total), 0xb1, 0xf, 0xf, true));
+        const float scale = old == next || (base0 == 0 && key < 4) ? 1.f : ref_vec_exp(old - next);
+        hi = __shfl(next, BK - 1, BK);
         __syncthreads();
 
-        #pragma unroll 1
-        for (int step = 0; step < 8; ++step) {
+        auto lane = [](float x, int i) { return __uint_as_float(__builtin_amdgcn_readlane(__float_as_uint(x), i)); };
+        #pragma unroll
+        for (int step = 0; step < BK / 4; ++step) {
             #pragma unroll
-            for (int mh = 0; mh < 2; ++mh) {
-                const float sc = __uint_as_float(__builtin_amdgcn_readfirstlane(__float_as_uint(sScale[pv_h0 + mh][step])));
+            for (int mh = 0; mh < WH; ++mh) {
+                const int at = mh * BK + step * 4;
+                const float sc = lane(scale, at);
                 if (sc != 1.f) {
                     out[mh][0] *= sc; out[mh][1] *= sc; out[mh][2] *= sc; out[mh][3] *= sc;
                 }
+                sum[mh] = fmaf(sc, sum[mh], lane(total, at));
             }
             #pragma unroll
             for (int k = 0; k < 4; ++k) {
@@ -739,12 +729,12 @@ dsa_attn_sparse(ref_kv cache, activations * __restrict__ rows, const int32_t * _
                 const float2 v01 = __half22float2(*reinterpret_cast<const __half2 *>(&v4.x));
                 const float2 v23 = __half22float2(*reinterpret_cast<const __half2 *>(&v4.y));
                 #pragma unroll
-                for (int mh = 0; mh < 2; ++mh) {
-                    const float p = __uint_as_float(__builtin_amdgcn_readfirstlane(__float_as_uint(sP[pv_h0 + mh][step * 4 + k])));
-                    out[mh][0] = fmaf(v01.x, p, out[mh][0]);
-                    out[mh][1] = fmaf(v01.y, p, out[mh][1]);
-                    out[mh][2] = fmaf(v23.x, p, out[mh][2]);
-                    out[mh][3] = fmaf(v23.y, p, out[mh][3]);
+                for (int mh = 0; mh < WH; ++mh) {
+                    const float w = lane(p, mh * BK + step * 4 + k);
+                    out[mh][0] = fmaf(v01.x, w, out[mh][0]);
+                    out[mh][1] = fmaf(v01.y, w, out[mh][1]);
+                    out[mh][2] = fmaf(v23.x, w, out[mh][2]);
+                    out[mh][3] = fmaf(v23.y, w, out[mh][3]);
                 }
             }
         }
@@ -754,21 +744,21 @@ dsa_attn_sparse(ref_kv cache, activations * __restrict__ rows, const int32_t * _
     }
 
     if constexpr (Split) {
-        float * to = (half == cache.rank ? dst.part : dst.peer) + size_t(t)*PART;
-        if (tid < 32 && (tid & 3) == 0) *(float2 *)(to + LOCAL_Q*HD + (tid >> 2)*2) = make_float2(hi, sum);
         #pragma unroll
-        for (int mh = 0; mh < 2; ++mh)
-            *(float4 *)(to + (pv_h0 + mh) * HD + pv_d0) = make_float4(out[mh][0], out[mh][1], out[mh][2], out[mh][3]);
+        for (int mh = 0; mh < WH; ++mh) {
+            const int h = pv_h0 + mh, g = h % LOCAL_Q;
+            float * to = (h / LOCAL_Q == cache.rank ? dst.part : dst.peer) + size_t(t)*PART;
+            *(float4 *)(to + g * HD + pv_d0) = make_float4(out[mh][0], out[mh][1], out[mh][2], out[mh][3]);
+            if ((tid & 63) == mh * BK) *(float2 *)(to + LOCAL_Q*HD + g*2) = make_float2(hi, sum[mh]);
+        }
         __threadfence_system();
         return;
     }
-    if (tid < 32 && (tid & 3) == 0) sInv[tid >> 2] = 1.f / sum;
-    __syncthreads();
     #pragma unroll
-    for (int mh = 0; mh < 2; ++mh) {
+    for (int mh = 0; mh < WH; ++mh) {
         const int h = pv_h0 + mh;
         if (h < LOCAL_Q) {
-            const float inv = sInv[h];
+            const float inv = 1.f / sum[mh];
             *(float4 *)(rows[t].heads + h * HD + pv_d0) =
                 make_float4(out[mh][0] * inv, out[mh][1] * inv, out[mh][2] * inv, out[mh][3] * inv);
         }
@@ -1104,6 +1094,11 @@ static void dsa_index_slice(engine_card & k, ref_kv cache, int first, int start,
     }
 }
 
+static void dsa_sparse(ref_kv cache, activations * rows, const int32_t * ids, int capacity,
+                       const int32_t * counts, kv_out dst, int m) {
+    dsa_attn_sparse<<<m, 256>>>(cache, rows, ids, capacity, counts, dst);
+}
+
 // The fast kernels over rows whose selection (if any) is in dsa_ids.
 static void dsa_attend(engine_card & k, ref_kv cache, int first, int start, int m, float * peer) {
     auto * b = k.rows + first;
@@ -1115,7 +1110,7 @@ static void dsa_attend(engine_card & k, ref_kv cache, int first, int start, int 
         return;
     }
     if (KV_NC > 1) dsa_own_rows<<<m, 256>>>(cache, k.dsa_ids, k.dsa_own, k.dsa_count);
-    dsa_attn_sparse<<<dim3(MQ/LOCAL_Q, m), 256>>>(cache, b, KV_NC > 1 ? k.dsa_own : k.dsa_ids, capacity, k.dsa_count, dst);
+    dsa_sparse(cache, b, KV_NC > 1 ? k.dsa_own : k.dsa_ids, capacity, k.dsa_count, dst, m);
 }
 
 static void dsa_run(engine_card & k, ref_kv cache, int first, int start, int m, float * peer, size_t floats) {

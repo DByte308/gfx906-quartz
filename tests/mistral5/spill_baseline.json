@@ -666,13 +666,13 @@
     "vgpr": 40
   },
   "_ZN2m515dsa_attn_sparseENS_6ref_kvEPNS_11activationsEPKiiS4_NS_6kv_outE": {
-    "lds": 27296,
+    "lds": 26560,
     "name": "m5::dsa_attn_sparse(m5::ref_kv, m5::activations*, int const*, int, int const*, m5::kv_out)",
     "reloads": 0,
     "scratch": 0,
     "sgpr": 98,
     "spills": 0,
-    "vgpr": 109
+    "vgpr": 114
   },
   "_ZN2m515dsa_cache_checkENS_6ref_kvEiPKNS_11activationsEPi": {
     "lds": 0,
