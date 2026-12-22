@@ -645,29 +645,48 @@ struct cycle_grid {
         for (int v = tid()/32; v < VO; v += size()/32) {
             const int h = v/V;
             float * col = l.state + v*STATE;
-            float z[4];
-            for (int j = 0; j < 4; ++j) z[j] = col[lane+32*j];
+            // Issue every load first. The updates form one dependent chain,
+            // and loads left between its stores would each wait in turn.
+            float z[4], vec[T][R+1][4], mix[T][R], alpha[T], beta[T][R], gates[T];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) z[j] = qz_gp(col)[lane+32*j];
+            #pragma unroll
+            for (int t = 0; t < T; ++t) {
+                const auto & r = p.b[t];
+                #pragma unroll
+                for (int u = 0; u <= R; ++u)
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j)
+                        vec[t][u][j] = qz_gp(r.mixed)[(u == R ? 0 : u+1)*Q+h*STATE+lane+32*j];
+                #pragma unroll
+                for (int u = 0; u < R; ++u) {
+                    mix[t][u] = qz_gp(r.mixed)[QK+u*VO+v];
+                    beta[t][u] = qz_gp(r.beta)[u*HEADS+h];
+                }
+                alpha[t] = qz_gp(r.alpha)[h];
+                gates[t] = qz_gp(r.gate)[v];
+            }
+            asm volatile("" ::: "memory");
             #pragma unroll
             for (int t = 0; t < T; ++t) {
                 auto & r = p.b[t];
-                for (int j = 0; j < 4; ++j) z[j] *= r.alpha[h];
+                for (int j = 0; j < 4; ++j) z[j] *= alpha[t];
                 for (int u = 0; u <= R; ++u) {
-                    const float * vec = r.mixed+(u == R ? 0 : u+1)*Q+h*STATE;
                     float dot = 0;
-                    for (int j = 0; j < 4; ++j) dot = fmaf(z[j], vec[lane+32*j], dot);
+                    for (int j = 0; j < 4; ++j) dot = fmaf(z[j], vec[t][u][j], dot);
                     dot = ref_f32_dot_sum(dot);
                     if (u == R) {
                         if (!lane) {
-                            const float gate = r.gate[v]/(1.f+ref_vec_exp(-r.gate[v]));
+                            const float gate = gates[t]/(1.f+ref_vec_exp(-gates[t]));
                             r.output[v] = (dot*(1.f/sqrtf(float(STATE))))*gate;
                         }
                     } else {
-                        const float delta = (r.mixed[QK+u*VO+v]-dot)*r.beta[u*HEADS+h];
-                        for (int j = 0; j < 4; ++j) z[j] = fmaf(vec[lane+32*j], delta, z[j]);
+                        const float delta = (mix[t][u]-dot)*beta[t][u];
+                        for (int j = 0; j < 4; ++j) z[j] = fmaf(vec[t][u][j], delta, z[j]);
                     }
                 }
                 float * dst = t ? verify.rollback+(col-verify.state) : col;
-                for (int j = 0; j < 4; ++j) dst[lane+32*j] = z[j];
+                for (int j = 0; j < 4; ++j) qz_gp(dst)[lane+32*j] = z[j];
             }
         }
         bar(phase::gdp, uint64_t(HEADS*STATE*V) * 4ull * uint64_t(1 + T) + uint64_t(T) * uint64_t(CHANNELS + 2*VO) * 4ull);
