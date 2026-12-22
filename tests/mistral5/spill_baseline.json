@@ -287,68 +287,14 @@
     "spills": 0,
     "vgpr": 65
   },
-  "_ZN2m511moe_mmq_128ILb0ELi32EEEvNS_9mx_matrixENS_8moe_planEPKNS_7moe_jobEPKiNS_8mx_panelES8_PNS_11activationsE": {
-    "lds": 24192,
-    "name": "void m5::moe_mmq_128<false, 32>(m5::mx_matrix, m5::moe_plan, m5::moe_job const*, int const*, m5::mx_panel, m5::mx_panel, m5::activations*)",
-    "reloads": 0,
-    "scratch": 0,
-    "sgpr": 98,
-    "spills": 0,
-    "vgpr": 113
-  },
-  "_ZN2m511moe_mmq_128ILb0ELi48EEEvNS_9mx_matrixENS_8moe_planEPKNS_7moe_jobEPKiNS_8mx_panelES8_PNS_11activationsE": {
-    "lds": 26496,
-    "name": "void m5::moe_mmq_128<false, 48>(m5::mx_matrix, m5::moe_plan, m5::moe_job const*, int const*, m5::mx_panel, m5::mx_panel, m5::activations*)",
-    "reloads": 0,
-    "scratch": 0,
-    "sgpr": 98,
-    "spills": 0,
-    "vgpr": 121
-  },
-  "_ZN2m511moe_mmq_128ILb0ELi64EEEvNS_9mx_matrixENS_8moe_planEPKNS_7moe_jobEPKiNS_8mx_panelES8_PNS_11activationsE": {
-    "lds": 28800,
-    "name": "void m5::moe_mmq_128<false, 64>(m5::mx_matrix, m5::moe_plan, m5::moe_job const*, int const*, m5::mx_panel, m5::mx_panel, m5::activations*)",
-    "reloads": 0,
-    "scratch": 0,
-    "sgpr": 98,
-    "spills": 0,
-    "vgpr": 128
-  },
-  "_ZN2m511moe_mmq_128ILb1ELi32EEEvNS_9mx_matrixENS_8moe_planEPKNS_7moe_jobEPKiNS_8mx_panelES8_PNS_11activationsE": {
-    "lds": 24192,
-    "name": "void m5::moe_mmq_128<true, 32>(m5::mx_matrix, m5::moe_plan, m5::moe_job const*, int const*, m5::mx_panel, m5::mx_panel, m5::activations*)",
-    "reloads": 0,
-    "scratch": 0,
-    "sgpr": 98,
-    "spills": 0,
-    "vgpr": 113
-  },
-  "_ZN2m511moe_mmq_128ILb1ELi48EEEvNS_9mx_matrixENS_8moe_planEPKNS_7moe_jobEPKiNS_8mx_panelES8_PNS_11activationsE": {
-    "lds": 26496,
-    "name": "void m5::moe_mmq_128<true, 48>(m5::mx_matrix, m5::moe_plan, m5::moe_job const*, int const*, m5::mx_panel, m5::mx_panel, m5::activations*)",
-    "reloads": 0,
-    "scratch": 0,
-    "sgpr": 98,
-    "spills": 0,
-    "vgpr": 121
-  },
-  "_ZN2m511moe_mmq_128ILb1ELi64EEEvNS_9mx_matrixENS_8moe_planEPKNS_7moe_jobEPKiNS_8mx_panelES8_PNS_11activationsE": {
-    "lds": 28800,
-    "name": "void m5::moe_mmq_128<true, 64>(m5::mx_matrix, m5::moe_plan, m5::moe_job const*, int const*, m5::mx_panel, m5::mx_panel, m5::activations*)",
-    "reloads": 0,
-    "scratch": 0,
-    "sgpr": 98,
-    "spills": 0,
-    "vgpr": 128
-  },
-  "_ZN2m511moe_scan_4bENS_8moe_planEiPNS_7moe_jobES2_S2_S2_": {
+  "_ZN2m511moe_scan_4bENS_8moe_planEi": {
     "lds": 160,
-    "name": "m5::moe_scan_4b(m5::moe_plan, int, m5::moe_job*, m5::moe_job*, m5::moe_job*, m5::moe_job*)",
+    "name": "m5::moe_scan_4b(m5::moe_plan, int)",
     "reloads": 0,
     "scratch": 0,
-    "sgpr": 26,
+    "sgpr": 19,
     "spills": 0,
-    "vgpr": 25
+    "vgpr": 44
   },
   "_ZN2m511moe_scatterEPKNS_11activationsEiNS_8moe_planE": {
     "lds": 16384,
@@ -521,14 +467,23 @@
     "spills": 0,
     "vgpr": 65
   },
-  "_ZN2m513moe_mmq_16x64ILb1EEEvNS_9mx_matrixENS_8moe_planEPKNS_7moe_jobEPKiNS_8mx_panelES8_PNS_11activationsE": {
-    "lds": 12160,
-    "name": "void m5::moe_mmq_16x64<true>(m5::mx_matrix, m5::moe_plan, m5::moe_job const*, int const*, m5::mx_panel, m5::mx_panel, m5::activations*)",
+  "_ZN2m513moe_mmq_tilesILb0EEEvNS_9mx_matrixENS_8moe_planENS_8mx_panelES3_PNS_11activationsE": {
+    "lds": 28800,
+    "name": "void m5::moe_mmq_tiles<false>(m5::mx_matrix, m5::moe_plan, m5::mx_panel, m5::mx_panel, m5::activations*)",
     "reloads": 0,
     "scratch": 0,
     "sgpr": 98,
     "spills": 0,
-    "vgpr": 59
+    "vgpr": 128
+  },
+  "_ZN2m513moe_mmq_tilesILb1EEEvNS_9mx_matrixENS_8moe_planENS_8mx_panelES3_PNS_11activationsE": {
+    "lds": 28800,
+    "name": "void m5::moe_mmq_tiles<true>(m5::mx_matrix, m5::moe_plan, m5::mx_panel, m5::mx_panel, m5::activations*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 98,
+    "spills": 0,
+    "vgpr": 128
   },
   "_ZN2m513nextn_projectILi3072EEEvPKNS_8nextn_q8EiPNS_11activationsENS_9q8_matrixES6_S6_": {
     "lds": 18432,
@@ -628,6 +583,24 @@
     "sgpr": 98,
     "spills": 0,
     "vgpr": 127
+  },
+  "_ZN2m514moe_mmq_16x128ILb0EEEvNS_9mx_matrixENS_8moe_planENS_8mx_panelES3_PNS_11activationsE": {
+    "lds": 21376,
+    "name": "void m5::moe_mmq_16x128<false>(m5::mx_matrix, m5::moe_plan, m5::mx_panel, m5::mx_panel, m5::activations*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 98,
+    "spills": 0,
+    "vgpr": 83
+  },
+  "_ZN2m514moe_mmq_16x128ILb1EEEvNS_9mx_matrixENS_8moe_planENS_8mx_panelES3_PNS_11activationsE": {
+    "lds": 21376,
+    "name": "void m5::moe_mmq_16x128<true>(m5::mx_matrix, m5::moe_plan, m5::mx_panel, m5::mx_panel, m5::activations*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 98,
+    "spills": 0,
+    "vgpr": 83
   },
   "_ZN2m514ref_expert_sumEPKfS1_Pf": {
     "lds": 0,
@@ -880,15 +853,6 @@
     "sgpr": 19,
     "spills": 0,
     "vgpr": 32
-  },
-  "_ZN2m517moe_mmq_16x128_upENS_9mx_matrixENS_8moe_planEPKNS_7moe_jobEPKiNS_8mx_panelES7_PNS_11activationsE": {
-    "lds": 21376,
-    "name": "m5::moe_mmq_16x128_up(m5::mx_matrix, m5::moe_plan, m5::moe_job const*, int const*, m5::mx_panel, m5::mx_panel, m5::activations*)",
-    "reloads": 0,
-    "scratch": 0,
-    "sgpr": 98,
-    "spills": 0,
-    "vgpr": 83
   },
   "_ZN2m517ref_flash_combineEPKfiPf": {
     "lds": 132,

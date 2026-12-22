@@ -331,29 +331,8 @@ __global__ void moe_join(const activations * rows, exchange_row * dst) {
 
 // ---- gfx906 ISA-scheduled 4-bucket (64/48/32/16) MXFP4 MoE MMQ ----
 // For large chunks the workspace holds Up and Down side by side,
-// fusing Up activation (LDS-compacted positive-only ref_relu_tanh) + Q8 pack
+// fusing Up activation (positive values only, same bits as ref_relu_tanh) + Q8 pack
 // directly into down_panel and eliminating exp_up HBM traffic and moe_act4.
-
-__device__ __forceinline__ float mx_expm1_neg(float s) {
-    // s = -2*x with 0 < x < 1 => s in (-2, 0), k in {-3, -2, -1, 0}.
-    if (fabsf(s) < 0x1p-25f) return s;
-    const int k = (-s <= 0x1.62e430p-2f) ? 0 : int(s * 0x1.715476p+0f - .5f);
-    const float hi = s - k * LN2_HI, lo = k * LN2_LO;
-    const float r = hi - lo, c = (hi - r) - lo;
-    const float h = .5f * r, z = h * r;
-    float p = -0x1.afdb76p-23f;
-    p = p * z + 0x1.0cfca8p-18f;
-    p = p * z - 0x1.4ce19ap-14f;
-    p = p * z + 0x1.a01a02p-10f;
-    p = p * z - 0x1.111112p-5f;
-    p = p * z + 1.f;
-    const float q = 3.f - h * p;
-    const float e = z * ((p - q) / (6.f - r * q));
-    if (!k) return r - (r * e - z);
-    const float err = (r * (e - c) - c) - z;
-    if (k == -1) return .5f * (r - err) - .5f;
-    return __builtin_amdgcn_ldexpf(1.f - (err - r), k) - 1.f;
-}
 
 __device__ __forceinline__ float mx_expm1_pos(float s) {
     // s = 2*x with 1 <= x < 22 => s in [2, 44), k in [3..63], fully branchless.
@@ -680,76 +659,120 @@ __device__ __forceinline__ void m5_mx_micro_4x4(
 #undef M5X4_D_O
 #undef M5X4_SF
 
-// Compacted positive-only relu_tanh^2 over e[CHUNK_R][COLS] in LDS (COLS = 128 or 64).
-// Splits strictly positive values into q_lt1 (0 < x < 1) and q_ge1 (1 <= x < 22)
-// in a single uint16_t queue growing from opposite ends, so every wave runs 100% full
-// with zero masked-off negative lanes and zero x<1 branch divergence.
-template<int CHUNK_R, int COLS, int LD_E>
-__device__ __forceinline__ void moe_compact_relu_tanh(
-    float (*e)[LD_E], uint16_t * q_idx, unsigned & n_lt1, unsigned & n_ge1,
-    int tid, int valid_rows) {
-    constexpr int TOTAL = CHUNK_R * COLS;
-    const int lane = tid & 63;
-    const unsigned long long below_mask = (1ull << lane) - 1ull;
-    if (tid == 0) { n_lt1 = 0; n_ge1 = 0; }
-    __syncthreads();
+constexpr int TILE_LDS = 28800;
 
-    constexpr int COL_SHIFT = (COLS == 128) ? 7 : 6;
-    constexpr int COL_MASK = COLS - 1;
-    for (int idx = tid; idx < TOTAL; idx += 256) {
-        const int rloc = idx >> COL_SHIFT;
-        const int col = idx & COL_MASK;
-        const bool ok = rloc < valid_rows;
-        float x = ok ? (e[rloc][col] / 16.f) : 0.f;
-        bool is_lt1 = false, is_ge1 = false;
-        if (ok) {
-            if (x <= 0.f) e[rloc][col] = 0.f;
-            else if (x >= 22.f) e[rloc][col] = 256.f;
-            else if (x < 1.f) is_lt1 = true;
-            else is_ge1 = true;
-        }
-        const unsigned long long b1 = __ballot(is_lt1);
-        const unsigned long long b2 = __ballot(is_ge1);
-        unsigned base1 = 0, base2 = 0;
-        if (b1) {
-            const unsigned cnt1 = __popcll(b1);
-            if (!lane) base1 = atomicAdd(&n_lt1, cnt1);
-            base1 = __builtin_amdgcn_readfirstlane(base1);
-            if (is_lt1) q_idx[base1 + __popcll(b1 & below_mask)] = uint16_t(idx);
-        }
-        if (b2) {
-            const unsigned cnt2 = __popcll(b2);
-            if (!lane) base2 = atomicAdd(&n_ge1, cnt2);
-            base2 = __builtin_amdgcn_readfirstlane(base2);
-            if (is_ge1) q_idx[TOTAL - 1 - (base2 + __popcll(b2 & below_mask))] = uint16_t(idx);
-        }
-    }
-    __syncthreads();
+// Shorter forms of the exact activation math. v_madak_f32 rounds the product and the sum like
+// v_mul_f32 and v_add_f32 do. tests/mistral5/moe_act.cpp compares every float input.
+#define MX_MADK(a, b, K) ([&] { float r_; asm("v_madak_f32 %0, %1, %2, " #K : "=v"(r_) : "v"(a), "v"(b)); return r_; }())
+__device__ __forceinline__ float mx_div(float a, float b) {
+    const float i = __builtin_amdgcn_rcpf(b), q = a * i;
+    return fmaf(fmaf(-b, q, a), i, q);
+}
+// relu_tanh(e)^2 of the MoE activation for 0 < e < 16.
+__device__ __forceinline__ float mx_act_lt1(float e) {
+    const float s = e * -.125f;
+    const float k = __builtin_truncf(MX_MADK(s, 0x1.715476p+0f, 0xbf000000));
+    const float hi = s - k * LN2_HI, lo = k * LN2_LO;
+    const float r = hi - lo, c = (hi - r) - lo;
+    const float h = .5f * r, z = h * r;
+    float p = MX_MADK(z, -0x1.afdb76p-23f, 0x36867e54);
+    p = MX_MADK(p, z, 0xb8a670cd);
+    p = MX_MADK(p, z, 0x3ad00d01);
+    p = MX_MADK(p, z, 0xbd088889);
+    p = MX_MADK(p, z, 0x3f800000);
+    const float q = 3.f - h * p;
+    const float x = z * mx_div(p - q, 6.f - r * q);
+    const float a = r - ((r * (x - c) - c) - z);
+    const float t = __builtin_amdgcn_ldexpf(k < -1.f ? 1.f + a : a, int(k)) + fmaxf(k * .5f, -1.f);
+    const float y = 16.f * mx_div(-t, t + 2.f);
+    return y * y;
+}
+// Exact from 2^-119 up. Below that the FP16 scale is zero and the bytes do not matter.
+__device__ __forceinline__ float mx_inv127(float m) { return m ? mx_div(127.f, m) : 0.f; }
+__device__ __forceinline__ float mx_by127(float m) { const float q = m * 0x1.020408p-7f; return fmaf(fmaf(-127.f, q, m), 0x1.020408p-7f, q); }
 
-    const unsigned c1 = n_lt1, c2 = n_ge1;
-    for (unsigned k = tid; k < c1; k += 256) {
-        const unsigned idx = q_idx[k];
-        const int rloc = idx >> COL_SHIFT, col = idx & COL_MASK;
-        const float x = e[rloc][col] / 16.f;
-        const float t = mx_expm1_neg(-2.f * x);
-        const float y = 16.f * (-t / (t + 2.f));
-        e[rloc][col] = y * y;
+// Nonnegative floats order like their bits. Unsigned max needs no canonicalize and folds the DPP read.
+template<int C> __device__ __forceinline__ unsigned mx_dpp(unsigned x) { return __builtin_amdgcn_update_dpp(0, int(x), C, 0xF, 0xF, true); }
+__device__ __forceinline__ unsigned mx_umax(unsigned a, unsigned b) { return a > b ? a : b; }
+
+// Activation and Q8 pack of an Up tile. Lane ln of a half wave owns columns ln+32*j of rows lm+8*i.
+// Each wave compacts its positive values into its own LDS queue, so full waves run the expm1 without
+// atomics or barriers. The block maximum, scale and bytes then stay in registers: DPP reduces a
+// quad and its row, and each lane of a quad finishes one of the four blocks.
+template<int TM>
+__device__ __forceinline__ void moe_finish_up(float (&acc)[TM][4], float * lds, mx_panel panel, moe_job job, int n0, int tid) {
+    constexpr int TI = TM < 4 ? TM : 4;
+    float * queue = lds + (tid >> 6) * (64 * 4 * TI);
+    const int lm = tid >> 5, ln = tid & 31, q = ln & 3;
+    const bool q0 = q & 1, q1 = q & 2;
+    #pragma unroll
+    for (int i0 = 0; i0 < TM; i0 += TI) {
+        const int ni = TM - i0 < TI ? TM - i0 : TI;
+        int at[TI][4];
+        bool pos[TI][4];
+        int n = 0;
+        #pragma unroll
+        for (int i = 0; i < ni; ++i)
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float x = acc[i0 + i][j];
+                pos[i][j] = x > 0.f;
+                const unsigned long long b = __ballot(pos[i][j]);
+                at[i][j] = n + __builtin_amdgcn_mbcnt_hi(unsigned(b >> 32), __builtin_amdgcn_mbcnt_lo(unsigned(b), 0));
+                if (pos[i][j]) queue[at[i][j]] = x;
+                n += __popcll(b);
+            }
+        #pragma unroll 1
+        for (int k = tid & 63; k - (tid & 63) < n; k += 64) {
+            if (k >= n) continue;
+            const float x = queue[k];
+            float y = mx_act_lt1(x);
+            if (x >= 16.f) {
+                const float t = x >= 352.f ? 16.f : 16.f * (1.f - 2.f / (mx_expm1_pos(x * .125f) + 2.f));
+                y = t * t;
+            }
+            queue[k] = y;
+        }
+        #pragma unroll
+        for (int i = 0; i < ni; ++i) {
+            const int r = lm + (i0 + i) * 8;
+            float v[4];
+            unsigned m[4];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                v[j] = pos[i][j] ? queue[at[i][j]] : 0.f;
+                m[j] = mx_umax(__float_as_uint(v[j]), mx_dpp<0xB1>(__float_as_uint(v[j])));
+                m[j] = mx_umax(m[j], mx_dpp<0x4E>(m[j]));
+            }
+            const unsigned a = q0 ? m[1] : m[0], b = q0 ? m[3] : m[2];
+            unsigned top = q1 ? b : a;
+            top = mx_umax(top, mx_dpp<0x124>(top));
+            top = mx_umax(top, mx_dpp<0x128>(top));
+            top = mx_umax(top, __shfl_xor(top, 16, 32));
+            const float mx = __uint_as_float(top), inv = mx_inv127(mx);
+            unsigned w[4];
+            auto byte = [&](int j, float iv) {
+                // The sum rounds to an integer, ties to even. Its low byte is the value.
+                const unsigned u = __float_as_uint(v[j] * iv + 12582912.f) & 255u;
+                w[j] = u << (8 * q);
+                w[j] |= mx_dpp<0xB1>(w[j]);
+                w[j] |= mx_dpp<0x4E>(w[j]);
+            };
+            byte(0, qz_dpp<0x00>(inv)); byte(1, qz_dpp<0x55>(inv)); byte(2, qz_dpp<0xAA>(inv)); byte(3, qz_dpp<0xFF>(inv));
+            const unsigned c = q0 ? w[1] : w[0], d = q0 ? w[3] : w[2];
+            const unsigned bits = q1 ? d : c;
+            if (r < job.count) {
+                const int idx = panel.at(job.first + r, (n0 >> 5) + q);
+                ((unsigned *)&panel.q[idx])[ln >> 2] = bits;
+                if (ln < 4) panel.d[idx] = __half2float(__float2half_rn(mx_by127(mx)));
+            }
+        }
     }
-    for (unsigned k = tid; k < c2; k += 256) {
-        const unsigned idx = q_idx[TOTAL - 1 - k];
-        const int rloc = idx >> COL_SHIFT, col = idx & COL_MASK;
-        const float x = e[rloc][col] / 16.f;
-        const float t = mx_expm1_pos(2.f * x);
-        const float y = 16.f * (1.f - 2.f / (t + 2.f));
-        e[rloc][col] = y * y;
-    }
-    __syncthreads();
 }
 
 template<bool Down, int BM>
-__global__ void __launch_bounds__(256, 2)
-moe_mmq_128(mx_matrix w, const moe_plan plan, const moe_job * jobs, const int * job_count,
-            mx_panel x, mx_panel down_panel, activations * rows) {
+__device__ __forceinline__ void moe_tile_128(char * lds, const moe_job job, mx_matrix w, const moe_plan plan,
+                                             mx_panel x, mx_panel down_panel, activations * rows) {
     static_assert(BM == 64 || BM == 48 || BM == 32);
     static_assert(order::expert_prefill == order::kind::block32_fma);
     constexpr int N = Down ? LATENT : LOCAL_EXP;
@@ -759,10 +782,7 @@ moe_mmq_128(mx_matrix w, const moe_plan plan, const moe_job * jobs, const int * 
     constexpr int CHUNK_R = BM / 2; // 32 (BM=64), 24 (BM=48), 16 (BM=32)
     static_assert(N % 128 == 0 && G % 4 == 0);
 
-    if ((int)blockIdx.y >= *job_count) return;
-    const auto job = jobs[blockIdx.y];
-
-    __shared__ union {
+    union tile {
         struct {
             mx_vec sw_q[2][2][2][BN_S];
             mx_vec sx_q[2][2][2][BM_S];
@@ -771,10 +791,10 @@ moe_mmq_128(mx_matrix w, const moe_plan plan, const moe_job * jobs, const int * 
         } g;
         struct {
             float e[CHUNK_R][132];
-            uint16_t q_idx[CHUNK_R * 128];
-            unsigned n_lt1, n_ge1;
         } ep;
-    } sm;
+    };
+    static_assert(sizeof(tile) <= TILE_LDS);
+    auto & sm = *(tile *)lds;
 
     const int tid = threadIdx.x;
     __builtin_assume((unsigned)tid < 256);
@@ -878,8 +898,9 @@ moe_mmq_128(mx_matrix w, const moe_plan plan, const moe_job * jobs, const int * 
     __syncthreads();
     run_micro(1);
 
-    constexpr int TI = TM / 2;
     __syncthreads();
+    if constexpr (!Down) { moe_finish_up<TM>(acc, (float *)lds, down_panel, job, n0, tid); return; }
+    constexpr int TI = TM / 2;
     #pragma unroll
     for (int p = 0; p < 2; ++p) {
         const int r0 = p * CHUNK_R;
@@ -894,57 +915,45 @@ moe_mmq_128(mx_matrix w, const moe_plan plan, const moe_job * jobs, const int * 
                 sm.ep.e[r][ln + j * 32] = acc[p * TI + i][j];
         }
         __syncthreads();
-        if constexpr (!Down) {
-            moe_compact_relu_tanh<CHUNK_R, 128, 132>(sm.ep.e, sm.ep.q_idx, sm.ep.n_lt1, sm.ep.n_ge1, tid, valid_r);
-            const int lane = tid & 7, grp0 = tid >> 3;
-            constexpr int NGRP = (CHUNK_R * 4) / 32; // 4, 3, or 2
-            #pragma unroll
-            for (int it = 0; it < NGRP; ++it) {
-                const int blk = grp0 + it * 32;
-                const int rloc = blk >> 2, sub = blk & 3;
-                if (rloc >= valid_r) continue;
-                const float4 v = *(const float4 *)&sm.ep.e[rloc][sub * 32 + lane * 4];
-                float mx = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
-                mx = fmaxf(mx, __shfl_xor(mx, 4, 8));
-                mx = fmaxf(mx, __shfl_xor(mx, 2, 8));
-                mx = fmaxf(mx, __shfl_xor(mx, 1, 8));
-                const int g = (n0 >> 5) + sub;
-                const int idx = down_panel.at(job.first + r0 + rloc, g);
-                if (!lane) down_panel.d[idx] = __half2float(__float2half_rn(mx / 127.f));
-                const float inv = mx ? 127.f / mx : 0.f;
-                unsigned bits = (unsigned(int(nearbyintf(v.x * inv))) & 255u)
-                              | ((unsigned(int(nearbyintf(v.y * inv))) & 255u) << 8)
-                              | ((unsigned(int(nearbyintf(v.z * inv))) & 255u) << 16)
-                              | ((unsigned(int(nearbyintf(v.w * inv))) & 255u) << 24);
-                *(unsigned *)((int8_t *)&down_panel.q[idx] + lane * 4) = bits;
-            }
-        } else {
-            constexpr int NF4 = (CHUNK_R * 32) / 256; // 4, 3, or 2
-            #pragma unroll
-            for (int it = 0; it < NF4; ++it) {
-                const int idx = tid + it * 256;
-                const int rloc = idx >> 5;
-                if (rloc >= valid_r) continue;
-                const int c4 = (idx & 31) << 2;
-                const int slot = plan.slot[job.first + r0 + rloc];
-                float * dst = rows[slot / USED].expert + (slot % USED) * LATENT + n0 + c4;
-                *(float4 *)dst = *(const float4 *)&sm.ep.e[rloc][c4];
-            }
+        constexpr int NF4 = (CHUNK_R * 32) / 256; // 4, 3, or 2
+        #pragma unroll
+        for (int it = 0; it < NF4; ++it) {
+            const int idx = tid + it * 256;
+            const int rloc = idx >> 5;
+            if (rloc >= valid_r) continue;
+            const int c4 = (idx & 31) << 2;
+            const int slot = plan.slot[job.first + r0 + rloc];
+            float * dst = rows[slot / USED].expert + (slot % USED) * LATENT + n0 + c4;
+            *(float4 *)dst = *(const float4 *)&sm.ep.e[rloc][c4];
         }
     }
 }
 
-// 16x128 CH=4 kernel for Up16: 256 threads = 8 (M/2) x 32 (N/4), 2x4 microtile
+
+// One launch for the 64, 48 and 32 row tiles, largest first.
+template<bool Down>
+__global__ void __launch_bounds__(256, 2)
+moe_mmq_tiles(mx_matrix w, const moe_plan plan, mx_panel x, mx_panel down_panel, activations * rows) {
+    const int j = blockIdx.y, * n = plan.count;
+    if (j >= n[0] + n[1] + n[2]) return;
+    __shared__ __align__(16) char lds[TILE_LDS];
+    const auto job = plan.jobs[j];
+    if (j < n[0]) moe_tile_128<Down, 64>(lds, job, w, plan, x, down_panel, rows);
+    else if (j < n[0] + n[1]) moe_tile_128<Down, 48>(lds, job, w, plan, x, down_panel, rows);
+    else moe_tile_128<Down, 32>(lds, job, w, plan, x, down_panel, rows);
+}
+// 16x128 CH=4 kernel for the last 1 to 16 rows of an expert: 256 threads = 8 (M/2) x 32 (N/4), 2x4 microtile
 // (2x weight reuse in registers vs 16x64, full 64-byte coalesced weight loads,
 // b32 4-exponent loads, half the grid, 83 VGPR, 21.4 KB LDS -> 3 WG/CU, 0 scratch).
+template<bool Down>
 __global__ void __launch_bounds__(256, 2)
-moe_mmq_16x128_up(mx_matrix w, const moe_plan plan, const moe_job * jobs, const int * job_count,
-                  mx_panel x, mx_panel down_panel, activations * rows) {
+moe_mmq_16x128(mx_matrix w, const moe_plan plan, mx_panel x, mx_panel down_panel, activations * rows) {
     static_assert(order::expert_prefill == order::kind::block32_fma);
-    constexpr int N = LOCAL_EXP;
-    constexpr int G = LATENT / 32;
-    if ((int)blockIdx.y >= *job_count) return;
-    const auto job = jobs[blockIdx.y];
+    constexpr int N = Down ? LATENT : LOCAL_EXP;
+    constexpr int G = (Down ? LOCAL_EXP : LATENT) / 32;
+    const int * n = plan.count;
+    if ((int)blockIdx.y >= n[3]) return;
+    const auto job = plan.jobs[n[0] + n[1] + n[2] + blockIdx.y];
 
     __shared__ union {
         struct {
@@ -955,8 +964,6 @@ moe_mmq_16x128_up(mx_matrix w, const moe_plan plan, const moe_job * jobs, const 
         } g;                        // 21376 B -> 3 WG/CU
         struct {
             float e[16][132];       //  8448 B
-            uint16_t q_idx[16 * 128]; // 4096 B
-            unsigned n_lt1, n_ge1;
         } ep;
     } sm;
 
@@ -1059,182 +1066,30 @@ moe_mmq_16x128_up(mx_matrix w, const moe_plan plan, const moe_job * jobs, const 
         __syncthreads();
     }
 
+    if constexpr (!Down) { moe_finish_up<2>(acc, (float *)&sm, down_panel, job, n0, tid); return; }
     #pragma unroll
     for (int i = 0; i < 2; ++i)
         #pragma unroll
         for (int j = 0; j < 4; ++j)
             sm.ep.e[lm + i * 8][ln + j * 32] = acc[i][j];
     __syncthreads();
-    moe_compact_relu_tanh<16, 128, 132>(sm.ep.e, sm.ep.q_idx, sm.ep.n_lt1, sm.ep.n_ge1, tid, job.count);
-    const int lane = tid & 7, grp0 = tid >> 3;
     #pragma unroll
     for (int it = 0; it < 2; ++it) {
-        const int blk = grp0 + it * 32;
-        const int rloc = blk >> 2, sub = blk & 3;
-        if (rloc >= job.count) continue;
-        const float4 v = *(const float4 *)&sm.ep.e[rloc][sub * 32 + lane * 4];
-        float mx = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
-        mx = fmaxf(mx, __shfl_xor(mx, 4, 8));
-        mx = fmaxf(mx, __shfl_xor(mx, 2, 8));
-        mx = fmaxf(mx, __shfl_xor(mx, 1, 8));
-        const int g = (n0 >> 5) + sub, idx = down_panel.at(job.first + rloc, g);
-        if (!lane) down_panel.d[idx] = __half2float(__float2half_rn(mx / 127.f));
-        const float inv = mx ? 127.f / mx : 0.f;
-        unsigned bits = (unsigned(int(nearbyintf(v.x * inv))) & 255u)
-                      | ((unsigned(int(nearbyintf(v.y * inv))) & 255u) << 8)
-                      | ((unsigned(int(nearbyintf(v.z * inv))) & 255u) << 16)
-                      | ((unsigned(int(nearbyintf(v.w * inv))) & 255u) << 24);
-        *(unsigned *)((int8_t *)&down_panel.q[idx] + lane * 4) = bits;
+        const int idx = tid + it * 256, r = idx >> 5, c4 = (idx & 31) << 2;
+        if (r >= job.count) continue;
+        const int slot = plan.slot[job.first + r];
+        *(float4 *)(rows[slot / USED].expert + (slot % USED) * LATENT + n0 + c4) = *(const float4 *)&sm.ep.e[r][c4];
     }
 }
 
-// 16x64 CH=4 kernel (full 64-byte coalesced weight loads, b32 4-exponent loads, 4 W/S)
-template<bool Down>
-__global__ void __launch_bounds__(256, 4)
-moe_mmq_16x64(mx_matrix w, const moe_plan plan, const moe_job * jobs, const int * job_count,
-              mx_panel x, mx_panel down_panel, activations * rows) {
-    static_assert(order::expert_prefill == order::kind::block32_fma);
-    constexpr int N = Down ? LATENT : LOCAL_EXP;
-    constexpr int G = (Down ? LOCAL_EXP : LATENT) / 32;
-    if ((int)blockIdx.y >= *job_count) return;
-    const auto job = jobs[blockIdx.y];
-
-    __shared__ union {
-        struct {
-            mx_vec sw_q[4][2][66]; // 8448 B
-            mx_vec sx_q[4][2][18]; // 2304 B
-            float sw_d[4][68];     // 1088 B
-            float sx_d[4][20];     // 320 B
-        } g;                       // 12160 B -> 5 WG/CU
-        struct {
-            float e[16][68];
-            uint16_t q_idx[16 * 64];
-            unsigned n_lt1, n_ge1;
-        } ep;
-    } sm;
-
-    const int tid = threadIdx.x;
-    __builtin_assume((unsigned)tid < 256);
-    const int lm = tid >> 4, ln = tid & 15;
-    const int n0 = blockIdx.x * 64;
-
-    const int w_r = tid >> 2, w_k = tid & 3;
-    const size_t w_base = size_t(job.expert * N + n0) * G;
-    const auto rW  = m5_buf_rsrc((const mx_vec *)w.values + w_base, uint32_t(64 * G * 16));
-    const auto rE  = m5_buf_rsrc(w.exponents + w_base, uint32_t(64 * G));
-    const auto rXq = m5_buf_rsrc(x.q, uint32_t(size_t(G / 4) * x.slots * 4 * sizeof(mx_pair)));
-    const auto rXd = m5_buf_rsrc(x.d, uint32_t(size_t(G / 4) * x.slots * 4 * sizeof(float)));
-
-    const unsigned w_voff = unsigned(w_r * G + w_k) * 16u;
-    const bool wave0 = __builtin_amdgcn_readfirstlane(tid) < 64;
-    const unsigned e_voff = unsigned(tid * G);
-    const int x_tok = tid >> 2, x_k = tid & 3;
-    const int x_row = job.first + (x_tok < job.count ? x_tok : 0);
-    const unsigned xq_voff = unsigned(x_row * 4 + x_k) * 32u;
-    const unsigned xd_voff = unsigned(x_row * 4 + x_k) * 4u;
-    const unsigned xq_grp_step = unsigned(x.slots) * 128u;
-    const unsigned xd_grp_step = unsigned(x.slots) * 16u;
-
-    mx_vec pw, px_lo, px_hi;
-    uint32_t pe4 = 0;
-    float psx = 0.f;
-    auto prefetch = [&](unsigned ws, unsigned es, unsigned xqs, unsigned xds) {
-        pw = __builtin_amdgcn_raw_buffer_load_b128(rW, w_voff, ws, 0);
-        if (wave0) {
-            pe4 = __builtin_amdgcn_raw_buffer_load_b32(rE, e_voff, es, 0);
-            px_lo = __builtin_amdgcn_raw_buffer_load_b128(rXq, xq_voff, xqs, 0);
-            px_hi = __builtin_amdgcn_raw_buffer_load_b128(rXq, xq_voff + 16u, xqs, 0);
-            psx   = __uint_as_float(__builtin_amdgcn_raw_buffer_load_b32(rXd, xd_voff, xds, 0));
-        }
-    };
-    auto stage = [&]() {
-        mx_vec lo, hi;
-        #pragma unroll
-        for (int r = 0; r < 4; ++r) { lo[r] = mx_four(pw[r]); hi[r] = mx_four(pw[r] >> 4); }
-        sm.g.sw_q[w_k][0][w_r] = lo;
-        sm.g.sw_q[w_k][1][w_r] = hi;
-        if (wave0) {
-            sm.g.sw_d[0][tid] = ref_exponent((uint8_t)(pe4));
-            sm.g.sw_d[1][tid] = ref_exponent((uint8_t)(pe4 >> 8));
-            sm.g.sw_d[2][tid] = ref_exponent((uint8_t)(pe4 >> 16));
-            sm.g.sw_d[3][tid] = ref_exponent((uint8_t)(pe4 >> 24));
-            sm.g.sx_q[x_k][0][x_tok] = px_lo;
-            sm.g.sx_q[x_k][1][x_tok] = px_hi;
-            sm.g.sx_d[x_k][x_tok] = psx;
-        }
-    };
-
-    float acc[4] = {};
-    const unsigned s_base = __builtin_amdgcn_readfirstlane(0x4b010800u);
-    prefetch(0, 0, 0, 0);
-    unsigned ws = 0, es = 0, xqs = 0, xds = 0;
-    #pragma unroll 1
-    for (int g = 0; g < G / 4; ++g) {
-        stage();
-        __syncthreads();
-        if (g + 1 < G / 4) {
-            ws += 64u; es += 4u; xqs += xq_grp_step; xds += xd_grp_step;
-            prefetch(ws, es, xqs, xds);
-        }
-        #pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            const mx_vec xl = sm.g.sx_q[k][0][lm], xh = sm.g.sx_q[k][1][lm];
-            const float dx = sm.g.sx_d[k][lm];
-            #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const int col = ln + j * 16;
-                const mx_vec wl = sm.g.sw_q[k][0][col], wh = sm.g.sw_q[k][1][col];
-                const float dw = sm.g.sw_d[k][col];
-                int a = (int)s_base;
-                #pragma unroll
-                for (int r = 0; r < 4; ++r) a = __builtin_amdgcn_sdot4(wl[r], xl[r], a, false);
-                #pragma unroll
-                for (int r = 0; r < 4; ++r) a = __builtin_amdgcn_sdot4(wh[r], xh[r], a, false);
-                acc[j] = fmaf(__int_as_float(a) - __uint_as_float(s_base), dw * dx, acc[j]);
-            }
-        }
-        __syncthreads();
-    }
-
-    #pragma unroll
-    for (int j = 0; j < 4; ++j) sm.ep.e[lm][ln + j * 16] = acc[j];
-    __syncthreads();
-    if constexpr (!Down) {
-        moe_compact_relu_tanh<16, 64, 68>(sm.ep.e, sm.ep.q_idx, sm.ep.n_lt1, sm.ep.n_ge1, tid, job.count);
-        const int lane = tid & 7, blk = tid >> 3;
-        const int r = blk >> 1, sub = blk & 1;
-        if (r < job.count) {
-            const float4 v = *(const float4 *)&sm.ep.e[r][sub * 32 + lane * 4];
-            float mx = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
-            mx = fmaxf(mx, __shfl_xor(mx, 4, 8));
-            mx = fmaxf(mx, __shfl_xor(mx, 2, 8));
-            mx = fmaxf(mx, __shfl_xor(mx, 1, 8));
-            const int g = (n0 >> 5) + sub, idx = down_panel.at(job.first + r, g);
-            if (!lane) down_panel.d[idx] = __half2float(__float2half_rn(mx / 127.f));
-            const float inv = mx ? 127.f / mx : 0.f;
-            unsigned bits = (unsigned(int(nearbyintf(v.x * inv))) & 255u)
-                          | ((unsigned(int(nearbyintf(v.y * inv))) & 255u) << 8)
-                          | ((unsigned(int(nearbyintf(v.z * inv))) & 255u) << 16)
-                          | ((unsigned(int(nearbyintf(v.w * inv))) & 255u) << 24);
-            *(unsigned *)((int8_t *)&down_panel.q[idx] + lane * 4) = bits;
-        }
-    } else {
-        const int r = tid >> 4, c4 = (tid & 15) << 2;
-        if (r < job.count) {
-            const int slot = plan.slot[job.first + r];
-            float * dst = rows[slot / USED].expert + (slot % USED) * LATENT + n0 + c4;
-            *(float4 *)dst = *(const float4 *)&sm.ep.e[r][c4];
-        }
-    }
-}
-
-__global__ void moe_scan_4b(moe_plan plan, int parts,
-                            moe_job * j64, moe_job * j48, moe_job * j32, moe_job * j16) {
+// One job list: all 64 row tiles, then 48, 32 and 16.
+__global__ void moe_scan_4b(moe_plan plan, int parts) {
     static_assert(NE == 512);
     __shared__ int4 w_a[8];
     __shared__ int w_b[8];
     const int e = threadIdx.x, lane = e & 63, wave = e >> 6;
     int count = 0;
+    #pragma unroll 8
     for (int p = 0; p < parts; ++p) count += plan.offsets[p][e];
     int n64 = count / 64, rem = count % 64;
     int n48 = 0, n32 = 0, n16 = 0;
@@ -1251,15 +1106,15 @@ __global__ void moe_scan_4b(moe_plan plan, int parts,
     }
     if (lane == 63) { w_a[wave] = make_int4(row, c64, c48, c32); w_b[wave] = c16; }
     __syncthreads();
-    for (int w = 0; w < wave; ++w) {
-        row += w_a[w].x; c64 += w_a[w].y; c48 += w_a[w].z; c32 += w_a[w].w; c16 += w_b[w];
+    int total[4] = {};
+    for (int w = 0; w < 8; ++w) {
+        if (w < wave) { row += w_a[w].x; c64 += w_a[w].y; c48 += w_a[w].z; c32 += w_a[w].w; c16 += w_b[w]; }
+        total[0] += w_a[w].y; total[1] += w_a[w].z; total[2] += w_a[w].w; total[3] += w_b[w];
     }
-    if (e == NE - 1) {
-        plan.count[0] = c64; plan.count[1] = c48;
-        plan.count[2] = c32; plan.count[3] = c16;
-    }
+    if (e < 4) plan.count[e] = total[e];
     row -= count;
     int cur = row, left = count;
+    moe_job * j64 = plan.jobs, * j48 = j64 + total[0], * j32 = j48 + total[1], * j16 = j32 + total[2];
     int o64 = c64 - n64, o48 = c48 - n48, o32 = c32 - n32, o16 = c16 - n16;
     for (int j = 0; j < n64; ++j) { const int t = min(64, left); j64[o64 + j] = {e, cur, t}; cur += t; left -= t; }
     if (n48) { const int t = min(48, left); j48[o48] = {e, cur, t}; cur += t; left -= t; }
@@ -1287,16 +1142,9 @@ inline void moe_grouped(engine_card & k, const ref_layer & l, int m) {
 inline void moe_grouped_4b(engine_card & k, const ref_layer & l, int m, bool run_weighted = true) {
     const int slots = m * USED;
     const int parts = (slots + 255) / 256;
-    const int max64 = slots / 49;
-    const int max48 = std::min(NE, slots / 33);
-    const int max32 = std::min(NE, slots / 17);
-    const int max16 = std::min(NE, slots);
-    // 1/49 + 1/33 + 1/17 < 1/4. These four disjoint job
-    // ranges fit the same slots/4 + NE bound as the small path.
-    moe_job * j64 = k.plan.jobs;
-    moe_job * j48 = j64 + max64;
-    moe_job * j32 = j48 + max48;
-    moe_job * j16 = j32 + max32;
+    // Every expert has at most one tile that is not a full 64 rows. All tiles
+    // together stay within the slots/4 + NE bound of the small path.
+    const int max_tiles = std::min(slots / 17, slots / 64 + NE), max16 = std::min(NE, slots);
 
     mx_panel up_x(k, m), dn_x(k, m);
     constexpr int up_blocks = USED * (LATENT / 32);
@@ -1312,20 +1160,15 @@ inline void moe_grouped_4b(engine_card & k, const ref_layer & l, int m, bool run
     dn_x.d = (float *)(base + dn_off + size_t(m) * dn_blocks * sizeof(mx_pair));
 
     moe_hist<<<parts, 256>>>(k.rows, slots, k.plan);
-    moe_scan_4b<<<1, NE>>>(k.plan, parts, j64, j48, j32, j16);
+    moe_scan_4b<<<1, NE>>>(k.plan, parts);
     moe_scatter<<<parts, 256>>>(k.rows, slots, k.plan);
     moe_once<<<m, LATENT / 4>>>(k.rows);
     moe_expand<<<(slots + 3) / 4, 256>>>(k.rows, k.plan, up_x);
 
-    if (max64) moe_mmq_128<false, 64><<<dim3(LOCAL_EXP / 128, max64), 256>>>(l.exp_up, k.plan, j64, k.plan.count + 0, up_x, dn_x, k.rows);
-    if (max48) moe_mmq_128<false, 48><<<dim3(LOCAL_EXP / 128, max48), 256>>>(l.exp_up, k.plan, j48, k.plan.count + 1, up_x, dn_x, k.rows);
-    if (max32) moe_mmq_128<false, 32><<<dim3(LOCAL_EXP / 128, max32), 256>>>(l.exp_up, k.plan, j32, k.plan.count + 2, up_x, dn_x, k.rows);
-    if (max16) moe_mmq_16x128_up<<<dim3(LOCAL_EXP / 128, max16), 256>>>(l.exp_up, k.plan, j16, k.plan.count + 3, up_x, dn_x, k.rows);
-
-    if (max64) moe_mmq_128<true, 64><<<dim3(LATENT / 128, max64), 256>>>(l.exp_down, k.plan, j64, k.plan.count + 0, dn_x, dn_x, k.rows);
-    if (max48) moe_mmq_128<true, 48><<<dim3(LATENT / 128, max48), 256>>>(l.exp_down, k.plan, j48, k.plan.count + 1, dn_x, dn_x, k.rows);
-    if (max32) moe_mmq_128<true, 32><<<dim3(LATENT / 128, max32), 256>>>(l.exp_down, k.plan, j32, k.plan.count + 2, dn_x, dn_x, k.rows);
-    if (max16) moe_mmq_16x64<true><<<dim3(LATENT / 64, max16), 256>>>(l.exp_down, k.plan, j16, k.plan.count + 3, dn_x, dn_x, k.rows);
+    if (max_tiles) moe_mmq_tiles<false><<<dim3(LOCAL_EXP / 128, max_tiles), 256>>>(l.exp_up, k.plan, up_x, dn_x, k.rows);
+    moe_mmq_16x128<false><<<dim3(LOCAL_EXP / 128, max16), 256>>>(l.exp_up, k.plan, up_x, dn_x, k.rows);
+    if (max_tiles) moe_mmq_tiles<true><<<dim3(LATENT / 128, max_tiles), 256>>>(l.exp_down, k.plan, dn_x, dn_x, k.rows);
+    moe_mmq_16x128<true><<<dim3(LATENT / 128, max16), 256>>>(l.exp_down, k.plan, dn_x, dn_x, k.rows);
 
     if (run_weighted) moe_weighted<<<m, 192>>>(k.rows, k.exchange);
 }
