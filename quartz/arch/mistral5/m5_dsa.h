@@ -494,69 +494,38 @@ dsa_select_wide(const float * __restrict__ scores, int32_t * __restrict__ ids, i
     }
 }
 
-// Exact 8-lane oct-lane XOR(1, 16, 8, 4, 2) dot product for 4 heads x 2 keys.
-// 8 consecutive lanes (l8 = 0..7, c = l8 * 4) share 4 ds_read_b128 (sQ) across 2 keys
-// and 2 ds_read_b64 (sKV) across 4 heads -> 32 FMAs per r (2x Q reuse + 4x K reuse).
-// Reduction order: reg(XOR-1) -> ds_swizzle 0x101f (XOR-16) -> dpp 0x4e (XOR-8) -> dpp 0xb1 (XOR-4) -> reg(XOR-2).
-__device__ __forceinline__ void dsa_qk_4x2_oct_exact(
-    const float * q0, const float * q1, const float * q2, const float * q3,
-    const __half * k0, const __half * k1, int c, float s0[4], float s1[4]) {
-    float a[4][4] = {}, b[4][4] = {};
-    #pragma unroll 4
-    for (int r = 0; r < 8; ++r) {
-        const int o = r * 32 + c;
-        const uint2 k0v = *(const uint2 *)(k0 + o);
-        const uint2 k1v = *(const uint2 *)(k1 + o);
-        const float2 k0a = __half22float2(*reinterpret_cast<const __half2 *>(&k0v.x));
-        const float2 k0b = __half22float2(*reinterpret_cast<const __half2 *>(&k0v.y));
-        const float2 k1a = __half22float2(*reinterpret_cast<const __half2 *>(&k1v.x));
-        const float2 k1b = __half22float2(*reinterpret_cast<const __half2 *>(&k1v.y));
-
-        const float4 q0v = *(const float4 *)(q0 + o);
-        const float4 q1v = *(const float4 *)(q1 + o);
-        const float4 q2v = *(const float4 *)(q2 + o);
-        const float4 q3v = *(const float4 *)(q3 + o);
-
-        a[0][0] = fmaf(q0v.x, k0a.x, a[0][0]); a[0][1] = fmaf(q0v.y, k0a.y, a[0][1]);
-        a[0][2] = fmaf(q0v.z, k0b.x, a[0][2]); a[0][3] = fmaf(q0v.w, k0b.y, a[0][3]);
-        b[0][0] = fmaf(q0v.x, k1a.x, b[0][0]); b[0][1] = fmaf(q0v.y, k1a.y, b[0][1]);
-        b[0][2] = fmaf(q0v.z, k1b.x, b[0][2]); b[0][3] = fmaf(q0v.w, k1b.y, b[0][3]);
-
-        a[1][0] = fmaf(q1v.x, k0a.x, a[1][0]); a[1][1] = fmaf(q1v.y, k0a.y, a[1][1]);
-        a[1][2] = fmaf(q1v.z, k0b.x, a[1][2]); a[1][3] = fmaf(q1v.w, k0b.y, a[1][3]);
-        b[1][0] = fmaf(q1v.x, k1a.x, b[1][0]); b[1][1] = fmaf(q1v.y, k1a.y, b[1][1]);
-        b[1][2] = fmaf(q1v.z, k1b.x, b[1][2]); b[1][3] = fmaf(q1v.w, k1b.y, b[1][3]);
-
-        a[2][0] = fmaf(q2v.x, k0a.x, a[2][0]); a[2][1] = fmaf(q2v.y, k0a.y, a[2][1]);
-        a[2][2] = fmaf(q2v.z, k0b.x, a[2][2]); a[2][3] = fmaf(q2v.w, k0b.y, a[2][3]);
-        b[2][0] = fmaf(q2v.x, k1a.x, b[2][0]); b[2][1] = fmaf(q2v.y, k1a.y, b[2][1]);
-        b[2][2] = fmaf(q2v.z, k1b.x, b[2][2]); b[2][3] = fmaf(q2v.w, k1b.y, b[2][3]);
-
-        a[3][0] = fmaf(q3v.x, k0a.x, a[3][0]); a[3][1] = fmaf(q3v.y, k0a.y, a[3][1]);
-        a[3][2] = fmaf(q3v.z, k0b.x, a[3][2]); a[3][3] = fmaf(q3v.w, k0b.y, a[3][3]);
-        b[3][0] = fmaf(q3v.x, k1a.x, b[3][0]); b[3][1] = fmaf(q3v.y, k1a.y, b[3][1]);
-        b[3][2] = fmaf(q3v.z, k1b.x, b[3][2]); b[3][3] = fmaf(q3v.w, k1b.y, b[3][3]);
+// QK of 4 queries x 2 keys on 8 lanes (order::mqa_sparse). Lane l holds dimensions
+// 8l..8l+7 of every 64 as FP16 pairs.
+__device__ __forceinline__ void dsa_qk_4x2_dot2(
+    const __half * const q[4], const __half * const k[2], int l, float s[2][4]) {
+    using u32x4 = unsigned int __attribute__((ext_vector_type(4)));
+    float a[2][4] = {};
+    #pragma unroll
+    for (int r = 0; r < HD / 64; ++r) {
+        const int o = r * 64 + l * 8;
+        u32x4 qv[4], kv[2];
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) kv[i] = *(const u32x4 *)(k[i] + o);
+        #pragma unroll
+        for (int h = 0; h < 4; ++h) qv[h] = *(const u32x4 *)(q[h] + o);
+        #pragma unroll
+        for (int c = 0; c < 4; ++c)
+            #pragma unroll
+            for (int i = 0; i < 2; ++i)
+                #pragma unroll
+                for (int h = 0; h < 4; ++h)
+                    a[i][h] = __builtin_amdgcn_fdot2(m5_to_h2(qv[h][c]), m5_to_h2(kv[i][c]), a[i][h], false);
     }
     #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        float ea = a[i][0] + a[i][1], oa = a[i][2] + a[i][3];
-        ea += __uint_as_float(__builtin_amdgcn_ds_swizzle(__float_as_uint(ea), 0x101f));
-        oa += __uint_as_float(__builtin_amdgcn_ds_swizzle(__float_as_uint(oa), 0x101f));
-        ea += __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(ea), 0x4e, 0xf, 0xf, true));
-        oa += __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(oa), 0x4e, 0xf, 0xf, true));
-        ea += __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(ea), 0xb1, 0xf, 0xf, true));
-        oa += __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(oa), 0xb1, 0xf, 0xf, true));
-        s0[i] = (ea + oa) * (1.f / 16.f);
-
-        float eb = b[i][0] + b[i][1], ob = b[i][2] + b[i][3];
-        eb += __uint_as_float(__builtin_amdgcn_ds_swizzle(__float_as_uint(eb), 0x101f));
-        ob += __uint_as_float(__builtin_amdgcn_ds_swizzle(__float_as_uint(ob), 0x101f));
-        eb += __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(eb), 0x4e, 0xf, 0xf, true));
-        ob += __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(ob), 0x4e, 0xf, 0xf, true));
-        eb += __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(eb), 0xb1, 0xf, 0xf, true));
-        ob += __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(ob), 0xb1, 0xf, 0xf, true));
-        s1[i] = (eb + ob) * (1.f / 16.f);
-    }
+    for (int i = 0; i < 2; ++i)
+        #pragma unroll
+        for (int h = 0; h < 4; ++h) {
+            float x = a[i][h];
+            x += __uint_as_float(__builtin_amdgcn_ds_swizzle(__float_as_uint(x), 0x101f));
+            x += __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(x), 0x4e, 0xf, 0xf, true));
+            x += __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(x), 0xb1, 0xf, 0xf, true));
+            s[i][h] = x * (1.f / 16.f);
+        }
 }
 
 // Physical K/V rows of each query's selected positions on this card, in
@@ -598,24 +567,25 @@ __global__ void dsa_join(activations * rows, const float * part, const float * i
 // half in the peer's inbox. Offsets are rows of the chunk.
 struct kv_out { float * part, * peer; };
 
-// Sparse MQA attention over a selection, 256 threads, 2 groups per CU, H heads x BK keys per tile.
+// Sparse MQA attention over a selection, 256 threads, H heads x BK keys per tile.
+// 3 groups per CU with a split cache (at most 84 VGPRs and 21 KB of LDS), otherwise 2.
 // A split cache has all 16 heads in one block, so each key and value is loaded once.
-// Phase 1: 4x2 QK tiles, 8 lanes each. KSTR = HD+16 avoids LDS bank conflicts.
+// Phase 1: 4x2 QK tiles in FP16 pairs, 8 lanes each. KSTR = HD+16 avoids LDS bank conflicts.
 // Phase 2: online softmax, one thread per head and key. The running maximum is a prefix maximum
 //          over the tile's steps of 4 keys, so all exponentials are independent.
 // Phase 3: PV. Each wave takes the heads whose weights it computed, straight from its registers.
-__global__ void __launch_bounds__(256, 2)
+__global__ void __launch_bounds__(256, KV_NC > 1 ? 3 : 2) __attribute__((amdgpu_waves_per_eu(KV_NC > 1 ? 3 : 2)))
 dsa_attn_sparse(ref_kv cache, activations * __restrict__ rows, const int32_t * __restrict__ ids, int kv_cap,
                 const int32_t * counts, kv_out dst) {
     // A split cache reads the compacted physical rows. Otherwise ids are
     // logical positions.
     constexpr bool Split = KV_NC > 1;
     static_assert(HD == 256 && WAVE == 64 && (LOCAL_Q == 8 || LOCAL_Q == 4) && INDEX_K % 32 == 0);
-    static_assert(order::mqa_prefill == order::kind::online_f32 && order::online_keys == 4);
+    static_assert(order::mqa_sparse == order::kind::online_dot2 && order::online_keys == 4);
     using u32x4 = unsigned int __attribute__((ext_vector_type(4)));
-    constexpr int H = Split ? HQ : 8, BK = 256 / H, WH = H / 4, QSTR = HD + 4, KSTR = HD + 16;
+    constexpr int H = Split ? HQ : 8, BK = 256 / H, WH = H / 4, QSTR = HD + 16, KSTR = HD + 16;
     static_assert(H % 4 == 0 && BK % 8 == 0 && WH * BK == WAVE);
-    __shared__ float sQ[H][QSTR];
+    __shared__ __half sQ[H][QSTR];
     __shared__ __half sKV[BK][KSTR];
     __shared__ float sP[H][BK + 1];
     __shared__ int32_t s_ids[2][BK];
@@ -636,7 +606,11 @@ dsa_attn_sparse(ref_kv cache, activations * __restrict__ rows, const int32_t * _
     for (int it = 0; it < H / 4; ++it) {
         const int idx = tid + it * 256;
         const int h = idx >> 6, qc4 = (idx & 63) << 2;
-        *(float4 *)&sQ[h][qc4] = *(const float4 *)(rows[t].query + (h % MQ) * HD + qc4);
+        const float4 q = *(const float4 *)(rows[t].query + (h % MQ) * HD + qc4);
+        const auto pair = [](float a, float b) {
+            return uint32_t(__half_as_ushort(__float2half(a))) | uint32_t(__half_as_ushort(__float2half(b))) << 16;
+        };
+        *(uint2 *)&sQ[h][qc4] = make_uint2(pair(q.x, q.y), pair(q.z, q.w));
     }
     __syncthreads();
 
@@ -674,14 +648,15 @@ dsa_attn_sparse(ref_kv cache, activations * __restrict__ rows, const int32_t * _
         if (base0 + 2 * BK < stop && tid < BK)
             next_id = (int)__builtin_amdgcn_raw_buffer_load_b32(rIDs, unsigned(tid) * 4u, unsigned(base0 + 2 * BK) * 4u, 0);
 
-        float s0[4], s1[4];
-        dsa_qk_4x2_oct_exact(sQ[qk_h0], sQ[qk_h0 + 1], sQ[qk_h0 + 2], sQ[qk_h0 + 3],
-                             sKV[qk_k0], sKV[qk_k0 + 1], qk_l8 * 4, s0, s1);
+        float s[2][4];
+        const __half * const q[4] = {sQ[qk_h0], sQ[qk_h0 + 1], sQ[qk_h0 + 2], sQ[qk_h0 + 3]};
+        const __half * const ks[2] = {sKV[qk_k0], sKV[qk_k0 + 1]};
+        dsa_qk_4x2_dot2(q, ks, qk_l8, s);
         if (qk_l8 == 0) {
             #pragma unroll
             for (int i = 0; i < 4; ++i) {
-                sP[qk_h0 + i][qk_k0 + 0] = s0[i];
-                sP[qk_h0 + i][qk_k0 + 1] = s1[i];
+                sP[qk_h0 + i][qk_k0 + 0] = s[0][i];
+                sP[qk_h0 + i][qk_k0 + 1] = s[1][i];
             }
         }
         __syncthreads();

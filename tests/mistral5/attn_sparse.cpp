@@ -96,7 +96,7 @@ int main() {
     printf("us per row: %.2f\n", timed(40, [&] { dsa_sparse(cache, rows, own, CAP, count, kv_out{out[1][0], out[1][1]}, ROWS); })/ROWS);
 #ifdef OLD_ATTN
     printf("old       : %.2f\n", timed(40, [&] {
-        old_attn_sparse<<<dim3(MQ/LOCAL_Q, ROWS), 256>>>(cache, rows, own, CAP, count, kv_out{out[1][0], out[1][1]}); })/ROWS);
+        old_attn_sparse<<<ROWS, 256>>>(cache, rows, own, CAP, count, kv_out{out[1][0], out[1][1]}); })/ROWS);
 #endif
     return errors != 0;
 }

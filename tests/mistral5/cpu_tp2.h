@@ -365,7 +365,8 @@ inline void prefill_index(tensor * dst, int ith, int nth, void *) {
 }
 
 inline void online_attention(tensor * dst, int ith, int nth, void * data) {
-    static_assert(order::mqa_prefill == order::kind::online_f32 && order::online_keys == 4);
+    static_assert(order::mqa_prefill == order::kind::online_f32 && order::mqa_sparse == order::kind::online_dot2 &&
+                  order::online_keys == 4);
     const int start = *static_cast<const int *>(data);
     auto * keys = static_cast<const ggml_fp16_t *>(dst->src[1]->data);
     auto * values = static_cast<const ggml_fp16_t *>(dst->src[2]->data);
@@ -376,7 +377,10 @@ inline void online_attention(tensor * dst, int ith, int nth, void * data) {
         std::fill_n(y, HD, 0.f);
         auto * ids = len > TOP_K ? static_cast<const int32_t *>(dst->src[3]->data)
                                     + (t-std::max(0, TOP_K-start))*TOP_K : nullptr;
-        float hi = -INFINITY, sum = 0;
+        float hi = -INFINITY, sum = 0, qh[HD];
+        ggml_fp16_t half[HD];
+        ggml_fp32_to_fp16_row(q, half, HD);
+        ggml_fp16_to_fp32_row(half, qh, HD);
         for (int base = 0; base < n; base += 4) {
             float x[8] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY, hi}, prob[8];
             const int count = std::min(4, n-base);
@@ -384,10 +388,17 @@ inline void online_attention(tensor * dst, int ith, int nth, void * data) {
                 const int p = ids ? ids[base+r] : base+r;
                 float k[HD], a[32] = {};
                 ggml_fp16_to_fp32_row(keys+p*HD, k, HD);
-                for (int i = 0; i < HD; ++i) a[i%32] = std::fma(q[i], k[i], a[i%32]);
-                for (int i = 0; i < 32; i += 2) a[i] += a[i+1];
-                for (int step = 16; step >= 2; step /= 2)
-                    for (int i = 0; i < step; i += 2) a[i] += a[i+step];
+                if (ids) {
+                    for (int i = 0; i < HD; i += 2)
+                        a[i/8%8] = float(__float128(qh[i])*k[i] + __float128(qh[i+1])*k[i+1] + a[i/8%8]);
+                    for (int step = 4; step; step /= 2)
+                        for (int i = 0; i < step; ++i) a[i] += a[i+step];
+                } else {
+                    for (int i = 0; i < HD; ++i) a[i%32] = std::fma(q[i], k[i], a[i%32]);
+                    for (int i = 0; i < 32; i += 2) a[i] += a[i+1];
+                    for (int step = 16; step >= 2; step /= 2)
+                        for (int i = 0; i < step; i += 2) a[i] += a[i+step];
+                }
                 x[r] = a[0]*(1.f/16.f);
                 hi = std::max(hi, x[r]);
             }

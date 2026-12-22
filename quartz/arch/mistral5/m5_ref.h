@@ -590,7 +590,8 @@ __global__ void ref_prefill_index(ref_kv cache, const activations * b, int n, fl
 // threads accumulate two independent value dimensions in list order.
 __global__ void ref_online(ref_kv cache, const activations * rows, const int32_t * ids,
                            int start, float * out, float * part, float * peer) {
-    static_assert(order::mqa_prefill == order::kind::online_f32 && order::online_keys == 4);
+    static_assert(order::mqa_prefill == order::kind::online_f32 && order::mqa_sparse == order::kind::online_dot2 &&
+                  order::online_keys == 4);
     const int h = blockIdx.x, t = blockIdx.y, j = threadIdx.x, lane = j%32;
     const int n = ids ? INDEX_K : start+t+1;
     if (ids) ids += t*INDEX_K;
@@ -609,9 +610,20 @@ __global__ void ref_online(ref_kv cache, const activations * rows, const int32_t
         if (!live) break;
         float z = 0;
         const int a = at[j/32 < live ? j/32 : 0];
-        for (int i = lane; i < HD; i += 32)
-            z = fmaf(rows[t].query[h*HD+i], __half2float(cache.key[a][i]), z);
-        for (int step : {1, 16, 8, 4, 2}) z += __shfl_xor(z, step, 32);
+        if (ids) {
+            const float * q = rows[t].query + h*HD;
+            const auto * key = reinterpret_cast<const uint32_t *>(cache.key[a]);
+            for (int r = 0; r < HD; r += 64) for (int i = r+lane%8*8; i < r+lane%8*8+8; i += 2) {
+                const uint32_t pair = uint32_t(__half_as_ushort(__float2half(q[i])))
+                                    | uint32_t(__half_as_ushort(__float2half(q[i+1]))) << 16;
+                z = __builtin_amdgcn_fdot2(m5_to_h2(pair), m5_to_h2(key[i/2]), z, false);
+            }
+            for (int step : {4, 2, 1}) z += __shfl_xor(z, step, 32);
+        } else {
+            for (int i = lane; i < HD; i += 32)
+                z = fmaf(rows[t].query[h*HD+i], __half2float(cache.key[a][i]), z);
+            for (int step : {1, 16, 8, 4, 2}) z += __shfl_xor(z, step, 32);
+        }
         if (!lane) prob[j/32] = j/32 < live ? z*(1.f/16.f) : -INFINITY;
         __syncthreads();
         if (!j) {
