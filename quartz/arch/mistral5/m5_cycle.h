@@ -1424,11 +1424,11 @@ struct cycle_grid {
             }
             bar(phase::route, bytes + T*LATENT*5ull);
         } else pack(b.latent, LATENT, false, 1, phase::route);
-        cycle_expert<false,4,T>(l.exp_up,p.b,p.selected,tx,bx);
+        cycle_expert<false,T>(l.exp_up,p.b,p.selected,tx,bx);
         bar(phase::up, mx_bytes(T == 1 ? USED : p.selected[0], LOCAL_EXP, LATENT) +
                        uint64_t(T * USED * LOCAL_EXP) * 4ull);
         pack(b.exp_up, LOCAL_EXP, true, USED, phase::route);
-        cycle_expert<true,4,T>(l.exp_down,p.b,p.selected,tx,bx);
+        cycle_expert<true,T>(l.exp_down,p.b,p.selected,tx,bx);
         bar(phase::down, mx_bytes(T == 1 ? USED : p.selected[0], LATENT, LOCAL_EXP) +
                          uint64_t(T * USED * LATENT) * 4ull);
     }

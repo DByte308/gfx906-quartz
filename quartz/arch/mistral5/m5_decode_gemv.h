@@ -133,85 +133,159 @@ __device__ __forceinline__ void cycle_union(int a, int b, int * jobs, int tx = t
     if (leader) jobs[1+__popcll(bits & ((1ull<<lane)-1))] = id | (lane<<16) | ((other+1)<<24);
 }
 
-template<int width>
-__device__ __forceinline__ float cycle_expert_sum(float y) {
-    if constexpr (width == 64) return qz_wsum_dpp(y);
-    y += __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(y), 0x401F));
-    y += qz_dpp<0x128>(y);
-    y += qz_dpp<0x124>(y);
-    y += qz_dpp<0x4E>(y);
-    return y + qz_dpp<0xB1>(y);
+// One Q8_0 block of an expert input, through global loads. Flat loads
+// also hold LGKM. Lanes beyond the last block keep +0 activations.
+struct expert_act { qz_v4u lo, hi; float scale; };
+
+// weight*scale == scale*2^(e-128). Fold the bias in two exact steps so a
+// single ldexp takes the raw byte. MXFP4 experts use e = 61..126. For any
+// binary16 scale every product and partial sum then remains normal, and a
+// common power of two cannot change an FP32 rounding.
+inline constexpr float EXPERT_IN = 0x1p-60f, EXPERT_OUT = 0x1p-68f;
+
+__device__ __forceinline__ expert_act cycle_expert_act(const q8_input & x, int g, bool live) {
+    const auto * v = (const qz_gu4 *)x.values + 2*g;
+    const auto lo = v[0], hi = v[1];
+    const float scale = ((const __attribute__((address_space(1))) float *)x.scales)[g];
+    expert_act r;
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        r.lo[j] = live ? lo[j] : 0u;
+        r.hi[j] = live ? hi[j] : 0u;
+    }
+    r.scale = live ? scale*EXPERT_IN : 0.f;
+    return r;
 }
 
-// One workgroup streams S output rows per lane group. Each Low2
+// Reduce four rows in one register. Each of the first two XOR steps
+// halves the lanes a row occupies, the rest act on all four at once.
+// Partners add the same pairs as four separate width/2 ... 1 trees.
+template<int width>
+__device__ __forceinline__ float cycle_expert_sum(const float (&y)[4], int lane) {
+    static_assert(width == 64 || width == 32);
+    auto xor16 = [](float x) {
+        return __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(x), 0x401F));
+    };
+    const bool odd = lane & (width/2), high = lane & (width/4);
+    float p = odd ? y[1] : y[0], q = odd ? y[0] : y[1];
+    float r = odd ? y[3] : y[2], s = odd ? y[2] : y[3];
+    if constexpr (width == 64) { q = __shfl_xor(q,32,64); s = __shfl_xor(s,32,64); }
+    else { q = xor16(q); s = xor16(s); }
+    p += q;
+    r += s;
+    float u = high ? r : p;
+    const float v = high ? p : r;
+    if constexpr (width == 64) {
+        u += xor16(v);
+        u += qz_dpp<0x128>(u);
+        u += qz_dpp<0x124>(u);
+    } else {
+        u += qz_dpp<0x128>(v);
+        u += __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(u), 0x101F));  // XOR 4
+    }
+    u += qz_dpp<0x4E>(u);
+    return (u + qz_dpp<0xB1>(u))*EXPERT_OUT;
+}
+
+// One workgroup streams four output rows per lane group. Each Low2
 // payload and E8M0 byte is loaded once, including for overlapping IDs.
-template<bool Down, int S, int T>
+// At a capped clock this loop is bound by instructions, not by HBM.
+template<bool Down, int T>
 __device__ __forceinline__ void cycle_expert(mx_matrix w, cycle_activations * b, const int * jobs,
                                              int tx = threadIdx.x, int bx = blockIdx.x) {
+    constexpr int S = 4;
     constexpr int N = Down ? LATENT : LOCAL_EXP;
     constexpr int G = (Down ? LOCAL_EXP : LATENT)/32;
     constexpr int width = order::lanes(Down ? order::expert_down : order::expert_up);
-    static_assert(G <= width && N%S == 0 && (width == 64 || width == 32));
-    const int lane = tx%width, g = min(lane,G-1);
+    static_assert(G <= width && (width == 64 || width == 32) && (T == 1 || T == 2));
     constexpr int groups = CYCLE_THREADS/width, tiles = N/(groups*S);
-    static_assert(N%(groups*S) == 0 && (T == 1 || T == 2));
-    const int count = T == 1 ? USED : jobs[0];
-    for (int tile = bx; tile < count*tiles; tile += gridDim.x) {
+    static_assert(N%(groups*S) == 0 && size_t(NE)*N*G*16 < 0x80000000u);
+    const int lane = tx%width, g = min(lane,G-1), wl = tx%WAVE;
+    const bool live = lane < G;
+    // Each lane holds one job, so a uniform index needs no more loads.
+    const int count = T == 1 ? USED : __builtin_amdgcn_readfirstlane(jobs[0]);
+    const int table = T == 1 ? b->ids[wl%USED] : jobs[1+wl%(2*USED)];
+    const int end = count*tiles;
+    if (bx >= end) return;
+    // One descriptor spans all experts. Idle lanes fall out of range.
+    const auto rv = __builtin_amdgcn_make_buffer_rsrc((void *)qz_sptr(w.values), (short)0, NE*N*G*16, 0x27000);
+    const auto rs = __builtin_amdgcn_make_buffer_rsrc((void *)qz_sptr(w.exponents), (short)0, NE*N*G, 0x27000);
+    const unsigned off = live ? tx/width*S*G+g : 0x8000000u;
+    // Every expert on the way up reads the same latent row.
+    expert_act shared[Down ? 1 : T];
+    if constexpr (!Down)
+        #pragma unroll
+        for (int t = 0; t < T; ++t)
+            shared[t] = cycle_expert_act(T == 2 ? b[t].exp_input[0] : b[t].input, g, live);
+    #pragma unroll 1
+    for (int tile = bx; tile < end; tile += gridDim.x) {
         const int job = T == 1 ? tile%USED : tile/tiles;
-        const int row = ((T == 1 ? tile/USED : tile%tiles)*groups+tx/width)*S;
-        const int code = T == 1 ? 0 : __builtin_amdgcn_readfirstlane(jobs[1+job]);
-        const int first = T == 1 ? job : (code>>16)&255;
-        const int expert = T == 1 ? __builtin_amdgcn_readfirstlane(b->ids[job]) : code&65535;
-        const auto rv = __builtin_amdgcn_make_buffer_rsrc((void *)(qz_sptr(w.values)+expert*N*G*16), (short)0, N*G*16, 0x27000);
-        const auto rs = __builtin_amdgcn_make_buffer_rsrc((void *)(qz_sptr(w.exponents)+expert*N*G), (short)0, N*G, 0x27000);
+        const int id = __builtin_amdgcn_readlane(table, job);
+        const int code = T == 1 ? job<<16 : id, expert = T == 1 ? id : id&65535;
+        const int row = (T == 1 ? tile/USED : tile%tiles)*groups*S, at = (expert*N+row)*G;
+        const int first = (code>>16)&255, shared_rank = T == 1 ? 0 : code>>24;
+        const int second = T == 1 ? 0 : shared_rank-1;  // the other row's slot, if any
         qz_v4u raw[S];
         unsigned ex[S];
         #pragma unroll
         for (int s = 0; s < S; ++s) {
-            const int off = lane < G ? (row+s)*G+g : N*G;
-            raw[s] = __builtin_bit_cast(qz_v4u, __builtin_amdgcn_raw_buffer_load_b128(rv,off*16,0,3));
-            ex[s] = __builtin_amdgcn_raw_buffer_load_b8(rs,off,0,3);
+            raw[s] = __builtin_bit_cast(qz_v4u, __builtin_amdgcn_raw_buffer_load_b128(rv,off*16+s*G*16,at*16,3));
+            ex[s] = __builtin_amdgcn_raw_buffer_load_b8(rs,off+s*G,at,3);
         }
         // Branch once per uniform job, outside the expansion. The
         // overlapping case feeds the same unpacked bytes to both dots.
         auto apply = [&](auto count_tag) {
             constexpr int U = decltype(count_tag)::value;
-            qz_v4u lo[U], hi[U];
-            float scale[U], * dst[U];
+            expert_act x[U];
             #pragma unroll
             for (int t = 0; t < U; ++t) {
-                const int r = t ? (code>>24)-1 : first%USED;
-                auto & act = b[t ? 1 : first/USED];
-                const auto & x = Down ? act.exp_input[r] : T == 2 ? act.exp_input[0] : act.input;
-                __builtin_memcpy(&lo[t], x.values+32*g, 16);
-                __builtin_memcpy(&hi[t], x.values+32*g+16, 16);
-                scale[t] = x.scales[g];
-                dst[t] = (Down ? act.exp_down : act.exp_up)+r*N+row;
+                if constexpr (Down) x[t] = cycle_expert_act(t ? b[1].exp_input[second] : b[first/USED].exp_input[first%USED], g, live);
+                else if constexpr (T == 1 || U == 2) x[t] = shared[t];
+                else {
+                    // Select in registers. A dynamic index would spill the array.
+                    const bool row1 = first >= USED;
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        x[t].lo[j] = row1 ? shared[1].lo[j] : shared[0].lo[j];
+                        x[t].hi[j] = row1 ? shared[1].hi[j] : shared[0].hi[j];
+                    }
+                    x[t].scale = row1 ? shared[1].scale : shared[0].scale;
+                }
             }
-            #pragma unroll
-            for (int s = 0; s < S; ++s)
-                asm volatile("" : "+v"(raw[s]) : "v"(ex[s]), "v"(lo[U-1]), "v"(hi[U-1]), "v"(scale[U-1]));
+            float y[U][S];
             #pragma unroll
             for (int s = 0; s < S; ++s) {
                 int dot[U] = {};
                 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
-                    const int a = mx_four(raw[s][j]), b = mx_four(raw[s][j] >> 4);
+                    const int lo = mx_four(raw[s][j]), hi = mx_four(raw[s][j] >> 4);
+                    #pragma unroll
                     for (int t = 0; t < U; ++t) {
-                        dot[t] = __builtin_amdgcn_sdot4(a, lo[t][j], dot[t], false);
-                        dot[t] = __builtin_amdgcn_sdot4(b, hi[t][j], dot[t], false);
+                        dot[t] = __builtin_amdgcn_sdot4(lo, x[t].lo[j], dot[t], false);
+                        dot[t] = __builtin_amdgcn_sdot4(hi, x[t].hi[j], dot[t], false);
                     }
                 }
-                const float weight = ref_exponent(ex[s]);
                 #pragma unroll
-                for (int t = 0; t < U; ++t) {
-                    float y = lane < G ? float(dot[t])*(weight*scale[t]) : 0.f;
-                    y = cycle_expert_sum<width>(y);
-                    if (!lane) dst[t][s] = y;
-                }
+                for (int t = 0; t < U; ++t) y[t][s] = __builtin_amdgcn_ldexpf(float(dot[t])*x[t].scale, ex[s]);
+                // Finish a row before expanding the next to bound pressure.
+                if (s+1 < S) asm volatile("" : "+v"(y[0][s]), "+v"(y[U-1][s]), "+v"(raw[s+1]));
+            }
+            #pragma unroll
+            for (int t = 0; t < U; ++t) {
+                const float z = cycle_expert_sum<width>(y[t], lane);
+                auto & act = b[t ? 1 : first/USED];
+                float * out = (Down ? act.exp_down : act.exp_up)+(t ? second : first%USED)*N+row;
+                if (!(lane%(width/4)))
+                    ((__attribute__((address_space(1))) float *)out)
+                        [tx/width*S + (lane & width/2 ? 1 : 0) + (lane & width/4 ? 2 : 0)] = z;
             }
         };
-        if (T == 2 && code>>24) apply(std::integral_constant<int,2>{});
-        else apply(std::integral_constant<int,1>{});
+        if constexpr (T == 2) {
+            if (shared_rank) {
+                apply(std::integral_constant<int,2>{});
+                continue;
+            }
+        }
+        apply(std::integral_constant<int,1>{});
     }
 }
