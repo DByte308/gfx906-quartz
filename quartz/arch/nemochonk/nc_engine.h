@@ -7,6 +7,7 @@
 #include "nc_decode_graph.h"
 #include "nc_mtp.h"
 #include "nc_engram.h"
+#include "nc_eagle3.h"
 
 namespace nc {
 // Per-row FP16 -> INT8 weight quantization (load-time, 1 block/row)
@@ -599,6 +600,13 @@ struct nc_card {
     int8_t * aq_cur = nullptr, * aq_sh = nullptr, * aq_sh_mid = nullptr, * aq_eh = nullptr;
     float  * as_cur = nullptr, * as_sh = nullptr, * as_sh_mid = nullptr, * as_eh = nullptr;
     float  * mtp_h = nullptr, * mtp_x = nullptr; // [NC_MTP_MAX_T * D], [D]
+    // 3-Tap Zero-Init Residual EAGLE-3 overlay (allocated only when QZ_NC_EAGLE3 is set)
+    __half * e3_fc_f16 = nullptr;                // [D, 3*D] FP16 (prefill_mtp_kv)
+    int8_t * e3_fc_qv  = nullptr;                // [D, 3*D] Q8_0 (verify)
+    __half * e3_fc_qs  = nullptr;                // [D, 3*D/32] FP16 scales
+    __half * e3_taps   = nullptr;                // [M_MAX, 2, D] FP16 (taps 0, 1)
+    int8_t * e3_aq     = nullptr;                // [NC_MTP_MAX_T, 3*D] Q8_0
+    float  * e3_as     = nullptr;                // [NC_MTP_MAX_T, 3*D/32] FP32 scales
 
     // Head / logits
     float * logits = nullptr;
@@ -678,6 +686,7 @@ struct nc_engine {
     int prof_left = 0;
     int pf_prof_left = 0;
     bool ready = false;
+    bool has_eagle3 = false; // 3-Tap Zero-Init Residual EAGLE-3 MTP overlay (QZ_NC_EAGLE3)
 
     void on(int c) const { NC_CHECK(hipSetDevice(C[c].dev)); }
 
@@ -721,6 +730,7 @@ struct nc_engine {
                 K.latent, K.routed, K.routed_peer,
                 K.moe_mid, K.ffn_mid, K.aq, K.as,
                 K.aq_cur, K.as_cur, K.aq_sh, K.as_sh, K.aq_sh_mid, K.as_sh_mid, K.aq_eh, K.as_eh, K.mtp_h, K.mtp_x,
+                K.e3_fc_f16, K.e3_taps, K.e3_aq, K.e3_as,
                 K.ssm_st_ptrs_d, K.snap_st_ptrs_d, K.conv_hist_ptrs_d, K.snap_ch_ptrs_d,
                 K.logits, K.argmax_v, K.argmax_i,
                 K.a_bf16, K.w_f16, K.c_f16, K.pf_Ag, K.pf_sag, K.cy_ly_d, K.cy_args_d, K.bar_cnt, K.prof_cy_d
@@ -1254,7 +1264,7 @@ struct nc_engine {
             const size_t sp_pf_min = kv_sharded ? ((size_t) M_MAX * 16 * (128 + 258)) : 0ULL;
             const size_t dsa_lim = (TP == 2) ? 33554432ULL : 134217728ULL;
             const size_t dsa_cap = std::max<size_t>(sp_pf_min,
-                                    std::max<size_t>((size_t) 4 * kv_cap,
+                                    std::max<size_t>((size_t) NC_MTP_MAX_T * kv_cap,
                                                      std::min<size_t>((size_t) 768 * kv_cap, dsa_lim)));
             K.dsa_cap = dsa_cap;
             NC_CHECK(qz_dmalloc(&K.dsa_scores, dsa_cap * sizeof(float), "nc scratch"));
@@ -1294,8 +1304,8 @@ struct nc_engine {
             const int max_sh_mid = std::max(max_ff_loc, std::max(h_ssm_loc * 64, h_att_loc * hp.head_dim));
             NC_CHECK(qz_dmalloc(&K.aq_sh_mid, (size_t) NC_MTP_MAX_T * max_sh_mid * sizeof(int8_t), "nc scratch"));
             NC_CHECK(qz_dmalloc(&K.as_sh_mid, (size_t) NC_MTP_MAX_T * (max_sh_mid / 32) * sizeof(float), "nc scratch"));
-            NC_CHECK(qz_dmalloc(&K.aq_eh,     (size_t) 2 * D * sizeof(int8_t), "nc mtp"));
-            NC_CHECK(qz_dmalloc(&K.as_eh,     (size_t) (2 * D / 32) * sizeof(float), "nc mtp"));
+            NC_CHECK(qz_dmalloc(&K.aq_eh,     (size_t) NC_MTP_MAX_T * 2 * D * sizeof(int8_t), "nc mtp"));
+            NC_CHECK(qz_dmalloc(&K.as_eh,     (size_t) NC_MTP_MAX_T * (2 * D / 32) * sizeof(float), "nc mtp"));
             NC_CHECK(qz_dmalloc(&K.mtp_h,     (size_t) NC_MTP_MAX_T * D * sizeof(float), "nc mtp"));
             NC_CHECK(qz_dmalloc(&K.mtp_x,     (size_t) D * sizeof(float), "nc mtp"));
             {
@@ -1331,8 +1341,8 @@ struct nc_engine {
             for (int h = 0; h < 2; ++h) {
                 for (int s = 0; s < 2; ++s) {
                     NC_CHECK(qz_dmalloc_uncached(&K.ar_in[h][s], (size_t) NC_MTP_MAX_T * D * sizeof(uint16_t), "nc p2p"));
-                    NC_CHECK(qz_dmalloc_uncached(&K.ar_flag[h][s], 32 * sizeof(uint32_t), "nc p2p"));
-                    NC_CHECK(hipMemset(K.ar_flag[h][s], 0, 32 * sizeof(uint32_t)));
+                    NC_CHECK(qz_dmalloc_uncached(&K.ar_flag[h][s], (size_t) NC_MTP_MAX_T * 8 * sizeof(uint32_t), "nc p2p"));
+                    NC_CHECK(hipMemset(K.ar_flag[h][s], 0, (size_t) NC_MTP_MAX_T * 8 * sizeof(uint32_t)));
                 }
                 NC_CHECK(qz_dmalloc_uncached(&K.am_in[h], 32 * sizeof(uint2), "nc p2p am"));
                 NC_CHECK(qz_dmalloc_uncached(&K.am_flag[h], 32 * sizeof(uint32_t), "nc p2p am"));
@@ -1342,6 +1352,69 @@ struct nc_engine {
                 for (int s = 0; s < 4; ++s) {
                     NC_CHECK(hipEventCreateWithFlags(&K.ev_ar[h][s], hipEventDisableTiming));
                     NC_CHECK(qz_dmalloc(&K.sdma_in[h][s], sdma_bytes, "nc sdma"));
+                }
+            }
+            // Optional 3-Tap Zero-Init Residual EAGLE-3 MTP overlay (QZ_NC_EAGLE3=/path/to/eagle3_v7_*.safetensors)
+            if constexpr (TP == 4) {
+                const char * e3_path = getenv("QZ_NC_EAGLE3");
+                if (e3_path && e3_path[0] && hp.n_layer_all > hp.n_layer) {
+                    nc_st_file st;
+                    auto & ml = K.ly[hp.n_layer];
+                    bool ok = st.open(e3_path);
+                    if (ok) {
+                        ok = ok && st.load_to_f32_gpu("mtp_norm_e.weight", const_cast<float *>(ml.nextn_enorm), D);
+                        ok = ok && st.load_to_f32_gpu("mtp_norm_h.weight", const_cast<float *>(ml.nextn_hnorm), D);
+                        ok = ok && st.load_to_f32_gpu("mtp_norm.weight",   const_cast<float *>(ml.nextn_shared_head_norm), D);
+                        ok = ok && st.load_to_f32_gpu("mtp_layers.0.attention_norm.weight",        const_cast<float *>(ml.attn_norm), D);
+                        ok = ok && st.load_to_f32_gpu("mtp_layers.0.ffn_norm.weight",              const_cast<float *>(ml.ffn_norm), D);
+                        ok = ok && st.load_to_f32_gpu("mtp_layers.0.shortcut_moe_pre_norm.weight", const_cast<float *>(ml.ffn_pre_exp_norm), D);
+                        ok = ok && st.load_to_f32_gpu("mtp_layers.0.routed_expert_norm.weight",    const_cast<float *>(ml.ffn_routed_norm), hp.moe_latent);
+                        ok = ok && st.load_to_f32_gpu("mtp_layers.0.gate.weight", const_cast<float *>((const float *) ml.ffn_gate_inp.v), (size_t) hp.n_expert * D);
+                        auto overlay_bf16 = [&](const char * key, nc_w & w, int full_N, int full_K, int r0, int rn, int c0, int cn) -> bool {
+                            void * dst = const_cast<void *>(w.v);
+                            if (w.type != GGML_TYPE_BF16) {
+                                void * fresh = nullptr;
+                                NC_CHECK(qz_dmalloc(&fresh, (size_t) rn * cn * sizeof(uint16_t), "nc e3 overlay"));
+                                K.owned_bufs.push_back(fresh);
+                                w.v = fresh;
+                                w.s = nullptr;
+                                w.type = GGML_TYPE_BF16;
+                                dst = fresh;
+                            }
+                            return st.load_bf16_slice_gpu(key, dst, full_N, full_K, r0, rn, c0, cn);
+                        };
+                        ok = ok && overlay_bf16("mtp_linear.weight", ml.nextn_eh_proj, D, 2 * D, 0, D, 0, 2 * D);
+                        ok = ok && overlay_bf16("mtp_layers.0.attention.wq.weight", ml.wq, hp.n_head * hp.head_dim, D, c * ml.wq.N, ml.wq.N, 0, D);
+                        ok = ok && overlay_bf16("mtp_layers.0.attention.wk.weight", ml.wk, ml.wk.N, D, 0, ml.wk.N, 0, D);
+                        ok = ok && overlay_bf16("mtp_layers.0.attention.wv.weight", ml.wv, ml.wv.N, D, 0, ml.wv.N, 0, D);
+                        ok = ok && overlay_bf16("mtp_layers.0.attention.wo.weight", ml.wo, D, hp.n_head * hp.head_dim, 0, D, c * ml.wo.K, ml.wo.K);
+                        ok = ok && overlay_bf16("mtp_layers.0.routed_expert_down_proj.weight", ml.ffn_latent_down, hp.moe_latent, D, 0, hp.moe_latent, 0, D);
+                        ok = ok && overlay_bf16("mtp_layers.0.routed_expert_up_proj.weight",   ml.ffn_latent_up,   D, hp.moe_latent, 0, D, c * ml.ffn_latent_up.K, ml.ffn_latent_up.K);
+                        ok = ok && overlay_bf16("mtp_layers.0.shared_experts.w1.weight", ml.ffn_up_shexp,   hp.n_ff_exp[hp.n_layer], D, c * ml.ffn_up_shexp.N, ml.ffn_up_shexp.N, 0, D);
+                        ok = ok && overlay_bf16("mtp_layers.0.shared_experts.w2.weight", ml.ffn_down_shexp, D, hp.n_ff_exp[hp.n_layer], 0, D, c * ml.ffn_down_shexp.K, ml.ffn_down_shexp.K);
+                        if (ok && st.has("mtp_fc_3tap.weight")) {
+                            NC_CHECK(qz_dmalloc(&K.e3_fc_f16, (size_t) D * 3 * D * sizeof(__half), "nc e3 fc"));
+                            NC_CHECK(qz_dmalloc(&K.e3_taps,   (size_t) M_MAX * 2 * D * sizeof(__half), "nc e3 taps"));
+                            NC_CHECK(qz_dmalloc(&K.e3_aq,     (size_t) NC_MTP_MAX_T * 3 * D * sizeof(int8_t), "nc e3 aq"));
+                            NC_CHECK(qz_dmalloc(&K.e3_as,     (size_t) NC_MTP_MAX_T * ((3 * D) / 32) * sizeof(float), "nc e3 as"));
+                            ok = st.load_bf16_slice_gpu("mtp_fc_3tap.weight", K.e3_fc_f16, D, 3 * D, 0, D, 0, 3 * D);
+                            if (ok) {
+                                const size_t n_fc = (size_t) D * 3 * D;
+                                k_nc_bf16_to_f16_inplace<<<((n_fc >> 3) + 255) / 256, 256, 0, K.st>>>((uint16_t *) K.e3_fc_f16, n_fc);
+                            }
+                        } else {
+                            ok = false;
+                        }
+                    }
+                    if (!ok) {
+                        fprintf(stderr, "nemochonk: ERROR loading QZ_NC_EAGLE3=%s on card %d\n", e3_path, c);
+                        throw nc_error{};
+                    }
+                    if (c == 0) {
+                        has_eagle3 = true;
+                        fprintf(stderr, "nemochonk: [EAGLE-3 3-Tap] overlaid 17 MTP tensors + mtp_fc_3tap [%d x %d] from %s (taps={2,20,39})\n",
+                                D, 3 * D, e3_path);
+                    }
                 }
             }
             // In-place BF16 -> FP16 conversion of all 2D trunk weights + output (0 extra VRAM, native fdot2 + zero prefill weight convert!)
@@ -1482,6 +1555,7 @@ struct nc_engine {
                         if (w.type == GGML_TYPE_Q8_0) make_r8_q8((const int8_t *) w.v, (const __half *) w.s, w.N, w.K, r8, rs);
                         else if (w.type == GGML_TYPE_F16) make_r8_f16((const __half *) w.v, w.N, w.K, r8, rs);
                     };
+                    if (K.e3_fc_f16) make_q8_f16(K.e3_fc_f16, D, 3 * D, K.e3_fc_qv, K.e3_fc_qs);
                     bind_q8(K.output, K.out_qv, K.out_qs);
                     for (int il = 0; il < hp.n_layer_all; ++il) {
                         auto & l = K.ly[il];
@@ -2825,15 +2899,31 @@ struct nc_engine {
         if (!has_mtp() || m <= 0) return;
         const int D = hp.n_embd;
         const int ml_idx = hp.n_layer;
-        const __half ah = __float2half(1.0f), bh = __float2half(0.0f);
+        const float af = 1.0f, bf = 0.0f;
         for (int c = 0; c < TP; ++c) {
             on(c);
             auto & K = C[c];
             const auto & ml = K.ly[ml_idx];
             const float * ie = img_embd ? img_embd[c] : nullptr;
             const int32_t * ir = has_irow ? K.irow_d : nullptr;
-            // Unnormalized h_main[0..m-1] -> K.upd (free at end of forward_chunk!)
-            k_nc_hc_read_raw<<<m, 256, 0, K.st>>>(K.streams, K.hc_head_read, K.upd, D, m);
+            // h_main[0..m-1] -> K.upd (free at end of forward_chunk!)
+            // EAGLE-3 3-Tap uses post-output_norm d_final_hidden_ + zero-init residual mtp_fc_3tap(concat(t0, t1, unit_rms(h2)))!
+            if (has_eagle3) {
+                k_nc_hc_read_rmsnorm<<<m, 256, 0, K.st>>>(K.streams, K.hc_head_read, K.output_norm, K.upd, D, hp.rms_eps, m);
+                for (int off = 0; off < m; off += 1024) {
+                    const int b = std::min(1024, m - off);
+                    k_nc_e3_build_hcat_f16<<<b, 256, 0, K.st>>>(
+                        K.e3_taps + (size_t) off * 2 * D, K.upd + (size_t) off * D, (__half *) K.a_bf16, b, D, hp.rms_eps);
+                    rocblas_gemm_ex(K.rb, rocblas_operation_transpose, rocblas_operation_none,
+                                    D, b, 3 * D, &af, K.e3_fc_f16, rocblas_datatype_f16_r, 3 * D,
+                                    K.a_bf16, rocblas_datatype_f16_r, 3 * D, &bf,
+                                    K.c_f16, rocblas_datatype_f16_r, D, K.c_f16, rocblas_datatype_f16_r, D,
+                                    rocblas_datatype_f32_r, rocblas_gemm_algo_standard, 0, 0);
+                    k_nc_f16_to_f32<true><<<(((b * D) >> 2) + 255) / 256, 256, 0, K.st>>>(K.c_f16, K.upd + (size_t) off * D, b * D);
+                }
+            } else {
+                k_nc_hc_read_raw<<<m, 256, 0, K.st>>>(K.streams, K.hc_head_read, K.upd, D, m);
+            }
             // If p0 > 0, populate boundary position p0-1 using saved K.mtp_h[0] and toks[0]
             if (p0 > 0 && p0 - 1 < capacity) {
                 if (ml.nextn_eh_proj.type == GGML_TYPE_Q8_0) {
@@ -2847,10 +2937,10 @@ struct nc_engine {
                         (const uint16_t *) K.tok_embd.v, K.toks_d, K.mtp_h,
                         ml.nextn_enorm, ml.nextn_hnorm, (__half *) K.q_buf, D, hp.rms_eps, 1, ie, ir);
                     rocblas_gemm_ex(K.rb, rocblas_operation_transpose, rocblas_operation_none,
-                                    D, 1, 2 * D, &ah, ml.nextn_eh_proj.v, rocblas_datatype_f16_r, 2 * D,
-                                    K.q_buf, rocblas_datatype_f16_r, 2 * D, &bh,
+                                    D, 1, 2 * D, &af, ml.nextn_eh_proj.v, rocblas_datatype_f16_r, 2 * D,
+                                    K.q_buf, rocblas_datatype_f16_r, 2 * D, &bf,
                                     K.c_f16, rocblas_datatype_f16_r, D, K.c_f16, rocblas_datatype_f16_r, D,
-                                    rocblas_datatype_f16_r, rocblas_gemm_algo_standard, 0, 0);
+                                    rocblas_datatype_f32_r, rocblas_gemm_algo_standard, 0, 0);
                     k_nc_f16_to_f32<false><<<((D >> 2) + 255) / 256, 256, 0, K.st>>>(K.c_f16, K.mtp_x, D);
                 }
                 k_nc_rmsnorm<<<1, 256, 0, K.st>>>(K.mtp_x, ml.attn_norm, K.mtp_x, D, hp.rms_eps, 1);
@@ -2888,10 +2978,10 @@ struct nc_engine {
                         ml.nextn_enorm, ml.nextn_hnorm, (__half *) K.a_bf16, D, hp.rms_eps, b,
                         ie, ir ? (ir + 1 + off) : nullptr);
                     rocblas_gemm_ex(K.rb, rocblas_operation_transpose, rocblas_operation_none,
-                                    D, b, 2 * D, &ah, ml.nextn_eh_proj.v, rocblas_datatype_f16_r, 2 * D,
-                                    K.a_bf16, rocblas_datatype_f16_r, 2 * D, &bh,
+                                    D, b, 2 * D, &af, ml.nextn_eh_proj.v, rocblas_datatype_f16_r, 2 * D,
+                                    K.a_bf16, rocblas_datatype_f16_r, 2 * D, &bf,
                                     K.c_f16, rocblas_datatype_f16_r, D, K.c_f16, rocblas_datatype_f16_r, D,
-                                    rocblas_datatype_f16_r, rocblas_gemm_algo_standard, 0, 0);
+                                    rocblas_datatype_f32_r, rocblas_gemm_algo_standard, 0, 0);
                     k_nc_f16_to_f32<false><<<(((b * D) >> 2) + 255) / 256, 256, 0, K.st>>>(K.c_f16, K.cur, b * D);
                 }
                 k_nc_rmsnorm<<<b, 256, 0, K.st>>>(K.cur, ml.attn_norm, K.cur, D, hp.rms_eps, b);
@@ -2918,8 +3008,13 @@ struct nc_engine {
         return g > 0.0f ? g : 0.0f;
     }
 
+    static float mtp_draft_cump() {
+        static const float p = []() { const char * e = getenv("QZ_NC_MTP_CUMP"); return e ? (float) atof(e) : 0.0f; }();
+        return (p > 0.0f && p < 1.0f) ? p : 0.0f;
+    }
+
     int run_mtp_draft(int32_t tok, int p_mtp, float * out_gap = nullptr) {
-        const bool sparse = (p_mtp >= hp.idx_top_k && C[0].ly[hp.n_layer].idx_q_b.v != nullptr);
+        const bool sparse = (!has_eagle3 && p_mtp >= hp.idx_top_k && C[0].ly[hp.n_layer].idx_q_b.v != nullptr);
         auto & exec0 = sparse ? C[0].mtp_exec_sparse : C[0].mtp_exec;
         if (!exec0) {
             const int D = hp.n_embd, il = hp.n_layer;
@@ -3042,23 +3137,45 @@ struct nc_engine {
                 k_nc_dec_moe_up_mxfp4<<<(fl / 32) * hp.n_expert_used, 256, 0, K.st>>>(
                     K.aq, K.as, (const uint8_t *) l.ffn_up_exps.v, (const uint8_t *) l.ffn_up_exps.s,
                     K.exp_ids, K.aq + lat_q_off, K.as + lat_s_off, hp.moe_latent, fl);
-                k_nc_dec_moe_dn_mxfp4<<<(hp.moe_latent / 8) * 5, 256, 0, K.st>>>(
+                k_nc_dec_moe_dn_mxfp4_v2<2><<<(hp.moe_latent / 8) * 2, 256, 0, K.st>>>(
                     K.aq + lat_q_off, K.as + lat_s_off, (const uint8_t *) l.ffn_down_exps.v, (const uint8_t *) l.ffn_down_exps.s,
                     K.exp_ids, K.exp_wts, K.routed, fl, hp.moe_latent, hp.n_expert_used);
-                k_nc_dec_ar_r_shexp_dn_q8<<<1 + D / 4, 256, 0, K.st>>>(
-                    K.routed, l.ffn_routed_norm, K.latent,
-                    K.ar_in[0][0], K.ar_in[1][0], K.ar_flag[0][0], K.ar_flag[1][0],
-                    C[c ^ 1].ar_in[0][0], C[c ^ 1].ar_flag[0][0], C[c ^ 3].ar_in[1][0], C[c ^ 3].ar_flag[1][0],
-                    hp.moe_latent, hp.rms_eps, (const uint32_t *) (K.meta_d + 2), 2u + mtp_s_off, K.aq, K.as,
-                    K.aq_sh_mid, K.as_sh_mid, l.sh_dn_qv, l.sh_dn_qs, K.upd, fl, D);
-                k_nc_dec_gemv_q8_k32_rpb8<true><<<D / 8, 256, 0, K.st>>>(
-                    K.aq + c * dl, K.as + c * (dl / 32), l.lat_up_qv, l.lat_up_qs, K.upd, dl, D);
-                // Write post-MoE residual directly into K.mtp_h so depth 2 & 3 chain with ZERO copies!
-                k_nc_mtp_p2p_ar_add_norm_q8<<<1, 384, 0, K.st>>>(
-                    K.upd, K.mtp_x, K.mtp_h, l.nextn_shared_head_norm, K.aq_cur, K.as_cur,
-                    K.ar_in[0][1], K.ar_in[1][1], K.ar_flag[0][1], K.ar_flag[1][1],
-                    C[c ^ 1].ar_in[0][1], C[c ^ 1].ar_flag[0][1], C[c ^ 3].ar_in[1][1], C[c ^ 3].ar_flag[1][1],
-                    D, (const uint32_t *) (K.meta_d + 2), 3u + mtp_s_off, hp.rms_eps);
+                if (l.sh_dn_q4v) {
+                    k_nc_dec_ar_r_shexp_dn_q4<<<1 + (D + 7) / 8, 256, 0, K.st>>>(
+                        K.routed, l.ffn_routed_norm, K.latent,
+                        K.ar_in[0][0], K.ar_in[1][0], K.ar_flag[0][0], K.ar_flag[1][0],
+                        C[c ^ 1].ar_in[0][0], C[c ^ 1].ar_flag[0][0], C[c ^ 3].ar_in[1][0], C[c ^ 3].ar_flag[1][0],
+                        hp.moe_latent, hp.rms_eps, (const uint32_t *) (K.meta_d + 2), 2u + mtp_s_off, K.aq, K.as,
+                        K.aq_sh_mid, K.as_sh_mid, l.sh_dn_q4v, l.sh_dn_q4s, K.upd, fl, D);
+                } else {
+                    k_nc_dec_ar_r_shexp_dn_q8<<<1 + D / 4, 256, 0, K.st>>>(
+                        K.routed, l.ffn_routed_norm, K.latent,
+                        K.ar_in[0][0], K.ar_in[1][0], K.ar_flag[0][0], K.ar_flag[1][0],
+                        C[c ^ 1].ar_in[0][0], C[c ^ 1].ar_flag[0][0], C[c ^ 3].ar_in[1][0], C[c ^ 3].ar_flag[1][0],
+                        hp.moe_latent, hp.rms_eps, (const uint32_t *) (K.meta_d + 2), 2u + mtp_s_off, K.aq, K.as,
+                        K.aq_sh_mid, K.as_sh_mid, l.sh_dn_qv, l.sh_dn_qs, K.upd, fl, D);
+                }
+                if (dl <= 256) {
+                    k_nc_dec_gemv_q8_k4l<true><<<(D + 15) / 16, 64, 0, K.st>>>(
+                        K.aq + c * dl, K.as + c * (dl / 32), l.lat_up_qv, l.lat_up_qs, K.upd, dl, D);
+                } else {
+                    k_nc_dec_gemv_q8_k32_rpb8<true><<<D / 8, 256, 0, K.st>>>(
+                        K.aq + c * dl, K.as + c * (dl / 32), l.lat_up_qv, l.lat_up_qs, K.upd, dl, D);
+                }
+                // Write post-MoE residual (or post-mtp_norm for EAGLE-3) directly into K.mtp_h so depth 2..K chain with ZERO copies!
+                if (has_eagle3) {
+                    k_nc_mtp_p2p_ar_add_norm_q8<true><<<1, 384, 0, K.st>>>(
+                        K.upd, K.mtp_x, K.mtp_h, l.nextn_shared_head_norm, K.aq_cur, K.as_cur,
+                        K.ar_in[0][1], K.ar_in[1][1], K.ar_flag[0][1], K.ar_flag[1][1],
+                        C[c ^ 1].ar_in[0][1], C[c ^ 1].ar_flag[0][1], C[c ^ 3].ar_in[1][1], C[c ^ 3].ar_flag[1][1],
+                        D, (const uint32_t *) (K.meta_d + 2), 3u + mtp_s_off, hp.rms_eps);
+                } else {
+                    k_nc_mtp_p2p_ar_add_norm_q8<false><<<1, 384, 0, K.st>>>(
+                        K.upd, K.mtp_x, K.mtp_h, l.nextn_shared_head_norm, K.aq_cur, K.as_cur,
+                        K.ar_in[0][1], K.ar_in[1][1], K.ar_flag[0][1], K.ar_flag[1][1],
+                        C[c ^ 1].ar_in[0][1], C[c ^ 1].ar_flag[0][1], C[c ^ 3].ar_in[1][1], C[c ^ 3].ar_flag[1][1],
+                        D, (const uint32_t *) (K.meta_d + 2), 3u + mtp_s_off, hp.rms_eps);
+                }
                 const int d_vocab = mtp_draft_vocab();
                 const int valid = std::min(nvl, std::max(0, d_vocab - c * nvl));
                 const int n_blk = (valid + 31) / 32;
@@ -3118,7 +3235,8 @@ struct nc_engine {
                 const bool to_ffn = (!is_ffn && has_ffn);
                 const bool to_next = (!to_ffn && il + 1 < hp.n_layer);
                 const bool to_head = (!to_ffn && il + 1 == hp.n_layer);
-                const bool write_f32 = (SPARSE && to_next && !C[0].ly[il + 1].is_recr);
+                const bool e3_tap = (has_eagle3 && to_next && (il + 1 == 3 || il + 1 == 21));
+                const bool write_f32 = (SPARSE && to_next && !C[0].ly[il + 1].is_recr) || e3_tap;
                 for (int c = 0; c < TP; ++c) {
                     on(c); auto & K = C[c]; const auto & l = K.ly[il];
                     const float * nh0 = nullptr, * nr0 = nullptr, * nh1 = nullptr, * nr1 = nullptr;
@@ -3133,8 +3251,16 @@ struct nc_engine {
                         K.ar_in[0][sl], K.ar_in[1][sl], K.ar_flag[0][sl], K.ar_flag[1][sl],
                         C[c ^ 1].ar_in[0][sl], C[c ^ 1].ar_flag[0][sl], C[c ^ 3].ar_in[1][sl], C[c ^ 3].ar_flag[1][sl],
                         D, (const uint32_t *) (K.meta_d + 2), seq_off, nh0, nr0, nh1, nr1, hp.rms_eps,
-                        K.aq_cur, K.as_cur, K.aq_sh, K.as_sh, to_head ? K.mtp_h : nullptr,
-                        write_f32 ? K.cur : nullptr);
+                        K.aq_cur, K.as_cur, K.aq_sh, K.as_sh,
+                        (to_head && !has_eagle3) ? K.mtp_h : nullptr,
+                        (to_head && has_eagle3) ? K.mtp_h : (write_f32 ? K.cur : nullptr));
+                    if (e3_tap) {
+                        k_nc_e3_pack_tap_f16<<<T, 256, 0, K.st>>>(K.cur, K.e3_taps, T, D, (il + 1 == 3) ? 0 : 1, hp.rms_eps);
+                    } else if (to_head && has_eagle3) {
+                        k_nc_e3_build_hcat_q8<<<T, 384, 0, K.st>>>(K.e3_taps, K.mtp_h, K.e3_aq, K.e3_as, T, D, hp.rms_eps);
+                        k_nc_ver_gemv_q8_rpb4<T, true, false><<<(D + 3) / 4, 256, 0, K.st>>>(
+                            K.e3_aq, K.e3_as, K.e3_fc_qv, K.e3_fc_qs, K.mtp_h, 3 * D, D);
+                    }
                 }
             };
             for (int c = 0; c < TP; ++c) {
@@ -3374,11 +3500,15 @@ struct nc_engine {
         if (sparse) {
             if (T == 2)      run_verify_graph_t<2, true>(toks, p0, pred_out, chained_toks);
             else if (T == 3) run_verify_graph_t<3, true>(toks, p0, pred_out, chained_toks);
-            else             run_verify_graph_t<4, true>(toks, p0, pred_out, chained_toks);
+            else if (T == 4) run_verify_graph_t<4, true>(toks, p0, pred_out, chained_toks);
+            else if (T == 5) run_verify_graph_t<5, true>(toks, p0, pred_out, chained_toks);
+            else             run_verify_graph_t<6, true>(toks, p0, pred_out, chained_toks);
         } else {
             if (T == 2)      run_verify_graph_t<2, false>(toks, p0, pred_out, chained_toks);
             else if (T == 3) run_verify_graph_t<3, false>(toks, p0, pred_out, chained_toks);
-            else             run_verify_graph_t<4, false>(toks, p0, pred_out, chained_toks);
+            else if (T == 4) run_verify_graph_t<4, false>(toks, p0, pred_out, chained_toks);
+            else if (T == 5) run_verify_graph_t<5, false>(toks, p0, pred_out, chained_toks);
+            else             run_verify_graph_t<6, false>(toks, p0, pred_out, chained_toks);
         }
     }
 
@@ -3388,13 +3518,15 @@ struct nc_engine {
         const int T = mtp_k + 1;
         const int p_mtp0 = p0 - 1;
         const float gap_thr = mtp_draft_gap();
-        const bool has_idx = (C[0].ly[hp.n_layer].idx_q_b.v != nullptr);
+        const float cump_thr = mtp_draft_cump();
+        const bool use_early_stop = (cump_thr > 0.0f || gap_thr > 0.0f);
+        const bool has_idx = (!has_eagle3 && C[0].ly[hp.n_layer].idx_q_b.v != nullptr);
         const bool sparse0 = (p_mtp0 >= hp.idx_top_k && has_idx);
         const bool sparse_end = ((p_mtp0 + mtp_k - 1) >= hp.idx_top_k && has_idx);
         const bool ver_sparse = (p0 + T > hp.idx_top_k);
         const bool have_mtp = ((sparse0 ? C[0].mtp_exec_sparse : C[0].mtp_exec) != nullptr);
         bool have_ver = ((ver_sparse ? C[0].ver_exec_sparse[T] : C[0].ver_exec[T]) != nullptr);
-        if (have_ver && gap_thr > 0.0f) {
+        if (have_ver && use_early_stop) {
             for (int t = 2; t < T; ++t) {
                 const bool sp_t = (p0 + t > hp.idx_top_k);
                 if (!(sp_t ? C[0].ver_exec_sparse[t] : C[0].ver_exec[t])) { have_ver = false; break; }
@@ -3402,19 +3534,29 @@ struct nc_engine {
         }
         static const bool use_chain = (!getenv("QZ_NC_CHAIN") || atoi(getenv("QZ_NC_CHAIN")) != 0);
         const bool can_chain = (use_chain && TP == 4 && qz_link == QZ_LINK_P2P && sparse0 == sparse_end && have_mtp && have_ver);
+        static const bool mtp_prof = (getenv("QZ_NC_MTP_PROF") && atoi(getenv("QZ_NC_MTP_PROF")) != 0);
         if (!can_chain) {
             draft_out[0] = tok0;
             int actual_k = 0;
+            float cum_p = 1.0f;
             for (int d = 0; d < mtp_k; ++d) {
                 float gap = 1e30f;
                 draft_out[d + 1] = run_mtp_draft(draft_out[d], p_mtp0 + d, &gap);
                 actual_k = d + 1;
-                if (d + 1 < mtp_k && gap_thr > 0.0f && gap < gap_thr) break;
+                if (d + 1 < mtp_k && use_early_stop) {
+                    if (cump_thr > 0.0f) {
+                        cum_p *= 1.0f / (1.0f + std::exp(-gap));
+                        if (cum_p < cump_thr) break;
+                    } else if (gap < gap_thr) {
+                        break;
+                    }
+                }
             }
             if (engram.enabled) upload_engram_tokens(draft_out, p0, actual_k + 1);
             run_verify_graph(draft_out, actual_k + 1, p0, pred_out, false);
             return actual_k;
         }
+        const auto tp0 = mtp_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         const uint32_t base = ar_seq;
         ar_seq = base + (uint32_t) (8 * mtp_k);
         for (int c = 0; c < TP; ++c) {
@@ -3425,6 +3567,7 @@ struct nc_engine {
             NC_CHECK(hipMemcpyAsync(K.meta_d, K.meta_h, 3 * sizeof(int32_t), hipMemcpyHostToDevice, K.st));
         }
         int actual_k = 0;
+        float cum_p = 1.0f;
         draft_out[0] = tok0;
         for (int d = 0; d < mtp_k; ++d) {
             const uint32_t aseq = ++am_seq;
@@ -3452,7 +3595,7 @@ struct nc_engine {
                     aseq, K.meta_d, K.toks_d + d + 1);
             }
             actual_k = d + 1;
-            if (engram.enabled || (d + 1 < mtp_k && gap_thr > 0.0f)) {
+            if (engram.enabled || (d + 1 < mtp_k && use_early_stop)) {
                 int win = 0;
                 for (int c = 1; c < TP; ++c) {
                     if (C[c].argmax_vh[0] > C[win].argmax_vh[0] ||
@@ -3460,13 +3603,19 @@ struct nc_engine {
                         win = c;
                 }
                 draft_out[d + 1] = C[win].argmax_ih[0];
-                if (d + 1 < mtp_k && gap_thr > 0.0f) {
+                if (d + 1 < mtp_k && use_early_stop) {
                     const float v1 = C[win].argmax_vh[0];
                     float v2 = C[win].argmax_vh[1];
                     for (int c = 0; c < TP; ++c) {
                         if (c != win && C[c].argmax_vh[0] > v2) v2 = C[c].argmax_vh[0];
                     }
-                    if ((v1 - v2) < gap_thr) break;
+                    const float gap = v1 - v2;
+                    if (cump_thr > 0.0f) {
+                        cum_p *= 1.0f / (1.0f + std::exp(-gap));
+                        if (cum_p < cump_thr) break;
+                    } else if (gap < gap_thr) {
+                        break;
+                    }
                 }
             }
         }
@@ -3482,7 +3631,22 @@ struct nc_engine {
                 C[0].eng_keep_h + actual_k);
             upload_engram_h2d(actual_k + 1);
         }
+        const auto tp1 = mtp_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         run_verify_graph(nullptr, actual_k + 1, p0, pred_out, true);
+        if (mtp_prof) {
+            const auto tp2 = std::chrono::steady_clock::now();
+            static int p_cnt = 0;
+            static double s_dr = 0, s_ver = 0;
+            static int s_k = 0;
+            s_dr += std::chrono::duration<double, std::milli>(tp1 - tp0).count();
+            s_ver += std::chrono::duration<double, std::milli>(tp2 - tp1).count();
+            s_k += actual_k;
+            if (++p_cnt % 64 == 0) {
+                fprintf(stderr, "mtp_prof(64 rnds): avg_k=%.2f | draft=%.3f ms/rnd (%.3f ms/tok) | verify=%.3f ms/rnd | tot=%.3f ms/rnd\n",
+                        (double) s_k / 64.0, s_dr / 64.0, s_dr / std::max(1, s_k), s_ver / 64.0, (s_dr + s_ver) / 64.0);
+                s_dr = s_ver = 0; s_k = 0;
+            }
+        }
         draft_out[0] = tok0;
         for (int d = 0; d < actual_k; ++d) draft_out[d + 1] = C[0].toks_h[d + 1];
         return actual_k;
@@ -3510,27 +3674,34 @@ struct nc_engine {
                 if (cur_pos + k_last <= capacity) {
                     if (ml.eh_proj_qv && ml.wk_qv && ml.wv_qv) {
                         const int n_kv = ml.wk.N + ml.wv.N + (ml.ik_qv ? ml.idx_k.N : 0);
-                        for (int i = 0; i < k_last; ++i) {
-                            k_nc_mtp_eh_norm_q8<<<1, 384, 0, K.st>>>(
-                                (const uint16_t *) K.tok_embd.v, K.toks_d + 1 + i, K.mtp_h + (size_t) i * D,
+                        auto run_commit_q8 = [&](auto tag_k) {
+                            constexpr int KL = decltype(tag_k)::value;
+                            k_nc_mtp_eh_norm_q8_batch<<<KL, 384, 0, K.st>>>(
+                                (const uint16_t *) K.tok_embd.v, K.toks_d + 1, K.mtp_h,
                                 ml.nextn_enorm, ml.nextn_hnorm, K.aq_eh, K.as_eh, D, hp.rms_eps);
-                            k_nc_dec_gemv_q8_rpb4<false><<<D / 4, 256, 0, K.st>>>(K.aq_eh, K.as_eh, ml.eh_proj_qv, ml.eh_proj_qs, K.mtp_x, 2 * D, D);
-                            k_nc_mtp_norm2_q8<<<1, 384, 0, K.st>>>(
-                                K.mtp_x, ml.attn_norm, K.aq_cur, K.as_cur, ml.ffn_pre_exp_norm, K.aq_sh, K.as_sh, D, hp.rms_eps);
-                            k_nc_dec_att_qkv_q8_rpb4<<<(n_kv + 3) / 4, 256, 0, K.st>>>(
+                            k_nc_ver_gemv_q8_rpb4<KL, false, false><<<D / 4, 256, 0, K.st>>>(
+                                K.aq_eh, K.as_eh, ml.eh_proj_qv, ml.eh_proj_qs, K.cur, 2 * D, D);
+                            k_nc_mtp_norm1_q8_batch<<<KL, 384, 0, K.st>>>(
+                                K.cur, ml.attn_norm, K.aq_cur, K.as_cur, D, hp.rms_eps);
+                            k_nc_ver_att_qkv_q8_rpb4<KL><<<(n_kv + 3) / 4, 256, 0, K.st>>>(
                                 K.aq_cur, K.as_cur, D,
                                 nullptr, nullptr, nullptr, 0,
                                 ml.wk_qv, ml.wk_qs, K.k_buf, ml.wk.N,
                                 ml.wv_qv, ml.wv_qs, K.v_buf, ml.wv.N,
                                 ml.ik_qv, ml.ik_qs, K.idx_k, ml.ik_qv ? ml.idx_k.N : 0);
                             if (ml.ik_qv && K.ikc[ml_idx])
-                                k_nc_layernorm<<<1, 256, 0, K.st>>>(K.idx_k, ml.idx_k_norm, ml.idx_k_norm_b, K.idx_k, hp.idx_head_dim, hp.ln_eps, 1);
-                            k_nc_kv_store<<<1, 256, 0, K.st>>>(
+                                k_nc_layernorm<<<KL, 256, 0, K.st>>>(K.idx_k, ml.idx_k_norm, ml.idx_k_norm_b, K.idx_k, hp.idx_head_dim, hp.ln_eps, KL);
+                            k_nc_kv_store<<<KL, 256, 0, K.st>>>(
                                 K.k_buf, K.v_buf, (ml.ik_qv && K.ikc[ml_idx]) ? K.idx_k : nullptr,
                                 K.kc[ml_idx], K.vc[ml_idx], (ml.ik_qv && K.ikc[ml_idx]) ? K.ikc[ml_idx] : nullptr,
-                                cur_pos + i, nullptr, hp.head_dim, hp.idx_head_dim, 1,
+                                cur_pos, nullptr, hp.head_dim, hp.idx_head_dim, KL,
                                 K.ikc_q8[ml_idx], K.ikc_qs[ml_idx], K.kc_q8[ml_idx], K.kc_qs[ml_idx], K.vc_q8[ml_idx], K.vc_qs[ml_idx], kv_sharded ? c : 0, kv_sharded ? TP : 1);
-                        }
+                        };
+                        if (k_last == 1)      run_commit_q8(std::integral_constant<int, 1>{});
+                        else if (k_last == 2) run_commit_q8(std::integral_constant<int, 2>{});
+                        else if (k_last == 3) run_commit_q8(std::integral_constant<int, 3>{});
+                        else if (k_last == 4) run_commit_q8(std::integral_constant<int, 4>{});
+                        else                  run_commit_q8(std::integral_constant<int, 5>{});
                     } else {
                         k_nc_mtp_eh_concat_f16<<<k_last, 256, 0, K.st>>>(
                             (const uint16_t *) K.tok_embd.v, K.toks_d + 1, K.mtp_h,
@@ -3629,7 +3800,7 @@ struct nc_engine {
         if constexpr (TP == 4) {
             static const bool use_cycle = (getenv("QZ_USE_CYCLE") && atoi(getenv("QZ_USE_CYCLE")) != 0);
             static const bool no_graphs = (getenv("QZ_NO_GRAPHS") && atoi(getenv("QZ_NO_GRAPHS")) != 0);
-            if (!has_img && !do_prof && qz_link == QZ_LINK_P2P && m == 1 && want_logits) {
+            if (!has_img && !do_prof && qz_link == QZ_LINK_P2P && m == 1 && want_logits && !(need_mtp && p0 > 0 && has_mtp())) {
                 if (use_cycle && p0 < hp.idx_top_k) return run_decode_cycle(toks[0], p0);
                 if (!no_graphs) return run_decode_graph(toks[0], p0, p0 >= hp.idx_top_k ? 3 : 0);
             }
@@ -3746,6 +3917,10 @@ struct nc_engine {
                         k_nc_hc_read_rmsnorm<<<len, 256, 0, K.st>>>(streams_mb, l.hc_attn_read, l.attn_norm, cur_mb, D, hp.rms_eps, len);
                     }
                     if (c == 0) P.mark(1);
+                }
+                if (has_eagle3 && need_mtp && (il == 3 || il == 21)) {
+                    k_nc_e3_pack_tap_f16<<<len, 256, 0, K.st>>>(
+                        cur_mb, K.e3_taps + (size_t) off * 2 * D, len, D, (il == 3) ? 0 : 1, hp.rms_eps);
                 }
 
                 if (l.is_recr) {
@@ -4441,9 +4616,10 @@ struct nc_engine {
                 float * upd_mb      = K.upd      + (size_t) off * D;
                 if (il + 1 < hp.n_layer) {
                     const auto & ln = K.ly[il + 1];
+                    const bool skip_cur = (do_q && ln.is_recr && !(has_eagle3 && need_mtp && (il + 1 == 3 || il + 1 == 21)));
                     k_nc_hc_write_read_rmsnorm<<<len, 256, 0, K.st>>>(
                         streams_mb, l.hc_ffn_mix, l.hc_ffn_write, upd_mb,
-                        ln.hc_attn_read, ln.attn_norm, (do_q && ln.is_recr) ? nullptr : cur_mb,
+                        ln.hc_attn_read, ln.attn_norm, skip_cur ? nullptr : cur_mb,
                         ln.hc_moe_read, ln.ffn_pre_exp_norm, do_q2 ? nullptr : shortcut_mb, D, hp.rms_eps, len,
                         do_q ? K.pf_Ag : nullptr, do_q ? K.pf_sag : nullptr,
                         do_q2 ? sh_q8_mb : nullptr, do_q2 ? sh_qs_mb : nullptr);

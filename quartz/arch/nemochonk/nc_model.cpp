@@ -242,9 +242,9 @@ struct nc_ctx final : qz_ctx {
 
             const int cfg_mtp_k = []() {
                 const char * e = getenv("QZ_NC_MTP");
-                if (!e) return -1; // default: adaptive depth 1..3 (T = 2..4)
+                if (!e) return -1; // default: adaptive depth 1..3 (or 1..5 with QZ_NC_MTP=4/5)
                 int v = atoi(e);
-                return v < 0 ? 0 : (v > 3 ? 3 : v);
+                return v < 0 ? 0 : (v > (nc::NC_MTP_MAX_T - 1) ? (nc::NC_MTP_MAX_T - 1) : v);
             }();
             const bool mtp_auto = (cfg_mtp_k < 0);
             const bool mtp_enabled = ((mtp_auto || cfg_mtp_k > 0) && engine.has_mtp());
@@ -322,8 +322,9 @@ struct nc_ctx final : qz_ctx {
             st.prefill_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
 
             int why = 0;
-            const bool gap_adaptive = (engine.mtp_draft_gap() > 0.0f);
-            int cur_mtp_k = mtp_auto ? (gap_adaptive ? (n_prompt >= 8192 ? 2 : 3) : 1) : cfg_mtp_k;
+            const bool gap_adaptive = (engine.mtp_draft_gap() > 0.0f || engine.mtp_draft_cump() > 0.0f);
+            const int auto_k_hi = (engine.has_eagle3 && engine.mtp_draft_cump() > 0.0f) ? 5 : 3;
+            int cur_mtp_k = mtp_auto ? (gap_adaptive ? (n_prompt >= 8192 ? 2 : auto_k_hi) : 1) : cfg_mtp_k;
 
             if (max_new > 0) {
                 ++st.decode_tok;
@@ -341,10 +342,10 @@ struct nc_ctx final : qz_ctx {
                 if (aborted.load()) { why = 2; break; }
                 const int rem = max_new - st.n_gen;
                 const int max_k_ctx = engine.capacity - cur_pos - 2;
-                if (mtp_auto && gap_adaptive) cur_mtp_k = (cur_pos >= 8192) ? 2 : 3;
+                if (mtp_auto && gap_adaptive) cur_mtp_k = (cur_pos >= 8192) ? 2 : auto_k_hi;
                 const int mtp_k = can_mtp ? std::min(cur_mtp_k, std::min(rem - 1, max_k_ctx)) : 0;
                 if (mtp_k >= 1) {
-                    int32_t draft[4], pred[4], emit[4];
+                    int32_t draft[nc::NC_MTP_MAX_T], pred[nc::NC_MTP_MAX_T], emit[nc::NC_MTP_MAX_T];
                     const int actual_k = engine.run_mtp_draft_and_verify(cur_tok, mtp_k, cur_pos, draft, pred);
                     const int T = actual_k + 1;
                     ++st.decode_cycles;
@@ -381,7 +382,7 @@ struct nc_ctx final : qz_ctx {
                     }
                 } else {
                     const int32_t tok = cur_tok;
-                    cur_tok = engine.forward_chunk(&tok, 1, cur_pos, true);
+                    cur_tok = engine.forward_chunk(&tok, 1, cur_pos, true, nullptr, nullptr, false);
                     if (!prefix.slots.empty()) prefix.keys.push_back((uint32_t) tok);
                     ++cur_pos;
                     ++st.decode_cycles;
