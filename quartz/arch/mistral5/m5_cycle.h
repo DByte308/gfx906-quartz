@@ -4,6 +4,7 @@
 
 constexpr int CYCLE_THREADS = 256, BARRIER_STRIDE = 2048;
 #include "m5_decode_gemv.h"
+#include "m5_index.h"
 
 // In a profiling build each workgroup timestamps arrival, and block
 // zero records release. The interval ending at the *last* arrival is
@@ -57,9 +58,14 @@ inline void report_cycle(int rank, int pos, int blocks, int n, const char * kind
         if (detail) {
             const double w_us = us*wt;
             const double gbps = w_us > 0.0 ? double(s.bytes) / (w_us * 1e3) : 0.0;
-            fprintf(stderr, "m5 %s detail rank=%d pos=%d bar=%d phase=%s work=%.2f spread=%.2f release=%.2f bytes=%llu gbps=%.1f\n",
+            // The four latest blocks, and the work time without them. A large
+            // gap means that a few blocks hold up the whole grid.
+            int late[cycle_profile::max_grid];
+            for (int b = 0; b < blocks; ++b) late[b] = b;
+            std::partial_sort(late, late+5, late+blocks, [&](int x, int y) { return s.arrive[x] > s.arrive[y]; });
+            fprintf(stderr, "m5 %s detail rank=%d pos=%d bar=%d phase=%s work=%.2f spread=%.2f release=%.2f bytes=%llu gbps=%.1f rest=%.2f late=%d,%d,%d,%d\n",
                     kind, rank, pos, i, names[int(s.kind)], w_us, us*(last-first), us*rt,
-                    (unsigned long long)s.bytes, gbps);
+                    (unsigned long long)s.bytes, gbps, us*(int64_t(s.arrive[late[4]])-int64_t(prev)), late[0], late[1], late[2], late[3]);
         }
         prev = s.release;
     }
@@ -729,20 +735,32 @@ struct cycle_grid {
 
     // Parallel 4-wave stride-256 FP64 tree for mean and variance (order::decode_layer_norm).
     // Optionally fuses Q8_0 packing of the output into pack_dst.
-    template<int N>
+    template<int N, int Stripes = 1>
     __device__ __forceinline__ void layer_norm(const float * x, float * y,
                                                const float * weight, const float * bias,
-                                               q8_input * pack_dst = nullptr) const {
+                                               q8_input * pack_dst = nullptr, int stripe = 0) const {
         static_assert(order::decode_layer_norm == order::kind::tree_f64);
-        constexpr int steps = (N + CYCLE_THREADS - 1)/CYCLE_THREADS;
-        float values[steps];
-        double sum = 0.0;
+        constexpr int steps = (N + CYCLE_THREADS - 1)/CYCLE_THREADS, part = steps/Stripes;
+        static_assert(steps % Stripes == 0);
+        // Every stripe repeats the same trees and writes its own share.
+        const int first = stripe*part;
+        float values[steps], gain[part], shift[part];
+        // Issue every load first, or each would wait behind the stores.
         #pragma unroll
         for (int j = 0; j < steps; ++j) {
             const int i = tx + j*CYCLE_THREADS;
-            values[j] = i < N ? x[i] : 0.f;
-            sum += double(values[j]);
+            values[j] = i < N ? qz_gp(x)[i] : 0.f;
         }
+        #pragma unroll
+        for (int j = 0; j < part; ++j) {
+            const int i = tx + (first+j)*CYCLE_THREADS;
+            gain[j] = i < N ? qz_gp(weight)[i] : 0.f;
+            shift[j] = i < N ? qz_gp(bias)[i] : 0.f;
+        }
+        asm volatile("" ::: "memory");
+        double sum = 0.0;
+        #pragma unroll
+        for (int j = 0; j < steps; ++j) sum += double(values[j]);
         const float mean = float(bsum(sum)) / N;
         double ss = 0.0;
         #pragma unroll
@@ -755,10 +773,13 @@ struct cycle_grid {
         }
         const float scale = 1.f / sqrtf(float(bsum(ss) / N) + a.ln);
         #pragma unroll
-        for (int j = 0; j < steps; ++j) {
-            const int i = tx + j*CYCLE_THREADS;
+        for (int j = 0; j < part; ++j) {
+            const int i = tx + (first+j)*CYCLE_THREADS;
             if (i >= N) continue;
-            const float out = (values[j] * scale) * weight[i] + bias[i];
+            float value = values[j];
+            #pragma unroll
+            for (int s = 1; s < Stripes; ++s) if (stripe == s) value = values[s*part+j];
+            const float out = (value * scale) * gain[j] + shift[j];
             y[i] = out;
             if (pack_dst) {
                 const float hi = qz_amax32(fabsf(out));
@@ -782,7 +803,7 @@ struct cycle_grid {
     // the exact output offset and tie budget left by earlier segments.
     template<bool WriteKeep = true>
     __device__ __forceinline__ void emit(int start, int n, const float * scores, int * selected, uint8_t * keep,
-                                         unsigned cutoff, int ties, int count, const int * pos_map = nullptr) const {
+                                         unsigned cutoff, int ties, int count) const {
         const int j = tx;
         __shared__ int hits[4], chosen[4];
         const int lane = j%WAVE, wave = j/WAVE;
@@ -804,12 +825,8 @@ struct cycle_grid {
                 ties -= hits[w];
                 count += chosen[w];
             }
-            if (live) {
-                const int out_t = pos_map ? pos_map[t] : t;
-                selected[pos] = out_t;
-                if constexpr (WriteKeep) if (pos_map) keep[out_t] = 1;
-            }
-            if constexpr (WriteKeep) if (!pos_map && t < n) keep[t] = live;
+            if (live) selected[pos] = t;
+            if constexpr (WriteKeep) if (t < n) keep[t] = live;
             __syncthreads();
         }
     }
@@ -827,37 +844,15 @@ struct cycle_grid {
     // prefix table are dead before attention builds its time stripes.
     static constexpr int bins = 4*T*256;
     template<bool WriteKeep = true>
-    __device__ __forceinline__ void select_range(int lo, int hi_0, bool split, const float * peer_base = nullptr) {
-        static_assert(bins+2*256 <= 4096 && 4096 + T*4*INDEX_K <= 32*INDEX_K);
+    __device__ __forceinline__ void select_range(int lo, int hi_0, bool split) {
+        static_assert(bins+2*256 <= 32*INDEX_K);
         const int j = tx, lane = j%WAVE, wave = j/WAVE;
         const int r = bx%T, group = bx/T;
         const int groups = (gridDim.x+T-1-r)/T;
-        const int hi = peer_base ? (2 * INDEX_K) : ((a.rank || !split) ? (hi_0 + r) : hi_0);
+        const int hi = (a.rank || !split) ? hi_0 + r : hi_0;
         const int span = (hi - lo + groups - 1)/groups;
         const int start = lo + span*group, end = min(start+span, hi);
-        float * cand_s = peer_base ? reinterpret_cast<float *>(p.stripes + 4096 + r * (4 * INDEX_K)) : nullptr;
-        int * cand_p = peer_base ? (p.stripes + 4096 + r * (4 * INDEX_K) + 2 * INDEX_K) : nullptr;
-        if (peer_base) {
-            const int n = a.pos + T;
-            const int * sel = selection(r);
-            const float * peer_s = peer_base + r * (2 * INDEX_K);
-            const int * peer_p = reinterpret_cast<const int *>(peer_s + INDEX_K);
-            const int lo_off = a.rank ? INDEX_K : 0;
-            const int hi_off = a.rank ? 0 : INDEX_K;
-            for (int i = start + j; i < end; i += CYCLE_THREADS) {
-                if (i >= lo_off && i < lo_off + INDEX_K) {
-                    const int idx = i - lo_off;
-                    const int lpos = sel[idx];
-                    cand_s[i] = p.scores[r*n + lpos];
-                    cand_p[i] = lpos;
-                } else {
-                    const int idx = i - hi_off;
-                    cand_s[i] = __builtin_nontemporal_load(peer_s + idx);
-                    cand_p[i] = __builtin_nontemporal_load(peer_p + idx);
-                }
-            }
-        }
-        const float * scores = peer_base ? cand_s : (p.scores+r*(a.pos+T));
+        const float * scores = p.scores+r*(a.pos+T);
         __shared__ unsigned carry[4], digit, remain;
         auto * hist = reinterpret_cast<unsigned *>(scratch());
         unsigned prefix = 0, valid = 0, rank = INDEX_K;
@@ -877,11 +872,7 @@ struct cycle_grid {
             // Descending inclusive scan, as in dsa_cutoff. Every block
             // recovers the same rank without a second grid broadcast.
             const unsigned count = total[255-j];
-            unsigned sum = count;
-            for (int d = 1; d < WAVE; d *= 2) {
-                const unsigned a = __shfl_up(sum,d);
-                if (lane >= d) sum += a;
-            }
+            unsigned sum = cycle_scan(count, lane);
             if (lane == WAVE-1) carry[wave] = sum;
             __syncthreads();
             for (int w = 0; w < wave; ++w) sum += carry[w];
@@ -924,13 +915,13 @@ struct cycle_grid {
             gt += __shfl_xor(gt,d);
             eq += __shfl_xor(eq,d);
         }
-        emit<WriteKeep>(start, end, scores, selection(r), mask(r), prefix, int(rank)-eq, gt+min(eq,int(rank)), cand_p);
+        emit<WriteKeep>(start, end, scores, selection(r), mask(r), prefix, int(rank)-eq, gt+min(eq,int(rank)));
     }
 
     __device__ __forceinline__ void index(const ref_layer & l) {
         static_assert(order::decode_index == order::kind::dot2_f16 && LOCAL_Q >= T);
         static_assert(IDX_DIM == 128 && T * IDX_HEADS * IDX_DIM * sizeof(__half) <= sizeof(sh.sm));
-        const int lane = tx & 15, n = a.pos+T;
+        const int n = a.pos+T;
         const bool split = (QZ_NC == 2) && (a.pos + 1 >= 2 * INDEX_K);
         const int mid = (a.pos + 1) / 2;
         const int lo = split && a.rank ? mid : 0;
@@ -953,30 +944,7 @@ struct cycle_grid {
                 iw[r][h] = p.b[r].index_weight[h];
         if (T == 2 || split)
             for (int i = tid(); i < bins; i += size()) p.stripes[i] = 0;
-        for (int idx = tid() >> 4; idx < hi_max - lo; idx += size() >> 4) {
-            const int t = lo + idx;
-            const __half * krow = l.cache.index[l.cache.phys(t)];
-            const uint4 kv = *reinterpret_cast<const uint4 *>(krow + lane * 8);
-            float score[T] = {};
-            #pragma unroll
-            for (int h = 0; h < IDX_HEADS; ++h) {
-                float dot[T] = {};
-                #pragma unroll
-                for (int r = 0; r < T; ++r) {
-                    const uint4 qv = *reinterpret_cast<const uint4 *>(sq + (r * IDX_HEADS + h) * IDX_DIM + lane * 8);
-                    float d = __builtin_amdgcn_fdot2(m5_to_h2(qv.x), m5_to_h2(kv.x), 0.f, false);
-                    d = __builtin_amdgcn_fdot2(m5_to_h2(qv.y), m5_to_h2(kv.y), d, false);
-                    d = __builtin_amdgcn_fdot2(m5_to_h2(qv.z), m5_to_h2(kv.z), d, false);
-                    dot[r] = __builtin_amdgcn_fdot2(m5_to_h2(qv.w), m5_to_h2(kv.w), d, false);
-                }
-                #pragma unroll
-                for (int r = 0; r < T; ++r) {
-                    for (int s = 8; s; s >>= 1) dot[r] += __shfl_xor(dot[r], s);
-                    score[r] += fmaxf(dot[r], 0.f) * iw[r][h];
-                }
-            }
-            if (!lane) for (int r = 0; r < T; ++r) p.scores[r*n+t] = score[r]+0.f;
-        }
+        cycle_index_scan<T>(sq, iw, l.cache, lo, hi_max, n, p.scores, tx, bx, gridDim.x);
         bar(phase::mqa, uint64_t(hi_max - lo) * uint64_t(IDX_DIM * 2 + T * 4));
         if (!split) {
             if constexpr (T == 2) select_range<false>(0, a.pos+1, false);
@@ -1017,15 +985,14 @@ struct cycle_grid {
             __syncthreads();
             if (!tx) signal<1>(bx);
             __syncthreads();
-        } else {
-            const int z_tid = (bx - xblocks) * CYCLE_THREADS + tx;
-            const int z_size = (gridDim.x - xblocks) * CYCLE_THREADS;
-            for (int i = z_tid; i < bins; i += z_size) p.stripes[i] = 0;
-        }
+        } else cycle_warm_code((bx - xblocks)*CYCLE_THREADS + tx);
         bar(phase::mqa);
-        // Grid-wide radix merge of both cards' sorted top-INDEX_K candidates (4096 total).
-        // Rank 0's half precedes rank 1's half, so index order == ascending position order.
-        select_range<false>(0, 2 * INDEX_K, false, path.mine->slot[s].data + offset);
+        // Rank 0 holds the lower positions. One workgroup merges each row.
+        if (bx < T) {
+            const float * peer = path.mine->slot[s].data + offset + bx * (2 * INDEX_K);
+            cycle_index_merge(p.scores + bx*n, selection(bx), peer, reinterpret_cast<const int *>(peer + INDEX_K),
+                              a.rank != 0, reinterpret_cast<unsigned *>(scratch()), tx);
+        }
         bar(phase::mqa);
     }
 
@@ -1397,9 +1364,9 @@ struct cycle_grid {
         if (bx < T) {
             auto & r = p.b[bx];
             layer_norm<IDX_DIM>(r.index_key, r.index_key, l.k_norm, l.k_bias);
-        } else if (sparse && bx < 2*T) {
-            auto & r = p.b[bx-T];
-            layer_norm<D>(r.xn, r.read, l.q_norm, l.q_bias, &r.input);
+        } else if (sparse && bx < 5*T) {
+            auto & r = p.b[bx%T];
+            layer_norm<D,4>(r.xn, r.read, l.q_norm, l.q_bias, &r.input, bx/T-1);
         }
         bar(phase::mqa, early_router(l) +
                         uint64_t(T) * (uint64_t(IDX_DIM * 8) + (sparse ? uint64_t(D * 9) : 0ull)));

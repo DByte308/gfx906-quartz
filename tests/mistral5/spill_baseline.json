@@ -1035,22 +1035,22 @@
     "vgpr": 71
   },
   "_ZN2m58m5_cycleENS_10cycle_argsE": {
-    "lds": 25416,
+    "lds": 25480,
     "name": "m5::m5_cycle(m5::cycle_args)",
     "reloads": 0,
     "scratch": 40,
     "sgpr": 98,
     "spills": 0,
-    "vgpr": 123
+    "vgpr": 124
   },
   "_ZN2m58m5_draftENS_10cycle_argsENS_13nextn_weightsEPKfPf": {
-    "lds": 25416,
+    "lds": 25480,
     "name": "m5::m5_draft(m5::cycle_args, m5::nextn_weights, float const*, float*)",
     "reloads": 0,
     "scratch": 40,
     "sgpr": 98,
     "spills": 0,
-    "vgpr": 89
+    "vgpr": 90
   },
   "_ZN2m58moe_act4EPKNS_11activationsENS_8moe_planENS_8mx_panelE": {
     "lds": 0,
@@ -1170,12 +1170,12 @@
     "vgpr": 7
   },
   "_ZN2m59m5_verifyILi2EEEvNS_10cycle_argsENS_14verify_storageEi": {
-    "lds": 25440,
+    "lds": 25504,
     "name": "void m5::m5_verify<2>(m5::cycle_args, m5::verify_storage, int)",
-    "reloads": 1,
-    "scratch": 40,
+    "reloads": 5,
+    "scratch": 48,
     "sgpr": 98,
-    "spills": 1,
+    "spills": 3,
     "vgpr": 128
   },
   "_ZN2m59moe_checkEPNS_12moe_snapshotEPNS_11activationsEPKNS_12exchange_rowENS_9moe_stageEbPi": {

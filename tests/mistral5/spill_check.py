@@ -14,6 +14,7 @@ import argparse
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -46,6 +47,22 @@ def compile_asm(asm_path: str) -> None:
         "-o", asm_path,
     ]
     subprocess.run(cmd, check=True, cwd=ROOT)
+
+
+def check_warm_code(asm_path: str) -> list:
+    """cycle_warm_code reads WARM_CODE bytes from its own address on."""
+    src = open(os.path.join(ROOT, "quartz", "arch", "mistral5", "m5_index.h")).read()
+    span = int(re.search(r"WARM_CODE = (\d+)", src).group(1))
+    llvm = os.path.join(os.path.dirname(os.path.realpath(shutil.which("hipcc"))), "..", "lib", "llvm", "bin")
+    obj = asm_path + ".so"  # linked, so that all kernels share one section
+    subprocess.run([os.path.join(llvm, "clang"), "--target=amdgcn-amd-amdhsa", "-mcpu=gfx906", asm_path, "-o", obj], check=True)
+    dis = subprocess.check_output([os.path.join(llvm, "llvm-objdump"), "-d", "--mcpu=gfx906", obj], text=True)
+    ops = [(int(m.group(2), 16), m.group(1)) for m in re.finditer(r"^\t(\S+(?: \S+)?).*// ([0-9A-F]{12}):", dis, re.M)]
+    last = ops[-1][0]
+    sites = [a for (a, x), (_, y), (_, z) in zip(ops, ops[1:], ops[2:])
+             if x.startswith("s_getpc_b64") and y == z == "s_nop 7"]
+    print(f"warm code: {len(sites)} sites, {span} bytes each, at least {min(last - a for a in sites)} bytes of code follow")
+    return [f"warm code at {a:#x} ends after the code section" for a in sites if a + span + 64 > last]
 
 
 def parse_asm(asm_path: str) -> dict:
@@ -101,8 +118,12 @@ def main() -> int:
         asm_path = os.path.join(tmp, "m5_model.s")
         compile_asm(asm_path)
         kernels = parse_asm(asm_path)
+        warm = check_warm_code(asm_path)
 
     print_table(kernels)
+    if warm:
+        print("\nFAIL:\n" + "\n".join(warm), file=sys.stderr)
+        return 1
 
     if args.update:
         with open(args.baseline, "w", encoding="utf-8") as f:
