@@ -118,8 +118,9 @@ static void contract(qz_ctx * c) {
     assert(!qz_generate(c, p, 1, 3, NULL, 0, abort_decode, c, &s));
     assert(s.stop == 2 && s.n_gen == 1 && s.decode_tok == 1 && !s.decode_cycles);
 
-    // Wait for dispatch, then interrupt a still-running 64-row R1 prefill.
-    qz_req_c req = {.prompt = p, .n_prompt = 64, .max_new = 1};
+    // Wait for dispatch, then interrupt a prefill that takes seconds.
+    enum { LONG = 8192 };
+    qz_req_c req = {.prompt = oversized, .n_prompt = LONG, .max_new = 1};
     int id = qz_submit(c, &req), running = 0;
     assert(id > 0);
     for (int i = 0; i < 2000 && !running; ++i) {
@@ -130,7 +131,7 @@ static void contract(qz_ctx * c) {
     nanosleep(&(struct timespec){0, 150000000}, NULL);
     qz_abort(c);
     assert(!qz_wait(c, id, &s));
-    assert(s.stop == 2 && s.n_prompt == 64 && !s.n_gen && s.prefill_ms > 0 && s.prefill_cycles && !s.decode_tok && !s.decode_ms);
+    assert(s.stop == 2 && s.n_prompt == LONG && !s.n_gen && s.prefill_ms > 0 && s.prefill_cycles && !s.decode_tok && !s.decode_ms);
     printf("PASS prefill abort after %.3f ms, no emissions\n", s.prefill_ms);
     assert(!qz_generate_s(c, p, 1, 1, NULL, 0, NULL, NULL, &s, NULL));
     assert(!s.stop && s.n_gen == 1);

@@ -88,7 +88,9 @@ prefix, and compares the tokens (any model, a few seconds).
 
 Greedy output, and sampled output with a seed, is the same with MTP on and
 `QZ_M5_MTP=0`, over P2P and `QZ_LINK=host`, with any `QZ_M5_CHUNK`, and when a
-conversation resumes instead of prefilling again. Past that, from the fastest check:
+request resumes from a stored prompt instead of prefilling it again. Resuming over tokens
+the model generated can give other tokens than a cold prefill of the same text. Past that,
+from the fastest check:
 
 - `python3 tests/mistral5/spill_check.py` compiles the kernels (no GPU) and fails when one
   uses more registers or spills more than `spill_baseline.json` records, or when a kernel
