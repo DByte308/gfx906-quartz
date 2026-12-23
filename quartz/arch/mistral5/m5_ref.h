@@ -90,9 +90,8 @@ inline void ref_gdp_finish(activations * b, const ref_layer & l, const hparams &
     else                  ref_norm<<<HEADS, WAVE>>>(b->output, b->output, V, hp.rms_eps, l.norm);
 }
 
-template<bool Decode = false>
 inline void ref_gdp_row(activations * b, const ref_layer & l, const hparams & hp) {
-    ref_gdp_prepare<Decode>(b, l, hp);
+    ref_gdp_prepare<true>(b, l, hp);
     // llama.cpp pads V to 128. Its upper 64 columns start at zero and
     // remain zero, so the active state is stored directly in tap order.
     float * state = l.state;
@@ -100,7 +99,7 @@ inline void ref_gdp_row(activations * b, const ref_layer & l, const hparams & hp
     for (int u = 0; u < R; ++u)
         ref_delta<<<HEADS, V>>>(state, b->mixed + (u + 1) * Q, b->mixed + QK + u * VO, b->beta + u * HEADS);
     ref_query<<<HEADS, V>>>(state, b->mixed, b->output);
-    ref_gdp_finish<Decode>(b, l, hp);
+    ref_gdp_finish<true>(b, l, hp);
 }
 
 inline void engine_card::gdp(const ref_layer & l, const hparams & hp) {
@@ -111,7 +110,7 @@ inline void engine_card::gdp(const ref_layer & l, const hparams & hp) {
     decode_project(l.beta, b->beta);
     decode_project(l.gate, b->gate);
 
-    ref_gdp_row<true>(b, l, hp);
+    ref_gdp_row(b, l, hp);
     quantize(b->output, VO);
 }
 
@@ -351,19 +350,8 @@ struct ref_engine : engine {
         }
     }
 
-    // Only explicit sequential and differential checks use the old
-    // one-row oracles. They never schedule work on the fast path.
-    void reference_gdp(engine_card & k, const ref_layer & l, int m, int mid = -1) {
-        for (int t = 0; t < m; ++t) {
-            if (t == mid) {
-                const int slot = int(l.pending - k.tails);
-                M5_HIP(hipMemcpyAsync(k.mid_history[slot], l.history, NH*sizeof(float), hipMemcpyDeviceToDevice));
-                M5_HIP(hipMemcpyAsync(k.mid_state[slot], l.state, NS*sizeof(float), hipMemcpyDeviceToDevice));
-            }
-            ref_gdp_row(k.rows+t, l, hp);
-        }
-    }
-
+    // Only the r1 and check modes use the old one-row oracle. It
+    // never schedules work on the fast path.
     void reference_experts(int i, int m, bool check, const std::atomic<bool> & aborted) {
         for (int t = 0; t < m && !aborted; ++t) for (auto & k : card) {
             k.on();

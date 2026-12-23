@@ -3,7 +3,7 @@
    build/m5_capi model.gguf [--contract] [prompt.i32 expected.txt] ...
    expected.txt contains the space-separated target IDs from r1_run --greedy.
    For the chunk gate give one pair, set QZ_M5_TAP to a fresh directory
-   and compare with a second run setting QZ_M5_TEST_CHUNK=7. */
+   and compare with a second run setting QZ_M5_CHUNK=7. */
 #define _POSIX_C_SOURCE 200809L
 #include "capi.h"
 #ifdef NDEBUG
@@ -45,8 +45,8 @@ static void greedy(qz_ctx * c, const char * path, const char * expected) {
     int rc = qz_generate(c, prompt, n, m, NULL, 0, emit, &got, &s);
     assert(rc == 0 && s.stop == 0 && s.n_prompt == n && s.n_gen == m && got.n == m);
     assert(s.decode_cycles == m - 1 && s.decode_tok == m && !s.n_cached && !s.dspine);
-    const char * size = getenv("QZ_M5_TEST_CHUNK");
-    int chunk = size ? atoi(size) : 2048;
+    const char * size = getenv("QZ_M5_CHUNK");
+    int chunk = size && strcmp(size, "auto") ? atoi(size) : 2048;
     assert(s.prefill_cycles == (n + chunk - 1) / chunk);
     for (int i = 0; i < m; ++i) {
         if (got.ids[i] != want[i]) fprintf(stderr, "%s row %d got %d expected %d\n", path, i, got.ids[i], want[i]);

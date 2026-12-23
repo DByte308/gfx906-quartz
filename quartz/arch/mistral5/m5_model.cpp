@@ -30,10 +30,7 @@ struct context final : qz_ctx {
     void set_carry(int rows);
     void map_rows(bool & mapped, int a);
     int prompt_rows(const int32_t * prompt, int n, int max_new, qz_stats & st, sampling * draws);
-    bool keyed_sampling() const override {
-        static const bool keyed = qz_env_int("QZ_M5_KEYED", 1) != 0;
-        return keyed;
-    }
+    bool keyed_sampling() const override { return true; }
     bool supports_yield() const override { return seq.on; }
     void kv_stats(int & resident, int & total) const override {
         resident = seq.resident_rows();
@@ -95,7 +92,7 @@ struct context final : qz_ctx {
             if (seq.npg && page_count(n_prompt + max_new) > seq.npg)
                 return fail("prompt and output exceed the KV pool");
             std::unique_ptr<sampling> draws;
-            if (smp) draws = std::make_unique<sampling>(spec, keyed_sampling());
+            if (smp) draws = std::make_unique<sampling>(spec);
             int32_t next = prompt_rows(prompt, n_prompt, max_new, st, draws.get());
             decode = clock::now();
             st.prefill_ms = std::chrono::duration<double, std::milli>(decode - start).count();
@@ -226,13 +223,11 @@ qz_ctx * qz_mistral5_create(const char * path, const qz_create_opts & o) {
         auto c = std::make_unique<m5::context>();
         int chunk = 0;
         if (const char * v = qz_env_str("QZ_M5_CHUNK"); v && strcmp(v, "auto")) {
-            if (!strcmp(v, "4096")) chunk = m5::CHUNK;
-            else if (!strcmp(v, "2048")) chunk = m5::SMALL_CHUNK;
-            else throw std::runtime_error("QZ_M5_CHUNK must be auto, 2048 or 4096");
-        }
-        if (qz_env_str("QZ_M5_TEST_CHUNK")) {
-            chunk = qz_env_int("QZ_M5_TEST_CHUNK", 0);
-            if (chunk < 1 || chunk > m5::CHUNK) throw std::runtime_error("invalid QZ_M5_TEST_CHUNK");
+            char * end;
+            const long rows = strtol(v, &end, 10);
+            if (*end || rows < 1 || rows > m5::CHUNK)
+                throw std::runtime_error("QZ_M5_CHUNK must be auto or 1 to 4096");
+            chunk = int(rows);
         }
         if (const char * dir = qz_env_str("QZ_M5_TAP")) {
             c->e.tap_dir = dir;

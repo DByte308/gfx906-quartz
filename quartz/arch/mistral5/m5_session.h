@@ -181,12 +181,11 @@ inline int context::prompt_rows(const int32_t * prompt, int n, int max_new, qz_s
             work.mid = mid;
             ++st.prefill_cycles;
             next = work.run(prompt+a, draws);
-            const bool sequential = work.mode == prefill_chunk::gdp_path::sequential;
             if (mid >= 0) for (auto & k : e.card) {
                 k.on();
-                ref_check(hipMemsetAsync(k.mid_carry, sequential ? 0 : (carry+mid)%WY, 1), "stage GDP carry");
+                ref_check(hipMemsetAsync(k.mid_carry, (carry+mid)%WY, 1), "stage GDP carry");
             }
-            carry = sequential ? 0 : (carry+b-a-int(stage))%WY;
+            carry = (carry+b-a-int(stage))%WY;
         }
         if (!last || stage) set_carry(carry);
     };

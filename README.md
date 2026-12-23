@@ -152,7 +152,7 @@ The forward pass is described in [docs/architecture.md](docs/architecture.md#qwe
 
 | Feature | Details |
 |:---|:---|
-| **Speculative decode** | **MTP** is on by default (`QZ_M5_MTP=0` turns it off): the model's MTP block drafts one token per round and the target verifies it with the anchor in one 2-row pass that reads each weight once. Greedy output is bit-identical to plain decoding; sampling is keyed by seed and position (`QZ_M5_KEYED`), so a seeded request gives the same tokens with or without MTP |
+| **Speculative decode** | **MTP** is on by default (`QZ_M5_MTP=0` turns it off): the model's MTP block drafts one token per round and the target verifies it with the anchor in one 2-row pass that reads each weight once. Greedy output is bit-identical to plain decoding; sampling is keyed by seed and position, so a seeded request gives the same tokens with or without MTP |
 | **Persistent decode** | One kernel per card runs all 40 blocks and the head per token; the expert GEMVs use the Low2 MXFP4 layout |
 | **Batched prefill** | 4096-token chunks, or 2048 when the context needs the VRAM, as the default one does (`QZ_M5_CHUNK`): int8 GEMMs for the dense weights, grouped MXFP4 expert GEMMs, a chunked delta-product scan for the 32 recurrent layers |
 | **Long context** | The 8 attention layers have one K/V head and an indexer: attention is dense up to 2048 keys, then over the 2048 the indexer selects. Each card stores the K/V rows of every other position. Default context 805,888 positions with MTP, 1,048,576 (the training length) without; the most that fits on two 32 GB cards is 867,328 / 1,048,576 (787,456 with MTP and 4096-token chunks) |

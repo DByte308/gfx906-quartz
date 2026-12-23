@@ -102,15 +102,12 @@ struct sampling {
     const bool check;
     static constexpr int count = QZ_TOPK_NB * QZ_TOPK;
 
-    sampling(const qz_sampling & spec, bool keyed) : check(qz_env_on("QZ_M5_MSCHK")) {
+    explicit sampling(const qz_sampling & spec) : check(qz_env_on("QZ_M5_MSCHK")) {
         for (auto * s : {&target, &draft}) {
             s->set(&spec);
-            s->keyed = keyed;
+            s->keyed = true;
             s->ncard = QZ_NC;
         }
-        // As in qwen4, only the optional stateful sampler needs a
-        // separate draft RNG. Keyed draws use spec.seed for both.
-        if (!keyed) draft.rng.seed(spec.seed ^ 0x5bd1e995u);
     }
 
     // The indexer tile is dead after the head projection on this

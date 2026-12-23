@@ -14,7 +14,7 @@
    --mqa expects qa0/ and boundary/ below the tap directory, captured
    with QZ_M5_DSA_TAP=1 QZ_M5_DSA_MODE=check and qz_generate(max_new=1).
    Prefill all 29 qa0 tokens. For boundary append the first eight forced
-   IDs to the 2046-token prompt and set QZ_M5_TEST_CHUNK=2045, leaving
+   IDs to the 2046-token prompt and set QZ_M5_CHUNK=2045, leaving
    three dense and six sparse rows in the tapped chunk.
    --gdp checks all 29 rows of every qa0 GDP block using the taps from
    QZ_M5_GDP_MODE=r1 QZ_M5_GDP_TAP=1 QZ_M5_TAP=dir r1_run model.gguf qa0.i32
