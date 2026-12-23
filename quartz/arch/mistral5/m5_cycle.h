@@ -513,7 +513,12 @@ struct cycle_grid {
             #pragma unroll
             for (int t = 0; t < T; ++t) {
                 float s = sum[t];
-                for (int d = 16; d; d >>= 1) s += __shfl_xor(s, d, 32);
+                // Preserve the router's XOR 16,8,4,2,1 reduction.
+                s += __uint_as_float(__builtin_amdgcn_ds_swizzle(__float_as_uint(s), 0x401F));
+                s += qz_dpp<0x128>(s);
+                s += qz_dpp<0x124>(s);
+                s += qz_dpp<0x4E>(s);
+                s += qz_dpp<0xB1>(s);
                 if (!lane) cycle_at(out, t)[row] = 1.f / (1.f + ref_scalar_exp(-s));
             }
         }
