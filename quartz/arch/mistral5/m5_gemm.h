@@ -79,6 +79,14 @@ __device__ __forceinline__ float mx_by127(float m) { const float q = m * 0x1.020
 // Nonnegative floats order like their bits. Unsigned max needs no canonicalize and folds the DPP read.
 template<int C> __device__ __forceinline__ unsigned mx_dpp(unsigned x) { return __builtin_amdgcn_update_dpp(0, int(x), C, 0xF, 0xF, true); }
 __device__ __forceinline__ unsigned mx_umax(unsigned a, unsigned b) { return a > b ? a : b; }
+// Fast 8-lane nonnegative float max (2 DPP + 1 ds_swizzle, 0 ds_bpermute).
+__device__ __forceinline__ float q8_max8(float mx) {
+    unsigned u = __float_as_uint(mx);
+    u = mx_umax(u, mx_dpp<0xB1>(u));
+    u = mx_umax(u, mx_dpp<0x4E>(u));
+    u = mx_umax(u, __builtin_amdgcn_ds_swizzle(int(u), (4 << 10) | 0x1f));
+    return __uint_as_float(u);
+}
 
 // [K/128][Mp][128] and [K/128][Mp][4]. Vectorized 8-lane-per-32-element packer:
 // float4 loads, DPP+swizzle 8-lane max, uint32 packed byte stores. Optional fused
@@ -141,11 +149,7 @@ pack_q8_vec4(const float * __restrict__ src, int k, int m, int mp,
             a[2] = __uint_as_float(v[2]); a[3] = __uint_as_float(v[3]);
             mx = fmaxf(fmaxf(fabsf(a[0]), fabsf(a[1])), fmaxf(fabsf(a[2]), fabsf(a[3])));
         }
-        unsigned u = __float_as_uint(mx);
-        u = mx_umax(u, mx_dpp<0xB1>(u));
-        u = mx_umax(u, mx_dpp<0x4E>(u));
-        u = mx_umax(u, __builtin_amdgcn_ds_swizzle(int(u), (4 << 10) | 0x1f));
-        mx = __uint_as_float(u);
+        mx = q8_max8(mx);
 
         const int blk = (g >> 2) * mp + row;
         const int sub = g & 3;
@@ -269,13 +273,11 @@ layer_norm_pack_q8(const float * __restrict__ x, float eps,
                 #pragma unroll
                 for (int j = 0; j < 4; ++j) mx = fmaxf(mx, fabsf(a[j]));
             }
-            mx = fmaxf(mx, __shfl_xor(mx, 4, 8));
-            mx = fmaxf(mx, __shfl_xor(mx, 2, 8));
-            mx = fmaxf(mx, __shfl_xor(mx, 1, 8));
+            mx = q8_max8(mx);
             const int blk = (g >> 2) * mp + row;
             const int sub = g & 3;
-            if (!lane) scales[blk * 4 + sub] = __half2float(__float2half_rn(mx / 127.f));
-            const float inv = mx ? 127.f / mx : 0.f;
+            if (!lane) scales[blk * 4 + sub] = __half2float(__float2half_rn(mx_by127(mx)));
+            const float inv = (mx >= 0x1p-119f && mx < 0x1p126f) ? mx_inv127(mx) : (mx ? 127.f / mx : 0.f);
             unsigned bits = 0;
             #pragma unroll
             for (int j = 0; j < 4; ++j)

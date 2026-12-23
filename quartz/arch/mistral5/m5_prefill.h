@@ -134,6 +134,8 @@ finish_sum_3072(activations * __restrict__ rows, exchange_row * x, incoming in, 
         }
     } else {
         if (t >= mp) return;
+        const auto rQ  = m5_buf_rsrc(pack_q, uint32_t(size_t(D / 128) * mp * 128u));
+        const auto rSc = m5_buf_rsrc(pack_s, uint32_t(size_t(D / 128) * mp * 16u));
         const float sc = valid ? scale[r] : 0.f;
         const int lane8 = lane & 7;
         #pragma unroll
@@ -147,19 +149,19 @@ finish_sum_3072(activations * __restrict__ rows, exchange_row * x, incoming in, 
                 const hc_vec y = (v[i] * sc) * hc_load(weight, off);
                 hc_store(out, off, y);
                 float mx = fmaxf(fmaxf(fabsf(y[0]), fabsf(y[1])), fmaxf(fabsf(y[2]), fabsf(y[3])));
-                mx = fmaxf(mx, __shfl_xor(mx, 4, 8));
-                mx = fmaxf(mx, __shfl_xor(mx, 2, 8));
-                mx = fmaxf(mx, __shfl_xor(mx, 1, 8));
-                if (!lane8) pack_s[blk * 4 + sub] = __half2float(__float2half_rn(mx / 127.f));
-                const float inv = mx ? 127.f / mx : 0.f;
+                mx = q8_max8(mx);
+                if (!lane8)
+                    __builtin_amdgcn_raw_buffer_store_b32(__float_as_uint(__half2float(__float2half_rn(mx_by127(mx)))),
+                                                          rSc, unsigned((blk * 4 + sub) * 4), 0, 0);
+                const float inv = (mx >= 0x1p-119f && mx < 0x1p126f) ? mx_inv127(mx) : (mx ? 127.f / mx : 0.f);
                 const unsigned bits = (unsigned(int(nearbyintf(y[0] * inv))) & 255u)
                                     | ((unsigned(int(nearbyintf(y[1] * inv))) & 255u) << 8)
                                     | ((unsigned(int(nearbyintf(y[2] * inv))) & 255u) << 16)
                                     | ((unsigned(int(nearbyintf(y[3] * inv))) & 255u) << 24);
-                *(unsigned *)(pack_q + size_t(blk) * 128 + sub * 32 + lane8 * 4) = bits;
+                __builtin_amdgcn_raw_buffer_store_b32(bits, rQ, unsigned(blk * 128 + sub * 32 + lane8 * 4), 0, 0);
             } else {
-                if (!lane8) pack_s[blk * 4 + sub] = 0.f;
-                *(unsigned *)(pack_q + size_t(blk) * 128 + sub * 32 + lane8 * 4) = 0u;
+                if (!lane8) __builtin_amdgcn_raw_buffer_store_b32(0u, rSc, unsigned((blk * 4 + sub) * 4), 0, 0);
+                __builtin_amdgcn_raw_buffer_store_b32(0u, rQ, unsigned(blk * 128 + sub * 32 + lane8 * 4), 0, 0);
             }
         }
     }
@@ -229,14 +231,12 @@ finish_latent(activations * rows, const exchange_row * x, incoming in, int rank,
                 __builtin_memcpy(rows[t].latent + j, &y, 16);
                 if (in_slice) {
                     float mx = fmaxf(fmaxf(fabsf(y[0]), fabsf(y[1])), fmaxf(fabsf(y[2]), fabsf(y[3])));
-                    mx = fmaxf(mx, __shfl_xor(mx, 4, 8));
-                    mx = fmaxf(mx, __shfl_xor(mx, 2, 8));
-                    mx = fmaxf(mx, __shfl_xor(mx, 1, 8));
+                    mx = q8_max8(mx);
                     const int gl = g - g0;
                     const int blk = (gl >> 2) * mp + t;
                     const int sub = gl & 3;
-                    if (!lane8) pack_s[blk * 4 + sub] = __half2float(__float2half_rn(mx / 127.f));
-                    const float inv = mx ? 127.f / mx : 0.f;
+                    if (!lane8) pack_s[blk * 4 + sub] = __half2float(__float2half_rn(mx_by127(mx)));
+                    const float inv = (mx >= 0x1p-119f && mx < 0x1p126f) ? mx_inv127(mx) : (mx ? 127.f / mx : 0.f);
                     const unsigned bits = (unsigned(int(nearbyintf(y[0] * inv))) & 255u)
                                         | ((unsigned(int(nearbyintf(y[1] * inv))) & 255u) << 8)
                                         | ((unsigned(int(nearbyintf(y[2] * inv))) & 255u) << 16)
