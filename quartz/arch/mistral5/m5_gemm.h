@@ -64,90 +64,121 @@ pack_q8_vec4(const float * __restrict__ src, int k, int m, int mp,
 }
 
 // Fused LayerNorm(D=3072) + pack_q8_vec4 for sparse MQA index_q input.
-// Single HBM read of x into 12 KB LDS; exact order::layer_norm mean and
-// 8-element butterfly variance reduction in double, then direct Q8 packing.
+// Batches 32 rows per workgroup so 32 lanes of wave 0 run the exact serial FP64
+// mean and 8-element butterfly variance sums in parallel (phased 8.9 KB LDS, 49 VGPR).
 __global__ void __launch_bounds__(256)
 layer_norm_pack_q8(const float * __restrict__ x, float eps,
                    const float * __restrict__ weight, const float * __restrict__ bias,
                    int m, int mp, int8_t * __restrict__ q, float * __restrict__ scales) {
     static_assert(order::cpu<order::layer_norm>);
     static_assert(D == 3072);
-    __shared__ float sx[D];
-    __shared__ float sgrp[D / 8];
-    __shared__ float smean, sscale;
+    constexpr int ROWS = 32, CHUNK = 64, F4 = CHUNK / 4; // 16 float4s/row/phase
+    __shared__ float4 sm[ROWS][F4 + 1]; // 8704 B (padded to avoid bank conflicts)
+    __shared__ float smean[ROWS], sscale[ROWS];
 
-    const int row = blockIdx.x;
     const int tid = threadIdx.x;
-    const int lane = tid & 7;
-    const bool valid = row < m;
+    const int row0 = blockIdx.x * ROWS;
 
-    if (valid) {
-        const float * srow = x + size_t(row) * LD;
+    // Pass 1: exact serial FP64 mean for all 32 rows in parallel (Wave 0 lanes 0..31)
+    double sum = 0.0;
+    const int lr = tid / F4, lc = tid % F4;
+    constexpr int rstep = 256 / F4; // 8 rows per iter
+    #pragma unroll 1
+    for (int base = 0; base < D; base += CHUNK) {
         #pragma unroll
-        for (int it = 0; it < 3; ++it) {
-            const int j4 = (tid + it * 256) * 4;
-            *(float4 *)&sx[j4] = *(const float4 *)(srow + j4);
+        for (int r = lr; r < ROWS; r += rstep) {
+            const int gr = row0 + r;
+            sm[r][lc] = (gr < m) ? *(const float4 *)(x + size_t(gr) * LD + base + lc * 4)
+                                 : make_float4(0.f, 0.f, 0.f, 0.f);
         }
         __syncthreads();
-        if (tid == 0) {
-            double sum = 0;
-            for (int i = 0; i < D; ++i) sum += sx[i];
-            smean = float(sum) / D;
-        }
-        __syncthreads();
-        const float mean = smean;
-        // 384 groups of 8 floats: replicate ref_layer_norm's {4,2,1} XOR tree per 8-group.
-        for (int g = tid; g < D / 8; g += 256) {
-            const float4 a = *(const float4 *)&sx[g * 8];
-            const float4 b = *(const float4 *)&sx[g * 8 + 4];
-            const float d0 = a.x - mean, d1 = a.y - mean, d2 = a.z - mean, d3 = a.w - mean;
-            const float d4 = b.x - mean, d5 = b.y - mean, d6 = b.z - mean, d7 = b.w - mean;
-            const float s04 = d0 * d0 + d4 * d4;
-            const float s26 = d2 * d2 + d6 * d6;
-            const float s15 = d1 * d1 + d5 * d5;
-            const float s37 = d3 * d3 + d7 * d7;
-            sgrp[g] = (s04 + s26) + (s15 + s37);
-        }
-        __syncthreads();
-        if (tid == 0) {
-            double ss = 0;
-            for (int g = 0; g < D / 8; ++g) ss += sgrp[g];
-            sscale = 1.f / sqrtf(float(ss / D) + eps);
+        if (tid < ROWS && row0 + tid < m) {
+            #pragma unroll 4
+            for (int c = 0; c < F4; ++c) {
+                const float4 v = sm[tid][c];
+                sum += double(v.x); sum += double(v.y); sum += double(v.z); sum += double(v.w);
+            }
         }
         __syncthreads();
     }
+    if (tid < ROWS) smean[tid] = (row0 + tid < m) ? (float(sum) / D) : 0.f;
+    __syncthreads();
 
-    const float mean = valid ? smean : 0.f;
-    const float scale = valid ? sscale : 0.f;
-    #pragma unroll
-    for (int it = 0; it < 3; ++it) {
-        const int g = (tid >> 3) + it * 32;
-        float a[4] = {0.f, 0.f, 0.f, 0.f};
-        float mx = 0.f;
-        if (valid) {
-            const int base = g * 32 + lane * 4;
-            const float4 xv = *(const float4 *)&sx[base];
-            const float4 wv = *(const float4 *)(weight + base);
-            const float4 bv = *(const float4 *)(bias + base);
-            a[0] = ((xv.x - mean) * scale) * wv.x + bv.x;
-            a[1] = ((xv.y - mean) * scale) * wv.y + bv.y;
-            a[2] = ((xv.z - mean) * scale) * wv.z + bv.z;
-            a[3] = ((xv.w - mean) * scale) * wv.w + bv.w;
-            #pragma unroll
-            for (int j = 0; j < 4; ++j) mx = fmaxf(mx, fabsf(a[j]));
-        }
-        mx = fmaxf(mx, __shfl_xor(mx, 4, 8));
-        mx = fmaxf(mx, __shfl_xor(mx, 2, 8));
-        mx = fmaxf(mx, __shfl_xor(mx, 1, 8));
-        const int blk = (g >> 2) * mp + row;
-        const int sub = g & 3;
-        if (!lane) scales[blk * 4 + sub] = __half2float(__float2half_rn(mx / 127.f));
-        const float inv = mx ? 127.f / mx : 0.f;
-        unsigned bits = 0;
+    // Pass 2: exact 8-group butterfly variance + serial FP64 sum across 384 groups (6 phases)
+    constexpr int GCHUNK = 64;
+    double ss = 0.0;
+    const int gr_l = tid / GCHUNK, gc_l = tid % GCHUNK;
+    constexpr int gr_step = 256 / GCHUNK;
+    float * sm_f = &sm[0][0].x;
+    constexpr int sm_stride = (F4 + 1) * 4;
+    #pragma unroll 1
+    for (int gbase = 0; gbase < D / 8; gbase += GCHUNK) {
         #pragma unroll
-        for (int j = 0; j < 4; ++j)
-            bits |= (unsigned(int(nearbyintf(a[j] * inv))) & 255u) << (8 * j);
-        *(unsigned *)(q + size_t(blk) * 128 + sub * 32 + lane * 4) = bits;
+        for (int r = gr_l; r < ROWS; r += gr_step) {
+            const int gr = row0 + r;
+            if (gr < m) {
+                const float mean = smean[r];
+                const int off = (gbase + gc_l) * 8;
+                const float4 a = *(const float4 *)(x + size_t(gr) * LD + off);
+                const float4 b = *(const float4 *)(x + size_t(gr) * LD + off + 4);
+                const float d0 = a.x - mean, d1 = a.y - mean, d2 = a.z - mean, d3 = a.w - mean;
+                const float d4 = b.x - mean, d5 = b.y - mean, d6 = b.z - mean, d7 = b.w - mean;
+                sm_f[r * sm_stride + gc_l] =
+                    ((d0 * d0 + d4 * d4) + (d2 * d2 + d6 * d6)) +
+                    ((d1 * d1 + d5 * d5) + (d3 * d3 + d7 * d7));
+            }
+        }
+        __syncthreads();
+        if (tid < ROWS && row0 + tid < m) {
+            #pragma unroll 4
+            for (int c = 0; c < GCHUNK; ++c)
+                ss += double(sm_f[tid * sm_stride + c]);
+        }
+        __syncthreads();
+    }
+    if (tid < ROWS) sscale[tid] = (row0 + tid < m) ? (1.f / sqrtf(float(ss / D) + eps)) : 0.f;
+    __syncthreads();
+
+    // Pass 3: normalize + Q8_0 pack for all 32 rows (keeps VGPRs <= 49 for 4 W/S)
+    const int lane = tid & 7;
+    const int g0 = tid >> 3;
+    for (int r = 0; r < ROWS; ++r) {
+        const int row = row0 + r;
+        if (row >= mp) break;
+        const bool valid = row < m;
+        const float mean = smean[r];
+        const float scale = sscale[r];
+        const float * srow = x + size_t(row) * LD;
+        #pragma unroll
+        for (int it = 0; it < 3; ++it) {
+            const int g = g0 + it * 32;
+            float a[4] = {0.f, 0.f, 0.f, 0.f};
+            float mx = 0.f;
+            if (valid) {
+                const int base = g * 32 + lane * 4;
+                const float4 xv = *(const float4 *)(srow + base);
+                const float4 wv = *(const float4 *)(weight + base);
+                const float4 bv = *(const float4 *)(bias + base);
+                a[0] = ((xv.x - mean) * scale) * wv.x + bv.x;
+                a[1] = ((xv.y - mean) * scale) * wv.y + bv.y;
+                a[2] = ((xv.z - mean) * scale) * wv.z + bv.z;
+                a[3] = ((xv.w - mean) * scale) * wv.w + bv.w;
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) mx = fmaxf(mx, fabsf(a[j]));
+            }
+            mx = fmaxf(mx, __shfl_xor(mx, 4, 8));
+            mx = fmaxf(mx, __shfl_xor(mx, 2, 8));
+            mx = fmaxf(mx, __shfl_xor(mx, 1, 8));
+            const int blk = (g >> 2) * mp + row;
+            const int sub = g & 3;
+            if (!lane) scales[blk * 4 + sub] = __half2float(__float2half_rn(mx / 127.f));
+            const float inv = mx ? 127.f / mx : 0.f;
+            unsigned bits = 0;
+            #pragma unroll
+            for (int j = 0; j < 4; ++j)
+                bits |= (unsigned(int(nearbyintf(a[j] * inv))) & 255u) << (8 * j);
+            *(unsigned *)(q + size_t(blk) * 128 + sub * 32 + lane * 4) = bits;
+        }
     }
 }
 
@@ -793,7 +824,7 @@ struct dense_panel {
     }
 
     void pack_layer_norm(const float * src, float eps, const float * w, const float * b) {
-        layer_norm_pack_q8<<<mp, 256>>>(src, eps, w, b, m, mp, q, scales);
+        layer_norm_pack_q8<<<(mp + 31) / 32, 256>>>(src, eps, w, b, m, mp, q, scales);
     }
 
     int * record(int layer, const char * name, int cols, int offset = 0) {
