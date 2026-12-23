@@ -95,7 +95,10 @@ __device__ __forceinline__ void cycle_index_scan(const __half * query, const flo
             const bool whole = t >= lo && t+U <= hi;
             #pragma unroll
             for (int r = 0; r < T; ++r) {
-                float * dst = scores+r*n+t;
+                // Opaque, or LLVM hoists the address out of the layer loop and spills it.
+                int at = r*n+t;
+                asm volatile("" : "+v"(at));
+                float * dst = scores+at;
                 if (whole) *(m5_store4 *)dst = {out[r][0], out[r][1], out[r][2], out[r][3]};
                 else for (int u = 0; u < U; ++u) if (t+u >= lo && t+u < hi) qz_gp(dst)[u] = out[r][u];
             }

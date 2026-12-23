@@ -771,7 +771,7 @@
     "scratch": 0,
     "sgpr": 98,
     "spills": 0,
-    "vgpr": 75
+    "vgpr": 76
   },
   "_ZN2m516pf_gemm_sm_multiILi16ELi16ELi4EEEvPKaPKfiNS_7pf_segsEiii": {
     "lds": 4736,
@@ -1172,10 +1172,10 @@
   "_ZN2m59m5_verifyILi2EEEvNS_10cycle_argsENS_14verify_storageEi": {
     "lds": 25504,
     "name": "void m5::m5_verify<2>(m5::cycle_args, m5::verify_storage, int)",
-    "reloads": 5,
-    "scratch": 48,
+    "reloads": 1,
+    "scratch": 40,
     "sgpr": 98,
-    "spills": 3,
+    "spills": 1,
     "vgpr": 128
   },
   "_ZN2m59moe_checkEPNS_12moe_snapshotEPNS_11activationsEPKNS_12exchange_rowENS_9moe_stageEbPi": {

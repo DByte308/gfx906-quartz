@@ -15,14 +15,17 @@ typedef const unsigned short __attribute__((address_space(1))) qz_gh;
 #define DOT4Z(d, wv, av) asm ("v_dot4_i32_i8 %0, %1, %2, 0" : "=v"(d) : "v"(wv), "v"(av))   // d = dot (the chain's first: no zeroing mov)
 
 // a pointer the compiler cannot prove global, because it came from a table or a
-// struct: assert it, so loads and stores compile to global_*. flat_* counts in
-// lgkmcnt too, so every LDS wait would wait on the outstanding HBM traffic
+// struct: mark it, so loads and stores compile to global_*. flat_* counts in
+// lgkmcnt too, so every LDS wait would wait on the outstanding HBM traffic.
+// The integer round trip matters: LLVM folds a plain cast to address space 1 and
+// back, and ignores __builtin_assume(!is_shared && !is_private). Never pass an
+// LDS or stack pointer
 template <class T> __device__ __forceinline__ T * qz_gp(T * p) {
-#if defined(__HIP_DEVICE_COMPILE__)          // device-only builtins; ROCm 7.2's host pass rejects them
-    __builtin_assume(!__builtin_amdgcn_is_shared((const void *) p));
-    __builtin_assume(!__builtin_amdgcn_is_private((const void *) p));
-#endif
+#if defined(__HIP_DEVICE_COMPILE__)
+    return (T *) (__attribute__((address_space(1))) T *) (unsigned long long) p;
+#else
     return p;
+#endif
 }
 
 struct qz_barrier_state {
