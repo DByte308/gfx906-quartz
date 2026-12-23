@@ -883,16 +883,19 @@ struct cycle_grid {
         }
         // Prefix the counts of strictly better keys and equal keys
         // separately. No two blocks can claim the same output position.
+        // Every lane participates. Broadcast the inclusive DPP total from
+        // lane 63, keeping full-width counts even when all scores tie.
+        auto wave_count = [](unsigned count) {
+            return __builtin_amdgcn_readlane(dsa_scan64(count), WAVE-1);
+        };
         int gt = 0, eq = 0;
         for (int i = start+j; i < end; i += CYCLE_THREADS) {
             const unsigned key = ref_index_key(scores[i]);
             gt += int(key > prefix);
             eq += int(key == prefix);
         }
-        for (int d = WAVE/2; d; d /= 2) {
-            gt += __shfl_xor(gt,d);
-            eq += __shfl_xor(eq,d);
-        }
+        gt = wave_count(gt);
+        eq = wave_count(eq);
         if (!lane) { hist[wave] = gt; hist[4+wave] = eq; }
         __syncthreads();
         int * counts = p.stripes+bins;
@@ -907,10 +910,8 @@ struct cycle_grid {
             gt += counts[2*(g*T+r)];
             eq += counts[2*(g*T+r)+1];
         }
-        for (int d = WAVE/2; d; d /= 2) {
-            gt += __shfl_xor(gt,d);
-            eq += __shfl_xor(eq,d);
-        }
+        gt = wave_count(gt);
+        eq = wave_count(eq);
         emit<WriteKeep>(start, end, scores, selection(r), mask(r), prefix, int(rank)-eq, gt+min(eq,int(rank)));
     }
 
