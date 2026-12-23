@@ -537,7 +537,7 @@
     "scratch": 0,
     "sgpr": 98,
     "spills": 0,
-    "vgpr": 122
+    "vgpr": 120
   },
   "_ZN2m514m5_gemm_128x64ILi4ELb0ELb0EEEvPKaPKfiPKcPK6__halfiPfiiiS4_iSA_": {
     "lds": 28544,
@@ -1151,14 +1151,23 @@
     "spills": 0,
     "vgpr": 9
   },
-  "_ZN2m59dsa_storeENS_6ref_kvEiPKNS_11activationsE": {
+  "_ZN2m59dsa_storeILb0EEEvNS_6ref_kvEiPNS_11activationsE": {
     "lds": 0,
-    "name": "m5::dsa_store(m5::ref_kv, int, m5::activations const*)",
+    "name": "void m5::dsa_store<false>(m5::ref_kv, int, m5::activations*)",
     "reloads": 0,
     "scratch": 0,
     "sgpr": 20,
     "spills": 0,
     "vgpr": 7
+  },
+  "_ZN2m59dsa_storeILb1EEEvNS_6ref_kvEiPNS_11activationsE": {
+    "lds": 0,
+    "name": "void m5::dsa_store<true>(m5::ref_kv, int, m5::activations*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 20,
+    "spills": 0,
+    "vgpr": 6
   },
   "_ZN2m59m5_verifyILi2EEEvNS_10cycle_argsENS_14verify_storageEi": {
     "lds": 25504,

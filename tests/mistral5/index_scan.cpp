@@ -23,6 +23,7 @@ namespace m5 {
 }
 using namespace m5;
 #define HIP(call) ref_check(call, #call)
+#include "index_inputs.h"
 
 __global__ void differ(const float * a, const float * b, int n, int * out) {
     int bad = 0;
@@ -62,17 +63,11 @@ int main(int argc, char ** argv) {
     std::shuffle(table.begin(), table.end(), rng);
     HIP(hipMemcpy(pages, table.data(), table.size()*4, hipMemcpyHostToDevice));
     cache.pages = pages;
-    for (int t = 0; t < ROWS; ++t) {
-        float q[IDX_HEADS*IDX_DIM], w[IDX_HEADS];
-        for (auto & x : q) x = normal(rng)*3.f;
-        for (auto & x : w) x = normal(rng);
-        HIP(hipMemcpy(rows[t].index_query, q, sizeof(q), hipMemcpyHostToDevice));
-        HIP(hipMemcpy(rows[t].index_weight, w, sizeof(w), hipMemcpyHostToDevice));
-    }
+    index_inputs(rows, ROWS, rng, normal);
     HIP(hipMemset(bad, 0, 4));
     auto scan = [&](int start, int m, int pitch) {
         const int stride = start+m;
-        if (stride > 32768) dsa_index_fast<32,128,true><<<dim3((m+31)/32, (stride+127)/128), 256>>>(cache, rows, start, m, scores, pitch);
+        if (stride > DSA_LONG) dsa_index_fast<32,128,true><<<dim3((m+31)/32, (stride+127)/128), 256>>>(cache, rows, start, m, scores, pitch);
         else dsa_index_fast<32,128,false><<<dim3((stride+127)/128, (m+31)/32), 256>>>(cache, rows, start, m, scores, pitch);
     };
     int cases = 0;
@@ -114,7 +109,7 @@ int main(int argc, char ** argv) {
         printf("%7d %4d | %6.2f |", start, m, timed(4, [&] { scan(start, m, pitch); })/m);
 #ifdef OLD_INDEX
         printf(" %6.2f |", timed(4, [&] {
-            if (stride > 32768) old_index<32,128,true><<<dim3((m+31)/32, (stride+127)/128), 256>>>(cache, rows, start, m, scores);
+            if (stride > DSA_LONG) old_index<32,128,true><<<dim3((m+31)/32, (stride+127)/128), 256>>>(cache, rows, start, m, scores);
             else old_index<32,128,false><<<dim3((stride+127)/128, (m+31)/32), 256>>>(cache, rows, start, m, scores);
         })/m);
         scan(start, m, pitch); // old_index wrote compact rows

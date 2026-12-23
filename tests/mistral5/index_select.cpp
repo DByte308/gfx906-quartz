@@ -18,6 +18,7 @@ namespace m5 {
 }
 using namespace m5;
 #define HIP(call) ref_check(call, #call)
+#include "index_inputs.h"
 template<class T> T * device(size_t n) { T * p; HIP(hipMalloc((void **)&p, n*sizeof(T))); return p; }
 
 static uint32_t key_of(float x) { uint32_t b; memcpy(&b, &x, 4); return b >> 31 ? ~b : b ^ 0x80000000u; }
@@ -82,13 +83,7 @@ int main(int argc, char ** argv) {
     std::iota(table.begin(), table.end(), 0); std::shuffle(table.begin(), table.end(), rng);
     HIP(hipMemcpy(pages, table.data(), table.size()*4, hipMemcpyHostToDevice));
     cache.pages = pages;
-    for (int t = 0; t < M; ++t) {
-        float q[IDX_HEADS*IDX_DIM], w[IDX_HEADS];
-        for (auto & x : q) x = normal(rng)*3.f;
-        for (auto & x : w) x = normal(rng);
-        HIP(hipMemcpy(rows[t].index_query, q, sizeof(q), hipMemcpyHostToDevice));
-        HIP(hipMemcpy(rows[t].index_weight, w, sizeof(w), hipMemcpyHostToDevice));
-    }
+    index_inputs(rows, M, rng, normal);
     for (int start : {65536-M, 286700, 471850, 524288, 780001}) {
         if (start+M > CTX) continue;
         const int stride = start+M+32;

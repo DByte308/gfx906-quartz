@@ -4,7 +4,18 @@
 #pragma once
 #pragma clang fp contract(off)
 
-__global__ void dsa_store(ref_kv cache, int start, const activations * rows) {
+constexpr int DSA_LONG = 32768;
+
+// The index key occupies read[0..IDX_DIM). Round each query pair once
+// in the unused space after it, leaving the FP32 query intact for R1.
+__device__ __forceinline__ void dsa_pack_query(activations & row, int j) {
+    static_assert(HD * 2 == IDX_HEADS * IDX_DIM && IDX_DIM + HD <= D);
+    const float2 q = reinterpret_cast<const float2 *>(row.index_query)[j];
+    reinterpret_cast<__half2 *>(row.read + IDX_DIM)[j] = __float22half2_rn(q);
+}
+
+template<bool PackQuery = false>
+__global__ void dsa_store(ref_kv cache, int start, activations * rows) {
     const int t = blockIdx.x, j = threadIdx.x;
     if (cache.owns(start+t)) {
         const int row = cache.row(start+t);
@@ -12,6 +23,7 @@ __global__ void dsa_store(ref_kv cache, int start, const activations * rows) {
         cache.value[row][j] = __float2half_rn(rows[t].value[j]);
     }
     if (j < IDX_DIM) cache.index[cache.phys(start+t)][j] = __float2half_rn(rows[t].read[j]);
+    if constexpr (PackQuery) dsa_pack_query(rows[t], j);
 }
 
 // One step of the index GEMM. Each lane keeps 2 queries x 8 keys x 4 heads.
@@ -93,7 +105,7 @@ __device__ __forceinline__ void dsa_index_dot2(float (&acc)[2][8][4], unsigned q
 // 16 (M/2) x 16 (N/8), each with 2 queries x 4 heads x 8 keys. Both sides are FP16 pairs, so one
 // v_dot2_f32_f16 takes two dimensions. Each step stages 32 of them while the next 32 load.
 // Tiles past every visible prefix exit early.
-template<int BM, int BN, bool SwapXY = false>
+template<int BM, int BN, bool Long = false>
 __global__ void __launch_bounds__(256, 2)
 dsa_index_fast(ref_kv cache, const activations * __restrict__ rows, int start, int m, float * __restrict__ scores, int score_pitch) {
     static_assert(order::index_prefill == order::kind::serial_dot2 && order::cpu<order::index_sum>);
@@ -101,8 +113,8 @@ dsa_index_fast(ref_kv cache, const activations * __restrict__ rows, int start, i
     constexpr int B = 32, P = B/2, TM = 2, TN = 8;
     using u32x4 = unsigned int __attribute__((ext_vector_type(4)));
 
-    const int first = (SwapXY ? blockIdx.x : blockIdx.y) * BM;
-    const int base  = (SwapXY ? blockIdx.y : blockIdx.x) * BN;
+    const int first = (Long ? blockIdx.x : blockIdx.y) * BM;
+    const int base  = (Long ? blockIdx.y : blockIdx.x) * BN;
     if (base > start + min(m - 1, first + BM - 1)) return;
 
     // Rows of 512 bytes, so ds_write2st64 reaches every pair from one base register.
@@ -115,28 +127,41 @@ dsa_index_fast(ref_kv cache, const activations * __restrict__ rows, int start, i
     const int strip = tid >> 1, part = (tid & 1) << 4;
     const int visible = start + m;
 
-    // Every thread loads 16 consecutive dimensions of one query head and of one key. Padding
-    // rows repeat the last real one, since no score of theirs is stored. A tile spans two
-    // independently mapped 64-row pages.
-    const float * qp = rows[min(first + (strip >> 2), m - 1)].index_query + (strip & 3) * IDX_DIM + part;
+    // Long slices walk query tiles first and reuse the FP16 pairs from
+    // dsa_store. For shorter slices the extra packing traffic costs more.
+    // Repeat the final real query/key when loading a partial tile.
+    const auto & row = rows[min(first + (strip >> 2), m - 1)];
+    const float * qp = row.index_query + (strip & 3) * IDX_DIM + part;
+    const __half * packed = reinterpret_cast<const __half *>(row.read + IDX_DIM) + (strip & 3) * IDX_DIM + part;
     const __half * kp = cache.index[cache.phys(min(base + strip, visible - 1))] + part;
-    float4 pq[4];
+    using qvec = std::conditional_t<Long, u32x4, float4>;
+    qvec pq[Long ? 2 : 4];
     u32x4 pk[2];
 
     auto prefetch = [&](int d) {
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) pq[i] = reinterpret_cast<const float4 *>(qp + d)[i];
+        if constexpr (Long) {
+            #pragma unroll
+            for (int i = 0; i < 2; ++i) pq[i] = reinterpret_cast<const u32x4 *>(packed + d)[i];
+        } else {
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) pq[i] = reinterpret_cast<const float4 *>(qp + d)[i];
+        }
         #pragma unroll
         for (int i = 0; i < 2; ++i) pk[i] = reinterpret_cast<const u32x4 *>(kp + d)[i];
     };
-    auto pair = [](float a, float b) {
-        return uint32_t(__half_as_ushort(__float2half(a))) | uint32_t(__half_as_ushort(__float2half(b))) << 16;
-    };
     auto stage = [&]() {
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            sq[(part >> 1) + 2*i + 0][strip] = pair(pq[i].x, pq[i].y);
-            sq[(part >> 1) + 2*i + 1][strip] = pair(pq[i].z, pq[i].w);
+        if constexpr (Long) {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) sq[(part >> 1) + i][strip] = pq[i >> 2][i & 3];
+        } else {
+            auto pair = [](float a, float b) {
+                return uint32_t(__half_as_ushort(__float2half(a))) | uint32_t(__half_as_ushort(__float2half(b))) << 16;
+            };
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                sq[(part >> 1) + 2*i + 0][strip] = pair(pq[i].x, pq[i].y);
+                sq[(part >> 1) + 2*i + 1][strip] = pair(pq[i].z, pq[i].w);
+            }
         }
         #pragma unroll
         for (int i = 0; i < 8; ++i) sk[(part >> 1) + i][strip] = pk[i >> 2][i & 3];
@@ -1337,7 +1362,8 @@ static void dsa_cache(engine_card & k, const ref_layer & l, int start, int m, fl
     auto * rows = k.rows;
     if (mode != dsa_mode::r1) {
         ref_layer_norm<<<m, WAVE>>>(rows->index_key, rows->read, IDX_DIM, eps, l.k_norm, l.k_bias, LD);
-        dsa_store<<<m, HD>>>(l.cache, start, rows);
+        if (start + m > DSA_LONG) dsa_store<true><<<m, HD>>>(l.cache, start, rows);
+        else                      dsa_store<false><<<m, HD>>>(l.cache, start, rows);
     }
     if (mode == dsa_mode::fast) return;
     for (int t = 0; t < m; ++t) {
@@ -1399,7 +1425,7 @@ static void dsa_index_slice(engine_card & k, ref_kv cache, int first, int start,
         // grid and causal bounds still use logical positions. Preserve the
         // selected slice height and the contiguous layout of diagnostic taps.
         const int pitch = pad && size_t(cur)*(cur_stride + 32) <= floats ? cur_stride + 32 : cur_stride;
-        if (cur_stride > 32768)
+        if (cur_stride > DSA_LONG)
             dsa_index_fast<32, 128, true><<<dim3((cur + 31) / 32, (cur_stride + 127) / 128), 256>>>(
                 cache, b + off, cur_start, cur, k.dsa_scores, pitch);
         else
