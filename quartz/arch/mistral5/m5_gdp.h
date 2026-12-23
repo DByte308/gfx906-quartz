@@ -218,25 +218,45 @@ gdp_finish(activations * __restrict__ rows, const float * __restrict__ norm, flo
     }
 }
 
+// Compile-time 192-entry table of dot pairs (r0, j0, r1, j1) for gdp_prepare<8>,
+// covering all 384 dots (276 K-K + 108 Q-K) with 184/192 pairs sharing r0 == r1.
+struct gdp_pair_table {
+    uint32_t entry[192];
+    constexpr gdp_pair_table() : entry{} {
+        uint8_t sr[32] = {}, sj[32] = {};
+        int ns = 0, out = 0;
+        for (int r = 1; r < 24; ++r) {
+            int j = 0;
+            for (; j + 1 < r; j += 2)
+                entry[out++] = uint32_t(r) | (uint32_t(j) << 8) | (uint32_t(r) << 16) | (uint32_t(j + 1) << 24);
+            if (j < r) { sr[ns] = r; sj[ns] = j; ++ns; }
+        }
+        for (int t = 0; t < 8; ++t) {
+            int r = 24 + t, cnt = 3 * (t + 1), j = 0;
+            for (; j + 1 < cnt; j += 2)
+                entry[out++] = uint32_t(r) | (uint32_t(j) << 8) | (uint32_t(r) << 16) | (uint32_t(j + 1) << 24);
+            if (j < cnt) { sr[ns] = r; sj[ns] = j; ++ns; }
+        }
+        for (int k = 0; k < ns; k += 2)
+            entry[out++] = uint32_t(sr[k]) | (uint32_t(sj[k]) << 8) |
+                           (uint32_t(sr[k + 1]) << 16) | (uint32_t(sj[k + 1]) << 24);
+    }
+};
+__device__ constexpr gdp_pair_table GDP_PAIR_TABLE{};
+
 // For incoming state S, the step innovations are D = U - W S.
-// Solve the unit-lower system directly for [W | U] in 21.8 KB union LDS (3 WG/CU, 0 scratch),
-// with batched float4 K/Q/V loads, zero-divergence valid-pair dots, and coalesced float4 f.u/f.wq writes.
+// Solve the unit-lower system directly for [W | U] in 19.3 KB LDS (3 WG/CU, 0 scratch),
+// with 192 threads matching the 128 K + 64 V columns, 1x2 shared-row dots, in-register
+// triangular solve with float4 lower reads, and direct coalesced f.wq/f.u stores.
 template<int B>
-__global__ void __launch_bounds__(256, 3)
+__global__ void __launch_bounds__(192, 3)
 gdp_prepare(const gdp_input (* __restrict__ in)[HEADS], int n, wy_tile<B> (* __restrict__ tiles)[HEADS]) {
     constexpr int L = R * B;
     static_assert(B == 8 && order::wy_chains == 2);
     __shared__ struct {
-        float xk[L][STATE + 4];
-        union {
-            struct {
-                float q[B][STATE + 4];
-                uint16_t pair_idx[384];
-            } p1;
-            float xv[L][V + 4];
-        } u;
-        float lower[L][L + 1];
-        float a[B], beta[L], p[B], suf[B];
+        float xk[L + B][STATE + 4];
+        alignas(16) float lower[L][L];
+        float a[B], beta[L];
     } sm;
 
     const int h = blockIdx.x, t0 = blockIdx.y * B, tid = threadIdx.x;
@@ -245,149 +265,194 @@ gdp_prepare(const gdp_input (* __restrict__ in)[HEADS], int n, wy_tile<B> (* __r
 
     const float av = (tid < len) ? in[t0 + tid][h].decay : 0.f;
     const float bv = (tid < steps) ? in[t0 + tid / R][h].beta[tid % R] : 0.f;
+    if (tid < len) sm.a[tid] = av;
+    if (tid < steps) sm.beta[tid] = bv;
+    #pragma unroll
+    for (int it = 0; it < 3; ++it) (&sm.lower[0][0])[tid + it * 192] = 0.f;
 
     if (len == B) {
-        const int j0 = (tid +   0) >> 5, d0 = ((tid +   0) & 31) << 2;
-        const int j1 = (tid + 256) >> 5, d1 = ((tid + 256) & 31) << 2;
-        const int j2 = (tid + 512) >> 5, d2 = ((tid + 512) & 31) << 2;
-        const float4 k0 = *(const float4 *)&in[t0 + j0 / R][h].x[j0 % R][d0];
-        const float4 k1 = *(const float4 *)&in[t0 + j1 / R][h].x[j1 % R][d1];
-        const float4 k2 = *(const float4 *)&in[t0 + j2 / R][h].x[j2 % R][d2];
-        const float4 q0 = *(const float4 *)&in[t0 + j0][h].x[R][d0];
-        *(float4 *)&sm.xk[j0][d0] = k0;
-        *(float4 *)&sm.xk[j1][d1] = k1;
-        *(float4 *)&sm.xk[j2][d2] = k2;
-        *(float4 *)&sm.u.p1.q[j0][d0] = q0;
-    } else {
-        for (int i = tid; i < steps * (STATE / 4); i += 256) {
+        #pragma unroll
+        for (int it = 0; it < 4; ++it) {
+            const int i = tid + it * 192;
             const int j = i >> 5, d4 = (i & 31) << 2;
             *(float4 *)&sm.xk[j][d4] = *(const float4 *)&in[t0 + j / R][h].x[j % R][d4];
         }
-        for (int i = tid; i < len * (STATE / 4); i += 256) {
+        for (int i = tid; i < 256; i += 192) {
             const int t = i >> 5, d4 = (i & 31) << 2;
-            *(float4 *)&sm.u.p1.q[t][d4] = *(const float4 *)&in[t0 + t][h].x[R][d4];
+            *(float4 *)&sm.xk[L + t][d4] = *(const float4 *)&in[t0 + t][h].x[R][d4];
         }
-    }
-    if (tid < len) sm.a[tid] = av;
-    if (tid < steps) sm.beta[tid] = bv;
-
-    if (tid < L) {
-        const int base = (tid * (tid - 1)) >> 1;
-        for (int j = 0; j < tid; ++j) sm.u.p1.pair_idx[base + j] = uint16_t((tid << 5) | j);
-    } else if (tid < L + B) {
-        const int t = tid - L;
-        const int base = 276 + ((3 * t * (t + 1)) >> 1);
-        for (int j = 0; j < (t + 1) * R; ++j) sm.u.p1.pair_idx[base + j] = uint16_t(((L + t) << 5) | j);
+    } else {
+        for (int i = tid; i < steps * (STATE / 4); i += 192) {
+            const int j = i >> 5, d4 = (i & 31) << 2;
+            *(float4 *)&sm.xk[j][d4] = *(const float4 *)&in[t0 + j / R][h].x[j % R][d4];
+        }
+        for (int i = tid; i < len * (STATE / 4); i += 192) {
+            const int t = i >> 5, d4 = (i & 31) << 2;
+            *(float4 *)&sm.xk[L + t][d4] = *(const float4 *)&in[t0 + t][h].x[R][d4];
+        }
     }
     __syncthreads();
 
     if (tid < len) {
-        float prod = 1.f;
-        for (int j = 0; j <= tid; ++j) prod *= sm.a[j];
-        f.prefix[tid] = sm.p[tid] = prod;
-    } else if (tid < 2 * len) {
-        const int t = tid - len;
-        float prod = 1.f;
-        for (int u = t + 1; u < len; ++u) prod *= sm.a[u];
-        sm.suf[t] = prod;
+        float pr = 1.f;
+        for (int j = 0; j <= tid; ++j) pr *= sm.a[j];
+        f.prefix[tid] = pr;
     }
-    {
-        const int d = tid >> 1, c4 = L + ((tid & 1) << 2);
-        float4 wv;
+    if (tid < STATE) {
+        *(float4 *)&f.wq[tid][L + 0] = make_float4(0 < len ? sm.xk[L+0][tid] : 0.f, 1 < len ? sm.xk[L+1][tid] : 0.f,
+                                                   2 < len ? sm.xk[L+2][tid] : 0.f, 3 < len ? sm.xk[L+3][tid] : 0.f);
+        *(float4 *)&f.wq[tid][L + 4] = make_float4(4 < len ? sm.xk[L+4][tid] : 0.f, 5 < len ? sm.xk[L+5][tid] : 0.f,
+                                                   6 < len ? sm.xk[L+6][tid] : 0.f, 7 < len ? sm.xk[L+7][tid] : 0.f);
+    }
+
+    auto prod_range = [&](int lo, int hi) {
+        float pr = 1.f;
+        for (int k = lo; k <= hi; ++k) pr *= sm.a[k];
+        return pr;
+    };
+
+    if (len == B) {
         #pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            const int t = (c4 - L) + k;
-            (&wv.x)[k] = (t < len) ? sm.u.p1.q[t][d] : 0.f;
+        for (int it = 0; it < 4; ++it) {
+            const int i = tid + it * 192;
+            const int j = i >> 5, d4 = (i & 31) << 2;
+            const float pr = prod_range(j / R + 1, B - 1);
+            const float4 xv = *(const float4 *)&sm.xk[j][d4];
+            *(float4 *)&f.kt[j][d4] = make_float4(xv.x * pr, xv.y * pr, xv.z * pr, xv.w * pr);
         }
-        *(float4 *)&f.wq[d][c4] = wv;
-    }
-    __syncthreads();
-
-    for (int i = tid; i < steps * (STATE / 4); i += 256) {
-        const int j = i >> 5, d4 = (i & 31) << 2;
-        const float pr = sm.suf[j / R];
-        const float4 xv = *(const float4 *)&sm.xk[j][d4];
-        *(float4 *)&f.kt[j][d4] = make_float4(xv.x * pr, xv.y * pr, xv.z * pr, xv.w * pr);
-    }
-
-    for (int pi = tid; pi < 384; pi += 256) {
-        const uint16_t code = sm.u.p1.pair_idx[pi];
-        const int r = code >> 5, j = code & 31;
-        const bool query = r >= L;
-        const int t = query ? (r - L) : (r / R);
-        if (t >= len) continue;
-        const float * v = query ? sm.u.p1.q[t] : sm.xk[r];
-        const float * xj = sm.xk[j];
-        float prod = 1.f;
-        for (int k = j / R + 1; k <= t; ++k) prod *= sm.a[k];
-        float d0 = 0.f, d1 = 0.f;
-        #pragma unroll 1
-        for (int d = 0; d < STATE; d += 4) {
-            const float4 vv = *(const float4 *)(v + d);
-            const float4 xx = *(const float4 *)(xj + d);
-            d0 = fmaf(vv.x, xx.x, d0);
-            d1 = fmaf(vv.y, xx.y, d1);
-            d0 = fmaf(vv.z, xx.z, d0);
-            d1 = fmaf(vv.w, xx.w, d1);
+    } else {
+        for (int i = tid; i < steps * (STATE / 4); i += 192) {
+            const int j = i >> 5, d4 = (i & 31) << 2;
+            const float pr = prod_range(j / R + 1, len - 1);
+            const float4 xv = *(const float4 *)&sm.xk[j][d4];
+            *(float4 *)&f.kt[j][d4] = make_float4(xv.x * pr, xv.y * pr, xv.z * pr, xv.w * pr);
         }
-        const float g = (d0 + d1) * prod;
-        if (query) f.qk[j][t] = g;
-        else sm.lower[r][j] = -sm.beta[r] * g;
+    }
+
+    const uint32_t code = GDP_PAIR_TABLE.entry[tid];
+    const int r0 = code & 0xff, j0 = (code >> 8) & 0xff;
+    const int r1 = (code >> 16) & 0xff, j1 = (code >> 24) & 0xff;
+    if (tid < 184) {
+        const bool q0 = r0 >= L;
+        const int t0_ = q0 ? (r0 - L) : (r0 / R);
+        if (t0_ < len) {
+            const float * v = sm.xk[r0];
+            const float * xa = sm.xk[j0];
+            const float * xb = sm.xk[j1];
+            float a0 = 0.f, a1 = 0.f, b0 = 0.f, b1 = 0.f;
+            #pragma unroll 4
+            for (int d = 0; d < STATE; d += 4) {
+                const float4 vv = *(const float4 *)(v + d);
+                const float4 x0 = *(const float4 *)(xa + d);
+                const float4 x1 = *(const float4 *)(xb + d);
+                a0 = fmaf(vv.x, x0.x, a0); a1 = fmaf(vv.y, x0.y, a1);
+                a0 = fmaf(vv.z, x0.z, a0); a1 = fmaf(vv.w, x0.w, a1);
+                b0 = fmaf(vv.x, x1.x, b0); b1 = fmaf(vv.y, x1.y, b1);
+                b0 = fmaf(vv.z, x1.z, b0); b1 = fmaf(vv.w, x1.w, b1);
+            }
+            const float g0 = (a0 + a1) * prod_range(j0 / R + 1, t0_);
+            const float g1 = (b0 + b1) * prod_range(j1 / R + 1, t0_);
+            if (q0) { f.qk[j0][t0_] = g0; f.qk[j1][t0_] = g1; }
+            else {
+                const float nb = -sm.beta[r0];
+                sm.lower[r0][j0] = nb * g0;
+                sm.lower[r0][j1] = nb * g1;
+            }
+        }
+    } else {
+        auto do_one = [&](int r, int j) {
+            const bool q = r >= L;
+            const int t = q ? (r - L) : (r / R);
+            if (t >= len) return;
+            const float * v = sm.xk[r];
+            const float * xj = sm.xk[j];
+            float d0 = 0.f, d1 = 0.f;
+            #pragma unroll 4
+            for (int d = 0; d < STATE; d += 4) {
+                const float4 vv = *(const float4 *)(v + d);
+                const float4 xx = *(const float4 *)(xj + d);
+                d0 = fmaf(vv.x, xx.x, d0); d1 = fmaf(vv.y, xx.y, d1);
+                d0 = fmaf(vv.z, xx.z, d0); d1 = fmaf(vv.w, xx.w, d1);
+            }
+            const float g = (d0 + d1) * prod_range(j / R + 1, t);
+            if (q) f.qk[j][t] = g;
+            else sm.lower[r][j] = -sm.beta[r] * g;
+        };
+        do_one(r0, j0);
+        do_one(r1, j1);
+    }
+
+    float z[L];
+    if (tid < STATE) {
+        float pr = 1.f;
+        #pragma unroll
+        for (int t = 0; t < B; ++t) {
+            pr = (t < len) ? (pr * sm.a[t]) : 0.f;
+            #pragma unroll
+            for (int r = 0; r < R; ++r) {
+                const int i = t * R + r;
+                z[i] = (t < len) ? ((sm.beta[i] * pr) * sm.xk[i][tid]) : 0.f;
+            }
+        }
     }
     __syncthreads();
 
     if (len == B) {
-        const int j0 = tid >> 4, d0 = (tid & 15) << 2;
-        const float4 v0 = *(const float4 *)&in[t0 + j0 / R][h].v[j0 % R][d0];
-        const int idx1 = (tid < 128) ? (tid + 256) : tid;
-        const int j1 = idx1 >> 4, d1 = (idx1 & 15) << 2;
-        const float4 v1 = *(const float4 *)&in[t0 + j1 / R][h].v[j1 % R][d1];
-        *(float4 *)&sm.u.xv[j0][d0] = v0;
-        if (tid < 128) *(float4 *)&sm.u.xv[j1][d1] = v1;
+        const int i0 = tid, i1 = tid + 192;
+        const float4 pv0 = *(const float4 *)&in[t0 + (i0 >> 4) / R][h].v[(i0 >> 4) % R][(i0 & 15) << 2];
+        const float4 pv1 = *(const float4 *)&in[t0 + (i1 >> 4) / R][h].v[(i1 >> 4) % R][(i1 & 15) << 2];
+        *(float4 *)&sm.xk[i0 >> 4][(i0 & 15) << 2] = pv0;
+        *(float4 *)&sm.xk[i1 >> 4][(i1 & 15) << 2] = pv1;
     } else {
-        for (int i = tid; i < steps * (V / 4); i += 256) {
+        for (int i = tid; i < steps * (V / 4); i += 192) {
             const int j = i >> 4, d4 = (i & 15) << 2;
-            *(float4 *)&sm.u.xv[j][d4] = *(const float4 *)&in[t0 + j / R][h].v[j % R][d4];
+            *(float4 *)&sm.xk[j][d4] = *(const float4 *)&in[t0 + j / R][h].v[j % R][d4];
         }
     }
     __syncthreads();
+
+    if (tid >= STATE) {
+        const int vc = tid - STATE;
+        #pragma unroll
+        for (int i = 0; i < L; ++i)
+            z[i] = (i < steps) ? (sm.beta[i] * sm.xk[i][vc]) : 0.f;
+    }
+
+    #pragma unroll
+    for (int i = 1; i < L; ++i) {
+        if (len == B || i < steps) {
+            float acc = z[i];
+            #pragma unroll
+            for (int j = 0; j < (i & ~3); j += 4) {
+                const float4 lw = *(const float4 *)&sm.lower[i][j];
+                acc = fmaf(lw.x, z[j + 0], acc);
+                acc = fmaf(lw.y, z[j + 1], acc);
+                acc = fmaf(lw.z, z[j + 2], acc);
+                acc = fmaf(lw.w, z[j + 3], acc);
+            }
+            #pragma unroll
+            for (int j = (i & ~3); j < i; ++j)
+                acc = fmaf(sm.lower[i][j], z[j], acc);
+            z[i] = acc;
+        }
+    }
 
     if (tid < STATE) {
-        for (int i = 0; i < steps; ++i) {
-            float z = (sm.beta[i] * sm.p[i / R]) * sm.xk[i][tid];
-            #pragma unroll 4
-            for (int j = 0; j < i; ++j) z = fmaf(sm.lower[i][j], sm.xk[j][tid], z);
-            sm.xk[i][tid] = z;
-        }
-    } else if (tid < STATE + V) {
-        const int vc = tid - STATE;
-        for (int i = 0; i < steps; ++i) {
-            float z = sm.beta[i] * sm.u.xv[i][vc];
-            #pragma unroll 4
-            for (int j = 0; j < i; ++j) z = fmaf(sm.lower[i][j], sm.u.xv[j][vc], z);
-            sm.u.xv[i][vc] = z;
-        }
-    }
-    __syncthreads();
-
-    for (int i = tid; i < V * (L / 4); i += 256) {
-        const int vc = i / 6, s4 = (i % 6) << 2;
-        if (s4 + 3 < steps) {
-            *(float4 *)&f.u[vc][s4] = make_float4(sm.u.xv[s4+0][vc], sm.u.xv[s4+1][vc],
-                                                  sm.u.xv[s4+2][vc], sm.u.xv[s4+3][vc]);
-        } else {
-            for (int k = 0; k < 4 && s4 + k < steps; ++k) f.u[vc][s4 + k] = sm.u.xv[s4 + k][vc];
-        }
-    }
-    for (int i = tid; i < STATE * (L / 4); i += 256) {
-        const int d = i / 6, c4 = (i % 6) << 2;
-        float4 wv;
         #pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            const int col = c4 + k;
-            (&wv.x)[k] = (col < steps) ? sm.xk[col][d] : 0.f;
+        for (int c = 0; c < L; c += 4)
+            *(float4 *)&f.wq[tid][c] = make_float4(z[c], z[c+1], z[c+2], z[c+3]);
+    } else {
+        const int vc = tid - STATE;
+        #pragma unroll
+        for (int c = 0; c < L; c += 4) {
+            if (len == B || c + 3 < steps) {
+                *(float4 *)&f.u[vc][c] = make_float4(z[c], z[c+1], z[c+2], z[c+3]);
+            } else {
+                if (c + 0 < steps) f.u[vc][c + 0] = z[c + 0];
+                if (c + 1 < steps) f.u[vc][c + 1] = z[c + 1];
+                if (c + 2 < steps) f.u[vc][c + 2] = z[c + 2];
+            }
         }
-        *(float4 *)&f.wq[d][c4] = wv;
     }
 }
 
@@ -604,7 +669,7 @@ inline void fast_gdp(engine_card & k, const ref_layer & l, const hparams & hp, i
         gdp_controls<<<(m*HEADS+255)/256, 256>>>(k.rows, m, l.dt, l.a, hp.ssm_decay_min, k.gdp_rows+skip);
     }
     if (!n) return;
-    gdp_prepare<WY><<<dim3(HEADS, (n+WY-1)/WY), 256>>>(k.gdp_rows, n, k.wy);
+    gdp_prepare<WY><<<dim3(HEADS, (n+WY-1)/WY), 192>>>(k.gdp_rows, n, k.wy);
     gdp_scan<WY><<<dim3(V/16, HEADS), 512>>>(
         k.wy, n, skip, last, l.state, k.rows, stage ? k.final_state[slot] : nullptr,
         mid >= 0 ? (skip+mid)/WY : -1, mid >= 0 ? k.mid_state[slot] : nullptr);
