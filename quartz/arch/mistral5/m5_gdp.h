@@ -5,14 +5,34 @@
 static_assert(order::gdp_prefill == order::kind::wy_f32);
 static_assert(STATE == 128 && V == 64 && R == 3 && CONV == 4);
 
-__device__ inline float gdp_silu(float v) { return v / (1.f + ref_vec_exp(-v)); }
+// Bit-exact fast SiLU (v / (1 + ref_vec_exp(-v))): 4-instruction rcp+FMA div on
+// [-86, 18) \ {0}, identity for v >= 18 or v == 0; verified 0-diff over all 2^32 floats.
+__device__ __forceinline__ float gdp_silu(float v) {
+    if (v >= -86.f) {
+        if (v >= 18.f || v == 0.f) return v;
+        const float x = -v;
+        const float z = fmaf(x, 0x1.715476p+0f, 0x1.8p23f);
+        const float n = z - 0x1.8p23f;
+        const float b = fmaf(-n, 0x1.7f7d1cp-20f, fmaf(-n, 0x1.62e4p-1f, x));
+        const float u = b * b;
+        const float high = fmaf(0x1.0e4020p-7f, b, 0x1.573e2ep-5f);
+        const float low = fmaf(0x1.555e66p-3f, b, 0x1.fffdb6p-2f);
+        const float j = fmaf(fmaf(high, u, low), u, 0x1.ffffecp-1f * b);
+        const float k = __uint_as_float((__float_as_uint(z) << 23) + 0x3f800000u);
+        const float d = 1.f + fmaf(j, k, k);
+        const float i = __builtin_amdgcn_rcpf(d);
+        const float q = v * i;
+        return fmaf(fmaf(-d, q, v), i, q);
+    }
+    return v / (1.f + ref_vec_exp(-v));
+}
 
 using gdp_v4f = float __attribute__((ext_vector_type(4)));
 using gdp_v2f = float __attribute__((ext_vector_type(2)));
 
 // All rows read the old history. A separate launch advances it once after
 // the last convolution reader. Batched BT=16 tokens per 256-thread WG with
-// union LDS (11.8 KB, 5 WG/CU, 0 scratch) and exact FP64 c=0..127 RMS sum.
+// bank-conflict-free union LDS (12.2 KB, 5 WG/CU, 0 scratch) and exact FP64 c=0..127 RMS sum.
 __global__ void __launch_bounds__(256, 4)
 gdp_conv(const activations * __restrict__ rows, const float * __restrict__ history,
          const float * __restrict__ weight, gdp_input (* __restrict__ out)[HEADS], int m) {
@@ -26,15 +46,15 @@ gdp_conv(const activations * __restrict__ rows, const float * __restrict__ histo
     const int tid = threadIdx.x;
 
     __shared__ union {
-        float qkv[BT + CONV - 1][STATE];
-        float sq[BT][STATE + 1];
+        float qkv[BT + CONV - 1][STATE + 4];
+        float sq[BT][STATE + 4];
     } sm;
-    __shared__ float s_w[STATE][CONV];
+    __shared__ float s_w[CONV][STATE + 4];
     __shared__ float s_scale[BT];
 
     if (tid < dim) {
         const float4 w4 = *(const float4 *)(weight + (offset + tid) * CONV);
-        s_w[tid][0] = w4.x; s_w[tid][1] = w4.y; s_w[tid][2] = w4.z; s_w[tid][3] = w4.w;
+        s_w[0][tid] = w4.x; s_w[1][tid] = w4.y; s_w[2][tid] = w4.z; s_w[3][tid] = w4.w;
     }
     const int len = min(BT, m - t0);
     const int n_rows = len + (CONV - 1);
@@ -53,16 +73,15 @@ gdp_conv(const activations * __restrict__ rows, const float * __restrict__ histo
     const int lt = tid >> 4, c4_0 = (tid & 15) << 2;
     if (value) {
         if (lt < len) {
-            float4 zv;
+            float4 a = make_float4(0.f, 0.f, 0.f, 0.f);
             #pragma unroll
-            for (int k = 0; k < 4; ++k) {
-                const int c = c4_0 + k;
-                float a = 0.f;
-                #pragma unroll
-                for (int l = 0; l < CONV; ++l) a += sm.qkv[lt + l][c] * s_w[c][l];
-                (&zv.x)[k] = gdp_silu(a);
+            for (int l = 0; l < CONV; ++l) {
+                const float4 q = *(const float4 *)&sm.qkv[lt + l][c4_0];
+                const float4 w = *(const float4 *)&s_w[l][c4_0];
+                a.x += q.x * w.x; a.y += q.y * w.y; a.z += q.z * w.z; a.w += q.w * w.w;
             }
-            *(float4 *)&out[t0 + lt][h].v[r - R - 1][c4_0] = zv;
+            *(float4 *)&out[t0 + lt][h].v[r - R - 1][c4_0] = make_float4(
+                gdp_silu(a.x), gdp_silu(a.y), gdp_silu(a.z), gdp_silu(a.w));
         }
         return;
     }
@@ -70,14 +89,14 @@ gdp_conv(const activations * __restrict__ rows, const float * __restrict__ histo
     float4 z0, z1;
     if (lt < len) {
         auto comp4 = [&](int c4, float4 & zv) {
+            float4 a = make_float4(0.f, 0.f, 0.f, 0.f);
             #pragma unroll
-            for (int k = 0; k < 4; ++k) {
-                const int c = c4 + k;
-                float a = 0.f;
-                #pragma unroll
-                for (int l = 0; l < CONV; ++l) a += sm.qkv[lt + l][c] * s_w[c][l];
-                (&zv.x)[k] = gdp_silu(a);
+            for (int l = 0; l < CONV; ++l) {
+                const float4 q = *(const float4 *)&sm.qkv[lt + l][c4];
+                const float4 w = *(const float4 *)&s_w[l][c4];
+                a.x += q.x * w.x; a.y += q.y * w.y; a.z += q.z * w.z; a.w += q.w * w.w;
             }
+            zv = make_float4(gdp_silu(a.x), gdp_silu(a.y), gdp_silu(a.z), gdp_silu(a.w));
         };
         comp4(c4_0, z0);
         comp4(c4_0 + 64, z1);
