@@ -355,16 +355,86 @@ index_weight_gemm(const float * __restrict__ w, const float * __restrict__ x,
     }
 }
 
+// Software-pipelined 4x8 outer product over 4 ks steps of BK=128 with STRIDE=144
+// (0% LDS bank conflicts on ds_read2_b32, all immediate offsets <= 240 -> 0 v_add_u32,
+// 12 scratch VGPRs v52..v63 -> 64 VGPR total, 0 scratch, 0 spills).
+__device__ __forceinline__ void router_ks4_pipe(
+    float (&s)[4][8], unsigned aa0, unsigned aa2, unsigned ab0, unsigned ab2, unsigned ab4, unsigned ab6) {
+    #define RG_FMA4(a0,a1,a2,a3, c0,c1,c2,c3, b) \
+        "v_fmac_f32 %[" #c0 "], " #a0 ", " #b "\n\t" \
+        "v_fmac_f32 %[" #c1 "], " #a1 ", " #b "\n\t" \
+        "v_fmac_f32 %[" #c2 "], " #a2 ", " #b "\n\t" \
+        "v_fmac_f32 %[" #c3 "], " #a3 ", " #b "\n\t"
+
+    #define RG_KS_MID(a0,a1,a2,a3, na0,na1,na2,na3, o0,o1, no0,no1) \
+        "s_waitcnt lgkmcnt(1)\n\t" \
+        RG_FMA4(a0,a1,a2,a3, s00,s10,s20,s30, v60) \
+        RG_FMA4(a0,a1,a2,a3, s01,s11,s21,s31, v61) \
+        "ds_read2_b32 v[60:61], %[ab4] offset0:" #o0 " offset1:" #o1 "\n\t" \
+        "s_waitcnt lgkmcnt(1)\n\t" \
+        RG_FMA4(a0,a1,a2,a3, s02,s12,s22,s32, v62) \
+        RG_FMA4(a0,a1,a2,a3, s03,s13,s23,s33, v63) \
+        "ds_read2_b32 v[62:63], %[ab6] offset0:" #o0 " offset1:" #o1 "\n\t" \
+        "ds_read2_b32 v[" #na0 ":" #na1 "], %[aa0] offset0:" #no0 " offset1:" #no1 "\n\t" \
+        "ds_read2_b32 v[" #na2 ":" #na3 "], %[aa2] offset0:" #no0 " offset1:" #no1 "\n\t" \
+        "s_waitcnt lgkmcnt(3)\n\t" \
+        RG_FMA4(a0,a1,a2,a3, s04,s14,s24,s34, v60) \
+        RG_FMA4(a0,a1,a2,a3, s05,s15,s25,s35, v61) \
+        "ds_read2_b32 v[60:61], %[ab0] offset0:" #no0 " offset1:" #no1 "\n\t" \
+        "s_waitcnt lgkmcnt(3)\n\t" \
+        RG_FMA4(a0,a1,a2,a3, s06,s16,s26,s36, v62) \
+        RG_FMA4(a0,a1,a2,a3, s07,s17,s27,s37, v63) \
+        "ds_read2_b32 v[62:63], %[ab2] offset0:" #no0 " offset1:" #no1 "\n\t"
+
+    asm volatile(
+        "ds_read2_b32 v[52:53], %[aa0] offset0:0 offset1:144\n\t"
+        "ds_read2_b32 v[54:55], %[aa2] offset0:0 offset1:144\n\t"
+        "ds_read2_b32 v[60:61], %[ab0] offset0:0 offset1:144\n\t"
+        "ds_read2_b32 v[62:63], %[ab2] offset0:0 offset1:144\n\t"
+        RG_KS_MID(v52,v53,v54,v55, 56,57,58,59,  0,144, 32,176)
+        RG_KS_MID(v56,v57,v58,v59, 52,53,54,55, 32,176, 64,208)
+        RG_KS_MID(v52,v53,v54,v55, 56,57,58,59, 64,208, 96,240)
+        "s_waitcnt lgkmcnt(1)\n\t"
+        RG_FMA4(v56,v57,v58,v59, s00,s10,s20,s30, v60)
+        RG_FMA4(v56,v57,v58,v59, s01,s11,s21,s31, v61)
+        "ds_read2_b32 v[60:61], %[ab4] offset0:96 offset1:240\n\t"
+        "s_waitcnt lgkmcnt(1)\n\t"
+        RG_FMA4(v56,v57,v58,v59, s02,s12,s22,s32, v62)
+        RG_FMA4(v56,v57,v58,v59, s03,s13,s23,s33, v63)
+        "ds_read2_b32 v[62:63], %[ab6] offset0:96 offset1:240\n\t"
+        "s_waitcnt lgkmcnt(1)\n\t"
+        RG_FMA4(v56,v57,v58,v59, s04,s14,s24,s34, v60)
+        RG_FMA4(v56,v57,v58,v59, s05,s15,s25,s35, v61)
+        "s_waitcnt lgkmcnt(0)\n\t"
+        RG_FMA4(v56,v57,v58,v59, s06,s16,s26,s36, v62)
+        RG_FMA4(v56,v57,v58,v59, s07,s17,s27,s37, v63)
+        : [s00]"+v"(s[0][0]), [s01]"+v"(s[0][1]), [s02]"+v"(s[0][2]), [s03]"+v"(s[0][3]),
+          [s04]"+v"(s[0][4]), [s05]"+v"(s[0][5]), [s06]"+v"(s[0][6]), [s07]"+v"(s[0][7]),
+          [s10]"+v"(s[1][0]), [s11]"+v"(s[1][1]), [s12]"+v"(s[1][2]), [s13]"+v"(s[1][3]),
+          [s14]"+v"(s[1][4]), [s15]"+v"(s[1][5]), [s16]"+v"(s[1][6]), [s17]"+v"(s[1][7]),
+          [s20]"+v"(s[2][0]), [s21]"+v"(s[2][1]), [s22]"+v"(s[2][2]), [s23]"+v"(s[2][3]),
+          [s24]"+v"(s[2][4]), [s25]"+v"(s[2][5]), [s26]"+v"(s[2][6]), [s27]"+v"(s[2][7]),
+          [s30]"+v"(s[3][0]), [s31]"+v"(s[3][1]), [s32]"+v"(s[3][2]), [s33]"+v"(s[3][3]),
+          [s34]"+v"(s[3][4]), [s35]"+v"(s[3][5]), [s36]"+v"(s[3][6]), [s37]"+v"(s[3][7])
+        : [aa0]"v"(aa0), [aa2]"v"(aa2), [ab0]"v"(ab0), [ab2]"v"(ab2), [ab4]"v"(ab4), [ab6]"v"(ab6)
+        : "v52","v53","v54","v55","v56","v57","v58","v59","v60","v61","v62","v63"
+    );
+    #undef RG_KS_MID
+    #undef RG_FMA4
+}
+
 // 32x32 FP32 router tile, 1024 threads (16 waves = 32 sub-waves of 32 lanes,
 // 4x8 output microtile per sub-wave). Raw buffer loads stage 32x128 X and W
-// chunks into 32 KB LDS (2x fewer barriers, 2x MLP, 63 VGPR -> 4 W/S); each
-// dot preserves R1's stride-32 FMA chains and ref_f32_dot_sum's 16,8,4,1,2 tree.
+// chunks into 36 KB bank-conflict-free LDS (STRIDE=144, 64 VGPR -> 4 W/S,
+// 0 scratch/spills); each dot preserves R1's stride-32 FMA chains and
+// ref_f32_dot_sum's 16,8,4,1,2 tree.
 __global__ void __launch_bounds__(1024, 1)
 router_gemm(const uint16_t * __restrict__ w, const float * __restrict__ x, float * __restrict__ y, int m) {
     static_assert(order::cpu<order::router_dot>);
     static_assert(NE % 32 == 0 && D % 128 == 0);
-    constexpr int BK = 128, GG = 4;
-    __shared__ float sBuf[2][32][BK]; // 0 = X, 1 = W (32 KB -> 1 WG/CU = 16 waves/CU)
+    constexpr int BK = 128, STRIDE = 144, GG = 4;
+    __shared__ alignas(16) float sA[32][STRIDE];
+    __shared__ alignas(16) float sB[32][STRIDE];
 
     const int tid = threadIdx.x;
     __builtin_assume((unsigned)tid < 1024);
@@ -390,69 +460,51 @@ router_gemm(const uint16_t * __restrict__ w, const float * __restrict__ x, float
     const uint32_t nbytes = load_w ? uint32_t(32 * D * 2)
                                    : uint32_t(min(32, max(0, m - m0)) * LD * 4);
     const auto rsrc = m5_buf_rsrc(base, nbytes);
-    const unsigned voff0 = load_w ? (unsigned(lr * D + lc4) * 2u)
-                                  : (x_ok ? (unsigned(lr * LD + lc4) * 4u) : 0xffffffffu);
-    const unsigned voff1 = load_w ? (unsigned(lr * D + lc4 + 64) * 2u)
-                                  : (x_ok ? (unsigned(lr * LD + lc4 + 64) * 4u) : 0xffffffffu);
+    const unsigned voff = load_w ? (unsigned(lr * D + lc4) * 2u)
+                                 : (x_ok ? (unsigned(lr * LD + lc4) * 4u) : 0xffffffffu);
+    const unsigned step64 = load_w ? 128u : 256u;
 
     using u32x4 = unsigned int __attribute__((ext_vector_type(4)));
     using u32x2 = unsigned int __attribute__((ext_vector_type(2)));
     u32x4 pv0{}, pv1{};
-    if (load_w) {
-        const u32x2 w0 = __builtin_amdgcn_raw_buffer_load_b64(rsrc, voff0, 0u, 0);
-        const u32x2 w1 = __builtin_amdgcn_raw_buffer_load_b64(rsrc, voff1, 0u, 0);
-        pv0[0] = w0[0]; pv0[1] = w0[1];
-        pv1[0] = w1[0]; pv1[1] = w1[1];
-    } else {
-        pv0 = __builtin_amdgcn_raw_buffer_load_b128(rsrc, voff0, 0u, 0);
-        pv1 = __builtin_amdgcn_raw_buffer_load_b128(rsrc, voff1, 0u, 0);
-    }
-
-    float sum[4][8] = {};
-    auto compute = [&]() {
-        #pragma unroll
-        for (int ks = 0; ks < BK; ks += 32) {
-            float a[4];
-            #pragma unroll
-            for (int j = 0; j < 4; ++j) a[j] = sBuf[0][tm0 + j][ks + lane];
-            float b_cur = sBuf[1][tn0][ks + lane];
-            #pragma unroll
-            for (int l = 0; l < 8; ++l) {
-                float b_next;
-                if (l + 1 < 8) b_next = sBuf[1][tn0 + l + 1][ks + lane];
-                #pragma unroll
-                for (int j = 0; j < 4; ++j) sum[j][l] = fmaf(a[j], b_cur, sum[j][l]);
-                if (l + 1 < 8) b_cur = b_next;
-            }
+    auto prefetch = [&](unsigned k0) {
+        if (load_w) {
+            const unsigned soff = k0 * 2u;
+            const u32x2 w0 = __builtin_amdgcn_raw_buffer_load_b64(rsrc, voff, soff, 0);
+            const u32x2 w1 = __builtin_amdgcn_raw_buffer_load_b64(rsrc, voff, soff + step64, 0);
+            pv0[0] = w0[0]; pv0[1] = w0[1];
+            pv1[0] = w1[0]; pv1[1] = w1[1];
+        } else {
+            const unsigned soff = k0 * 4u;
+            pv0 = __builtin_amdgcn_raw_buffer_load_b128(rsrc, voff, soff, 0);
+            pv1 = __builtin_amdgcn_raw_buffer_load_b128(rsrc, voff, soff + step64, 0);
         }
     };
+    prefetch(0u);
+
+    const unsigned aa0 = (unsigned)(uintptr_t)&sA[tm0][lane];
+    const unsigned aa2 = (unsigned)(uintptr_t)&sA[tm0 + 2][lane];
+    const unsigned ab0 = (unsigned)(uintptr_t)&sB[tn0][lane];
+    const unsigned ab2 = (unsigned)(uintptr_t)&sB[tn0 + 2][lane];
+    const unsigned ab4 = (unsigned)(uintptr_t)&sB[tn0 + 4][lane];
+    const unsigned ab6 = (unsigned)(uintptr_t)&sB[tn0 + 6][lane];
+    float sum[4][8] = {};
 
     #pragma unroll 1
     for (int k0 = 0; k0 < D; k0 += BK) {
         if (load_w) {
-            pv0[3] = pv0[1] & 0xffff0000u; pv0[2] = (pv0[1] & 0xffffu) << 16;
-            pv0[1] = pv0[0] & 0xffff0000u; pv0[0] = (pv0[0] & 0xffffu) << 16;
-            pv1[3] = pv1[1] & 0xffff0000u; pv1[2] = (pv1[1] & 0xffffu) << 16;
-            pv1[1] = pv1[0] & 0xffff0000u; pv1[0] = (pv1[0] & 0xffffu) << 16;
+            const u32x4 t0{(pv0[0] & 0xffffu) << 16, pv0[0] & 0xffff0000u, (pv0[1] & 0xffffu) << 16, pv0[1] & 0xffff0000u};
+            const u32x4 t1{(pv1[0] & 0xffffu) << 16, pv1[0] & 0xffff0000u, (pv1[1] & 0xffffu) << 16, pv1[1] & 0xffff0000u};
+            *(u32x4 *)&sB[lr][lc4] = t0;
+            *(u32x4 *)&sB[lr][lc4 + 64] = t1;
+        } else {
+            *(u32x4 *)&sA[lr][lc4] = pv0;
+            *(u32x4 *)&sA[lr][lc4 + 64] = pv1;
         }
-        *(u32x4 *)&sBuf[load_w][lr][lc4] = pv0;
-        *(u32x4 *)&sBuf[load_w][lr][lc4 + 64] = pv1;
         __syncthreads();
-        if (k0 + BK < D) {
-            if (load_w) {
-                const unsigned soff = unsigned(k0 + BK) * 2u;
-                const u32x2 w0 = __builtin_amdgcn_raw_buffer_load_b64(rsrc, voff0, soff, 0);
-                const u32x2 w1 = __builtin_amdgcn_raw_buffer_load_b64(rsrc, voff1, soff, 0);
-                pv0[0] = w0[0]; pv0[1] = w0[1];
-                pv1[0] = w1[0]; pv1[1] = w1[1];
-            } else {
-                const unsigned soff = unsigned(k0 + BK) * 4u;
-                pv0 = __builtin_amdgcn_raw_buffer_load_b128(rsrc, voff0, soff, 0);
-                pv1 = __builtin_amdgcn_raw_buffer_load_b128(rsrc, voff1, soff, 0);
-            }
-        }
-        compute();
-        __syncthreads();
+        if (k0 + BK < D) prefetch(unsigned(k0 + BK));
+        router_ks4_pipe(sum, aa0, aa2, ab0, ab2, ab4, ab6);
+        __builtin_amdgcn_s_barrier();
     }
 
     #pragma unroll
