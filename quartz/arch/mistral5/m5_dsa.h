@@ -161,14 +161,27 @@ dsa_index_fast(ref_kv cache, const activations * __restrict__ rows, int start, i
         const float4 iw = *(const float4 *)rows[t].index_weight;
         const float w[4] = {iw.x, iw.y, iw.z, iw.w};
         #pragma unroll
-        for (int in = 0; in < TN; ++in) {
-            // Same two groups of four adjacent keys as the LDS reads.
-            const int p = base + tn*4 + (in & 3) + (in >> 2)*64;
-            if (p <= start + t) {
+        for (int g = 0; g < TN / 4; ++g) {
+            const int p = base + tn*4 + g*64;
+            if (p > start + t) continue;
+            using f32x4 = float __attribute__((ext_vector_type(4)));
+            f32x4 v;
+            float * dst = scores + size_t(t) * score_pitch + p;
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) {
                 float s = 0.f;
                 #pragma unroll
-                for (int h = 0; h < 4; ++h) s += fmaxf(acc[im][in][h], 0.f) * w[h];
-                scores[size_t(t) * score_pitch + p] = s + 0.f;
+                for (int h = 0; h < 4; ++h) s += fmaxf(acc[im][g*4+r][h], 0.f) * w[h];
+                v[r] = s + 0.f;
+            }
+            // An aligned pitch holds the last whole quad. Selection reads
+            // only the causal prefix, even if the final store crosses it.
+            if (!(score_pitch & 3)) {
+                *reinterpret_cast<f32x4 *>(dst) = v;
+            } else {
+                #pragma unroll
+                for (int r = 0; r < 4; ++r)
+                    if (p + r <= start + t) dst[r] = v[r];
             }
         }
     }

@@ -76,10 +76,19 @@ int main(int argc, char ** argv) {
         else dsa_index_fast<32,128,false><<<dim3((stride+127)/128, (m+31)/32), 256>>>(cache, rows, start, m, scores, pitch);
     };
     int cases = 0;
-    for (auto [start, m] : {std::pair{2048,120}, {2049,7}, {4095,33}, {8191,1}, {16384,128}, {32700,100}, {65470,65}, {65472,64}, {65537,64}, {98304,45}, {320000,64}}) {
+    for (auto [start, m] : {std::pair{2048,120}, {2049,7}, {2050,7}, {2051,7}, {4095,33}, {8191,1}, {16384,128}, {32700,100}, {65470,65}, {65472,64}, {65537,64}, {98304,45}, {320000,64}}) {
         if (start+m > CTX) continue;
         for (int pitch : {start+m, start+m+32}) {
+            // A vector store may fill masked positions but never cross the last row.
+            auto * guard = scores + size_t(m)*pitch;
+            HIP(hipMemset(guard, 0xa5, 16));
             scan(start, m, pitch);
+            unsigned tail[4];
+            HIP(hipMemcpy(tail, guard, sizeof(tail), hipMemcpyDeviceToHost));
+            for (unsigned u : tail) if (u != 0xa5a5a5a5u) {
+                fprintf(stderr, "score overrun at start=%d m=%d pitch=%d\n", start, m, pitch);
+                return 1;
+            }
             for (int t : {0, m/3, m/2, m-1}) {
                 const int n = start+t+1;
                 ref_prefill_index<<<(n+255)/256, 256>>>(cache, rows+t, n, ref);
