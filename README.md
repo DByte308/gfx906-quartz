@@ -142,7 +142,7 @@ The forward pass is described in [docs/architecture.md](docs/architecture.md#qwe
 <br>
 
 <details>
-<summary><b>NemoChonk-Nano-95B-A7B-Preview · Q8_0 + MXFP4</b></summary>
+<summary><picture><source media="(prefers-color-scheme: dark)" srcset="docs/images/models/nemochonk-nano-95b-a7b-dark.svg"><img src="docs/images/models/nemochonk-nano-95b-a7b-light.svg" alt="NemoChonk-Nano-95B-A7B · Q8_0 + MXFP4" height="25" align="middle"></picture></summary>
 
 <br>
 
@@ -154,19 +154,37 @@ The forward pass is described in [docs/architecture.md](docs/architecture.md#qwe
 |:---|:---|
 | **Speculative decode** | **MTP** is on by default (`QZ_M5_MTP=0` turns it off): the model's MTP block drafts one token per round and the target verifies it with the anchor in one 2-row pass that reads each weight once. Greedy output is bit-identical to plain decoding; sampling is keyed by seed and position (`QZ_M5_KEYED`), so a seeded request gives the same tokens with or without MTP |
 | **Persistent decode** | One kernel per card runs all 40 blocks and the head per token; the expert GEMVs use the Low2 MXFP4 layout |
-| **Batched prefill** | 2048-token chunks: int8 GEMMs for the dense weights, grouped MXFP4 expert GEMMs, a chunked delta-product scan for the 32 recurrent layers |
-| **Long context** | The 8 attention layers have one K/V head and an indexer: attention is dense up to 2048 keys, then over the 2048 the indexer selects. Each card stores the K/V rows of every other position. Default context 805,888 positions with MTP, 1,048,576 (the training length) without; the most that fits on two 32 GB cards is 867,328 / 1,048,576 |
+| **Batched prefill** | 4096-token chunks, or 2048 when the context needs the VRAM, as the default one does (`QZ_M5_CHUNK`): int8 GEMMs for the dense weights, grouped MXFP4 expert GEMMs, a chunked delta-product scan for the 32 recurrent layers |
+| **Long context** | The 8 attention layers have one K/V head and an indexer: attention is dense up to 2048 keys, then over the 2048 the indexer selects. Each card stores the K/V rows of every other position. Default context 805,888 positions with MTP, 1,048,576 (the training length) without; the most that fits on two 32 GB cards is 867,328 / 1,048,576 (787,456 with MTP and 4096-token chunks) |
 | **Prefix cache and sessions** | Recurrent-state checkpoints at chunk ends, message starts and answer ends in pinned host memory; K/V in 64-row pages; a displaced conversation parks and resumes exactly |
 | **Chat** | The GGUF's template, `[THINK]` reasoning (`reasoning_effort` low / high / max) and `[TOOL_CALLS]` tool calls |
 | **Not yet** | Images (the GGUF has no vision tensors), continuous batching. Four cards (`make tp4`) are checked on emulated cards only |
 
-On 2x MI50 at 110 W, one request:
+Speeds in one Pi coding session on 2x MI50 at 135 W (101 requests, sampled, MTP on, 4096-token
+chunks), by the context each request reached:
 
-| | MTP off | MTP on |
-|:---|---:|---:|
-| Prefill, cold 2,048 / 4,096 / 54,588 tokens | 2,236 / 2,126 / 1,882 tok/s | 1,925 / 1,809 / 1,567 tok/s |
-| Decode, short code prompt | 81 tok/s | 103 tok/s |
-| Decode after a 54,588-token prompt | 45 tok/s | 60 tok/s |
+| Context | Requests | Prefill | Decode |
+|:---|---:|---:|---:|
+| up to 50K | 5 | 2,510 tok/s | 177 tok/s |
+| 50K-100K | 5 | 2,373 tok/s | 174 tok/s |
+| 100K-150K | 8 | 2,259 tok/s | 171 tok/s |
+| 150K-200K | 9 | 2,109 tok/s | 169 tok/s |
+| 200K-250K | 8 | 2,032 tok/s | 165 tok/s |
+| 250K-300K | 15 | 1,896 tok/s | 167 tok/s |
+| 300K-350K | 12 | 1,841 tok/s | 162 tok/s |
+| 350K-400K | 16 | 1,749 tok/s | 160 tok/s |
+| 400K-450K | 23 | 1,633 tok/s | 158 tok/s |
+
+Each speed is total tokens over total time. Prefill counts only the tokens the prefix cache
+did not have, in requests with at least 512 of them.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/bench/nemochonk-nano-95b-a7b-dark.svg">
+  <img src="docs/images/bench/nemochonk-nano-95b-a7b-light.svg" alt="NemoChonk-Nano-95B-A7B on 2x MI50 at 135 W: prefill and decode speed of each request in a Pi session, up to 450K tokens of context" width="880">
+</picture>
+
+Cold prompts at 110 W: 2,190 tok/s at 2,048 tokens, 2,277 at 4,096 and 2,226 at 16,384
+([how it was measured](docs/mistral5/isa-round16.md)).
 
 The forward pass is described in [docs/mistral5.md](docs/mistral5.md).
 
