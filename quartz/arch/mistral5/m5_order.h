@@ -5,7 +5,7 @@
 #include "../../core/nc.h"
 
 namespace m5::order {
-enum class kind { llama_cpu, block32_fma, wy_f32, serial_fma, online_f32, lane32, lane64, tree_f64, flash_f16, dot2_f16, serial_dot2, tree32_f32, online_dot2 };
+enum class kind { llama_cpu, block32_fma, wy_f32, online_dot2, online_f32, lane32, lane64, tree_f64, flash_f16, dot2_f16, serial_dot2, tree32_f32 };
 
 // pf_gemm and pf_gemm_sm visit K in ascending 32-element blocks. Sum
 // each signed byte dot exactly, multiply the two widened half scales,
@@ -34,9 +34,8 @@ inline constexpr kind expert_down    = kind::lane64;
 // verification row use the same reductions as a standalone decode.
 inline constexpr kind mtp_eh = kind::lane64, mtp_dense = kind::lane64, mtp_head = kind::lane64;
 inline constexpr kind mtp_up = kind::lane32, mtp_down = kind::lane64;
-inline constexpr kind verify_dense = dense_decode;
 static_assert(mtp_eh == dense_decode && mtp_dense == dense_decode && mtp_head == dense_decode &&
-              mtp_up == expert_up && mtp_down == expert_down && verify_dense == dense_decode);
+              mtp_up == expert_up && mtp_down == expert_down);
 inline constexpr int lanes(kind k) { return k == kind::lane32 ? 32 : k == kind::lane64 ? 64 : 0; }
 // Decode HC, routed, and NextN RMS: round squares to FP32, sum in FP64
 // at stride 256, reduce XOR 32..1 per wave, then (0+2)+(1+3).

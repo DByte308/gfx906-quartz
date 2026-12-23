@@ -155,7 +155,7 @@ struct weights {
         std::vector<qz_load_target> targets;
         for (int c = 0; c < QZ_NC; ++c) targets.push_back({&cards[c], qz_dev_of(c), c});
         qz_mem_baseline(QZ_NC);
-        qz_mem_scope scope("mistral5");
+        qz_mem_scope scope("weights");
         if (!qz_load_weights(path, g, targets)) return false;  // loader rolls back on failure
         loaded = true;
         for (int c = 1; c < QZ_NC; ++c) {
@@ -192,7 +192,7 @@ struct weights {
 struct engine_card : buffers {
     int dev = -1, rank = -1;
     hipStream_t resident = nullptr; // alternate CUs for co-resident virtual cards
-    int cycle_blocks = 0, cycle_launches = 0;
+    int cycle_blocks = 0;
     activations * b = nullptr;  // selected chunk row
     exchange_row * x = nullptr;
     q8_matrix embedding{}, head{};
@@ -236,6 +236,7 @@ struct engine_card : buffers {
         on();
         visit(ctx, mtp, [&](auto & ptr, size_t count, const char * role, bool pooled) {
             const size_t bytes = count * sizeof(*ptr);
+            qz_mem_scope scope(strstr(role, "-f16") ? "kv" : "state");
             if (pooled) {
                 // The draft index fits in the last guarded weight chunk
                 // even above the usual direct-allocation cutoff.
@@ -243,7 +244,7 @@ struct engine_card : buffers {
                 qz_mem_add(ptr, bytes, role);
             } else M5_HIP(qz_dmalloc(&ptr, bytes, role));
         });
-        allocate_workspace(ctx, chunk, mtp, dev);
+        allocate_workspace(ctx, chunk, mtp);
         // Standalone R1 and pool-off sessions start with an identity map.
         std::vector<int> identity(page_count(ctx));
         for (int i = 0; i < (int)identity.size(); ++i) identity[i] = i;
@@ -378,9 +379,11 @@ struct engine {
             if (!strcmp(gguf_get_arr_str(g.ctx, tok, i), "[INST]")) { message_start = i; break; }
         // Use the effective mode for both weight placement and the context budget.
         mtp = draft && hp.has_mtp;
+        fprintf(stderr, "mistral5: %s: %s, %lld tensors in %d file(s), tokenizer pre %s, context %d trained\n", path,
+                hp.name.c_str(), (long long) gguf_get_n_tensors(g.ctx), (int) g.ctx->files.size(),
+                g.str("tokenizer.ggml.pre").c_str(), hp.ctx_train);
         if (!hp.has_mtp) fprintf(stderr, "mistral5: GGUF has no blk.40, running without MTP\n");
-        if (qz_ncard != QZ_NC || !qz_peer_enable())
-            throw std::runtime_error("card count must match the TP build and links must work");
+        if (qz_ncard != QZ_NC) throw std::runtime_error("card count must match the TP build");
         card_plan plans[QZ_NC];
         for (int c = 0; c < QZ_NC; ++c) {
             hooks(w.cards[c], hp, c, mtp);
@@ -390,13 +393,11 @@ struct engine {
                 plans[c].arena.direct += allocation_plan::charged(inbox_bytes);
         }
         chunk = chunk_limit = choose_chunk(plans, requested, hp.ctx_train, chunk);
-        capacity = preflight(plans, requested, hp.ctx_train, position_bytes(hp, mtp));
+        capacity = preflight(plans, requested, hp.ctx_train);
+        // After the free VRAM is read: the check opens queues that the plan already counts.
+        if (qz_link_check() || !qz_peer_enable()) throw std::runtime_error("the link between the cards does not work");
         if (!w.load(path, g)) throw std::runtime_error("cannot load weights");
-        fprintf(stderr, "mistral5: %s, TP%d, context=%d, MTP storage=%s\n",
-                hp.name.c_str(), QZ_NC, capacity, mtp ? "on" : "off");
-        fprintf(stderr, "mistral5: weights loaded in %.3f s, pinned host=%" PRId64 " bytes\n",
-                w.cards[0].load_seconds, w.cards[0].host_bytes);
-        qz_mem_scope scope("mistral5");
+        fprintf(stderr, "mistral5: weights loaded across %d cards in %.1f s\n", QZ_NC, w.cards[0].load_seconds);
         for (int c = 0; c < QZ_NC; ++c) {
             card[c].dev = qz_dev_of(c);
             card[c].rank = c;
@@ -404,14 +405,15 @@ struct engine {
             if (qz_virt > 1) M5_HIP(qz_card_stream(c, &card[c].resident));
             card[c].bind(hp, w.cards[c], capacity, chunk, mtp);
         }
-        link.init(card, std::min(capacity, chunk));
-        sync();
-        for (auto & k : card) {
-            k.on();
-            size_t avail, total;
-            M5_HIP(hipMemGetInfo(&avail, &total));
-            fprintf(stderr, "mistral5: card %d free after create=%zu bytes\n", k.rank, avail);
+        {
+            qz_mem_scope scope("exchange");
+            link.init(card, std::min(capacity, chunk));
         }
+        sync();
+        card[0].on();
+        size_t avail, total;
+        M5_HIP(hipMemGetInfo(&avail, &total));
+        fprintf(stderr, "mistral5: prefill buffers for %d-row chunks, card 0 has %.2f GB free\n", chunk, avail / 1e9);
         qz_mem_report(stderr, QZ_NC);
     }
 
@@ -422,7 +424,6 @@ struct engine {
         for (auto & k : card) {
             k.on();
             M5_HIP(hipMemset(k.control, 0, sizeof(cycle_control)*(mtp ? MTP_CONTROLS : 1)));
-            k.cycle_launches = 0;
             if (!restored) {
                 if (mtp) M5_HIP(hipMemset(k.mtp_hidden, 0, D*sizeof(float)));
                 M5_HIP(hipMemset(k.state, 0, GDP_LAYERS * sizeof(*k.state)));

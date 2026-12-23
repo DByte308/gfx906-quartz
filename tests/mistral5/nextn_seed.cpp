@@ -1,6 +1,6 @@
 /* TP2 NextN seed regression, from the worktree root:
    hipcc -O2 -std=c++17 -fno-strict-aliasing --offload-arch=gfx906 -Iquartz -Ithird_party/llama-unicode -Ithird_party \
-       tests/mistral5/nextn_seed.cpp quartz/loader.cpp -o build/nextn_seed
+       tests/mistral5/nextn_seed.cpp quartz/loader.cpp quartz/core/link.cpp -o build/nextn_seed
    With both MI50s idle and selected, run under the GPU lock with QZ_TP=2,
    QZ_DEVICES=0,1 and QZ_LINK=p2p or host: build/nextn_seed model.gguf
 */

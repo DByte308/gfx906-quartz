@@ -175,7 +175,6 @@ inline void engine_card::output(int rank, float eps) {
 struct ref_engine : engine {
     std::filesystem::path tap_dir;
     std::string prompt;
-    int checked_streams = 0, checked_argmax = 0, written = 0;
 
     // The one-row reference keeps its synchronization points but uses
     // the same write-only transport, including on a host link.
@@ -224,7 +223,6 @@ struct ref_engine : engine {
         out.write((const char *) values.data(), values.size() * sizeof(T));
         out.close();
         if (!out) throw std::runtime_error("cannot write " + file.string());
-        ++written;
     }
 
     bool traced(int row) const {
@@ -378,7 +376,6 @@ struct ref_engine : engine {
         for (int c = 1; c < QZ_NC; ++c)
             if (memcmp(choices, choices + c, sizeof(ref_choice)) || unsigned(choices[0].id) >= VOCAB)
                 throw std::runtime_error("invalid or unequal merged argmax");
-        ++checked_argmax;
         if (!tap_dir.empty() && row >= 0) {
             if (traced(row)) replicated(row, -1, "result_norm", [](auto & k) { return k.b->xn; }, D);
             std::vector<float> logits(VOCAB);
@@ -429,10 +426,7 @@ struct ref_engine : engine {
                 card[c].on();
                 M5_HIP(hipMemcpy(trace+(i*QZ_NC+c)*HC*D, card[c].b->streams, HC*D*sizeof(float), hipMemcpyDeviceToHost));
             }
-            if (!tap_dir.empty()) {
-                replicated(row, i, "l_out", [](auto & k) { return k.b->streams; }, HC * D);
-                ++checked_streams;
-            }
+            if (!tap_dir.empty()) replicated(row, i, "l_out", [](auto & k) { return k.b->streams; }, HC * D);
         }
         return head(row);
     }

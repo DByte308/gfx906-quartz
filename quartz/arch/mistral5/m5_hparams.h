@@ -10,17 +10,15 @@ constexpr int NE = 512, LATENT = 768, FF = 12288, FF_EXP = 4096;
 struct layer {
     int n_head_kv = 0, n_ff = 0, n_ff_exp = 0;
     bool recurrent() const { return n_head_kv == 0; }
-    const char * ffn() const { return n_ff_exp ? "MoE" : n_ff ? "dense" : "none"; }
 };
 
+// Only what the file may vary or the engine reads. parse() checks every other
+// value against the constants above.
 struct hparams {
-    std::string name, router_bias_space;
-    int n_layer_all, n_nextn, ctx_train, n_embd, n_vocab, n_stream;
-    int n_head, key_length, value_length, idx_heads, idx_dim, idx_top_k;
-    int n_expert, n_used, n_shared, gating_func, latent;
-    int ssm_conv, ssm_groups, ssm_state, ssm_dt_rank, ssm_inner;
-    float rope_base, rms_eps, ln_eps, expert_scale, ssm_decay_min;
-    bool expert_norm, has_mtp;
+    std::string name;
+    int ctx_train;
+    float rms_eps, ln_eps, expert_scale, ssm_decay_min;
+    bool has_mtp;
     layer layers[NLA];
 };
 
@@ -66,46 +64,42 @@ static bool parse(const qz_gguf & g, hparams & h) {
     };
 
     const bool trunk_only = !h.has_mtp && g.u32("nemochonk.block_count") == NL;
-    h.n_layer_all = u("block_count", trunk_only ? NL : NLA);
-    h.n_nextn = trunk_only && g.key("nemochonk.nextn_predict_layers") < 0 ? 0 :
-                u("nextn_predict_layers", trunk_only ? 0 : 1);
+    const int n_layer = u("block_count", trunk_only ? NL : NLA);
+    if (!trunk_only || g.key("nemochonk.nextn_predict_layers") >= 0)
+        u("nextn_predict_layers", trunk_only ? 0 : 1);
     h.ctx_train = u("context_length", 1048576);
-    h.n_embd = u("embedding_length", D);
-    h.n_vocab = u("vocab_size", VOCAB);
-    h.n_stream = u("hyper_connection.count", HC);
-    h.n_head = u("attention.head_count", HQ);
-    h.key_length = u("attention.key_length", HD);
-    h.value_length = u("attention.value_length", HD);
-    h.rope_base = f("rope.freq_base", 10000.0f);
+    u("embedding_length", D);
+    u("vocab_size", VOCAB);
+    u("hyper_connection.count", HC);
+    u("attention.head_count", HQ);
+    u("attention.key_length", HD);
+    u("attention.value_length", HD);
+    f("rope.freq_base", 10000.0f);
     h.rms_eps = f("attention.layer_norm_rms_epsilon", 1e-5f);
     h.ln_eps = f("attention.layer_norm_epsilon", 1e-6f);
-    h.idx_heads = u("attention.indexer.head_count", IDX_HEADS);
-    h.idx_dim = u("attention.indexer.key_length", IDX_DIM);
-    h.idx_top_k = u("attention.indexer.top_k", 2048);
-    h.ssm_conv = u("ssm.conv_kernel", CONV);
-    h.ssm_groups = u("ssm.group_count", GROUPS);
-    h.ssm_state = u("ssm.state_size", STATE);
-    h.ssm_dt_rank = u("ssm.time_step_rank", GROUPS);
-    h.ssm_inner = u("ssm.inner_size", INNER);
+    u("attention.indexer.head_count", IDX_HEADS);
+    u("attention.indexer.key_length", IDX_DIM);
+    u("attention.indexer.top_k", 2048);
+    u("ssm.conv_kernel", CONV);
+    u("ssm.group_count", GROUPS);
+    u("ssm.state_size", STATE);
+    u("ssm.time_step_rank", GROUPS);
+    u("ssm.inner_size", INNER);
     h.ssm_decay_min = g.key("nemochonk.ssm.decay_min") < 0 ? 0.0f : f("ssm.decay_min", 0.0f);
-    h.n_expert = u("expert_count", NE);
-    h.n_used = u("expert_used_count", 10);
-    h.n_shared = u("expert_shared_count", 1);
-    h.gating_func = u("expert_gating_func", 2);
-    h.latent = u("moe_latent_size", LATENT);
+    u("expert_count", NE);
+    u("expert_used_count", 10);
+    u("expert_shared_count", 1);
+    u("expert_gating_func", 2);
+    u("moe_latent_size", LATENT);
     h.expert_scale = f("expert_weights_scale", 3.16f);
-    if (required("nemochonk.expert_weights_norm", GGUF_TYPE_BOOL)) {
-        h.expert_norm = g.flag("nemochonk.expert_weights_norm");
-        if (!h.expert_norm) {
-            fprintf(stderr, "mistral5: nemochonk.expert_weights_norm is false, expected true\n");
-            ok = false;
-        }
+    if (required("nemochonk.expert_weights_norm", GGUF_TYPE_BOOL) && !g.flag("nemochonk.expert_weights_norm")) {
+        fprintf(stderr, "mistral5: nemochonk.expert_weights_norm is false, expected true\n");
+        ok = false;
     }
     if (required("nemochonk.router_bias_space", GGUF_TYPE_STRING)) {
-        h.router_bias_space = g.str("nemochonk.router_bias_space");
-        if (h.router_bias_space != "score") {
-            fprintf(stderr, "mistral5: nemochonk.router_bias_space is '%s', expected 'score'\n",
-                    h.router_bias_space.c_str());
+        const std::string space = g.str("nemochonk.router_bias_space");
+        if (space != "score") {
+            fprintf(stderr, "mistral5: nemochonk.router_bias_space is '%s', expected 'score'\n", space.c_str());
             ok = false;
         }
     }
@@ -126,12 +120,12 @@ static bool parse(const qz_gguf & g, hparams & h) {
     auto layout = [&](const char * k, int layer::* field, auto expected) {
         const std::string s = key(k);
         const auto values = g.ints(s.c_str());
-        if ((int) values.size() != h.n_layer_all) {
-            fprintf(stderr, "mistral5: %s has %zu entries, expected %d\n", s.c_str(), values.size(), h.n_layer_all);
+        if ((int) values.size() != n_layer) {
+            fprintf(stderr, "mistral5: %s has %zu entries, expected %d\n", s.c_str(), values.size(), n_layer);
             ok = false;
             return;
         }
-        for (int i = 0; i < h.n_layer_all; ++i) {
+        for (int i = 0; i < n_layer; ++i) {
             const int want = expected(i);
             if (values[i] != want) {
                 fprintf(stderr, "mistral5: %s[%d] is %" PRId64 ", expected %d\n", s.c_str(), i, values[i], want);

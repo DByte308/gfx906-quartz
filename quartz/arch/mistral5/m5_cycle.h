@@ -1739,7 +1739,6 @@ inline int launch_cycle(ref_engine & e, int id, int pos, bool trace, sampling * 
         cycle_args args = cycle_arguments(e,c,id,pos,trace,draws != nullptr);
         m5_cycle<<<k.cycle_blocks,CYCLE_THREADS,0,k.resident>>>(args);
         ref_check(hipGetLastError(), "m5_cycle");
-        ++k.cycle_launches;
     }
     e.resident_boundary(true);
     cycle_result out[QZ_NC];

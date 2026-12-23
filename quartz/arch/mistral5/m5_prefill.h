@@ -1,5 +1,17 @@
 // Layer-major prefill. Dense projections, GDP, MQA and routed experts span tokens.
 #pragma once
+
+// QZ_M5_GDP_MODE, QZ_M5_DSA_MODE and QZ_M5_MOE_MODE: the fast kernels, the
+// reference (R1), or both with a comparison.
+enum class prefill_mode { fast, r1, check };
+static prefill_mode mode_of(const char * var) {
+    const char * v = qz_env_str(var);
+    if (!v || !strcmp(v, "fast")) return prefill_mode::fast;
+    if (!strcmp(v, "r1")) return prefill_mode::r1;
+    if (!strcmp(v, "check")) return prefill_mode::check;
+    throw std::runtime_error(std::string(var) + " must be fast, r1 or check");
+}
+
 #include "m5_gemm.h"
 #include "m5_gdp.h"
 #include "m5_dsa.h"
@@ -265,12 +277,13 @@ struct prefill_chunk {
     std::vector<dense_panel> panels;
     const bool stages = qz_env_on("QZ_M5_PROFILE");
     double exchange_ms = 0, send_ms = 0;
-    const moe_mode experts = moe_path();
-    const bool fused = experts == moe_mode::fast;
+    const prefill_mode gdp_mode = mode_of("QZ_M5_GDP_MODE");
+    const prefill_mode experts = mode_of("QZ_M5_MOE_MODE");
+    const bool fused = experts == prefill_mode::fast;
     const bool trace_moe = tap && !start && qz_env_on("QZ_M5_MOE_TAP");
     int moe_layers = 0;
     double core_ms = 0;
-    const dsa_mode dsa = dsa_path();
+    const prefill_mode dsa = mode_of("QZ_M5_DSA_MODE");
     bool packed_xn = false, packed_latent = false, packed_gdp = false;
     double dense_ms = 0, gdp_ms = 0, dsa_ms = 0;
     struct cancelled {};
@@ -282,7 +295,7 @@ struct prefill_chunk {
           tap(last && !e.tap_dir.empty() && !dsa_tap) {
         panels.reserve(QZ_NC);
         for (auto & k : e.card) panels.emplace_back(k, m, check);
-        if (dsa_tap && dsa == dsa_mode::fast)
+        if (dsa_tap && dsa == prefill_mode::fast)
             throw std::runtime_error("DSA taps require check or r1 mode");
     }
 
@@ -388,17 +401,6 @@ struct prefill_chunk {
         }
     }
 
-    enum class gdp_path { fast, reference, check };
-    static gdp_path path() {
-        const char * mode = qz_env_str("QZ_M5_GDP_MODE");
-        if (!mode || !strcmp(mode, "fast")) return gdp_path::fast;
-        if (!strcmp(mode, "r1")) return gdp_path::reference;
-        if (!strcmp(mode, "check")) return gdp_path::check;
-        throw std::runtime_error("unknown GDP mode");
-    }
-
-    const gdp_path mode = path();
-
     // Full block inputs/outputs for the short, single-chunk CPU replay.
     void gdp_tap(int i, const char * name, bool heads = false) {
         if (!tap || start || !qz_env_on("QZ_M5_GDP_TAP")) return;
@@ -428,14 +430,14 @@ struct prefill_chunk {
         const int saved = m+skip-int(stage);
         const int tail = saved%WY;
         const bool need_gdp_rows_after = (mid >= 0) || ((!last || stage) && tail);
-        const bool pack_gdp = (mode == gdp_path::fast) && !panels[0].check && !need_gdp_rows_after;
+        const bool pack_gdp = (gdp_mode == prefill_mode::fast) && !panels[0].check && !need_gdp_rows_after;
         for (int c = 0; c < QZ_NC; ++c) {
             auto & k = e.card[c];
             k.on();
             const auto & l = k.layers[i];
-            if (mode == gdp_path::reference) ref_gdp_chunk(k, l, e.hp, m, skip, last, mid);
+            if (gdp_mode == prefill_mode::r1) ref_gdp_chunk(k, l, e.hp, m, skip, last, mid);
             else {
-                if (mode == gdp_path::check) gdp_snapshot(k, l);
+                if (gdp_mode == prefill_mode::check) gdp_snapshot(k, l);
                 if (pack_gdp) fast_gdp(k, l, e.hp, m, skip, last, stage, mid, panels[c].mp, panels[c].q, panels[c].scales);
                 else          fast_gdp(k, l, e.hp, m, skip, last, stage, mid);
             }
@@ -452,7 +454,7 @@ struct prefill_chunk {
                                          hipMemcpyDeviceToDevice), "save WY group");
         }
         packed_gdp = pack_gdp;
-        if (mode == gdp_path::check) {
+        if (gdp_mode == prefill_mode::check) {
             for (int c = 0; c < QZ_NC; ++c) {
                 auto & k = e.card[c];
                 k.on();
@@ -484,12 +486,12 @@ struct prefill_chunk {
             k.on();
             dsa_cache(k, k.layers[i], start, m, e.hp.ln_eps, dsa);
         }
-        const bool batch_sparse = (dsa == dsa_mode::fast && !dsa_tap && !tap);
+        const bool batch_sparse = (dsa == prefill_mode::fast && !dsa_tap && !tap);
         const bool split_sparse = (QZ_NC == 2 && batch_sparse && qz_link != QZ_LINK_HOST);
         // The inbox overlays other stages of the peer. Hold the first push
         // until it is idle, and join after both cards have delivered.
         // The fast path swaps once per chunk, diagnostics once per tile.
-        const bool whole = dsa == dsa_mode::fast && !dsa_tap && !tap;
+        const bool whole = dsa == prefill_mode::fast && !dsa_tap && !tap;
         auto peer = [&](const engine_card & k) -> float * {
             if (KV_NC == 1) return nullptr;
             const int c = k.rank^1;
@@ -532,7 +534,7 @@ struct prefill_chunk {
                     continue;
                 }
             }
-            if (dsa != dsa_mode::r1) {
+            if (dsa != prefill_mode::r1) {
                 if (!whole) open();
                 for (auto & k : e.card) {
                     k.on();
@@ -541,8 +543,8 @@ struct prefill_chunk {
                 }
                 if (!whole) join(first, n);
             }
-            if (dsa != dsa_mode::fast) {
-                const bool check = dsa == dsa_mode::check;
+            if (dsa != prefill_mode::fast) {
+                const bool check = dsa == prefill_mode::check;
                 open();
                 for (auto & k : e.card) {
                     k.on();
@@ -550,7 +552,7 @@ struct prefill_chunk {
                 }
                 join(first, n, check);
             }
-            if (dsa_tap) e.mqa_taps(i, start, first, n, dsa == dsa_mode::check);
+            if (dsa_tap) e.mqa_taps(i, start, first, n, dsa == prefill_mode::check);
             else if (tap && first+n == m) {
                 // The standard taps contain only the last query.
                 e.mixer_taps(0, i, start+m-1, n-1, start+m);
@@ -558,7 +560,7 @@ struct prefill_chunk {
             first += n;
         }
         if (whole) join(0, m);
-        if (dsa == dsa_mode::check) for (auto & k : e.card) {
+        if (dsa == prefill_mode::check) for (auto & k : e.card) {
             k.on();
             dsa_heads_check<<<dim3(LOCAL_Q, m), HD>>>(k.rows, k.rows->ids);
             int errors[4];
@@ -574,15 +576,15 @@ struct prefill_chunk {
     // single-wave answer in latent_part until the start of routed().
     void shortcut(int i) {
         if (trace_moe) moe_tap(i, "moe_before", e.card[0].rows->streams, HC*D);
-        if (experts != moe_mode::fast) for (auto & k : e.card) {
+        if (experts != prefill_mode::fast) for (auto & k : e.card) {
             k.on();
             const auto & l = k.layers[i];
             auto * b = k.rows;
             ref_read<<<m, WAVE>>>(b->streams, l.shortcut, b->read, LD);
-            float * dst = experts == moe_mode::check ? b->latent_part : b->routed;
+            float * dst = experts == prefill_mode::check ? b->latent_part : b->routed;
             ref_norm<<<dim3(1,m), WAVE>>>(b->read, dst, D, e.hp.rms_eps, l.pre_exp_norm, LD, LD);
         }
-        if (experts != moe_mode::r1) for (auto & k : e.card) {
+        if (experts != prefill_mode::r1) for (auto & k : e.card) {
             k.on();
             const auto & l = k.layers[i];
             finish_sum_3072<true><<<(m+3)/4,256>>>(k.rows, nullptr, {}, 0, {}, l.shortcut,
@@ -668,7 +670,7 @@ struct prefill_chunk {
     // The exchange still belongs to reduce(). Only local producers and
     // consumers change shape. Diagnostics run in stream order before reuse.
     void moe_compare(moe_stage stage, bool save) {
-        if (experts != moe_mode::check) return;
+        if (experts != prefill_mode::check) return;
         for (auto & k : e.card) {
             k.on();
             int * error = k.moe_errors;
@@ -706,12 +708,12 @@ struct prefill_chunk {
             moe_tap(i, "moe_in", b->streams, HC*D);
             moe_tap(i, "moe_shortcut", b->routed, D);
         }
-        if (experts == moe_mode::check) {
+        if (experts == prefill_mode::check) {
             moe_compare(moe_stage::input, true);
             ffn(i, true, false);
         }
-        ffn(i, true, experts != moe_mode::r1);
-        if (experts == moe_mode::check) moe_results(i);
+        ffn(i, true, experts != prefill_mode::r1);
+        if (experts == prefill_mode::check) moe_results(i);
         if (trace_moe) {
             moe_tap(i, "moe_ids", b->ids, USED);
             moe_tap(i, "moe_norm", b->norm_weight, USED);
@@ -730,7 +732,7 @@ struct prefill_chunk {
                 p.pack(p.k.rows->routed, D);
                 p.project(i, "latent_down", p.k.layers[i].latent_down, p.k.rows->latent);
             });
-            if (trace_moe && (fast || experts == moe_mode::r1))
+            if (trace_moe && (fast || experts == prefill_mode::r1))
                 moe_tap(i, "moe_projected", e.card[0].rows->latent, LATENT);
             moe_compare(moe_stage::projection, !fast);
             if (stages) e.sync();
@@ -751,7 +753,7 @@ struct prefill_chunk {
                     }
                 }
             } else {
-                e.reference_experts(i, m, experts == moe_mode::check, aborted);
+                e.reference_experts(i, m, experts == prefill_mode::check, aborted);
                 if (aborted) throw cancelled{};
             }
             if (stages) {
@@ -761,7 +763,7 @@ struct prefill_chunk {
             moe_compare(moe_stage::partial, !fast);
             reduce(i, false, LATENT, push_lat);
             moe_compare(moe_stage::reduced, !fast);
-            if (tap && (fast || experts == moe_mode::r1)) e.router_taps(0, i);
+            if (tap && (fast || experts == prefill_mode::r1)) e.router_taps(0, i);
         }
         if (!fused) {
             if (moe) for (auto & k : e.card) {
@@ -810,7 +812,7 @@ struct prefill_chunk {
     int head(sampling * draws) {
         if (!fused) read_norm(NL, false);
         // Only the last prompt position emits logits. Keep projecting
-        // all rows in the opt-in 04b dense panel comparison.
+        // all rows in the opt-in dense panel comparison.
         if (panels[0].check) dense([&](dense_panel & p, int) {
             constexpr int tile = 8192;
             static_assert(LOCAL_VOCAB % tile == 0 && tile <= USED * LOCAL_EXP);
@@ -865,10 +867,10 @@ struct prefill_chunk {
             if (l.recurrent()) gdp_tap(i, "gdp_out");
             if (tap) e.replicated(0, i, "l_out", [](auto & k) { return k.b->streams; }, HC*D);
         }
-        if (dsa == dsa_mode::check)
+        if (dsa == prefill_mode::check)
             fprintf(stderr, "mistral5: MQA %d blocks/card start=%d rows=%d sparse=%d heads, FP16 caches, scores and ordered IDs bit-exact vs R1\n",
                     MQA_LAYERS, start, m, std::min(m, std::max(0, start+m-INDEX_K)));
-        if (experts == moe_mode::check)
+        if (experts == prefill_mode::check)
             fprintf(stderr, "mistral5: %d MoE layers/card x %d rows, IDs, weights, latents, updates and residuals bit-exact vs R1\n",
                     moe_layers, m);
         int next = head(draws);
@@ -881,7 +883,7 @@ struct prefill_chunk {
                     core_ms, exchange_ms, send_ms, exchange_ms-send_ms,
                     total-dense_ms-gdp_ms-dsa_ms-core_ms-exchange_ms, total);
         }
-        if (mode == gdp_path::check)
+        if (gdp_mode == prefill_mode::check)
             fprintf(stderr, "mistral5: %d GDP blocks/card, %d outputs + %d state + %d history per card bit-exact vs R1 chunk\n",
                     GDP_LAYERS, m*VO*GDP_LAYERS, NS*GDP_LAYERS, NH*GDP_LAYERS);
         for (auto & p : panels) p.finish_checks();
@@ -889,9 +891,9 @@ struct prefill_chunk {
     }
 };
 
-static int prefill(ref_engine & e, const int32_t * prompt, int n, int chunk,
+static int prefill(ref_engine & e, const int32_t * prompt, int n,
                    const std::atomic<bool> & aborted, qz_stats & st, sampling * draws = nullptr) {
-    if (chunk < 1 || chunk > e.chunk_limit) throw std::runtime_error("chunk exceeds workspace");
+    const int chunk = e.chunk_limit;
     e.reset();
     const bool check = qz_env_on("QZ_M5_GEMM_CHECK");
     int next = -1;

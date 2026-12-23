@@ -334,8 +334,6 @@ __global__ void moe_join(const activations * rows, exchange_row * dst) {
 // fusing Up activation (positive values only, same bits as ref_relu_tanh) + Q8 pack
 // directly into down_panel and eliminating exp_up HBM traffic and moe_act4.
 
-// mx_expm1_pos moved to m5_gemm.h (shared with pack_q8_vec4<true>).
-
 #define M5X_DOT8(vd, vw0,vw1,vw2,vw3,vw4,vw5,vw6,vw7, vx0,vx1,vx2,vx3,vx4,vx5,vx6,vx7, sb) \
     "v_dot4_i32_i8 " #vd ", " #vw0 ", " #vx0 ", " #sb "\n\t" \
     "v_dot4_i32_i8 " #vd ", " #vw1 ", " #vx1 ", " #vd "\n\t" \
@@ -642,7 +640,6 @@ constexpr int TILE_LDS = 28800;
 
 // Shorter forms of the exact activation math. v_madak_f32 rounds the product and the sum like
 // v_mul_f32 and v_add_f32 do. tests/mistral5/moe_act.cpp compares every float input.
-// mx_div, mx_act_lt1, mx_inv127, mx_by127, mx_dpp, mx_umax moved to m5_gemm.h (shared with pack_q8_vec4).
 
 // Activation and Q8 pack of an Up tile. Lane ln of a half wave owns columns ln+32*j of rows lm+8*i.
 // Each wave compacts its positive values into its own LDS queue, so full waves run the expm1 without
@@ -1127,15 +1124,6 @@ inline void fast_moe(engine_card & k, int i, float scale, int m, bool run_weight
     moe_route<<<m, WAVE>>>(k.rows, l.bias, scale, k.ties+i);
     if (m <= MOE_SMALL) moe_grouped<4,1,2,1,2>(k, l, m);
     else moe_grouped_4b(k, l, m, run_weighted);
-}
-
-enum class moe_mode { fast, r1, check };
-static moe_mode moe_path() {
-    const char * mode = qz_env_str("QZ_M5_MOE_MODE");
-    if (!mode || !strcmp(mode, "fast")) return moe_mode::fast;
-    if (!strcmp(mode, "r1")) return moe_mode::r1;
-    if (!strcmp(mode, "check")) return moe_mode::check;
-    throw std::runtime_error("unknown MoE mode");
 }
 
 // The snapshot lives across both passes, including the shared FFN.

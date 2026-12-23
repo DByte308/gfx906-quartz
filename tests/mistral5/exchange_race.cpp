@@ -173,7 +173,7 @@ struct exchange {
             on(c);
             auto & k = pair.card[c];
             k.dev = dev[c];
-            k.allocate_workspace(m, m, false, -1);
+            k.allocate_workspace(m, m, false);
             HIP(hipMemset(k.gemm_checks, 0, 4*sizeof(int)));
             auto * p = b[c];
             prepare<<<1,WAVE>>>(p,c);

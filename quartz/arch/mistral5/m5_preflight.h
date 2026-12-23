@@ -3,13 +3,8 @@
 
 // FP16 keys and values (one card's share) and index keys (all of them)
 // for each loaded MQA layer.
-static int64_t position_bytes(const hparams & h, bool mtp) {
-    int64_t elements = 0;
-    for (int i = 0; i < NL + mtp; ++i) {
-        const layer & l = h.layers[i];
-        if (!l.recurrent()) elements += l.n_head_kv * (h.key_length + h.value_length) / KV_NC + h.idx_dim;
-    }
-    return 2 * elements;
+static int64_t position_bytes(bool mtp) {
+    return 2 * (MQA_LAYERS + mtp) * (2 * HD / KV_NC + IDX_DIM);
 }
 
 // Replay the loader's big-first plane allocations into mem.h's first-fit arena.
@@ -42,8 +37,7 @@ struct allocation_plan {
 };
 
 struct card_plan {
-    int64_t q8 = 0, payload = 0, e8m0 = 0, f32 = 0, host = 0;
-    int64_t weights = 0;
+    int64_t weights = 0, host = 0;
     allocation_plan arena;
     int chunk = CHUNK;
     bool mtp = false;
@@ -80,25 +74,13 @@ static bool ledger(const qz_gguf & g, qz_loader & L, int card, card_plan & p) {
     p = {};
     p.host = L.host_bytes;
     p.weights = L.need_bytes;
-    for (const auto & t : L.ts) {
-        if (t.shared || t.host) continue;
-        switch (t.type) {
-            case GGML_TYPE_Q8_0: p.q8 += t.bytes(); break;
-            case GGML_TYPE_MXFP4:
-                p.payload += t.vstride * t.ne1;
-                p.e8m0 += t.ne0 / 32 * t.ne1;
-                break;
-            case GGML_TYPE_F32: p.f32 += t.bytes(); break;
-            default: return false;  // check_tensors has already reported unexpected types
-        }
-    }
     // Measured untracked HIP startup on each MI50. The upload queue
-    // costs 146 MiB (02), full engine creation another 2 MiB (05c, 06a).
+    // costs 146 MiB, full engine creation another 2 MiB.
     // Opening a probe stream would itself consume another queue.
     constexpr int64_t startup = 148LL << 20;
     plan_weights(L, p.arena);
     p.arena.direct += startup;
-    return p.weights == p.q8 + p.payload + p.e8m0 + p.f32;
+    return true;
 }
 
 // Keep HIP dispatch scratch available after creation. The resident
@@ -116,16 +98,16 @@ static int64_t physical_need(const card_plan * plans, int c, int ctx) {
 }
 
 // The largest context that fits every card.
-static int context_fit(const card_plan * plans, int limit, size_t * avail) {
+static int context_fit(const card_plan * plans, int limit) {
     int fit = limit;
     for (int c = 0; c < QZ_NC; ++c) {
-        size_t total;
-        if (hipSetDevice(qz_dev_of(c)) != hipSuccess || hipMemGetInfo(&avail[c], &total) != hipSuccess)
+        size_t avail, total;
+        if (hipSetDevice(qz_dev_of(c)) != hipSuccess || hipMemGetInfo(&avail, &total) != hipSuccess)
             throw std::runtime_error("cannot query free VRAM");
         int lo = 0, hi = fit;
         while (lo < hi) {
             const int mid = lo + (hi - lo + 1) / 2;
-            if (physical_need(plans, c, mid) + dispatch_reserve*qz_virt <= (int64_t) avail[c]) lo = mid;
+            if (physical_need(plans, c, mid) + dispatch_reserve*qz_virt <= (int64_t) avail) lo = mid;
             else hi = mid - 1;
         }
         fit = lo;
@@ -142,10 +124,9 @@ static int default_context(const card_plan & p, int fit) {
 // The larger chunk prefills faster but takes VRAM from the context, so
 // the automatic choice uses it only when the context is not reduced.
 static int choose_chunk(card_plan * plans, int requested, int limit, int chunk) {
-    size_t avail[QZ_NC];
     auto fit = [&](int rows) {
         for (int c = 0; c < QZ_NC; ++c) plans[c].chunk = rows;
-        return context_fit(plans, limit, avail);
+        return context_fit(plans, limit);
     };
     const bool automatic = chunk == 0;
     const int small = fit(SMALL_CHUNK), large = fit(CHUNK);
@@ -158,27 +139,28 @@ static int choose_chunk(card_plan * plans, int requested, int limit, int chunk) 
 
 // Use the same typed allocation list for preflight and device placement.
 // This includes the visible-prefix scratch and the arena space left by the weights.
-static int preflight(const card_plan * plans, int requested, int limit, int64_t per_pos) {
-    size_t avail[QZ_NC];
-    const int fit = context_fit(plans, limit, avail);
+static int preflight(const card_plan * plans, int requested, int limit) {
+    const int fit = context_fit(plans, limit);
+    const int ctx = requested > 0 ? requested : default_context(plans[0], fit);
+    if (const int shown = std::min(ctx, limit); shown > 0) {
+        const double weights = plans[0].weights / 1e9, need = plans[0].need(shown) / 1e9;
+        const double context = double(page_count(shown)) * PAGE * position_bytes(plans[0].mtp) / 1e9;
+        fprintf(stderr, "mistral5: memory per card: weights %.2f + context %.2f (ctx %d) + state and buffers %.2f = %.2f GB",
+                weights, context, shown, need - weights - context, need);
+        for (int c = 1; c < QZ_NC; ++c) fprintf(stderr, ", card %d %.2f GB", c, plans[c].need(shown) / 1e9);
+        fprintf(stderr, "\nmistral5: pinned host memory: %.2f GB (the token embeddings)\n", plans[0].host / 1e9);
+    }
+    fprintf(stderr, "mistral5: free VRAM:");
+    for (int c = 0; c < QZ_NC; ++c) {
+        size_t avail = 0, total = 0;
+        if (hipSetDevice(qz_dev_of(c)) == hipSuccess) (void) hipMemGetInfo(&avail, &total);
+        fprintf(stderr, " card %d %.1f / %.1f GB", c, avail / 1e9, total / 1e9);
+    }
+    fprintf(stderr, "\n");
     if (!fit) throw std::runtime_error("insufficient VRAM for weights, workspace and one position");
     if (requested > fit)
         throw std::runtime_error("requested context " + std::to_string(requested) +
                                  " is too large, --max-ctx " + std::to_string(fit) + " fits" +
                                  (plans[0].chunk > SMALL_CHUNK ? " (QZ_M5_CHUNK=2048 leaves room for more)" : ""));
-    const int ctx = requested > 0 ? requested : default_context(plans[0], fit);
-    for (int c = 0; c < QZ_NC; ++c) {
-        const auto & p = plans[c];
-        const auto need = p.need(ctx);
-        buffers layout;
-        const auto workspace = layout.layout(ctx, p.chunk, p.mtp);
-        const auto gpu = physical_need(plans, c, ctx);
-        fprintf(stderr, "mistral5: card %d bytes: Q8_0=%" PRId64 " Low2=%" PRId64 " E8M0=%" PRId64
-                " F32=%" PRId64 " weights=%" PRId64 " host=%" PRId64 " cache=%" PRId64
-                " workspace=%zu need=%" PRId64 " gpu=%" PRId64 " free=%zu after=%" PRId64
-                " dispatch=%" PRId64 " fit=%d\n",
-                c, p.q8, p.payload, p.e8m0, p.f32, p.weights, p.host, page_count(ctx) * PAGE * per_pos,
-                workspace, need, gpu, avail[c], int64_t(avail[c])-gpu, dispatch_reserve*qz_virt, fit);
-    }
     return ctx;
 }

@@ -1,4 +1,13 @@
 {
+  "_ZL11qz_p2p_fillPjmj": {
+    "lds": 0,
+    "name": "qz_p2p_fill(unsigned int*, unsigned long, unsigned int)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 12,
+    "spills": 0,
+    "vgpr": 8
+  },
   "_ZL12qz_topk_rowsPKfiiP15HIP_vector_typeIfLj2EE": {
     "lds": 1172,
     "name": "qz_topk_rows(float const*, int, int, HIP_vector_type<float, 2u>*)",

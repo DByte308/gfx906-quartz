@@ -26,5 +26,6 @@
 #include "core/sampler.h"
 #include "core/spec_accept.h"
 #include "loader.h"
+#include "preflight.h"
 
 #include "m5_order.h"

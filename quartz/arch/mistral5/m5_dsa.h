@@ -1337,32 +1337,23 @@ __global__ void dsa_heads_check(const activations * rows, int * error) {
     if (__float_as_uint(rows[t].heads[j]) != __float_as_uint(rows[t].online[j])) atomicMin(error+3, t);
 }
 
-enum class dsa_mode { fast, r1, check };
-static dsa_mode dsa_path() {
-    const char * mode = qz_env_str("QZ_M5_DSA_MODE");
-    if (!mode || !strcmp(mode, "fast")) return dsa_mode::fast;
-    if (!strcmp(mode, "r1")) return dsa_mode::r1;
-    if (!strcmp(mode, "check")) return dsa_mode::check;
-    throw std::runtime_error("unknown DSA mode");
-}
-
-static void dsa_cache(engine_card & k, const ref_layer & l, int start, int m, float eps, dsa_mode mode) {
+static void dsa_cache(engine_card & k, const ref_layer & l, int start, int m, float eps, prefill_mode mode) {
     auto * rows = k.rows;
-    if (mode != dsa_mode::r1) {
+    if (mode != prefill_mode::r1) {
         ref_layer_norm<<<m, WAVE>>>(rows->index_key, rows->read, IDX_DIM, eps, l.k_norm, l.k_bias, LD);
         if (start + m > DSA_LONG) dsa_store<true><<<m, HD>>>(l.cache, start, rows);
         else                      dsa_store<false><<<m, HD>>>(l.cache, start, rows);
     }
-    if (mode == dsa_mode::fast) return;
+    if (mode == prefill_mode::fast) return;
     for (int t = 0; t < m; ++t) {
         auto & b = rows[t];
         ref_layer_norm<<<1, WAVE>>>(b.index_key, b.read, IDX_DIM, eps, l.k_norm, l.k_bias);
         auto * tmp = (__half *) b.two_pass;
         const ref_kv copy{(__half (*)[HD]) tmp, (__half (*)[HD]) (tmp+HD), (__half (*)[IDX_DIM]) (tmp+2*HD), nullptr, k.rank};
-        const bool check = mode == dsa_mode::check;
+        const bool check = mode == prefill_mode::check;
         ref_store_kv<<<1, HD>>>(check ? copy : l.cache, check ? 0 : start+t, b.key, b.value, b.read);
     }
-    if (mode == dsa_mode::check) {
+    if (mode == prefill_mode::check) {
         // Borrow four ID slots for mismatch locations until the router runs.
         static_assert(USED >= 4);
         ref_check(hipMemsetAsync(rows->ids, 0x7f, 4*sizeof(int)), "reset DSA checks");

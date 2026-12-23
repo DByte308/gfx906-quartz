@@ -51,7 +51,7 @@ inline void context::store_init() {
     prefix.init(blobs, 6, streams, QZ_NC);
     size_t fixed = 0;
     for (const auto & b : blobs) fixed += b.bytes;
-    const size_t pb = PAGE*position_bytes(e.hp, e.mtp);
+    const size_t pb = PAGE*position_bytes(e.mtp);
     qz_seq_store::hooks h;
     h.kv_page_bytes = [pb](int) { return pb; };
     h.kv_buffers = [](int) { return 1; };
@@ -115,12 +115,15 @@ inline void context::store_init() {
             src += bytes;
         }
     };
-    if (!seq.init(h, QZ_NC, streams)) return;
+    if (!seq.init(h, QZ_NC, streams)) {
+        fprintf(stderr, "mistral5: sequence store off (no host staging or QZ_KV_STORE=0)\n");
+        return;
+    }
     if (qz_env_int("QZ_KV_POOL", 1)) {
         const int n = page_count(max_ctx());
         seq.init_pool(std::clamp(qz_env_int("QZ_KV_POOL_PAGES", n), 1, n), n);
         seq.live_keys = &prefix.keys;
-        fprintf(stderr, "mistral5: %d KV pages, %zu bytes/page, %zu fixed bytes/slot/card\n", seq.npg, pb, fixed);
+        fprintf(stderr, "mistral5: VRAM KV page pool on: %d pages (%d rows)\n", seq.npg, seq.npg * PAGE);
     }
 }
 
@@ -145,8 +148,8 @@ inline void context::map_rows(bool & mapped, int a) {
 }
 
 inline int context::prompt_rows(const int32_t * prompt, int n, int max_new, qz_stats & st, sampling * draws) {
-    if (prefix.slots.empty()) return prefill(e, prompt, n, chunk, aborted, st, draws);
-    if (chunk < 1 || chunk > e.chunk_limit) throw std::runtime_error("chunk exceeds workspace");
+    if (prefix.slots.empty()) return prefill(e, prompt, n, aborted, st, draws);
+    const int chunk = e.chunk_limit;
     const std::vector<uint64_t> keys(prompt, prompt+n);
     if (!req_slice) res.y_prev = -1;
     win.init(n, max_new, 0, max_ctx());
@@ -201,7 +204,10 @@ inline int context::prompt_rows(const int32_t * prompt, int n, int max_new, qz_s
     };
     h.aborted = interrupted;
     h.sync = [&] { e.sync(); };
-    h.prog = [](int, int, double, double) {};
+    h.prog = [&](int b, int total, double tps, double seconds) {
+        qz_stamp(stderr);
+        fprintf(stderr, "#%d prefill %d/%d %.0f t/s %.1f s\n", req_id, b, total, tps, seconds);
+    };
     // Keep absolute chunk ends across restores. Passing [INST] as the
     // core boundary would also force a chunk end at the first message.
     // Request its position via the staged tail instead. Skip BOS [INST].
@@ -219,8 +225,8 @@ inline int context::prompt_rows(const int32_t * prompt, int n, int max_new, qz_s
         if (head <= b) prefix.head = head; // protect the slot once reached
         // Run the last row in its own chunk only on an exact hit, at
         // a full chunk cut, or in the unfused diagnostics.
-        staged = b == n-1 && b-a < chunk && prefill_chunk::path() == prefill_chunk::gdp_path::fast
-                 && moe_path() != moe_mode::check;
+        staged = b == n-1 && b-a < chunk && mode_of("QZ_M5_GDP_MODE") == prefill_mode::fast
+                 && mode_of("QZ_M5_MOE_MODE") != prefill_mode::check;
         run(a, b+int(staged), staged, staged, mid);
         return 0;
     };

@@ -14,7 +14,6 @@ namespace m5 {
 
 struct context final : qz_ctx {
     ref_engine e;
-    int chunk = CHUNK;
     std::atomic<bool> aborted{false};
     bool failed = false;
     qz_pcache prefix;
@@ -41,7 +40,7 @@ struct context final : qz_ctx {
     void info(qz_model_info * out) const override {
         snprintf(out->arch, sizeof out->arch, "nemochonk");
         snprintf(out->name, sizeof out->name, "%s", e.hp.name.c_str());
-        out->n_vocab = e.hp.n_vocab;
+        out->n_vocab = VOCAB;
         out->max_ctx = max_ctx();
         out->img_pad = -1;
         out->vision = out->img_cache = 0;
@@ -100,6 +99,13 @@ struct context final : qz_ctx {
             if (next < 0) {
                 res.yielded = yield_flag.load();
                 return finish(res.yielded ? 5 : -1);
+            }
+            if (max_new > 1) {
+                qz_stamp(stderr);
+                fprintf(stderr, "#%d prompt %d, %d cached, %.1f s, %.0f t/s -> decode (%s)\n",
+                        req_id, st.n_prompt, st.n_cached, st.prefill_ms / 1000.0,
+                        st.prefill_ms > 0.0 ? 1000.0 * (st.n_prompt - st.n_cached) / st.prefill_ms : 0.0,
+                        e.mtp ? "mtp" : "plain");
             }
             // Teacher-forced decode + quality dump hook (MTP off).
             if (const char * fpath = !e.mtp ? qz_env_str("QZ_M5_FORCE_TOKENS") : nullptr) {
@@ -236,7 +242,6 @@ qz_ctx * qz_mistral5_create(const char * path, const qz_create_opts & o) {
         }
         const char * mtp = qz_env_str("QZ_M5_MTP");
         c->e.load(path, o.max_ctx, chunk, !mtp || strcmp(mtp, "0") != 0);
-        c->chunk = c->e.chunk_limit;
         c->store_init();
         return c.release();
     } catch (const std::exception & ex) {

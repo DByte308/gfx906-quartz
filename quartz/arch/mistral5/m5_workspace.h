@@ -12,49 +12,30 @@ struct verify_suffix {
     struct kv_row { __half key[HD], value[HD], index[IDX_DIM]; } kv[NL];
 };
 
-// One physical charge in qz_mem. The logical ledger uses offsets, since
-// several roles deliberately have the same base. Count live bytes per
-// stage (including differential checks), excluding alignment and unused
-// rows. Sizing, reporting and binding all walk exactly the same layout.
+// One physical charge in qz_mem. Several roles deliberately have the same
+// base, so each stage checks that its own never overlap. Sizing and binding
+// walk exactly the same layout.
 struct workspace {
     enum stage { gdp = 1, mqa = 2, mmq = 4, moe = 8, dense = 16, head = 32, decode = 64, verify = 128 };
     static constexpr unsigned prefill = gdp | mqa | mmq | moe | dense | head;
     unsigned char * base;
-    int dev;
     size_t bytes = 0;
-    size_t live[8]{}, end[8]{};
+    size_t end[8]{};
 
     template<class T>
-    void put(size_t & at, T *& ptr, size_t count, const char * role, unsigned stages,
-             size_t prefill_count = 0, size_t decode_count = 0, size_t verify_count = 0) {
+    void put(size_t & at, T *& ptr, size_t count, const char * role, unsigned stages) {
         at = (at + 255) & ~size_t(255);
         if (base) ptr = reinterpret_cast<T *>(base + at);
         const size_t n = count * sizeof(T);
         for (int i = 0; i < 8; ++i) {
-            const unsigned bit = 1u << i;
-            if (!(stages & bit)) continue;
-            const size_t used = bit == decode ? decode_count : bit == verify ? verify_count : prefill_count;
+            if (!(stages & 1u << i)) continue;
             // Each stage advances monotonically even when another
             // stage starts again at a lower offset.
-            if (at < end[i] || used > count)
-                throw std::logic_error(std::string("invalid workspace overlap at ") + role);
+            if (at < end[i]) throw std::logic_error(std::string("invalid workspace overlap at ") + role);
             end[i] = at + n;
-            live[i] += used ? used * sizeof(T) : n;
         }
-        if (dev >= 0)
-            fprintf(stderr, "mistral5: card %d workspace %-19s offset=%zu bytes=%zu stages=%02x\n",
-                    dev, role, at, n, stages);
         at += n;
         bytes = std::max(bytes, at);
-    }
-
-    size_t finish() const {
-        if (dev >= 0)
-            fprintf(stderr, "mistral5: card %d arena=%zu peak=%zu GDP=%zu MQA=%zu MMQ=%zu MoE=%zu "
-                    "dense=%zu head=%zu decode=%zu verify=%zu\n", dev, bytes,
-                    *std::max_element(live, live+8), live[0], live[1], live[2], live[3],
-                    live[4], live[5], live[6], live[7]);
-        return bytes;
     }
 };
 
@@ -106,9 +87,9 @@ struct buffers {
     float * draft_logits = nullptr, * verify_trace = nullptr;
     verify_suffix * suffix = nullptr;
 
-    size_t layout(int ctx, int chunk, bool mtp, int dev = -1) {
+    size_t layout(int ctx, int chunk, bool mtp) {
         using W = workspace;
-        W w{arena, dev};
+        W w{arena};
         const int n = std::min(ctx, chunk);
         // Shared GEMM epilogues store every row of the last tile. This
         // applies to both activation and reduction destinations. At up
@@ -117,20 +98,18 @@ struct buffers {
         const int out = n <= 8 ? 8 : n <= 16 ? 16 : n <= 32 ? 32 : mp;
         const unsigned verify = mtp ? W::verify : 0;
         const unsigned token = W::decode | verify;
-        const int width = mtp ? VERIFY_ROWS : 2; // R1 uses slot 1 in MSCHK
         size_t at = 0, cycle = 0;
         // R1 runs to completion before MSCHK launches the persistent
         // grid. Only row zero is live in ordinary decode. Tracing writes
         // the streams in the next NL rows, after prefill has committed
         // every pending WY group and read back the GEMM check status.
         // The verifier keeps two cycle rows live in that same allocation.
-        w.put(cycle, cycle_rows, NL+1, "cycle-activations", token, 0, 1, 2);
-        w.put(at, rows, out, "chunk-activations", W::prefill, n);
+        w.put(cycle, cycle_rows, NL+1, "cycle-activations", token);
+        w.put(at, rows, out, "chunk-activations", W::prefill);
         w.put(at, tails, GDP_LAYERS, "gdp-tail", W::prefill);
         w.put(at, gemm_checks, max_checks, "gemm-checks", W::prefill);
         at = std::max(at, cycle);
-        w.put(at, logits, (mtp ? VERIFY_ROWS : 1)*LOCAL_VOCAB,
-              "logits", W::head | token, LOCAL_VOCAB, LOCAL_VOCAB);
+        w.put(at, logits, (mtp ? VERIFY_ROWS : 1)*LOCAL_VOCAB, "logits", W::head | token);
         w.put(at, winner, 1, "head-exchange", W::head | W::decode);
         if (mtp) w.put(at, mtp_hidden, VERIFY_ROWS*D, "mtp-hidden", W::prefill | token);
 
@@ -156,7 +135,7 @@ struct buffers {
         // Large TP2 pushes target update. TP4 has one inbox per peer.
         // Each hop waits for earlier readers before overwriting a slot,
         // then signals delivery before the consumer reads it.
-        w.put(at, exchange, out, "exchange", W::dense | W::moe | token, n, 1, width);
+        w.put(at, exchange, out, "exchange", W::dense | W::moe | token);
         // The row-at-a-time reference needs only one set of packs.
         w.put(at, exp_input, USED, "expert-q8", W::moe);
         size_t gemm = at;
@@ -223,7 +202,7 @@ struct buffers {
             w.put(at, suffix, VERIFY_ROWS-1, "verify-suffix", verify);
             w.put(at, rollback, (VERIFY_ROWS-1)*GDP_LAYERS*(NS+NH), "mtp-rollback", verify);
         }
-        return w.finish();
+        return w.bytes;
     }
 
     // The ninth index plane fits a guarded chunk even at the training
@@ -252,10 +231,11 @@ struct buffers {
 
     // A small chunk should also shrink the physical allocation. Avoid
     // opening a 256 MiB pool for an arena just under the 64 MiB cutoff.
-    void allocate_workspace(int ctx, int chunk, bool mtp, int dev) {
+    void allocate_workspace(int ctx, int chunk, bool mtp) {
+        qz_mem_scope scope("workspace");
         const size_t bytes = layout(ctx, chunk, mtp);
         M5_HIP(hipMalloc((void **)&arena, bytes));
-        qz_mem_add(arena, bytes, "workspace");
-        layout(ctx, chunk, mtp, dev);
+        qz_mem_add(arena, bytes, nullptr);
+        layout(ctx, chunk, mtp);
     }
 };
