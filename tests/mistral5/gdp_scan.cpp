@@ -1,4 +1,4 @@
-/* GDP state scan against R1 (ref_wy_step), bit for bit, on random WY tiles.
+/* GDP preparation and state scan against R1, bit for bit, on random inputs and WY tiles.
    One idle card, no model. From the worktree root, under the GPU lock:
    hipcc -O2 -std=c++17 -fno-strict-aliasing --offload-arch=gfx906 -Iquartz -Ithird_party/llama-unicode -Ithird_party \
        tests/mistral5/gdp_scan.cpp quartz/loader.cpp -o build/gdp_scan && build/gdp_scan
@@ -35,7 +35,39 @@ __global__ void collect(const activations * rows, int m, float * out) {
     for (int t = 0; t < m; ++t) if (j < VO) out[size_t(t)*VO+j] = rows[t].output[j];
 }
 
+// Check the dot-pair table and triangular solve on a full tile and
+// every tail length. Initialize unwritten entries identically.
+static bool check_prepare() {
+    std::mt19937 rng(907);
+    std::normal_distribution<float> normal;
+    std::vector<gdp_input> x(2*WY*HEADS);
+    for (auto & row : x) {
+        for (auto & r : row.x) for (float & v : r) v = normal(rng)*.1f;
+        for (auto & r : row.v) for (float & v : r) v = normal(rng);
+        for (float & v : row.beta) v = (rng()%100)/100.f;
+        row.decay = 1.f - (rng()%100)/1000.f;
+    }
+    auto * in = device<gdp_input[HEADS]>(2*WY);
+    HIP(hipMemcpy(in, x.data(), x.size()*sizeof(gdp_input), hipMemcpyHostToDevice));
+    auto * ref = device<tile_row>(2), * got = device<tile_row>(2);
+    std::vector<unsigned char> a(2*sizeof(tile_row)), b(a.size());
+    bool ok = true;
+    for (int n = 1; n <= 2*WY; ++n) {
+        HIP(hipMemset(ref, 0, a.size()));
+        HIP(hipMemset(got, 0, b.size()));
+        const dim3 grid(HEADS, (n+WY-1)/WY);
+        ref_wy_factors<<<grid, 256>>>(in, n, ref);
+        gdp_prepare<WY><<<grid, 192>>>(in, n, got);
+        HIP(hipMemcpy(a.data(), ref, a.size(), hipMemcpyDeviceToHost));
+        HIP(hipMemcpy(b.data(), got, b.size(), hipMemcpyDeviceToHost));
+        if (a != b) { printf("prepare %d rows: DIFFER\n", n); ok = false; }
+    }
+    HIP(hipFree(in)); HIP(hipFree(ref)); HIP(hipFree(got));
+    return ok;
+}
+
 int main() {
+    if (!check_prepare()) return 1;
     constexpr int ROWS = 2048, TILES = ROWS/WY + 1;
     std::mt19937 rng(906);
     std::normal_distribution<float> normal;

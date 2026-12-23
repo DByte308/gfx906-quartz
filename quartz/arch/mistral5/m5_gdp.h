@@ -237,35 +237,43 @@ gdp_finish(activations * __restrict__ rows, const float * __restrict__ norm, flo
     }
 }
 
-// Compile-time 192-entry table of dot pairs (r0, j0, r1, j1) for gdp_prepare<8>,
-// covering all 384 dots (276 K-K + 108 Q-K) with 184/192 pairs sharing r0 == r1.
+// Pair all 384 ordered dots without swapping FMA operands. Waves 0 and 1
+// share the first vector of each pair. Wave 2 shares the second vector.
+// Odd rows contribute 16 singles at column 0, giving 8 pairs. Transpose
+// 28 blocks of 2x2 dots to fill the remaining 56 pairs of wave 2.
 struct gdp_pair_table {
     uint32_t entry[192];
     constexpr gdp_pair_table() : entry{} {
-        uint8_t sr[32] = {}, sj[32] = {};
-        int ns = 0, out = 0;
-        for (int r = 1; r < 24; ++r) {
-            int j = 0;
-            for (; j + 1 < r; j += 2)
-                entry[out++] = uint32_t(r) | (uint32_t(j) << 8) | (uint32_t(r) << 16) | (uint32_t(j + 1) << 24);
-            if (j < r) { sr[ns] = r; sj[ns] = j; ++ns; }
+        auto pair = [](int a, int b, int c, int d) {
+            return uint32_t(a | (b << 8) | (c << 16) | (d << 24));
+        };
+        int row = 0, col = 128, blocks = 0, odd = 0, pending[24] = {};
+        for (int r = 1; r < 32; ++r) {
+            const int n = r < 24 ? r : 3 * (r - 23);
+            if (n & 1) {
+                if (odd) { entry[col++] = pair(odd, 0, r, 0); odd = 0; }
+                else odd = r;
+            }
+            for (int j = n & 1; j < n; j += 2) {
+                if (blocks == 28) entry[row++] = pair(r, j, r, j+1);
+                else if (!pending[j]) pending[j] = r;
+                else {
+                    entry[col++] = pair(pending[j], j, r, j);
+                    entry[col++] = pair(pending[j], j+1, r, j+1);
+                    pending[j] = 0;
+                    ++blocks;
+                }
+            }
         }
-        for (int t = 0; t < 8; ++t) {
-            int r = 24 + t, cnt = 3 * (t + 1), j = 0;
-            for (; j + 1 < cnt; j += 2)
-                entry[out++] = uint32_t(r) | (uint32_t(j) << 8) | (uint32_t(r) << 16) | (uint32_t(j + 1) << 24);
-            if (j < cnt) { sr[ns] = r; sj[ns] = j; ++ns; }
-        }
-        for (int k = 0; k < ns; k += 2)
-            entry[out++] = uint32_t(sr[k]) | (uint32_t(sj[k]) << 8) |
-                           (uint32_t(sr[k + 1]) << 16) | (uint32_t(sj[k + 1]) << 24);
+        for (int j = 0; j < 24; ++j)
+            if (pending[j]) entry[row++] = pair(pending[j], j, pending[j], j+1);
     }
 };
 __device__ constexpr gdp_pair_table GDP_PAIR_TABLE{};
 
 // For incoming state S, the step innovations are D = U - W S.
 // Solve the unit-lower system directly for [W | U] in 19.3 KB LDS (3 WG/CU, 0 scratch),
-// with 192 threads matching the 128 K + 64 V columns, 1x2 shared-row dots, in-register
+// with 192 threads matching the 128 K + 64 V columns, paired dots, in-register
 // triangular solve with float4 lower reads, and direct coalesced f.wq/f.u stores.
 template<int B>
 __global__ void __launch_bounds__(192, 3)
@@ -351,33 +359,33 @@ gdp_prepare(const gdp_input (* __restrict__ in)[HEADS], int n, wy_tile<B> (* __r
     const uint32_t code = GDP_PAIR_TABLE.entry[tid];
     const int r0 = code & 0xff, j0 = (code >> 8) & 0xff;
     const int r1 = (code >> 16) & 0xff, j1 = (code >> 24) & 0xff;
-    if (tid < 184) {
-        const bool q0 = r0 >= L;
-        const int t0_ = q0 ? (r0 - L) : (r0 / R);
-        if (t0_ < len) {
-            const float * v = sm.xk[r0];
-            const float * xa = sm.xk[j0];
-            const float * xb = sm.xk[j1];
+    if (len == B) {
+        // Each wave shares one LDS read across the two independent dots.
+        auto both = [&](auto by_column) {
+            constexpr bool Col = decltype(by_column)::value;
             float a0 = 0.f, a1 = 0.f, b0 = 0.f, b1 = 0.f;
-            #pragma unroll 4
+            #pragma unroll 2
             for (int d = 0; d < STATE; d += 4) {
-                const float4 vv = *(const float4 *)(v + d);
-                const float4 x0 = *(const float4 *)(xa + d);
-                const float4 x1 = *(const float4 *)(xb + d);
-                a0 = fmaf(vv.x, x0.x, a0); a1 = fmaf(vv.y, x0.y, a1);
-                a0 = fmaf(vv.z, x0.z, a0); a1 = fmaf(vv.w, x0.w, a1);
-                b0 = fmaf(vv.x, x1.x, b0); b1 = fmaf(vv.y, x1.y, b1);
-                b0 = fmaf(vv.z, x1.z, b0); b1 = fmaf(vv.w, x1.w, b1);
+                const float4 v0 = *(const float4 *)&sm.xk[r0][d];
+                const float4 v1 = Col ? *(const float4 *)&sm.xk[r1][d] : v0;
+                const float4 x0 = *(const float4 *)&sm.xk[j0][d];
+                const float4 x1 = Col ? x0 : *(const float4 *)&sm.xk[j1][d];
+                a0 = fmaf(v0.x, x0.x, a0); a1 = fmaf(v0.y, x0.y, a1);
+                a0 = fmaf(v0.z, x0.z, a0); a1 = fmaf(v0.w, x0.w, a1);
+                b0 = fmaf(v1.x, x1.x, b0); b1 = fmaf(v1.y, x1.y, b1);
+                b0 = fmaf(v1.z, x1.z, b0); b1 = fmaf(v1.w, x1.w, b1);
             }
-            const float g0 = (a0 + a1) * prod_range(j0 / R + 1, t0_);
-            const float g1 = (b0 + b1) * prod_range(j1 / R + 1, t0_);
-            if (q0) { f.qk[j0][t0_] = g0; f.qk[j1][t0_] = g1; }
-            else {
-                const float nb = -sm.beta[r0];
-                sm.lower[r0][j0] = nb * g0;
-                sm.lower[r0][j1] = nb * g1;
-            }
-        }
+            auto emit = [&](int r, int j, float dot) {
+                const int t = r >= L ? r - L : r / R;
+                const float g = dot * prod_range(j / R + 1, t);
+                if (r >= L) f.qk[j][t] = g;
+                else sm.lower[r][j] = -sm.beta[r] * g;
+            };
+            emit(r0, j0, a0 + a1);
+            emit(Col ? r1 : r0, Col ? j0 : j1, b0 + b1);
+        };
+        if (__builtin_amdgcn_readfirstlane(tid) < 128) both(std::false_type{});
+        else both(std::true_type{});
     } else {
         auto do_one = [&](int r, int j) {
             const bool q = r >= L;
