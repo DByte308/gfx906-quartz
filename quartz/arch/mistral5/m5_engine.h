@@ -53,7 +53,9 @@ struct ref_layer {
 struct cycle_activations {
     float streams[HC * D], read[D], xn[D];
     union { float qkv[CHANNELS]; int index_ids[INDEX_K]; };
-    float mixed[CHANNELS], gate[VO], alpha[HEADS], beta[R * HEADS];
+    // GDP and attention are mutually exclusive in a decode layer.
+    union { float mixed[CHANNELS]; uint4 query_f16[MQ * HD / 8]; };
+    float gate[VO], alpha[HEADS], beta[R * HEADS];
     float output[VO], ff[LOCAL_FF];
     q8_input input;
     float query[MQ * HD], key[HD], value[HD], heads[LOCAL_Q * HD];

@@ -1129,21 +1129,16 @@ struct cycle_grid {
                 // QK via v_dot2_f32_f16 from XOR-swizzled FP16 K LDS tile and L1-cached query.
                 float s0 = 0.f, s1 = 0.f;
                 const __half * kr = fl.buf + lane * HD;
-                const float * qr = p.b[t].query + (h0 + h) * HD;
+                const uint4 * qr = p.b[t].query_f16 + (h0 + h) * (HD / 8);
                 const int swz = lane & 7;
                 #pragma unroll 1
                 for (int c = 0; c < 32; ++c) {
                     const uint4 k4 = *(const uint4 *)(kr + ((c ^ swz) * 8));
-                    const float4 q0 = *(const float4 *)(qr + c * 8);
-                    const float4 q1 = *(const float4 *)(qr + c * 8 + 4);
-                    const __half2 qh0 = __float22half2_rn(make_float2(q0.x, q0.y));
-                    const __half2 qh1 = __float22half2_rn(make_float2(q0.z, q0.w));
-                    const __half2 qh2 = __float22half2_rn(make_float2(q1.x, q1.y));
-                    const __half2 qh3 = __float22half2_rn(make_float2(q1.z, q1.w));
-                    s0 = __builtin_amdgcn_fdot2(__builtin_bit_cast(m5_h2, qh0), m5_to_h2(k4.x), s0, false);
-                    s1 = __builtin_amdgcn_fdot2(__builtin_bit_cast(m5_h2, qh1), m5_to_h2(k4.y), s1, false);
-                    s0 = __builtin_amdgcn_fdot2(__builtin_bit_cast(m5_h2, qh2), m5_to_h2(k4.z), s0, false);
-                    s1 = __builtin_amdgcn_fdot2(__builtin_bit_cast(m5_h2, qh3), m5_to_h2(k4.w), s1, false);
+                    const uint4 q4 = qr[c];
+                    s0 = __builtin_amdgcn_fdot2(m5_to_h2(q4.x), m5_to_h2(k4.x), s0, false);
+                    s1 = __builtin_amdgcn_fdot2(m5_to_h2(q4.y), m5_to_h2(k4.y), s1, false);
+                    s0 = __builtin_amdgcn_fdot2(m5_to_h2(q4.z), m5_to_h2(k4.z), s0, false);
+                    s1 = __builtin_amdgcn_fdot2(m5_to_h2(q4.w), m5_to_h2(k4.w), s1, false);
                 }
 
                 // Online softmax with hardware exp2 and FP16 probabilities.
@@ -1356,9 +1351,25 @@ struct cycle_grid {
         } else if (sparse && bx < 5*T) {
             auto & r = p.b[bx%T];
             layer_norm<D,4>(r.xn, r.read, l.q_norm, l.q_bias, &r.input, bx/T-1);
+        } else if (bx >= 5*T) {
+            // Pack Q once alongside the norms. Each split reuses the same rounded
+            // pairs after the barrier, including the dense and draft paths.
+            constexpr int packs = MQ * HD / 8;
+            static_assert(HD % 8 == 0 && 5*T < D / CYCLE_THREADS);
+            for (int i = (bx - 5*T)*CYCLE_THREADS + tx; i < T*packs; i += (gridDim.x - 5*T)*CYCLE_THREADS) {
+                auto & r = p.b[i / packs];
+                const int j = i % packs;
+                const float4 q0 = reinterpret_cast<const float4 *>(r.query)[2*j];
+                const float4 q1 = reinterpret_cast<const float4 *>(r.query)[2*j+1];
+                auto pair = [](float x, float y) {
+                    return __builtin_bit_cast(unsigned, __float22half2_rn(make_float2(x, y)));
+                };
+                r.query_f16[j] = make_uint4(pair(q0.x, q0.y), pair(q0.z, q0.w),
+                                           pair(q1.x, q1.y), pair(q1.z, q1.w));
+            }
         }
         bar(phase::mqa, early_router(l) +
-                        uint64_t(T) * (uint64_t(IDX_DIM * 8) + (sparse ? uint64_t(D * 9) : 0ull)));
+                        uint64_t(T) * (uint64_t(MQ * HD * 6 + IDX_DIM * 8) + (sparse ? uint64_t(D * 9) : 0ull)));
         kv<false>(l, layer);
         if (sparse) project<D>(l.index_q, b.index_query);
         bar(phase::mqa, uint64_t(T) * uint64_t(2*HD + IDX_DIM) * 6ull +
