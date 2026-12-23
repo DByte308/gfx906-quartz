@@ -642,8 +642,10 @@ __device__ __forceinline__ void dsa_qk_4x2_dot2(
 // Pipelined zero-SGPR-spill PV for Split=true (WH=4, BK=16, KSTR=HD+16=544 B=68*8 B).
 // Uses ping-pong ds_read2_b64 in v64..v79 and only 4 scratch SGPRs (s0..s3), with a
 // per-step scalar rescale bitmask (sm16) and scalar branches skipping v_mul_f32 when scale==1.
+template<int WH>
 __device__ __forceinline__ void dsa_pv_16(
-    float (&out)[4][4], float p, float scale, unsigned sm16, unsigned vaddr) {
+    float (&out)[WH][4], float p, float scale, unsigned sm16, unsigned vaddr) {
+    if constexpr (WH == 4) {
     #define DSA_PV_RESCALE_H(h, s_sc) \
         "s_cmp_eq_u32 " #s_sc ", 0x3f800000\n\t" \
         "s_cbranch_scc1 1f\n\t" \
@@ -731,6 +733,7 @@ __device__ __forceinline__ void dsa_pv_16(
     #undef DSA_PV_FMA_K
     #undef DSA_PV_RESCALE_STEP
     #undef DSA_PV_RESCALE_H
+    }
 }
 
 // Physical K/V rows of each query's selected positions on this card, in the
