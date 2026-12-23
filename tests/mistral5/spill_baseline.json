@@ -521,23 +521,23 @@
     "spills": 0,
     "vgpr": 124
   },
-  "_ZN2m514dsa_index_fastILi32ELi128ELb0EEEvNS_6ref_kvEPKNS_11activationsEiiPf": {
+  "_ZN2m514dsa_index_fastILi32ELi128ELb0EEEvNS_6ref_kvEPKNS_11activationsEiiPfi": {
     "lds": 16384,
-    "name": "void m5::dsa_index_fast<32, 128, false>(m5::ref_kv, m5::activations const*, int, int, float*)",
+    "name": "void m5::dsa_index_fast<32, 128, false>(m5::ref_kv, m5::activations const*, int, int, float*, int)",
     "reloads": 0,
     "scratch": 0,
     "sgpr": 98,
     "spills": 0,
-    "vgpr": 126
+    "vgpr": 122
   },
-  "_ZN2m514dsa_index_fastILi32ELi128ELb1EEEvNS_6ref_kvEPKNS_11activationsEiiPf": {
+  "_ZN2m514dsa_index_fastILi32ELi128ELb1EEEvNS_6ref_kvEPKNS_11activationsEiiPfi": {
     "lds": 16384,
-    "name": "void m5::dsa_index_fast<32, 128, true>(m5::ref_kv, m5::activations const*, int, int, float*)",
+    "name": "void m5::dsa_index_fast<32, 128, true>(m5::ref_kv, m5::activations const*, int, int, float*, int)",
     "reloads": 0,
     "scratch": 0,
     "sgpr": 98,
     "spills": 0,
-    "vgpr": 126
+    "vgpr": 122
   },
   "_ZN2m514m5_gemm_128x64ILi4ELb0ELb0EEEvPKaPKfiPKcPK6__halfiPfiiiS4_iSA_": {
     "lds": 28544,
@@ -663,7 +663,7 @@
     "scratch": 0,
     "sgpr": 98,
     "spills": 0,
-    "vgpr": 50
+    "vgpr": 49
   },
   "_ZN2m515finish_sum_3072ILb0ELb0EEEvPNS_11activationsEPNS_12exchange_rowENS_8incomingEiNS_6ref_hcEPKfS8_fbiiPaPf": {
     "lds": 8272,

@@ -14,13 +14,88 @@ __global__ void dsa_store(ref_kv cache, int start, const activations * rows) {
     if (j < IDX_DIM) cache.index[cache.phys(start+t)][j] = __float2half_rn(rows[t].read[j]);
 }
 
+// One step of the index GEMM. Each lane keeps 2 queries x 8 keys x 4 heads.
+// Issue next-pair LDS reads while consuming the current pair. Queries alternate
+// between v96:103 and v104:111. Refill each four-key group after its last dot.
+// LDS rows are 512 bytes apart. Each second query/key group is 256 bytes on.
+// The only dependency across pairs is the original serial FP32 dot2 chain.
+__device__ __forceinline__ void dsa_index_dot2(float (&acc)[2][8][4], unsigned q, unsigned k) {
+    #define IDX_HEADS4(m, n, key, a, b, c, d) \
+        "v_dot2_f32_f16 %[a" #m #n "0], " #a ", " #key ", %[a" #m #n "0]\n\t" \
+        "v_dot2_f32_f16 %[a" #m #n "1], " #b ", " #key ", %[a" #m #n "1]\n\t" \
+        "v_dot2_f32_f16 %[a" #m #n "2], " #c ", " #key ", %[a" #m #n "2]\n\t" \
+        "v_dot2_f32_f16 %[a" #m #n "3], " #d ", " #key ", %[a" #m #n "3]\n\t"
+    #define IDX_EVEN(n, key) \
+        IDX_HEADS4(0, n, key, v96,  v97,  v98,  v99) \
+        IDX_HEADS4(1, n, key, v100, v101, v102, v103)
+    #define IDX_ODD(n, key) \
+        IDX_HEADS4(0, n, key, v104, v105, v106, v107) \
+        IDX_HEADS4(1, n, key, v108, v109, v110, v111)
+    #define IDX_LOW(dot)  dot(0, v112) dot(1, v113) dot(2, v114) dot(3, v115)
+    #define IDX_HIGH(dot) dot(4, v116) dot(5, v117) dot(6, v118) dot(7, v119)
+    // Before LOW, the three younger reads are current high keys and both next
+    // queries. Before HIGH they are both next queries and the next low keys.
+    #define IDX_PAIR(dot, q0, q1, lo, hi) \
+        "ds_read_b128 v[" #q0 "], %[q] offset:" #lo "\n\t" \
+        "ds_read_b128 v[" #q1 "], %[q] offset:" #hi "\n\t" \
+        "s_waitcnt lgkmcnt(3)\n\t" \
+        IDX_LOW(dot) \
+        "ds_read_b128 v[112:115], %[k] offset:" #lo "\n\t" \
+        "s_waitcnt lgkmcnt(3)\n\t" \
+        IDX_HIGH(dot) \
+        "ds_read_b128 v[116:119], %[k] offset:" #hi "\n\t"
+    #define IDX_ACC(m, n) \
+        [a##m##n##0]"+&v"(acc[m][n][0]), [a##m##n##1]"+&v"(acc[m][n][1]), \
+        [a##m##n##2]"+&v"(acc[m][n][2]), [a##m##n##3]"+&v"(acc[m][n][3])
+    asm volatile(
+        "ds_read_b128 v[96:99],   %[q]\n\t"
+        "ds_read_b128 v[100:103], %[q] offset:256\n\t"
+        "ds_read_b128 v[112:115], %[k]\n\t"
+        "ds_read_b128 v[116:119], %[k] offset:256\n\t"
+        IDX_PAIR(IDX_EVEN, 104:107, 108:111,  512,  768)
+        IDX_PAIR(IDX_ODD,    96:99, 100:103, 1024, 1280)
+        IDX_PAIR(IDX_EVEN, 104:107, 108:111, 1536, 1792)
+        IDX_PAIR(IDX_ODD,    96:99, 100:103, 2048, 2304)
+        IDX_PAIR(IDX_EVEN, 104:107, 108:111, 2560, 2816)
+        IDX_PAIR(IDX_ODD,    96:99, 100:103, 3072, 3328)
+        IDX_PAIR(IDX_EVEN, 104:107, 108:111, 3584, 3840)
+        IDX_PAIR(IDX_ODD,    96:99, 100:103, 4096, 4352)
+        IDX_PAIR(IDX_EVEN, 104:107, 108:111, 4608, 4864)
+        IDX_PAIR(IDX_ODD,    96:99, 100:103, 5120, 5376)
+        IDX_PAIR(IDX_EVEN, 104:107, 108:111, 5632, 5888)
+        IDX_PAIR(IDX_ODD,    96:99, 100:103, 6144, 6400)
+        IDX_PAIR(IDX_EVEN, 104:107, 108:111, 6656, 6912)
+        IDX_PAIR(IDX_ODD,    96:99, 100:103, 7168, 7424)
+        IDX_PAIR(IDX_EVEN, 104:107, 108:111, 7680, 7936)
+        "s_waitcnt lgkmcnt(1)\n\t"
+        IDX_LOW(IDX_ODD)
+        "s_waitcnt lgkmcnt(0)\n\t"
+        IDX_HIGH(IDX_ODD)
+        : IDX_ACC(0,0), IDX_ACC(0,1), IDX_ACC(0,2), IDX_ACC(0,3),
+          IDX_ACC(0,4), IDX_ACC(0,5), IDX_ACC(0,6), IDX_ACC(0,7),
+          IDX_ACC(1,0), IDX_ACC(1,1), IDX_ACC(1,2), IDX_ACC(1,3),
+          IDX_ACC(1,4), IDX_ACC(1,5), IDX_ACC(1,6), IDX_ACC(1,7)
+        : [q]"v"(q), [k]"v"(k)
+        : "memory", "v96","v97","v98","v99","v100","v101","v102","v103",
+          "v104","v105","v106","v107","v108","v109","v110","v111",
+          "v112","v113","v114","v115","v116","v117","v118","v119"
+    );
+    #undef IDX_ACC
+    #undef IDX_PAIR
+    #undef IDX_HIGH
+    #undef IDX_LOW
+    #undef IDX_ODD
+    #undef IDX_EVEN
+    #undef IDX_HEADS4
+}
+
 // Indexer GEMM, 32 queries x 128 keys (order::index_prefill = kind::serial_dot2). 256 threads =
 // 16 (M/2) x 16 (N/8), each with 2 queries x 4 heads x 8 keys. Both sides are FP16 pairs, so one
 // v_dot2_f32_f16 takes two dimensions. Each step stages 32 of them while the next 32 load.
 // Tiles past every visible prefix exit early.
 template<int BM, int BN, bool SwapXY = false>
 __global__ void __launch_bounds__(256, 2)
-dsa_index_fast(ref_kv cache, const activations * __restrict__ rows, int start, int m, float * __restrict__ scores) {
+dsa_index_fast(ref_kv cache, const activations * __restrict__ rows, int start, int m, float * __restrict__ scores, int score_pitch) {
     static_assert(order::index_prefill == order::kind::serial_dot2 && order::cpu<order::index_sum>);
     static_assert(IDX_HEADS == 4 && BM == 32 && BN == 128);
     constexpr int B = 32, P = B/2, TM = 2, TN = 8;
@@ -31,20 +106,20 @@ dsa_index_fast(ref_kv cache, const activations * __restrict__ rows, int start, i
     if (base > start + min(m - 1, first + BM - 1)) return;
 
     // Rows of 512 bytes, so ds_write2st64 reaches every pair from one base register.
-    __shared__ uint32_t sq[P][BM * 4]; // 8 KB, [pair][query][head]
-    __shared__ uint32_t sk[P][BN];     // 8 KB, [pair][key]
+    __shared__ __align__(16) uint32_t sq[P][BM * 4]; // 8 KB, [pair][query][head]
+    __shared__ __align__(16) uint32_t sk[P][BN];     // 8 KB, [pair][key]
 
     const int tid = threadIdx.x;
     __builtin_assume((unsigned)tid < 256);
     const int tm = tid >> 4, tn = tid & 15;
     const int strip = tid >> 1, part = (tid & 1) << 4;
-    const int stride = start + m;
+    const int visible = start + m;
 
     // Every thread loads 16 consecutive dimensions of one query head and of one key. Padding
     // rows repeat the last real one, since no score of theirs is stored. A tile spans two
     // independently mapped 64-row pages.
     const float * qp = rows[min(first + (strip >> 2), m - 1)].index_query + (strip & 3) * IDX_DIM + part;
-    const __half * kp = cache.index[cache.phys(min(base + strip, stride - 1))] + part;
+    const __half * kp = cache.index[cache.phys(min(base + strip, visible - 1))] + part;
     float4 pq[4];
     u32x4 pk[2];
 
@@ -74,21 +149,8 @@ dsa_index_fast(ref_kv cache, const activations * __restrict__ rows, int start, i
         stage();
         __syncthreads();
         if (d + B < IDX_DIM) prefetch(d + B);
-        #pragma unroll
-        for (int j = 0; j < P; ++j) {
-            u32x4 qv[TM];
-            #pragma unroll
-            for (int im = 0; im < TM; ++im) qv[im] = *(const u32x4 *)&sq[j][(tm + im * 16) * 4];
-            #pragma unroll
-            for (int in = 0; in < TN; ++in) {
-                const m5_h2 kv = m5_to_h2(sk[j][tn + in * 16]);
-                #pragma unroll
-                for (int im = 0; im < TM; ++im)
-                    #pragma unroll
-                    for (int h = 0; h < 4; ++h)
-                        acc[im][in][h] = __builtin_amdgcn_fdot2(m5_to_h2(qv[im][h]), kv, acc[im][in][h], false);
-            }
-        }
+        static_assert(P == 16 && IDX_DIM == 128 && TM == 2 && TN == 8);
+        dsa_index_dot2(acc, (unsigned)(uintptr_t)&sq[0][tm*4], (unsigned)(uintptr_t)&sk[0][tn*4]);
         __syncthreads();
     }
 
@@ -100,12 +162,13 @@ dsa_index_fast(ref_kv cache, const activations * __restrict__ rows, int start, i
         const float w[4] = {iw.x, iw.y, iw.z, iw.w};
         #pragma unroll
         for (int in = 0; in < TN; ++in) {
-            const int p = base + tn + in * 16;
+            // Same two groups of four adjacent keys as the LDS reads.
+            const int p = base + tn*4 + (in & 3) + (in >> 2)*64;
             if (p <= start + t) {
                 float s = 0.f;
                 #pragma unroll
                 for (int h = 0; h < 4; ++h) s += fmaxf(acc[im][in][h], 0.f) * w[h];
-                scores[size_t(t) * stride + p] = s + 0.f;
+                scores[size_t(t) * score_pitch + p] = s + 0.f;
             }
         }
     }
@@ -182,7 +245,19 @@ __global__ void dsa_select(const float * scores, int32_t * ids, int start, int s
     }
 }
 
-// 512-thread 2-pass (12-bit + LDS-compacted) radix select for long contexts (stride > 8192).
+// Inclusive integer scan. Four 16-lane DPP rows, then combine rows
+// 0 -> 1 and 2 -> 3 before broadcasting the lower half to both upper rows.
+__device__ __forceinline__ unsigned dsa_scan64(unsigned x) {
+    x += __builtin_amdgcn_update_dpp(0u, x, 0x111, 0xf, 0xf, true);
+    x += __builtin_amdgcn_update_dpp(0u, x, 0x112, 0xf, 0xf, true);
+    x += __builtin_amdgcn_update_dpp(0u, x, 0x114, 0xf, 0xf, true);
+    x += __builtin_amdgcn_update_dpp(0u, x, 0x118, 0xf, 0xf, true);
+    x += __builtin_amdgcn_update_dpp(0u, x, 0x142, 0xa, 0xf, true);
+    x += __builtin_amdgcn_update_dpp(0u, x, 0x143, 0xc, 0xf, true);
+    return x;
+}
+
+// 512-thread 2-pass (12-bit + LDS-compacted) radix select for wide rows.
 // Pass 0 uses a 12-bit (4096-bin) histogram with 128-bit raw_buffer_load_b128 (even for odd
 // strides); when the cutoff bucket fits in <= INDEX_K (typical), Pass 1 is skipped entirely
 // (2 HBM passes instead of 3). Pass 2 compacts 4 elements/thread per barrier into LDS.
@@ -328,11 +403,17 @@ dsa_select_wide(const float * __restrict__ scores, int32_t * __restrict__ ids, i
         const unsigned top_val = prefix >> top_shift;
         int off0 = 0, off1 = 0;
 
+        // n > INDEX_K, so the first stripe is complete. Prefetch the next
+        // stripe while scanning this one. Clamp speculative reads to a full
+        // quad and keep the original scalar tail for the last partial quad.
+        static_assert(INDEX_K >= NT*4 && WAVE == 64);
+        u32x4 next = __builtin_amdgcn_raw_buffer_load_b128(rS, unsigned(tid)*16u, 0u, 0);
         for (int base = 0; base < n; base += NT * 4) {
             const int p0 = base + tid * 4;
             unsigned k[4] = {0, 0, 0, 0};
+            const u32x4 v = next;
+            next = __builtin_amdgcn_raw_buffer_load_b128(rS, unsigned(min(p0 + NT*4, n4 - 4))*4u, 0u, 0);
             if (p0 + 3 < n) {
-                const u32x4 v = __builtin_amdgcn_raw_buffer_load_b128(rS, unsigned(p0) * 4u, 0u, 0);
                 k[0] = ref_index_key(__uint_as_float(v[0]));
                 k[1] = ref_index_key(__uint_as_float(v[1]));
                 k[2] = ref_index_key(__uint_as_float(v[2]));
@@ -357,28 +438,30 @@ dsa_select_wide(const float * __restrict__ scores, int32_t * __restrict__ ids, i
                 c0 += e0[r] ? 1 : 0;
                 c1 += e1[r] ? 1 : 0;
             }
-            int s0 = c0, s1 = c1;
-            for (int step = 1; step < 64; step *= 2) {
-                const int a0 = __shfl_up(s0, step, 64), a1 = __shfl_up(s1, step, 64);
-                if (lane >= step) { s0 += a0; s1 += a1; }
-            }
-            if (lane == 63) { counts[0][wave] = s0; counts[1][wave] = s1; }
-            __syncthreads();
-            int at0 = off0 + s0 - c0;
-            int at1 = off1 + s1 - c1;
+            // Inclusive within a wave. Each field is at most 256 in a wave, 2048 in a stripe.
+            const unsigned pair = unsigned(c0) | (unsigned(c1) << 16);
+            const unsigned inc = dsa_scan64(pair);
+            // Alternate count arrays. The intervening stripe's barrier
+            // protects reuse. Only LDS must finish before reading counts.
+            int * wave_counts = counts[(base / (NT*4)) & 1];
+            if (lane == 63) wave_counts[wave] = int(inc);
+            asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+            unsigned at = inc - pair, advance = 0;
             #pragma unroll
             for (int w = 0; w < NW; ++w) {
-                const int w0 = counts[0][w], w1 = counts[1][w];
-                if (w < wave) { at0 += w0; at1 += w1; }
-                off0 += w0; off1 += w1;
+                const unsigned delta = unsigned(wave_counts[w]);
+                if (w < wave) at += delta;
+                advance += delta;
             }
+            int at0 = off0 + int(at & 65535), at1 = off1 + int(at >> 16);
+            off0 += int(advance & 65535); off1 += int(advance >> 16);
             #pragma unroll
             for (int r = 0; r < 4; ++r) {
                 if (e0[r]) sm.c.hi_pos[at0++] = p0 + r;
                 if (e1[r]) { sm.c.eq_key[at1] = k[r]; sm.c.eq_pos[at1] = p0 + r; ++at1; }
             }
-            __syncthreads();
         }
+        __syncthreads(); // All compacted keys and positions are now readable.
 
         for (int shift = top_shift - 8; ; shift -= 8) {
             const int sh = shift < 0 ? 0 : shift;
@@ -1288,7 +1371,7 @@ static int dsa_tile(int start, int left, bool batch_sparse = false, bool split_s
 
 // floats: score space. More rows per launch keep every CU busy, above all in the select, which
 // has one block per row.
-static void dsa_index_slice(engine_card & k, ref_kv cache, int first, int start, int row_off, int row_count, size_t floats) {
+static void dsa_index_slice(engine_card & k, ref_kv cache, int first, int start, int row_off, int row_count, size_t floats, bool pad) {
     if (row_count <= 0) return;
     auto * b = k.rows + first + row_off;
     const int slice_start = start + row_off;
@@ -1299,16 +1382,20 @@ static void dsa_index_slice(engine_card & k, ref_kv cache, int first, int start,
         const int cur = std::min(sub_m, row_count - off);
         const int cur_start = slice_start + off;
         const int cur_stride = cur_start + cur;
+        // Skew score rows by 128 bytes when the slice has room. The
+        // grid and causal bounds still use logical positions. Preserve the
+        // selected slice height and the contiguous layout of diagnostic taps.
+        const int pitch = pad && size_t(cur)*(cur_stride + 32) <= floats ? cur_stride + 32 : cur_stride;
         if (cur_stride > 32768)
             dsa_index_fast<32, 128, true><<<dim3((cur + 31) / 32, (cur_stride + 127) / 128), 256>>>(
-                cache, b + off, cur_start, cur, k.dsa_scores);
+                cache, b + off, cur_start, cur, k.dsa_scores, pitch);
         else
             dsa_index_fast<32, 128, false><<<dim3((cur_stride + 127) / 128, (cur + 31) / 32), 256>>>(
-                cache, b + off, cur_start, cur, k.dsa_scores);
+                cache, b + off, cur_start, cur, k.dsa_scores, pitch);
         if (cur_stride > 3072)
-            dsa_select_wide<<<cur, 512>>>(k.dsa_scores, k.dsa_ids + size_t(row_off + off) * INDEX_K, cur_start, cur_stride);
+            dsa_select_wide<<<cur, 512>>>(k.dsa_scores, k.dsa_ids + size_t(row_off + off) * INDEX_K, cur_start, pitch);
         else
-            dsa_select<<<cur, 256>>>(k.dsa_scores, k.dsa_ids + size_t(row_off + off) * INDEX_K, cur_start, cur_stride);
+            dsa_select<<<cur, 256>>>(k.dsa_scores, k.dsa_ids + size_t(row_off + off) * INDEX_K, cur_start, pitch);
     }
 }
 
@@ -1331,8 +1418,8 @@ static void dsa_attend(engine_card & k, ref_kv cache, int first, int start, int 
     dsa_sparse(cache, b, KV_NC > 1 ? k.dsa_own : k.dsa_ids, capacity, k.dsa_count, dst, m);
 }
 
-static void dsa_run(engine_card & k, ref_kv cache, int first, int start, int m, float * peer, size_t floats) {
-    if (start >= INDEX_K) dsa_index_slice(k, cache, first, start, 0, m, floats);
+static void dsa_run(engine_card & k, ref_kv cache, int first, int start, int m, float * peer, size_t floats, bool pad) {
+    if (start >= INDEX_K) dsa_index_slice(k, cache, first, start, 0, m, floats, pad);
     dsa_attend(k, cache, first, start, m, peer);
 }
 

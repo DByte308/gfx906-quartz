@@ -2,6 +2,7 @@
    One idle card, no model. From the worktree root, under the GPU lock:
    hipcc -O2 -std=c++17 -fno-strict-aliasing --offload-arch=gfx906 -Iquartz -Ithird_party/llama-unicode -Ithird_party \
        tests/mistral5/index_scan.cpp quartz/loader.cpp -o build/index_scan && build/index_scan
+   Pass --64k to limit visible positions to 65,536.
    Prints the time per launch of the scan and of the top-k select at several launch heights. */
 #include "arch/mistral5/m5_prelude.h"
 #include <algorithm>
@@ -38,8 +39,9 @@ template<class F> double timed(int reps, F f) {
     return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now()-t).count()/reps;
 }
 
-int main() {
-    constexpr int CTX = 327680, ROWS = 224;
+int main(int argc, char ** argv) {
+    const int CTX = argc == 2 && !strcmp(argv[1], "--64k") ? 65536 : 327680;
+    constexpr int ROWS = 224;
     constexpr size_t FLOATS = 24u << 20;
     std::mt19937 rng(906);
     std::normal_distribution<float> normal;
@@ -68,19 +70,22 @@ int main() {
         HIP(hipMemcpy(rows[t].index_weight, w, sizeof(w), hipMemcpyHostToDevice));
     }
     HIP(hipMemset(bad, 0, 4));
-    auto scan = [&](int start, int m) {
+    auto scan = [&](int start, int m, int pitch) {
         const int stride = start+m;
-        if (stride > 32768) dsa_index_fast<32,128,true><<<dim3((m+31)/32, (stride+127)/128), 256>>>(cache, rows, start, m, scores);
-        else dsa_index_fast<32,128,false><<<dim3((stride+127)/128, (m+31)/32), 256>>>(cache, rows, start, m, scores);
+        if (stride > 32768) dsa_index_fast<32,128,true><<<dim3((m+31)/32, (stride+127)/128), 256>>>(cache, rows, start, m, scores, pitch);
+        else dsa_index_fast<32,128,false><<<dim3((stride+127)/128, (m+31)/32), 256>>>(cache, rows, start, m, scores, pitch);
     };
     int cases = 0;
-    for (auto [start, m] : {std::pair{2048,120}, {2049,7}, {4095,33}, {8191,1}, {16384,128}, {32700,100}, {65537,64}, {98304,45}, {320000,64}}) {
-        scan(start, m);
-        for (int t : {0, m/3, m/2, m-1}) {
-            const int n = start+t+1;
-            ref_prefill_index<<<(n+255)/256, 256>>>(cache, rows+t, n, ref);
-            differ<<<64, 256>>>(ref, scores+size_t(t)*(start+m), n, bad);
-            ++cases;
+    for (auto [start, m] : {std::pair{2048,120}, {2049,7}, {4095,33}, {8191,1}, {16384,128}, {32700,100}, {65470,65}, {65472,64}, {65537,64}, {98304,45}, {320000,64}}) {
+        if (start+m > CTX) continue;
+        for (int pitch : {start+m, start+m+32}) {
+            scan(start, m, pitch);
+            for (int t : {0, m/3, m/2, m-1}) {
+                const int n = start+t+1;
+                ref_prefill_index<<<(n+255)/256, 256>>>(cache, rows+t, n, ref);
+                differ<<<64, 256>>>(ref, scores+size_t(t)*pitch, n, bad);
+                ++cases;
+            }
         }
     }
     int errors;
@@ -93,17 +98,19 @@ int main() {
            ""
 #endif
     );
-    for (int start : {4096, 16384, 49152, 98304, 196608, 320000}) for (int m : {13, 20, 32, 64, 128, 224}) {
+    for (int start : {4096, 16384, 49152, 65312, 98304, 196608, 320000}) for (int m : {13, 20, 32, 64, 128, 224}) {
         const int stride = start+m;
-        if (stride > CTX || size_t(m)*stride > FLOATS) continue;
-        printf("%7d %4d | %6.2f |", start, m, timed(4, [&] { scan(start, m); })/m);
+        const int pitch = stride+32;
+        if (stride > CTX || size_t(m)*pitch > FLOATS) continue;
+        printf("%7d %4d | %6.2f |", start, m, timed(4, [&] { scan(start, m, pitch); })/m);
 #ifdef OLD_INDEX
         printf(" %6.2f |", timed(4, [&] {
             if (stride > 32768) old_index<32,128,true><<<dim3((m+31)/32, (stride+127)/128), 256>>>(cache, rows, start, m, scores);
             else old_index<32,128,false><<<dim3((stride+127)/128, (m+31)/32), 256>>>(cache, rows, start, m, scores);
         })/m);
+        scan(start, m, pitch); // old_index wrote compact rows
 #endif
-        printf(" %6.2f\n", timed(4, [&] { dsa_select_wide<<<m, 512>>>(scores, ids, start, stride); })/m);
+        printf(" %6.2f\n", timed(4, [&] { dsa_select_wide<<<m, 512>>>(scores, ids, start, pitch); })/m);
     }
     return errors != 0;
 }
