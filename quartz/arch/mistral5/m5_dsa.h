@@ -495,28 +495,138 @@ dsa_select_wide(const float * __restrict__ scores, int32_t * __restrict__ ids, i
     }
 }
 
-// QK of 4 queries x 2 keys on 8 lanes (order::mqa_sparse). Lane l holds dimensions
-// 8l..8l+7 of every 64 as FP16 pairs.
+// Pipelined QK of 4 queries x 2 keys on 8 lanes (order::mqa_sparse, QSTR=KSTR=HD+16=544 B).
+// Overlaps r+1 ds_read_b128 loads with i=1 v_dot2_f32_f16 using fixed scratch v56..v79
+// (shared with PV's scratch window, 0 extra VGPRs). Exact c=0..3, r=0..3 dot2 order per (i, h).
 __device__ __forceinline__ void dsa_qk_4x2_dot2(
-    const __half * const q[4], const __half * const k[2], int l, float s[2][4]) {
-    using u32x4 = unsigned int __attribute__((ext_vector_type(4)));
-    float a[2][4] = {};
-    #pragma unroll
-    for (int r = 0; r < HD / 64; ++r) {
-        const int o = r * 64 + l * 8;
-        u32x4 qv[4], kv[2];
-        #pragma unroll
-        for (int i = 0; i < 2; ++i) kv[i] = *(const u32x4 *)(k[i] + o);
-        #pragma unroll
-        for (int h = 0; h < 4; ++h) qv[h] = *(const u32x4 *)(q[h] + o);
-        #pragma unroll
-        for (int c = 0; c < 4; ++c)
-            #pragma unroll
-            for (int i = 0; i < 2; ++i)
-                #pragma unroll
-                for (int h = 0; h < 4; ++h)
-                    a[i][h] = __builtin_amdgcn_fdot2(m5_to_h2(qv[h][c]), m5_to_h2(kv[i][c]), a[i][h], false);
-    }
+    unsigned aq, unsigned ak, float s[2][4]) {
+    static_assert(HD == 256);
+    #define DSA_QK_MID(n_off, n_off1, n_off2, n_off3) \
+        "ds_read_b128 v[56:59], %[ak] offset:" #n_off "\n\t" \
+        "s_waitcnt lgkmcnt(1)\n\t" \
+        "v_dot2_f32_f16 %[a10], v64, v60, %[a10]\n\t" \
+        "v_dot2_f32_f16 %[a10], v65, v61, %[a10]\n\t" \
+        "v_dot2_f32_f16 %[a10], v66, v62, %[a10]\n\t" \
+        "v_dot2_f32_f16 %[a10], v67, v63, %[a10]\n\t" \
+        "ds_read_b128 v[64:67], %[aq] offset:" #n_off "\n\t" \
+        "v_dot2_f32_f16 %[a11], v68, v60, %[a11]\n\t" \
+        "v_dot2_f32_f16 %[a11], v69, v61, %[a11]\n\t" \
+        "v_dot2_f32_f16 %[a11], v70, v62, %[a11]\n\t" \
+        "v_dot2_f32_f16 %[a11], v71, v63, %[a11]\n\t" \
+        "ds_read_b128 v[68:71], %[aq] offset:" #n_off1 "\n\t" \
+        "v_dot2_f32_f16 %[a12], v72, v60, %[a12]\n\t" \
+        "v_dot2_f32_f16 %[a12], v73, v61, %[a12]\n\t" \
+        "v_dot2_f32_f16 %[a12], v74, v62, %[a12]\n\t" \
+        "v_dot2_f32_f16 %[a12], v75, v63, %[a12]\n\t" \
+        "ds_read_b128 v[72:75], %[aq] offset:" #n_off2 "\n\t" \
+        "v_dot2_f32_f16 %[a13], v76, v60, %[a13]\n\t" \
+        "v_dot2_f32_f16 %[a13], v77, v61, %[a13]\n\t" \
+        "v_dot2_f32_f16 %[a13], v78, v62, %[a13]\n\t" \
+        "v_dot2_f32_f16 %[a13], v79, v63, %[a13]\n\t" \
+        "ds_read_b128 v[76:79], %[aq] offset:" #n_off3 "\n\t" \
+        "ds_read_b128 v[60:63], %[ak] offset:" #n_off1 "\n\t"
+
+    #define DSA_QK_I0 \
+        "s_waitcnt lgkmcnt(1)\n\t" \
+        "v_dot2_f32_f16 %[a00], v64, v56, %[a00]\n\t" \
+        "v_dot2_f32_f16 %[a01], v68, v56, %[a01]\n\t" \
+        "v_dot2_f32_f16 %[a02], v72, v56, %[a02]\n\t" \
+        "v_dot2_f32_f16 %[a03], v76, v56, %[a03]\n\t" \
+        "v_dot2_f32_f16 %[a00], v65, v57, %[a00]\n\t" \
+        "v_dot2_f32_f16 %[a01], v69, v57, %[a01]\n\t" \
+        "v_dot2_f32_f16 %[a02], v73, v57, %[a02]\n\t" \
+        "v_dot2_f32_f16 %[a03], v77, v57, %[a03]\n\t" \
+        "v_dot2_f32_f16 %[a00], v66, v58, %[a00]\n\t" \
+        "v_dot2_f32_f16 %[a01], v70, v58, %[a01]\n\t" \
+        "v_dot2_f32_f16 %[a02], v74, v58, %[a02]\n\t" \
+        "v_dot2_f32_f16 %[a03], v78, v58, %[a03]\n\t" \
+        "v_dot2_f32_f16 %[a00], v67, v59, %[a00]\n\t" \
+        "v_dot2_f32_f16 %[a01], v71, v59, %[a01]\n\t" \
+        "v_dot2_f32_f16 %[a02], v75, v59, %[a02]\n\t" \
+        "v_dot2_f32_f16 %[a03], v79, v59, %[a03]\n\t"
+
+    float a00 = 0.f, a01 = 0.f, a02 = 0.f, a03 = 0.f;
+    float a10 = 0.f, a11 = 0.f, a12 = 0.f, a13 = 0.f;
+    asm volatile(
+        "ds_read_b128 v[56:59], %[ak] offset:0\n\t"
+        "ds_read_b128 v[64:67], %[aq] offset:0\n\t"
+        "ds_read_b128 v[68:71], %[aq] offset:544\n\t"
+        "ds_read_b128 v[72:75], %[aq] offset:1088\n\t"
+        "ds_read_b128 v[76:79], %[aq] offset:1632\n\t"
+        "ds_read_b128 v[60:63], %[ak] offset:544\n\t"
+        "s_waitcnt lgkmcnt(1)\n\t"
+        "v_dot2_f32_f16 %[a00], v64, v56, 0\n\t"
+        "v_dot2_f32_f16 %[a01], v68, v56, 0\n\t"
+        "v_dot2_f32_f16 %[a02], v72, v56, 0\n\t"
+        "v_dot2_f32_f16 %[a03], v76, v56, 0\n\t"
+        "v_dot2_f32_f16 %[a00], v65, v57, %[a00]\n\t"
+        "v_dot2_f32_f16 %[a01], v69, v57, %[a01]\n\t"
+        "v_dot2_f32_f16 %[a02], v73, v57, %[a02]\n\t"
+        "v_dot2_f32_f16 %[a03], v77, v57, %[a03]\n\t"
+        "v_dot2_f32_f16 %[a00], v66, v58, %[a00]\n\t"
+        "v_dot2_f32_f16 %[a01], v70, v58, %[a01]\n\t"
+        "v_dot2_f32_f16 %[a02], v74, v58, %[a02]\n\t"
+        "v_dot2_f32_f16 %[a03], v78, v58, %[a03]\n\t"
+        "v_dot2_f32_f16 %[a00], v67, v59, %[a00]\n\t"
+        "v_dot2_f32_f16 %[a01], v71, v59, %[a01]\n\t"
+        "v_dot2_f32_f16 %[a02], v75, v59, %[a02]\n\t"
+        "v_dot2_f32_f16 %[a03], v79, v59, %[a03]\n\t"
+        "ds_read_b128 v[56:59], %[ak] offset:128\n\t"
+        "s_waitcnt lgkmcnt(1)\n\t"
+        "v_dot2_f32_f16 %[a10], v64, v60, 0\n\t"
+        "v_dot2_f32_f16 %[a10], v65, v61, %[a10]\n\t"
+        "v_dot2_f32_f16 %[a10], v66, v62, %[a10]\n\t"
+        "v_dot2_f32_f16 %[a10], v67, v63, %[a10]\n\t"
+        "ds_read_b128 v[64:67], %[aq] offset:128\n\t"
+        "v_dot2_f32_f16 %[a11], v68, v60, 0\n\t"
+        "v_dot2_f32_f16 %[a11], v69, v61, %[a11]\n\t"
+        "v_dot2_f32_f16 %[a11], v70, v62, %[a11]\n\t"
+        "v_dot2_f32_f16 %[a11], v71, v63, %[a11]\n\t"
+        "ds_read_b128 v[68:71], %[aq] offset:672\n\t"
+        "v_dot2_f32_f16 %[a12], v72, v60, 0\n\t"
+        "v_dot2_f32_f16 %[a12], v73, v61, %[a12]\n\t"
+        "v_dot2_f32_f16 %[a12], v74, v62, %[a12]\n\t"
+        "v_dot2_f32_f16 %[a12], v75, v63, %[a12]\n\t"
+        "ds_read_b128 v[72:75], %[aq] offset:1216\n\t"
+        "v_dot2_f32_f16 %[a13], v76, v60, 0\n\t"
+        "v_dot2_f32_f16 %[a13], v77, v61, %[a13]\n\t"
+        "v_dot2_f32_f16 %[a13], v78, v62, %[a13]\n\t"
+        "v_dot2_f32_f16 %[a13], v79, v63, %[a13]\n\t"
+        "ds_read_b128 v[76:79], %[aq] offset:1760\n\t"
+        "ds_read_b128 v[60:63], %[ak] offset:672\n\t"
+        DSA_QK_I0
+        DSA_QK_MID(256, 800, 1344, 1888)
+        DSA_QK_I0
+        DSA_QK_MID(384, 928, 1472, 2016)
+        DSA_QK_I0
+        "s_waitcnt lgkmcnt(0)\n\t"
+        "v_dot2_f32_f16 %[a10], v64, v60, %[a10]\n\t"
+        "v_dot2_f32_f16 %[a11], v68, v60, %[a11]\n\t"
+        "v_dot2_f32_f16 %[a12], v72, v60, %[a12]\n\t"
+        "v_dot2_f32_f16 %[a13], v76, v60, %[a13]\n\t"
+        "v_dot2_f32_f16 %[a10], v65, v61, %[a10]\n\t"
+        "v_dot2_f32_f16 %[a11], v69, v61, %[a11]\n\t"
+        "v_dot2_f32_f16 %[a12], v73, v61, %[a12]\n\t"
+        "v_dot2_f32_f16 %[a13], v77, v61, %[a13]\n\t"
+        "v_dot2_f32_f16 %[a10], v66, v62, %[a10]\n\t"
+        "v_dot2_f32_f16 %[a11], v70, v62, %[a11]\n\t"
+        "v_dot2_f32_f16 %[a12], v74, v62, %[a12]\n\t"
+        "v_dot2_f32_f16 %[a13], v78, v62, %[a13]\n\t"
+        "v_dot2_f32_f16 %[a10], v67, v63, %[a10]\n\t"
+        "v_dot2_f32_f16 %[a11], v71, v63, %[a11]\n\t"
+        "v_dot2_f32_f16 %[a12], v75, v63, %[a12]\n\t"
+        "v_dot2_f32_f16 %[a13], v79, v63, %[a13]\n\t"
+        : [a00]"=&v"(a00), [a01]"=&v"(a01), [a02]"=&v"(a02), [a03]"=&v"(a03),
+          [a10]"=&v"(a10), [a11]"=&v"(a11), [a12]"=&v"(a12), [a13]"=&v"(a13)
+        : [aq]"v"(aq), [ak]"v"(ak)
+        : "v56","v57","v58","v59","v60","v61","v62","v63",
+          "v64","v65","v66","v67","v68","v69","v70","v71",
+          "v72","v73","v74","v75","v76","v77","v78","v79"
+    );
+    #undef DSA_QK_I0
+    #undef DSA_QK_MID
+
+    const float a[2][4] = {{a00, a01, a02, a03}, {a10, a11, a12, a13}};
     #pragma unroll
     for (int i = 0; i < 2; ++i)
         #pragma unroll
@@ -527,6 +637,100 @@ __device__ __forceinline__ void dsa_qk_4x2_dot2(
             x += __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(x), 0xb1, 0xf, 0xf, true));
             s[i][h] = x * (1.f / 16.f);
         }
+}
+
+// Pipelined zero-SGPR-spill PV for Split=true (WH=4, BK=16, KSTR=HD+16=544 B=68*8 B).
+// Uses ping-pong ds_read2_b64 in v64..v79 and only 4 scratch SGPRs (s0..s3), with a
+// per-step scalar rescale bitmask (sm16) and scalar branches skipping v_mul_f32 when scale==1.
+__device__ __forceinline__ void dsa_pv_16(
+    float (&out)[4][4], float p, float scale, unsigned sm16, unsigned vaddr) {
+    #define DSA_PV_RESCALE_H(h, s_sc) \
+        "s_cmp_eq_u32 " #s_sc ", 0x3f800000\n\t" \
+        "s_cbranch_scc1 1f\n\t" \
+        "v_mul_f32 %[o" #h "0], " #s_sc ", %[o" #h "0]\n\t" \
+        "v_mul_f32 %[o" #h "1], " #s_sc ", %[o" #h "1]\n\t" \
+        "v_mul_f32 %[o" #h "2], " #s_sc ", %[o" #h "2]\n\t" \
+        "v_mul_f32 %[o" #h "3], " #s_sc ", %[o" #h "3]\n\t" \
+        "1:\n\t"
+
+    #define DSA_PV_RESCALE_STEP(bit, l0, l1, l2, l3) \
+        "s_bitcmp0_b32 %[sm], " #bit "\n\t" \
+        "s_cbranch_scc1 2f\n\t" \
+        "v_readlane_b32 s0, %[sc], " #l0 "\n\t" \
+        "v_readlane_b32 s1, %[sc], " #l1 "\n\t" \
+        "v_readlane_b32 s2, %[sc], " #l2 "\n\t" \
+        "v_readlane_b32 s3, %[sc], " #l3 "\n\t" \
+        DSA_PV_RESCALE_H(0, s0) \
+        DSA_PV_RESCALE_H(1, s1) \
+        DSA_PV_RESCALE_H(2, s2) \
+        DSA_PV_RESCALE_H(3, s3) \
+        "2:\n\t"
+
+    #define DSA_PV_FMA_K(va, vb, k0, k1, k2, k3) \
+        "v_readlane_b32 s0, %[p], " #k0 "\n\t" \
+        "v_readlane_b32 s1, %[p], " #k1 "\n\t" \
+        "v_readlane_b32 s2, %[p], " #k2 "\n\t" \
+        "v_readlane_b32 s3, %[p], " #k3 "\n\t" \
+        "v_fma_mix_f32 %[o00], " #va ", s0, %[o00] op_sel_hi:[1,0,0]\n\t" \
+        "v_fma_mix_f32 %[o01], " #va ", s0, %[o01] op_sel:[1,0,0] op_sel_hi:[1,0,0]\n\t" \
+        "v_fma_mix_f32 %[o02], " #vb ", s0, %[o02] op_sel_hi:[1,0,0]\n\t" \
+        "v_fma_mix_f32 %[o03], " #vb ", s0, %[o03] op_sel:[1,0,0] op_sel_hi:[1,0,0]\n\t" \
+        "v_fma_mix_f32 %[o10], " #va ", s1, %[o10] op_sel_hi:[1,0,0]\n\t" \
+        "v_fma_mix_f32 %[o11], " #va ", s1, %[o11] op_sel:[1,0,0] op_sel_hi:[1,0,0]\n\t" \
+        "v_fma_mix_f32 %[o12], " #vb ", s1, %[o12] op_sel_hi:[1,0,0]\n\t" \
+        "v_fma_mix_f32 %[o13], " #vb ", s1, %[o13] op_sel:[1,0,0] op_sel_hi:[1,0,0]\n\t" \
+        "v_fma_mix_f32 %[o20], " #va ", s2, %[o20] op_sel_hi:[1,0,0]\n\t" \
+        "v_fma_mix_f32 %[o21], " #va ", s2, %[o21] op_sel:[1,0,0] op_sel_hi:[1,0,0]\n\t" \
+        "v_fma_mix_f32 %[o22], " #vb ", s2, %[o22] op_sel_hi:[1,0,0]\n\t" \
+        "v_fma_mix_f32 %[o23], " #vb ", s2, %[o23] op_sel:[1,0,0] op_sel_hi:[1,0,0]\n\t" \
+        "v_fma_mix_f32 %[o30], " #va ", s3, %[o30] op_sel_hi:[1,0,0]\n\t" \
+        "v_fma_mix_f32 %[o31], " #va ", s3, %[o31] op_sel:[1,0,0] op_sel_hi:[1,0,0]\n\t" \
+        "v_fma_mix_f32 %[o32], " #vb ", s3, %[o32] op_sel_hi:[1,0,0]\n\t" \
+        "v_fma_mix_f32 %[o33], " #vb ", s3, %[o33] op_sel:[1,0,0] op_sel_hi:[1,0,0]\n\t"
+
+    #define DSA_PV_STEP_MID(bit, c0,c1,c2,c3,c4,c5,c6,c7, n0,n3,n4,n7, r0,r1,r2,r3, a0,a1,a2,a3, b0,b1,b2,b3, d0,d1,d2,d3) \
+        DSA_PV_RESCALE_STEP(bit, r0,r1,r2,r3) \
+        "s_waitcnt lgkmcnt(1)\n\t" \
+        DSA_PV_FMA_K(c0,c1, r0,r1,r2,r3) \
+        DSA_PV_FMA_K(c2,c3, a0,a1,a2,a3) \
+        "v_add_u32 %[vc], 2176, %[vc]\n\t" \
+        "ds_read2_b64 v[" #n0 ":" #n3 "], %[vc] offset0:0 offset1:68\n\t" \
+        "ds_read2_b64 v[" #n4 ":" #n7 "], %[vc] offset0:136 offset1:204\n\t" \
+        "s_waitcnt lgkmcnt(2)\n\t" \
+        DSA_PV_FMA_K(c4,c5, b0,b1,b2,b3) \
+        DSA_PV_FMA_K(c6,c7, d0,d1,d2,d3)
+
+    unsigned vc = vaddr;
+    asm volatile(
+        "ds_read2_b64 v[64:67], %[vc] offset0:0 offset1:68\n\t"
+        "ds_read2_b64 v[68:71], %[vc] offset0:136 offset1:204\n\t"
+        DSA_PV_STEP_MID( 0, v64,v65,v66,v67,v68,v69,v70,v71, 72,75,76,79,
+                         0,16,32,48,  1,17,33,49,  2,18,34,50,  3,19,35,51)
+        DSA_PV_STEP_MID( 4, v72,v73,v74,v75,v76,v77,v78,v79, 64,67,68,71,
+                         4,20,36,52,  5,21,37,53,  6,22,38,54,  7,23,39,55)
+        DSA_PV_STEP_MID( 8, v64,v65,v66,v67,v68,v69,v70,v71, 72,75,76,79,
+                         8,24,40,56,  9,25,41,57, 10,26,42,58, 11,27,43,59)
+        DSA_PV_RESCALE_STEP(12, 12,28,44,60)
+        "s_waitcnt lgkmcnt(1)\n\t"
+        DSA_PV_FMA_K(v72,v73, 12,28,44,60)
+        DSA_PV_FMA_K(v74,v75, 13,29,45,61)
+        "s_waitcnt lgkmcnt(0)\n\t"
+        DSA_PV_FMA_K(v76,v77, 14,30,46,62)
+        DSA_PV_FMA_K(v78,v79, 15,31,47,63)
+        : [o00]"+v"(out[0][0]), [o01]"+v"(out[0][1]), [o02]"+v"(out[0][2]), [o03]"+v"(out[0][3]),
+          [o10]"+v"(out[1][0]), [o11]"+v"(out[1][1]), [o12]"+v"(out[1][2]), [o13]"+v"(out[1][3]),
+          [o20]"+v"(out[2][0]), [o21]"+v"(out[2][1]), [o22]"+v"(out[2][2]), [o23]"+v"(out[2][3]),
+          [o30]"+v"(out[3][0]), [o31]"+v"(out[3][1]), [o32]"+v"(out[3][2]), [o33]"+v"(out[3][3]),
+          [vc]"+v"(vc)
+        : [p]"v"(p), [sc]"v"(scale), [sm]"s"(sm16)
+        : "s0","s1","s2","s3","scc",
+          "v64","v65","v66","v67","v68","v69","v70","v71",
+          "v72","v73","v74","v75","v76","v77","v78","v79"
+    );
+    #undef DSA_PV_STEP_MID
+    #undef DSA_PV_FMA_K
+    #undef DSA_PV_RESCALE_STEP
+    #undef DSA_PV_RESCALE_H
 }
 
 // Physical K/V rows of each query's selected positions on this card, in the
@@ -634,25 +838,26 @@ dsa_attn_sparse(ref_kv cache, activations * __restrict__ rows, const int32_t * _
     const int qk_h0 = tid / (BK * 4) * 4;
     const int qk_k0 = (tid >> 3) % (BK / 2) * 2;
     const int qk_l8 = tid & 7;
+    const unsigned qk_aq = (unsigned)(uintptr_t)&sQ[qk_h0][qk_l8 * 8];
+    const unsigned qk_ak = (unsigned)(uintptr_t)&sKV[qk_k0][qk_l8 * 8];
     const int pv_h0 = (__builtin_amdgcn_readfirstlane(tid) >> 6) * WH;
     const int pv_d0 = (tid & 63) * 4;
+    const unsigned pv_vaddr = (unsigned)(uintptr_t)&sKV[0][pv_d0];
     float out[WH][4] = {};
-    float hi = -INFINITY, sum[WH] = {};  // hi: this lane's head in phase 2
+    float hi = -INFINITY, v_sum = 0.f, sum[WH] = {};  // hi: this lane's head in phase 2; v_sum: lane mh*BK sum in Split mode
     int id_buf = 0;
 
     #pragma unroll 1
     for (int base0 = 0; base0 < stop; base0 += BK) {
         #pragma unroll
         for (int i = 0; i < BK / 8; ++i) *(u32x4 *)&sKV[kv_k0 + i * 8][kv_c8 * 8] = pk[i];
-        __syncthreads();
+        asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
         prefetch_kv(rV, id_buf);
         if (base0 + 2 * BK < stop && tid < BK)
             next_id = (int)__builtin_amdgcn_raw_buffer_load_b32(rIDs, unsigned(tid) * 4u, unsigned(base0 + 2 * BK) * 4u, 0);
 
         float s[2][4];
-        const __half * const q[4] = {sQ[qk_h0], sQ[qk_h0 + 1], sQ[qk_h0 + 2], sQ[qk_h0 + 3]};
-        const __half * const ks[2] = {sKV[qk_k0], sKV[qk_k0 + 1]};
-        dsa_qk_4x2_dot2(q, ks, qk_l8, s);
+        dsa_qk_4x2_dot2(qk_aq, qk_ak, s);
         if (qk_l8 == 0) {
             #pragma unroll
             for (int i = 0; i < 4; ++i) {
@@ -660,7 +865,7 @@ dsa_attn_sparse(ref_kv cache, activations * __restrict__ rows, const int32_t * _
                 sP[qk_h0 + i][qk_k0 + 1] = s[1][i];
             }
         }
-        __syncthreads();
+        asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
 
         #pragma unroll
         for (int i = 0; i < BK / 8; ++i) *(u32x4 *)&sKV[kv_k0 + i * 8][kv_c8 * 8] = pk[i];
@@ -673,50 +878,84 @@ dsa_attn_sparse(ref_kv cache, activations * __restrict__ rows, const int32_t * _
         const float z = live ? sP[tid / BK][key] : -INFINITY;
         float mx = fmaxf(z, __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(z), 0x4e, 0xf, 0xf, true)));
         mx = fmaxf(mx, __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(mx), 0xb1, 0xf, 0xf, true)));
-        #pragma unroll
-        for (int s = 4; s < BK; s *= 2) {
-            const float below = __shfl_up(mx, s, BK);
-            if (key >= s) mx = fmaxf(mx, below);
-        }
-        const float next = fmaxf(hi, mx), below = __shfl_up(next, 4, BK);
-        const float old = key < 4 ? hi : below;
-        const float p = live ? ref_vec_exp(z - next) : 0.f;
-        float total = p + __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(p), 0x4e, 0xf, 0xf, true));
-        total += __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(total), 0xb1, 0xf, 0xf, true));
-        const float scale = old == next || (base0 == 0 && key < 4) ? 1.f : ref_vec_exp(old - next);
-        hi = __shfl(next, BK - 1, BK);
-        __syncthreads();
+        if constexpr (Split) {
+            // BK == 16 fits one DPP row: row_shr:4 and row_shr:8 replace ds_bpermute_b32.
+            mx = fmaxf(mx, __uint_as_float(__builtin_amdgcn_update_dpp(__float_as_uint(mx), __float_as_uint(mx), 0x114, 0xf, 0xe, false)));
+            mx = fmaxf(mx, __uint_as_float(__builtin_amdgcn_update_dpp(__float_as_uint(mx), __float_as_uint(mx), 0x118, 0xf, 0xc, false)));
+            const float next = fmaxf(hi, mx);
+            const float old = __uint_as_float(__builtin_amdgcn_update_dpp(__float_as_uint(hi), __float_as_uint(next), 0x114, 0xf, 0xe, false));
+            const float next_hi = __shfl(next, 15, 16);
+            const float p = live ? ref_vec_exp(z - next) : 0.f;
+            float total = p + __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(p), 0x4e, 0xf, 0xf, true));
+            total += __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(total), 0xb1, 0xf, 0xf, true));
+            const bool need_sc = !(old == next || (base0 == 0 && key < 4));
+            const float scale = need_sc ? ref_vec_exp(old - next) : 1.f;
+            const uint64_t sm64 = __ballot(need_sc);
+            unsigned sm16 = uint32_t(sm64) | uint32_t(sm64 >> 32);
+            sm16 = __builtin_amdgcn_readfirstlane((sm16 | (sm16 >> 16)) & 0xffffu);
 
-        auto lane = [](float x, int i) { return __uint_as_float(__builtin_amdgcn_readlane(__float_as_uint(x), i)); };
-        #pragma unroll
-        for (int step = 0; step < BK / 4; ++step) {
+            // Lanes mh*16 pull steps 1..3 via DPP row_shl:4/8/12 and accumulate sum in parallel.
+            const float sc1 = __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(scale), 0x104, 0xf, 0xf, true));
+            const float to1 = __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(total), 0x104, 0xf, 0xf, true));
+            const float sc2 = __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(scale), 0x108, 0xf, 0xf, true));
+            const float to2 = __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(total), 0x108, 0xf, 0xf, true));
+            const float sc3 = __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(scale), 0x10c, 0xf, 0xf, true));
+            const float to3 = __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(total), 0x10c, 0xf, 0xf, true));
+            v_sum = fmaf(scale, v_sum, total);
+            v_sum = fmaf(sc1,   v_sum, to1);
+            v_sum = fmaf(sc2,   v_sum, to2);
+            v_sum = fmaf(sc3,   v_sum, to3);
+            hi = next_hi;
+            // Wait only for V ds_write_b128 so next-tile K prefetch overlaps PV.
+            asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+
+            dsa_pv_16(out, p, scale, sm16, pv_vaddr);
+        } else {
             #pragma unroll
-            for (int mh = 0; mh < WH; ++mh) {
-                const int at = mh * BK + step * 4;
-                const float sc = lane(scale, at);
-                if (sc != 1.f) {
-                    out[mh][0] *= sc; out[mh][1] *= sc; out[mh][2] *= sc; out[mh][3] *= sc;
-                }
-                sum[mh] = fmaf(sc, sum[mh], lane(total, at));
+            for (int s = 4; s < BK; s *= 2) {
+                const float below = __shfl_up(mx, s, BK);
+                if (key >= s) mx = fmaxf(mx, below);
             }
+            const float next = fmaxf(hi, mx), below = __shfl_up(next, 4, BK);
+            const float old = key < 4 ? hi : below;
+            const float p = live ? ref_vec_exp(z - next) : 0.f;
+            float total = p + __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(p), 0x4e, 0xf, 0xf, true));
+            total += __uint_as_float(__builtin_amdgcn_mov_dpp(__float_as_uint(total), 0xb1, 0xf, 0xf, true));
+            const float scale = old == next || (base0 == 0 && key < 4) ? 1.f : ref_vec_exp(old - next);
+            hi = __shfl(next, BK - 1, BK);
+            asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
+
+            auto lane = [](float x, int i) { return __uint_as_float(__builtin_amdgcn_readlane(__float_as_uint(x), i)); };
             #pragma unroll
-            for (int k = 0; k < 4; ++k) {
-                const uint2 v4 = *(const uint2 *)&sKV[step * 4 + k][pv_d0];
-                const float2 v01 = __half22float2(*reinterpret_cast<const __half2 *>(&v4.x));
-                const float2 v23 = __half22float2(*reinterpret_cast<const __half2 *>(&v4.y));
+            for (int step = 0; step < BK / 4; ++step) {
                 #pragma unroll
                 for (int mh = 0; mh < WH; ++mh) {
-                    const float w = lane(p, mh * BK + step * 4 + k);
-                    out[mh][0] = fmaf(v01.x, w, out[mh][0]);
-                    out[mh][1] = fmaf(v01.y, w, out[mh][1]);
-                    out[mh][2] = fmaf(v23.x, w, out[mh][2]);
-                    out[mh][3] = fmaf(v23.y, w, out[mh][3]);
+                    const int at = mh * BK + step * 4;
+                    const float sc = lane(scale, at);
+                    if (sc != 1.f) {
+                        out[mh][0] *= sc; out[mh][1] *= sc; out[mh][2] *= sc; out[mh][3] *= sc;
+                    }
+                    sum[mh] = fmaf(sc, sum[mh], lane(total, at));
+                }
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const uint2 v4 = *(const uint2 *)&sKV[step * 4 + k][pv_d0];
+                    const float2 v01 = __half22float2(*reinterpret_cast<const __half2 *>(&v4.x));
+                    const float2 v23 = __half22float2(*reinterpret_cast<const __half2 *>(&v4.y));
+                    #pragma unroll
+                    for (int mh = 0; mh < WH; ++mh) {
+                        const float w = lane(p, mh * BK + step * 4 + k);
+                        out[mh][0] = fmaf(v01.x, w, out[mh][0]);
+                        out[mh][1] = fmaf(v01.y, w, out[mh][1]);
+                        out[mh][2] = fmaf(v23.x, w, out[mh][2]);
+                        out[mh][3] = fmaf(v23.y, w, out[mh][3]);
+                    }
                 }
             }
         }
         if (base0 + 2 * BK < stop && tid < BK) s_ids[id_buf][tid] = place(next_id);
         id_buf = nid_buf;
-        __syncthreads();
+        asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory");
     }
 
     if constexpr (Split) {
@@ -725,7 +964,7 @@ dsa_attn_sparse(ref_kv cache, activations * __restrict__ rows, const int32_t * _
             const int h = pv_h0 + mh, g = h % LOCAL_Q;
             float * to = (h / LOCAL_Q == cache.rank ? dst.part : dst.peer) + size_t(t)*PART;
             *(float4 *)(to + g * HD + pv_d0) = make_float4(out[mh][0], out[mh][1], out[mh][2], out[mh][3]);
-            if ((tid & 63) == mh * BK) *(float2 *)(to + LOCAL_Q*HD + g*2) = make_float2(hi, sum[mh]);
+            if ((tid & 63) == mh * BK) *(float2 *)(to + LOCAL_Q*HD + g*2) = make_float2(hi, v_sum);
         }
         __threadfence_system();
         return;
