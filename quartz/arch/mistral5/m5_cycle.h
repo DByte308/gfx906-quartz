@@ -694,7 +694,14 @@ struct cycle_grid {
                 for (int u = 0; u <= R; ++u) {
                     float dot = 0;
                     for (int j = 0; j < 4; ++j) dot = fmaf(z[j], vec[t][u][j], dot);
-                    dot = ref_f32_dot_sum(dot);
+                    // Match ref_f32_dot_sum's XOR 16,8,4,1,2 tree. After XOR 8
+                    // the two halves of each DPP row agree, so rotating by 4
+                    // gives the same partner value as XOR 4.
+                    dot += __uint_as_float(__builtin_amdgcn_ds_swizzle(__float_as_uint(dot), 0x401F));
+                    dot += qz_dpp<0x128>(dot);
+                    dot += qz_dpp<0x124>(dot);
+                    dot += qz_dpp<0xB1>(dot);
+                    dot += qz_dpp<0x4E>(dot);
                     if (u == R) {
                         if (!lane) {
                             const float gate = gates[t]/(1.f+ref_vec_exp(-gates[t]));
