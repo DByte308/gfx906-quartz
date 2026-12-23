@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Compile Mistral5 device kernels to gfx906 assembly and check VGPR/scratch/spill limits.
 
-CPU-only (no GPU required). Compares every listed kernel against
-tests/mistral5/spill_baseline.json and exits non-zero if any kernel exceeds
+CPU-only (no GPU required). Compares the kernel set and every listed kernel against
+tests/mistral5/spill_baseline.json and exits non-zero if the set differs or any kernel exceeds
 its recorded VGPR, scratch bytes, spill store, or spill reload baseline.
 
 Usage:
@@ -140,6 +140,17 @@ def main() -> int:
         base = json.load(f)
 
     failures = []
+    missing = sorted(set(base) - set(kernels))
+    added = sorted(set(kernels) - set(base))
+    for sym in missing:
+        failures.append(f"  MISSING {base[sym]['name']}")
+    for sym in added:
+        cur = kernels[sym]
+        failures.append(
+            f"  NEW {cur['name']}: vgpr={cur['vgpr']} scratch={cur['scratch']} "
+            f"spills={cur['spills']} reloads={cur['reloads']}"
+        )
+
     for sym, b in sorted(base.items()):
         if sym not in kernels:
             continue
@@ -151,12 +162,12 @@ def main() -> int:
                 )
 
     if failures:
-        print("\nFAIL: kernel spill/register regressions detected:", file=sys.stderr)
+        print("\nFAIL: kernel set mismatch or spill/register regression detected:", file=sys.stderr)
         for line in failures:
             print(line, file=sys.stderr)
         return 1
 
-    print(f"\nPASS: all {len(base)} baseline kernels within VGPR/scratch/spill limits.")
+    print(f"\nPASS: all {len(kernels)} kernels within VGPR/scratch/spill limits.")
     return 0
 
 

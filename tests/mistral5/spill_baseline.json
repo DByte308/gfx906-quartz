@@ -314,15 +314,6 @@
     "spills": 0,
     "vgpr": 20
   },
-  "_ZN2m511promote_rowENS_14verify_storageEPKNS_9ref_layerEPNS_11router_tiesEiPf": {
-    "lds": 0,
-    "name": "m5::promote_row(m5::verify_storage, m5::ref_layer const*, m5::router_ties*, int, float*)",
-    "reloads": 0,
-    "scratch": 0,
-    "sgpr": 21,
-    "spills": 0,
-    "vgpr": 22
-  },
   "_ZN2m511ref_sigmoidEPf": {
     "lds": 0,
     "name": "m5::ref_sigmoid(float*)",

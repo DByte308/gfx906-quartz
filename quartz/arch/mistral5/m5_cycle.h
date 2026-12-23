@@ -571,7 +571,6 @@ struct cycle_grid {
 
     __device__ __forceinline__ void gdp(const ref_layer & l) {
         static_assert(order::cpu<order::conv, order::state_dot>);
-        auto & b = *p.b;
         cycle_stage<D>(sh.sm, p.b, tx);
         // Unified dispatch across all 6 projections (q, k, v, alpha, beta, gate)
         // so waves never idle on per-matrix tail remainders.
@@ -785,16 +784,6 @@ struct cycle_grid {
                 const float hi = qz_amax32(fabsf(out));
                 if (!(i % 32)) pack_dst->scales[i / 32] = __half2float(__float2half_rn(hi / 127.f));
                 pack_dst->values[i] = int8_t(nearbyintf(out * (hi ? 127.f / hi : 0.f)));
-            }
-        }
-    }
-
-    __device__ __forceinline__ void affine(float * x, int n, const float * weight, const float * bias) const {
-        for (int j = tid(); j < n; j += size()) {
-            const float w = weight[j], b = bias[j];
-            for (int t = 0; t < T; ++t) {
-                float & y = cycle_at(x,t)[j];
-                y = y*w+b;
             }
         }
     }

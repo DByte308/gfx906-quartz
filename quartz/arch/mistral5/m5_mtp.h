@@ -115,27 +115,6 @@ m5_verify(cycle_args a, verify_storage v, int proposed) {
 #endif
 }
 
-__global__ void promote_row(verify_storage v, const ref_layer * layers, router_ties * ties,
-                            int pos, float * logits) {
-    const int tid = blockDim.x*blockIdx.x+threadIdx.x, size = gridDim.x*blockDim.x;
-    for (int i = tid; i < v.ns; i += size) v.state[i] = v.rollback[i];
-    for (int i = tid; i < v.nh; i += size) v.history[i] = v.rollback[v.ns+i];
-    if (tid < NL) ties[tid] = v.suffix->ties[tid];
-    for (int i = tid; i < NL*HD; i += size) {
-        const int layer = i/HD, j = i%HD;
-        const auto & kv = layers[layer].cache;
-        if (!kv.key) continue;
-        const int at = kv.phys(pos);
-        const auto & src = v.suffix->kv[layer];
-        if (kv.owns(pos)) {
-            kv.key[kv.row(pos)][j] = src.key[j];
-            kv.value[kv.row(pos)][j] = src.value[j];
-        }
-        if (j < IDX_DIM) kv.index[at][j] = src.index[j];
-    }
-    for (int i = tid; i < LOCAL_VOCAB; i += size) logits[i] = logits[LOCAL_VOCAB+i];
-}
-
 struct mtp_round {
     int draft, first, second;
     bool accepted;
@@ -222,8 +201,8 @@ inline mtp_round launch_mtp(ref_engine & e, int id, int pos, bool trace, int tes
 }
 
 // Fused promote + single-row NextN KV seed + hidden commit in one persistent
-// local kernel (4 grid barriers, zero cross-card exchange). Replaces promote_row,
-// two D2D copies, and the 14-kernel seed_nextn chain on every accepted MTP round.
+// local kernel (4 grid barriers, zero cross-card exchange). Replaces two D2D copies
+// and the 14-kernel seed_nextn chain on every accepted MTP round.
 __global__ void __launch_bounds__(CYCLE_THREADS, 2)
 m5_advance_nextn(cycle_args a, verify_storage v, nextn_weights w, float * mtp_hidden,
                  const float * next_hidden, bool promote, int gen) {
