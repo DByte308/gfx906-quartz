@@ -160,27 +160,27 @@ The forward pass is described in [docs/architecture.md](docs/architecture.md#qwe
 | **Chat** | The GGUF's template, `[THINK]` reasoning (`reasoning_effort` low / high / max) and `[TOOL_CALLS]` tool calls |
 | **Not yet** | Images (the GGUF has no vision tensors), continuous batching. Four cards (`make tp4`) are checked on emulated cards only |
 
-Speeds in one Pi coding session on 2x MI50 at 135 W (101 requests, sampled, MTP on, 4096-token
+Speeds in one Pi coding session on 2x MI50 at 178 W (40 requests, sampled, MTP on, 4096-token
 chunks), by the context each request reached:
 
 | Context | Requests | Prefill | Decode |
 |:---|---:|---:|---:|
-| up to 50K | 5 | 2,510 tok/s | 177 tok/s |
-| 50K-100K | 5 | 2,373 tok/s | 174 tok/s |
-| 100K-150K | 8 | 2,259 tok/s | 171 tok/s |
-| 150K-200K | 9 | 2,109 tok/s | 169 tok/s |
-| 200K-250K | 8 | 2,032 tok/s | 165 tok/s |
-| 250K-300K | 15 | 1,896 tok/s | 167 tok/s |
-| 300K-350K | 12 | 1,841 tok/s | 162 tok/s |
-| 350K-400K | 16 | 1,749 tok/s | 160 tok/s |
-| 400K-450K | 23 | 1,633 tok/s | 158 tok/s |
+| up to 50K | 5 | 2,889 tok/s | 188 tok/s |
+| 50K-100K | 3 | 2,857 tok/s | 189 tok/s |
+| 100K-150K | 4 | 2,647 tok/s | 184 tok/s |
+| 150K-200K | 5 | 2,545 tok/s | 176 tok/s |
+| 200K-250K | 10 | 2,665 tok/s | 174 tok/s |
+| 250K-300K | 1 | 2,409 tok/s | 160 tok/s |
+| 300K-350K | 7 | 2,240 tok/s | 165 tok/s |
+| 350K-400K | 3 | 2,208 tok/s | 165 tok/s |
+| 400K-450K | 2 | 2,141 tok/s | 160 tok/s |
 
 Each speed is total tokens over total time. Prefill counts only the tokens the prefix cache
 did not have, in requests with at least 512 of them.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/bench/nemochonk-nano-95b-a7b-dark.svg">
-  <img src="docs/images/bench/nemochonk-nano-95b-a7b-light.svg" alt="NemoChonk-Nano-95B-A7B on 2x MI50 at 135 W: prefill and decode speed of each request in a Pi session, up to 450K tokens of context" width="880">
+  <img src="docs/images/bench/nemochonk-nano-95b-a7b-light.svg" alt="NemoChonk-Nano-95B-A7B on 2x MI50 at 178 W: prefill and decode speed of each request in a Pi session, up to 416K tokens of context" width="880">
 </picture>
 
 Cold prompts at 110 W: 2,190 tok/s at 2,048 tokens, 2,277 at 4,096 and 2,226 at 16,384
