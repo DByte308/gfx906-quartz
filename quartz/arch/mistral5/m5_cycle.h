@@ -1129,16 +1129,22 @@ struct cycle_grid {
                 // QK via v_dot2_f32_f16 from XOR-swizzled FP16 K LDS tile and L1-cached query.
                 float s0 = 0.f, s1 = 0.f;
                 const __half * kr = fl.buf + lane * HD;
-                const uint4 * qr = p.b[t].query_f16 + (h0 + h) * (HD / 8);
+                const auto * qr = (qz_gu4 *)(p.b[t].query_f16 + (h0 + h) * (HD / 8));
                 const int swz = lane & 7;
+                // Issue two query loads before consuming the first. Keep both
+                // dot2 accumulators in ascending order within each pair.
                 #pragma unroll 1
-                for (int c = 0; c < 32; ++c) {
-                    const uint4 k4 = *(const uint4 *)(kr + ((c ^ swz) * 8));
-                    const uint4 q4 = qr[c];
-                    s0 = __builtin_amdgcn_fdot2(m5_to_h2(q4.x), m5_to_h2(k4.x), s0, false);
-                    s1 = __builtin_amdgcn_fdot2(m5_to_h2(q4.y), m5_to_h2(k4.y), s1, false);
-                    s0 = __builtin_amdgcn_fdot2(m5_to_h2(q4.z), m5_to_h2(k4.z), s0, false);
-                    s1 = __builtin_amdgcn_fdot2(m5_to_h2(q4.w), m5_to_h2(k4.w), s1, false);
+                for (int c = 0; c < HD / 8; c += 2) {
+                    const qz_v4u q[2] = {qr[c], qr[c+1]};
+                    asm volatile("" ::: "memory");
+                    #pragma unroll
+                    for (int j = 0; j < 2; ++j) {
+                        const uint4 k4 = *(const uint4 *)(kr + (((c+j) ^ swz) * 8));
+                        s0 = __builtin_amdgcn_fdot2(m5_to_h2(q[j].x), m5_to_h2(k4.x), s0, false);
+                        s1 = __builtin_amdgcn_fdot2(m5_to_h2(q[j].y), m5_to_h2(k4.y), s1, false);
+                        s0 = __builtin_amdgcn_fdot2(m5_to_h2(q[j].z), m5_to_h2(k4.z), s0, false);
+                        s1 = __builtin_amdgcn_fdot2(m5_to_h2(q[j].w), m5_to_h2(k4.w), s1, false);
+                    }
                 }
 
                 // Online softmax with hardware exp2 and FP16 probabilities.
