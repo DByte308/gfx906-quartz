@@ -334,28 +334,7 @@ __global__ void moe_join(const activations * rows, exchange_row * dst) {
 // fusing Up activation (positive values only, same bits as ref_relu_tanh) + Q8 pack
 // directly into down_panel and eliminating exp_up HBM traffic and moe_act4.
 
-__device__ __forceinline__ float mx_expm1_pos(float s) {
-    // s = 2*x with 1 <= x < 22 => s in [2, 44), k in [3..63], fully branchless.
-    const int k = int(s * 0x1.715476p+0f + .5f);
-    const float hi = s - k * LN2_HI, lo = k * LN2_LO;
-    const float r = hi - lo, c = (hi - r) - lo;
-    const float h = .5f * r, z = h * r;
-    float p = -0x1.afdb76p-23f;
-    p = p * z + 0x1.0cfca8p-18f;
-    p = p * z - 0x1.4ce19ap-14f;
-    p = p * z + 0x1.a01a02p-10f;
-    p = p * z - 0x1.111112p-5f;
-    p = p * z + 1.f;
-    const float q = 3.f - h * p;
-    const float e = z * ((p - q) / (6.f - r * q));
-    const float err = (r * (e - c) - c) - z;
-    const float inv = __uint_as_float((127u - uint32_t(k)) << 23);
-    const bool hi56 = k > 56;
-    const float arg = hi56 ? (1.f - (err - r))
-                    : (k <= 22 ? ((1.f - inv) - (err - r)) : (1.f + (r - (err + inv))));
-    const float sc = __builtin_amdgcn_ldexpf(arg, k);
-    return hi56 ? (sc - 1.f) : sc;
-}
+// mx_expm1_pos moved to m5_gemm.h (shared with pack_q8_vec4<true>).
 
 #define M5X_DOT8(vd, vw0,vw1,vw2,vw3,vw4,vw5,vw6,vw7, vx0,vx1,vx2,vx3,vx4,vx5,vx6,vx7, sb) \
     "v_dot4_i32_i8 " #vd ", " #vw0 ", " #vx0 ", " #sb "\n\t" \
@@ -663,37 +642,7 @@ constexpr int TILE_LDS = 28800;
 
 // Shorter forms of the exact activation math. v_madak_f32 rounds the product and the sum like
 // v_mul_f32 and v_add_f32 do. tests/mistral5/moe_act.cpp compares every float input.
-#define MX_MADK(a, b, K) ([&] { float r_; asm("v_madak_f32 %0, %1, %2, " #K : "=v"(r_) : "v"(a), "v"(b)); return r_; }())
-__device__ __forceinline__ float mx_div(float a, float b) {
-    const float i = __builtin_amdgcn_rcpf(b), q = a * i;
-    return fmaf(fmaf(-b, q, a), i, q);
-}
-// relu_tanh(e)^2 of the MoE activation for 0 < e < 16.
-__device__ __forceinline__ float mx_act_lt1(float e) {
-    const float s = e * -.125f;
-    const float k = __builtin_truncf(MX_MADK(s, 0x1.715476p+0f, 0xbf000000));
-    const float hi = s - k * LN2_HI, lo = k * LN2_LO;
-    const float r = hi - lo, c = (hi - r) - lo;
-    const float h = .5f * r, z = h * r;
-    float p = MX_MADK(z, -0x1.afdb76p-23f, 0x36867e54);
-    p = MX_MADK(p, z, 0xb8a670cd);
-    p = MX_MADK(p, z, 0x3ad00d01);
-    p = MX_MADK(p, z, 0xbd088889);
-    p = MX_MADK(p, z, 0x3f800000);
-    const float q = 3.f - h * p;
-    const float x = z * mx_div(p - q, 6.f - r * q);
-    const float a = r - ((r * (x - c) - c) - z);
-    const float t = __builtin_amdgcn_ldexpf(k < -1.f ? 1.f + a : a, int(k)) + fmaxf(k * .5f, -1.f);
-    const float y = 16.f * mx_div(-t, t + 2.f);
-    return y * y;
-}
-// Exact from 2^-119 up. Below that the FP16 scale is zero and the bytes do not matter.
-__device__ __forceinline__ float mx_inv127(float m) { return m ? mx_div(127.f, m) : 0.f; }
-__device__ __forceinline__ float mx_by127(float m) { const float q = m * 0x1.020408p-7f; return fmaf(fmaf(-127.f, q, m), 0x1.020408p-7f, q); }
-
-// Nonnegative floats order like their bits. Unsigned max needs no canonicalize and folds the DPP read.
-template<int C> __device__ __forceinline__ unsigned mx_dpp(unsigned x) { return __builtin_amdgcn_update_dpp(0, int(x), C, 0xF, 0xF, true); }
-__device__ __forceinline__ unsigned mx_umax(unsigned a, unsigned b) { return a > b ? a : b; }
+// mx_div, mx_act_lt1, mx_inv127, mx_by127, mx_dpp, mx_umax moved to m5_gemm.h (shared with pack_q8_vec4).
 
 // Activation and Q8 pack of an Up tile. Lane ln of a half wave owns columns ln+32*j of rows lm+8*i.
 // Each wave compacts its positive values into its own LDS queue, so full waves run the expm1 without

@@ -2,6 +2,7 @@
 // Use the shared tiles and Qwen4's coalesced FP32 epilogue unmodified.
 // All projection destinations are local. The TP exchange pushes from here.
 #pragma once
+#pragma clang fp contract(off)
 #include "kernels/dev.h"
 #include "kernels/pf_gemm_sm.h"
 #include "../qwen4/qwen4_gemm.h"
@@ -21,45 +22,147 @@ __device__ __forceinline__ __amdgpu_buffer_rsrc_t m5_buf_rsrc(const void * p, ui
     return __builtin_amdgcn_make_buffer_rsrc(reinterpret_cast<void *>(u), (short)0, nb, 0x00027000);
 }
 
+// Fast bit-exact activation and Q8 scale helpers shared by dense FFN pack_q8_vec4 and MoE moe_finish_up.
+// Verified exhaustively on every float by tests/mistral5/moe_act.cpp.
+__device__ __forceinline__ float mx_expm1_pos(float s) {
+    // s = 2*x with 1 <= x < 22 => s in [2, 44), k in [3..63], fully branchless.
+    const int k = int(s * 0x1.715476p+0f + .5f);
+    const float hi = s - k * LN2_HI, lo = k * LN2_LO;
+    const float r = hi - lo, c = (hi - r) - lo;
+    const float h = .5f * r, z = h * r;
+    float p = -0x1.afdb76p-23f;
+    p = p * z + 0x1.0cfca8p-18f;
+    p = p * z - 0x1.4ce19ap-14f;
+    p = p * z + 0x1.a01a02p-10f;
+    p = p * z - 0x1.111112p-5f;
+    p = p * z + 1.f;
+    const float q = 3.f - h * p;
+    const float e = z * ((p - q) / (6.f - r * q));
+    const float err = (r * (e - c) - c) - z;
+    const float inv = __uint_as_float((127u - uint32_t(k)) << 23);
+    const bool hi56 = k > 56;
+    const float arg = hi56 ? (1.f - (err - r))
+                    : (k <= 22 ? ((1.f - inv) - (err - r)) : (1.f + (r - (err + inv))));
+    const float sc = __builtin_amdgcn_ldexpf(arg, k);
+    return hi56 ? (sc - 1.f) : sc;
+}
+
+#define MX_MADK(a, b, K) ([&] { float r_; asm("v_madak_f32 %0, %1, %2, " #K : "=v"(r_) : "v"(a), "v"(b)); return r_; }())
+__device__ __forceinline__ float mx_div(float a, float b) {
+    const float i = __builtin_amdgcn_rcpf(b), q = a * i;
+    return fmaf(fmaf(-b, q, a), i, q);
+}
+// (16 * relu_tanh(e / 16))^2 for 0 < e < 16.
+__device__ __forceinline__ float mx_act_lt1(float e) {
+    const float s = e * -.125f;
+    const float k = __builtin_truncf(MX_MADK(s, 0x1.715476p+0f, 0xbf000000));
+    const float hi = s - k * LN2_HI, lo = k * LN2_LO;
+    const float r = hi - lo, c = (hi - r) - lo;
+    const float h = .5f * r, z = h * r;
+    float p = MX_MADK(z, -0x1.afdb76p-23f, 0x36867e54);
+    p = MX_MADK(p, z, 0xb8a670cd);
+    p = MX_MADK(p, z, 0x3ad00d01);
+    p = MX_MADK(p, z, 0xbd088889);
+    p = MX_MADK(p, z, 0x3f800000);
+    const float q = 3.f - h * p;
+    const float x = z * mx_div(p - q, 6.f - r * q);
+    const float a = r - ((r * (x - c) - c) - z);
+    const float t = __builtin_amdgcn_ldexpf(k < -1.f ? 1.f + a : a, int(k)) + fmaxf(k * .5f, -1.f);
+    const float y = 16.f * mx_div(-t, t + 2.f);
+    return y * y;
+}
+#undef MX_MADK
+// Exact on [2^-119, 2^126). Below 2^-119 the FP16 scale is zero and the bytes do not matter.
+__device__ __forceinline__ float mx_inv127(float m) { return m ? mx_div(127.f, m) : 0.f; }
+__device__ __forceinline__ float mx_by127(float m) { const float q = m * 0x1.020408p-7f; return fmaf(fmaf(-127.f, q, m), 0x1.020408p-7f, q); }
+
+// Nonnegative floats order like their bits. Unsigned max needs no canonicalize and folds the DPP read.
+template<int C> __device__ __forceinline__ unsigned mx_dpp(unsigned x) { return __builtin_amdgcn_update_dpp(0, int(x), C, 0xF, 0xF, true); }
+__device__ __forceinline__ unsigned mx_umax(unsigned a, unsigned b) { return a > b ? a : b; }
+
 // [K/128][Mp][128] and [K/128][Mp][4]. Vectorized 8-lane-per-32-element packer:
-// float4 loads, 8-lane XOR max, uint32 packed byte stores. Optional fused
-// dense FFN activation (16 * relu_tanh(x / 16))^2. Bit-identical to pack_q8.
+// float4 loads, DPP+swizzle 8-lane max, uint32 packed byte stores. Optional fused
+// dense FFN activation (16 * relu_tanh(x / 16))^2 using wave-local positive compaction.
+// Bit-identical to pack_q8.
 template<bool Act = false>
-__global__ void __launch_bounds__(256)
+__global__ void __launch_bounds__(256, 10)
 pack_q8_vec4(const float * __restrict__ src, int k, int m, int mp,
              int8_t * __restrict__ q, float * __restrict__ scales) {
     const int row = blockIdx.x;
     const int tid = threadIdx.x;
     const int lane = tid & 7;
     const bool valid = row < m;
-    const float * srow = src + size_t(row) * LD;
+    const auto rS  = m5_buf_rsrc(valid ? (src + size_t(row) * LD) : nullptr, valid ? uint32_t(k * 4) : 0u);
+    const auto rQ  = m5_buf_rsrc(q, uint32_t(size_t(k >> 7) * mp * 128u));
+    const auto rSc = m5_buf_rsrc(scales, uint32_t(size_t(k >> 7) * mp * 16u));
+    __shared__ float sm_q[Act ? 4 : 1][Act ? 256 : 1];
+    float * queue = Act ? sm_q[tid >> 6] : nullptr;
+    const int wlane = tid & 63;
+
     for (int g = tid >> 3; g < (k >> 5); g += 32) {
         float a[4] = {0.f, 0.f, 0.f, 0.f};
         float mx = 0.f;
-        if (valid) {
-            const float4 v = *(const float4 *)(srow + g * 32 + lane * 4);
-            a[0] = v.x; a[1] = v.y; a[2] = v.z; a[3] = v.w;
+        if constexpr (Act) {
+            if (valid) {
+                const auto v = __builtin_amdgcn_raw_buffer_load_b128(rS, unsigned((g * 32 + lane * 4) * 4), 0, 0);
+                a[0] = __uint_as_float(v[0]); a[1] = __uint_as_float(v[1]);
+                a[2] = __uint_as_float(v[2]); a[3] = __uint_as_float(v[3]);
+            }
+            unsigned at_pack = 0u, pmask = 0u;
+            int n = 0;
             #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                if constexpr (Act) {
-                    const float t = 16.f * ref_relu_tanh(a[j] / 16.f);
-                    a[j] = t * t;
-                }
-                mx = fmaxf(mx, fabsf(a[j]));
+                const bool p = valid && a[j] > 0.f;
+                const unsigned long long b = __ballot(p);
+                const unsigned at = unsigned(n) + __builtin_amdgcn_mbcnt_hi(unsigned(b >> 32), __builtin_amdgcn_mbcnt_lo(unsigned(b), 0));
+                if (p) { queue[at] = a[j]; pmask |= (1u << j); }
+                at_pack |= (at & 255u) << (8 * j);
+                n += __popcll(b);
             }
+            #pragma unroll 1
+            for (int idx = wlane; idx - wlane < n; idx += 64) {
+                if (idx >= n) continue;
+                const float x = queue[idx];
+                float y = mx_act_lt1(x);
+                if (__builtin_expect(x >= 16.f, 0)) {
+                    const float t = x >= 352.f ? 16.f : 16.f * (1.f - 2.f / (mx_expm1_pos(x * .125f) + 2.f));
+                    y = t * t;
+                }
+                queue[idx] = y;
+            }
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                a[j] = (pmask & (1u << j)) ? queue[(at_pack >> (8 * j)) & 255u] : 0.f;
+                mx = fmaxf(mx, a[j]);
+            }
+        } else if (valid) {
+            const auto v = __builtin_amdgcn_raw_buffer_load_b128(rS, unsigned((g * 32 + lane * 4) * 4), 0, 0);
+            a[0] = __uint_as_float(v[0]); a[1] = __uint_as_float(v[1]);
+            a[2] = __uint_as_float(v[2]); a[3] = __uint_as_float(v[3]);
+            mx = fmaxf(fmaxf(fabsf(a[0]), fabsf(a[1])), fmaxf(fabsf(a[2]), fabsf(a[3])));
         }
-        mx = fmaxf(mx, __shfl_xor(mx, 4, 8));
-        mx = fmaxf(mx, __shfl_xor(mx, 2, 8));
-        mx = fmaxf(mx, __shfl_xor(mx, 1, 8));
+        unsigned u = __float_as_uint(mx);
+        u = mx_umax(u, mx_dpp<0xB1>(u));
+        u = mx_umax(u, mx_dpp<0x4E>(u));
+        u = mx_umax(u, __builtin_amdgcn_ds_swizzle(int(u), (4 << 10) | 0x1f));
+        mx = __uint_as_float(u);
+
         const int blk = (g >> 2) * mp + row;
         const int sub = g & 3;
-        if (!lane) scales[blk * 4 + sub] = __half2float(__float2half_rn(mx / 127.f));
-        const float inv = mx ? 127.f / mx : 0.f;
+        if (!lane)
+            __builtin_amdgcn_raw_buffer_store_b32(__float_as_uint(__half2float(__float2half_rn(mx_by127(mx)))),
+                                                  rSc, unsigned((blk * 4 + sub) * 4), 0, 0);
+        const float inv = (mx >= 0x1p-119f && (Act || mx < 0x1p126f)) ? mx_inv127(mx) : (mx ? 127.f / mx : 0.f);
         unsigned bits = 0;
         #pragma unroll
-        for (int j = 0; j < 4; ++j)
-            bits |= (unsigned(int(nearbyintf(a[j] * inv))) & 255u) << (8 * j);
-        *(unsigned *)(q + size_t(blk) * 128 + sub * 32 + lane * 4) = bits;
+        for (int j = 0; j < 4; ++j) {
+            if constexpr (Act) {
+                bits |= (__float_as_uint(a[j] * inv + 12582912.f) & 255u) << (8 * j);
+            } else {
+                bits |= (unsigned(int(nearbyintf(a[j] * inv))) & 255u) << (8 * j);
+            }
+        }
+        __builtin_amdgcn_raw_buffer_store_b32(bits, rQ, unsigned(blk * 128 + sub * 32 + lane * 4), 0, 0);
     }
 }
 
