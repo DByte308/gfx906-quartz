@@ -248,3 +248,12 @@ against `qwen4_hparams.h` and prints what the file carries when they differ.
   gives each card 30 CUs, and the decode kernels give wrong output on 30-block grids.
 - **Memory** is checked before the load by `qwen4_preflight.h`: VRAM per card,
   and the pinned host memory, which must be under 90 % of what is available.
+
+## NemoChonk-Nano-95B-A7B
+
+`arch/mistral5/` (`nemochonk`) has its own engine on the same request path: 32 recurrent
+layers, 8 sparse attention layers and an MTP block, with Q8_0 dense weights and MXFP4
+experts. Like Qwen4 it decodes with one persistent kernel per card, drafts one token per
+round with MTP and keeps conversations in the sequence store. It does not batch requests or
+take images. The forward pass, the split over the cards and the checks are in
+[NemoChonk-Nano-95B-A7B](mistral5.md).

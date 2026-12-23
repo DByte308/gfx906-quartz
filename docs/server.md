@@ -82,8 +82,8 @@ rather than a guess.
 | `stop` | String or list of strings |
 | `stream` | Server-sent events, OpenAI format |
 | `tools` | Rendered by the chat template; calls come back as `tool_calls`, without `tools` the call text stays in `content` |
-| `reasoning_effort` | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, in any case, on every model. Qwen3.8: `minimal`/`low` → `low`, `high`/`xhigh`/`max` → `xhigh`; Qwen4: `minimal`/`low` → `low`, `medium`/`high` → `high`, `xhigh`/`max` → `xhigh` (and `off`); Inkling takes the same names and also a number 0..0.99. `none` turns thinking off: the answer opens directly. Anything else is a 400 listing what the model takes. Default from `--reasoning-effort` |
-| `chat_template_kwargs` | Passed to the template, e.g. `{"enable_thinking": false}` (thinking off, on every model); a `reasoning_effort` here wins, and is checked like the field above |
+| `reasoning_effort` | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, in any case, on every model. Qwen3.8: `minimal`/`low` → `low`, `high`/`xhigh`/`max` → `xhigh`; Qwen4: `minimal`/`low` → `low`, `medium`/`high` → `high`, `xhigh`/`max` → `xhigh` (and `off`); NemoChonk: `none`/`minimal`/`low` → `low`, `medium`/`high` → `high`, `xhigh`/`max` → `max` (and `off` → `low`); Inkling takes the same names and also a number 0..0.99. `none` turns thinking off: the answer opens directly (NemoChonk has no off switch and thinks at `low`). Anything else is a 400 listing what the model takes. Default from `--reasoning-effort` |
+| `chat_template_kwargs` | Passed to the template, e.g. `{"enable_thinking": false}` (thinking off; on NemoChonk, `low` effort); a `reasoning_effort` here wins, and is checked like the field above |
 | `ignore_eos` | Keep generating past the end-of-answer token |
 | `return_tokens` | Add the generated token ids to the response as `tokens` |
 
@@ -155,12 +155,14 @@ themselves, and from their templates in the GGUF:
 
 - The template: Qwen3.8's needs a user message, and a system message when there is
   one comes first; it takes `reasoning_effort` as one of `xhigh` / `medium` /
-  `low`. Qwen4's takes `xhigh` / `high` / `low` / `off`. Inkling's takes the same names, mapped onto its own scale, and any
+  `low`. Qwen4's takes `xhigh` / `high` / `low` / `off`, NemoChonk's
+  `max` / `high` / `low`. Inkling's takes the same names, mapped onto its own scale, and any
   number 0..0.99. A request a template refuses is a 400 with its message.
 - Thinking off: `enable_thinking: false` in Qwen3.8's template, both
   `enable_thinking: false` and `reasoning_effort: off` in Qwen4's, `reasoning_effort:
   none` in Inkling's. The server sets whichever the template takes, so
-  `enable_thinking: false` and `reasoning_effort: none` work on both.
+  `enable_thinking: false` and `reasoning_effort: none` work on all three.
+  NemoChonk's template cannot turn thinking off: both mean `low` there.
 - The generated text: `<tool_call>` blocks for Qwen3.8 and Qwen4, `<|content_...|>`
   blocks for Inkling, each read by its own parser.
 - `--drafter` runs DSpine/MTP rounds for Qwen3.8, DSpark rounds for Inkling, and

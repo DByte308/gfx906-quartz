@@ -30,10 +30,10 @@ stay bit-equal to each other. A build rather than a switch so the f16 build's ke
 | `--lib` | `build/bin/libquartz.so` | Engine library; with `--tp 4`, `build/tp4/libquartz.so` |
 | `--tp` | `2` (or `QZ_TP`) | Cards in tensor parallel: `2`, or `4` (experimental; needs `make tp4` and P2P on every pair, no `--mmproj`). Qwen4 runs 4 cards as two TP2 pairs in a pipeline (cards 0,1 layers 0-19, cards 2,3 layers 20-39 + head + MTP), plain or MTP only (no `--drafter`); not yet validated on four physical GPUs |
 | `--host`, `--port` | `127.0.0.1`, `8090` | Bind address; with a key set (`QZ_API_KEY_FILE` below) every endpoint but `/health` asks for it |
-| `--max-ctx` | `262144` | Context length, at least 1024. Memory per context is in [requirements](requirements.md#memory) |
+| `--max-ctx` | `262144` (NemoChonk: `805888`, or `1048576` without MTP, less if it does not fit) | Context length, at least 1024. Memory per context is in [requirements](requirements.md#memory) |
 | `--temp` | `1.0` (Inkling: `0.6`) | Default temperature; 0 is greedy |
 | `--top-k`, `--top-p`, `--min-p` | `20`, `0.95` (Inkling: `1.0`), `0` | Default sampling; top-k 1..64 |
-| `--reasoning-effort` | `medium` | Default reasoning effort: `xhigh`, `medium`, `low`, `none` (thinking off: the answer opens directly), or `template` for the template's own default |
+| `--reasoning-effort` | `medium` | Default reasoning effort: `max`, `xhigh`, `high`, `medium`, `low`, `none` (thinking off: the answer opens directly; NemoChonk: `low`), or `template` for the template's own default |
 | `--progress` | `0` | Log decode progress every N seconds |
 
 ## Environment
@@ -126,6 +126,7 @@ requests by continuous batching ([concurrent serving](concurrent-serving.md)).
 | `QZ_QWEN4_LOAD` | off | Qwen4: load every card's weights, report, free them and stop: a load test without a run |
 | `QWEN4_NODUMP` | unset | Qwen4 reference runner: run without writing the tensor dumps its dump directory asks for |
 | `QZ_LOAD_TIMING` | off | Print the weight loader's allocation and upload times |
+| `QZ_LOAD_THREADS` | CPU threads, at most 16 | Threads the weight loader uses, 1 to 64 |
 | `QZ_PLAIN` | off | Qwen: decode plain autoregressive (one target forward per token, no MTP head and no DSpine draft/verify) for the whole answer, a reference for A/B runs; with `--drafter`, DSpine's feature context rings are still kept filled |
 | `QZ_DS_ROWS` | unset | Inkling: `2`..`8` fixes the DSpark round's rows, the anchor and its drafts. Unset, each round picks its width from the recent acceptance and the measured round times |
 | `QZ_INK_BROWS` | unset | Inkling: `2`..`8` fixes each batched stream's rows (within the round's row cap, `QZ_INK_WMAX`). Unset, they follow each stream's acceptance and the measured round times |
@@ -140,7 +141,8 @@ requests by continuous batching ([concurrent serving](concurrent-serving.md)).
 | `QZ_M5_TAP` | unset | NemoChonk: directory for per-layer, state, cache and logit dumps (with `QZ_M5_GDP_TAP`, `QZ_M5_DSA_TAP`, `QZ_M5_MOE_TAP`, `QZ_M5_MTP_TAP` for more) used by the CPU replays in `tests/mistral5` |
 | `QZ_M5_TEST_CHUNK` | unset | NemoChonk: prefill chunk limit (1..4096), over `QZ_M5_CHUNK`, for the chunk-invariance tests |
 | `QZ_M5_TEST_DRAFT` | `0` | NemoChonk greedy MTP: a positive value forces every draft to be accepted, a negative one forces it to be rejected (rollback tests) |
-| `QZ_M5_PROFILE` | off | NemoChonk: per prefill chunk, the time of each stage (dense, GDP, MQA + indexer, MoE, exchange) with a sync between them; `QZ_M5_GEMM_PROFILE`, `QZ_M5_GDP_PROFILE`, `QZ_M5_DSA_PROFILE`, `QZ_M5_MOE_PROFILE` time one stage. Decode phases: build with `-DQZ_M5_CYCLE_PROFILE` and set `QZ_M5_PROFILE_POS` |
+| `QZ_M5_FORCE_TOKENS` | unset | NemoChonk with `QZ_M5_MTP=0`: a file of raw int32 token IDs that decode is fed instead of its own picks. With `QZ_M5_QUALITY_DUMP`, a directory, each step's logits, router and indexer choices are written there. Used by `tests/mistral5/quality.py` |
+| `QZ_M5_PROFILE` | off | NemoChonk: per prefill chunk, the time of each stage (dense, GDP, MQA + indexer, MoE, exchange) with a sync between them; `QZ_M5_GEMM_PROFILE`, `QZ_M5_GDP_PROFILE`, `QZ_M5_DSA_PROFILE`, `QZ_M5_MOE_PROFILE` time one stage. Decode phases: build with `-DQZ_M5_CYCLE_PROFILE` and set `QZ_M5_PROFILE_POS` to a token position, `QZ_M5_PROFILE_END` for a range up to that position, and `QZ_M5_PROFILE_DETAIL=1` for every grid barrier |
 | `QZ_SCHED_LOG` | off | One `qz_sched:` line per prefill, stop for a joiner (`yield`), `resume`, batch, hand-off and finished request, with ids, positions and times |
 | `QZ_KV_POOL_PAGES` | all | Cap the VRAM pages the pool hands out, to test the page-out path |
 | `QZ_VIRT` | `1` | `2` runs two cards per GPU, each on alternate CUs (CU-masked streams), so `QZ_TP=4` runs on two GPUs. Correct, not fast. Needs P2P. Not for Qwen4: its decode kernels give wrong output on the 30-CU halves |

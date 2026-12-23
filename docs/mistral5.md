@@ -92,7 +92,10 @@ The draft for token t + 1, as llama.cpp builds it:
 ## How quartz runs it
 
 - **Two cards (TP2).** Each card holds:
-  - 8 of the Q heads; the K/V head and the indexer are replicated;
+  - every other position's K/V row (position p is on card p % 2). Each card scores all
+    16 Q heads against its own rows, then the two partial softmaxes of a head are merged
+    on the card that owns it, 8 heads per card ([K/V split](nemochonk-kv-split.md));
+  - the whole indexer, with the index keys of every position;
   - 12 GDP heads, with their part of `ssm_norm`;
   - half of every expert's rows (up 2,048 × 768, down 768 × 2,048);
   - half of `ffn_latent_up`'s contraction (384 values), summed with the shared
@@ -101,8 +104,8 @@ The draft for token t + 1, as llama.cpp builds it:
 
   Every sum across cards is card 0 + card 1 in FP32. A card only ever writes
   into the other's memory, never reads it. The Q8_0 embedding is one copy in
-  pinned host memory for both cards. Four cards (`make tp4`) split everything
-  four ways, with `(p0 + p1) + (p2 + p3)` sums in two hops.
+  pinned host memory for both cards. Four cards (`make tp4`) split the
+  weights four ways and keep all K/V rows on every card, with `(p0 + p1) + (p2 + p3)` sums in two hops.
 - **Prefill:** 4,096-row chunks, or 2,048 when the context needs the VRAM (`QZ_M5_CHUNK`).
   - Dense weights: hand-scheduled int8 GEMMs.
   - Experts: grouped Low2-MXFP4 GEMMs, sorted and packed on the GPU without a

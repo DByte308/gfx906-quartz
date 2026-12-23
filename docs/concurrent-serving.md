@@ -8,7 +8,8 @@ Qwen3.8, Inkling and Qwen4:
   between its rounds, and its prefill runs in pieces between those rounds, so the running
   streams keep decoding. Image requests batch too.
 - **Sequence store.** Each conversation keeps its KV pages and recurrent state between
-  turns, so its next turn does not prefill again.
+  turns, so its next turn does not prefill again. NemoChonk has the store but no batching:
+  its requests run one at a time.
 - **No time slices.** Requests run FIFO: a request keeps running until it ends. With all
   batch slots busy, a new request waits for one to free.
 
@@ -70,6 +71,7 @@ What a sequence carries differs per model:
 | Qwen3.8 | full-attention K/V | the DeltaNet and conv states |
 | Qwen4 | full-attention K/V and the QSA indexer keys | the GDN and conv states, the PLE history, the MTP rows |
 | Inkling | the 8 full-attention slots' K/V and the DSpark drafter's context K/V (22 buffers per page) | the conv history, and the SWA window: the 40 SWA slots' last 1023 rows |
+| NemoChonk | the attention layers' K/V and indexer keys, the MTP block's too | the GDP and conv states, the last unfinished group of prompt rows, the MTP hidden state |
 
 - **Keys.** An entry is keyed by its whole token history, so a later turn of the same
   conversation replaces it.
@@ -320,3 +322,4 @@ hand-off and finished request ([configuration](configuration.md#log)).
 - Qwen3.8's verify gives each stream 4 rows. A stream in a long run of accepted drafts would go
   faster alone on DSpine.
 - Inkling's sampled streams draft one at a time.
+- NemoChonk does not batch: concurrent requests wait their turn.

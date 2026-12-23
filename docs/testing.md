@@ -75,15 +75,34 @@ token is not a bug.
 Qwen4 greedy output is bit-identical with MTP and `QZ_QWEN4_MTP=0`
 (prefill both with `QZ_Q4_PF_WIDE=0`), with the DFlash2 drafter, and solo against any batch (8 streams,
 twice). Seeded sampled output is too (`QZ_Q4_KEYED`, on): solo, in a batch, after a
-yield and on a retry. Run them and compare them with each other as well as across builds. `QZ_Q4_FAST=1` is the exception: it
-can differ at near-ties. The
-decode gather (`QZ_QWEN4_GATHER`) is not: past position 2,051 it can take the
+yield and on a retry. Run them and compare them with each other as well as across builds. The
+decode gather (`QZ_QWEN4_GATHER`) is the exception: past position 2,051 it can take the
 other token at a near tie, so check a change there by recall on a long prompt
 (a fact placed early in 30-70K tokens of text) rather than token for token.
 
 A greedy answer must not depend on the request before it. `tests/python/resume_check.py
 [port]` asks a running server the same prompts after different ones, resuming from a shared
 prefix, and compares the tokens (any model, a few seconds).
+
+## NemoChonk
+
+Greedy output, and sampled output with a seed, is the same with MTP on and
+`QZ_M5_MTP=0`, over P2P and `QZ_LINK=host`, with any `QZ_M5_CHUNK`, and when a
+conversation resumes instead of prefilling again. Past that, from the fastest check:
+
+- `python3 tests/mistral5/spill_check.py` compiles the kernels (no GPU) and fails when one
+  uses more registers or spills more than `spill_baseline.json` records, or when a kernel
+  is missing or new. After an intended change run it with `--update` and read the diff of
+  the baseline: `--update` accepts every new number.
+- `tests/mistral5/workspace.cpp` checks the memory layout on the host. The build command is
+  at the top of the file.
+- `QZ_M5_MSCHK=1` replays every decode step on the reference path and compares it bit for
+  bit; `QZ_M5_GDP_MODE`, `QZ_M5_DSA_MODE` and `QZ_M5_MOE_MODE` set to `check` do it for
+  prefill ([configuration](configuration.md#testing-and-logs)).
+- `tests/mistral5/quality.py` is for a change that alters the arithmetic: it compares logits
+  with a saved reference build on fixed tokens.
+
+The comparison with llama.cpp is in [tests/mistral5](../tests/mistral5/README.md).
 
 ## Concurrent requests
 
