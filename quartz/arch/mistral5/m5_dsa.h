@@ -351,11 +351,7 @@ dsa_select_wide(const float * __restrict__ scores, int32_t * __restrict__ ids, i
         my_cnt[r] = sm.hist12[base_d - r];
         my_sum += my_cnt[r];
     }
-    unsigned w_inc = my_sum;
-    for (int step = 1; step < 64; step *= 2) {
-        const unsigned a = __shfl_up(w_inc, step, 64);
-        if (lane >= step) w_inc += a;
-    }
+    unsigned w_inc = dsa_scan64(my_sum);
     if (lane == 63) wsum[wave] = w_inc;
     __syncthreads();
     unsigned prefix_before_wave = 0;
@@ -412,11 +408,7 @@ dsa_select_wide(const float * __restrict__ scores, int32_t * __restrict__ ids, i
         if (tid < 256) {
             #pragma unroll
             for (int w = 0; w < NW; ++w) cnt += sm.hist8[w][digit];
-            s = cnt;
-            for (int step = 1; step < 64; step *= 2) {
-                const unsigned a = __shfl_up(s, step, 64);
-                if (lane >= step) s += a;
-            }
+            s = dsa_scan64(cnt);
             if (lane == 63) wsum[wave] = s;
         }
         __syncthreads();
@@ -515,11 +507,7 @@ dsa_select_wide(const float * __restrict__ scores, int32_t * __restrict__ ids, i
             const unsigned digit = 255u - tid;
             if (tid < 256) {
                 cnt = sm.c.hist8[digit];
-                s2 = cnt;
-                for (int step = 1; step < 64; step *= 2) {
-                    const unsigned a = __shfl_up(s2, step, 64);
-                    if (lane >= step) s2 += a;
-                }
+                s2 = dsa_scan64(cnt);
                 if (lane == 63) wsum[wave] = s2;
             }
             __syncthreads();
@@ -573,6 +561,7 @@ dsa_select_wide(const float * __restrict__ scores, int32_t * __restrict__ ids, i
     }
 
     // Rare exact-tie fallback (remaining 12 bits: 11..8, 7..4, 3..0)
+    #pragma unroll 1
     for (int shift = 8; shift >= 0; shift -= 4) {
         const unsigned bmask = 15u;
         for (int i = tid; i < NW * 256; i += NT) sm.hist8[i >> 8][i & 255] = 0;
@@ -587,8 +576,7 @@ dsa_select_wide(const float * __restrict__ scores, int32_t * __restrict__ ids, i
         const unsigned digit = 255u - tid;
         if (tid < 256) {
             for (int w = 0; w < NW; ++w) cnt += sm.hist8[w][digit];
-            s = cnt;
-            for (int step = 1; step < 64; step *= 2) { const unsigned a = __shfl_up(s, step, 64); if (lane >= step) s += a; }
+            s = dsa_scan64(cnt);
             if (lane == 63) wsum[wave] = s;
         }
         __syncthreads();
