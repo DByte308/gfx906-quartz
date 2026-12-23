@@ -465,33 +465,205 @@ template<int N, class F> __device__ __forceinline__ void gdp_each(F && f) {
 template<int And, int Or> __device__ __forceinline__ float gdp_cast(float x) {
     return __uint_as_float(__builtin_amdgcn_ds_swizzle(__float_as_uint(x), Or << 5 | And));
 }
-// y[c][x] = fma(q[c] of lane k in this group of 4, m[x][k], y[c][x]) for k = 0..3 in order. LLVM does
-// not fold the DPP move into v_fmac_f32. s_nop covers a VALU write of q just before (two wait states).
-#define GDP_DPP(y, q, m, k) "v_fmac_f32_dpp %" #y ", %" #q ", %" #m " quad_perm:[" #k "," #k "," #k "," #k "] row_mask:0xf bank_mask:0xf\n"
-template<int W> __device__ __forceinline__ void gdp_fma4(float (& y)[W], const float (& q)[W], const float (& m)[4]) {
-    #pragma unroll
-    for (int c = 0; c < W; c += 2)
-        asm("s_nop 1\n"
-            GDP_DPP(0, 2, 4, 0) GDP_DPP(1, 3, 4, 0) GDP_DPP(0, 2, 5, 1) GDP_DPP(1, 3, 5, 1)
-            GDP_DPP(0, 2, 6, 2) GDP_DPP(1, 3, 6, 2) GDP_DPP(0, 2, 7, 3) GDP_DPP(1, 3, 7, 3)
-            : "+v"(y[c]), "+v"(y[c+1]) : "v"(q[c]), "v"(q[c+1]), "v"(m[0]), "v"(m[1]), "v"(m[2]), "v"(m[3]));
+// Self-contained buffer descriptor helper so m5_gdp.h builds standalone (e.g. tests/mistral5/gdp_scan.cpp).
+__device__ __forceinline__ __amdgpu_buffer_rsrc_t gdp_buf_rsrc(const void * p, uint32_t bytes) {
+    const uint64_t a = reinterpret_cast<uintptr_t>(p);
+    const uint32_t lo = __builtin_amdgcn_readfirstlane(uint32_t(a));
+    const uint32_t hi = __builtin_amdgcn_readfirstlane(uint32_t(a >> 32));
+    const uint32_t nb = __builtin_amdgcn_readfirstlane(bytes);
+    const uintptr_t u = (uint64_t(hi) << 32) | lo;
+    return __builtin_amdgcn_make_buffer_rsrc(reinterpret_cast<void *>(u), (short)0, nb, 0x00027000);
 }
-template<int W> __device__ __forceinline__ void gdp_fma4x2(float (& y)[W][2], const float (& q)[W], const float (& m)[2][4]) {
-    #pragma unroll
-    for (int c = 0; c < W; c += 2)
-        asm("s_nop 1\n"
-            GDP_DPP(0, 4, 6, 0) GDP_DPP(1, 4, 10, 0) GDP_DPP(2, 5, 6, 0) GDP_DPP(3, 5, 10, 0)
-            GDP_DPP(0, 4, 7, 1) GDP_DPP(1, 4, 11, 1) GDP_DPP(2, 5, 7, 1) GDP_DPP(3, 5, 11, 1)
-            GDP_DPP(0, 4, 8, 2) GDP_DPP(1, 4, 12, 2) GDP_DPP(2, 5, 8, 2) GDP_DPP(3, 5, 12, 2)
-            GDP_DPP(0, 4, 9, 3) GDP_DPP(1, 4, 13, 3) GDP_DPP(2, 5, 9, 3) GDP_DPP(3, 5, 13, 3)
-            : "+v"(y[c][0]), "+v"(y[c][1]), "+v"(y[c+1][0]), "+v"(y[c+1][1]) : "v"(q[c]), "v"(q[c+1]),
-              "v"(m[0][0]), "v"(m[0][1]), "v"(m[0][2]), "v"(m[0][3]), "v"(m[1][0]), "v"(m[1][1]), "v"(m[1][2]), "v"(m[1][3]));
+
+// Software-pipelined gfx906 ISA helpers for gdp_scan<8> (W = 2 cols/wave).
+// All three helpers share 12 scratch VGPRs (v59..v70) so live state fits in v0..v58 -> <= 71 VGPRs.
+#define GDP_RD_WQ(w0,w1,w2,w3, s0,s1, z0,z1, o0,o1,o2,o3, perm) \
+    "ds_read2st64_b32 v[" #w0 ":" #w1 "], %[awq] offset0:" #o0 " offset1:" #o1 "\n\t" \
+    "ds_read2st64_b32 v[" #w2 ":" #w3 "], %[awq] offset0:" #o2 " offset1:" #o3 "\n\t" \
+    "ds_swizzle_b32 " #s0 ", " #z0 " offset:swizzle(BITMASK_PERM,\"" #perm "\")\n\t" \
+    "ds_swizzle_b32 " #s1 ", " #z1 " offset:swizzle(BITMASK_PERM,\"" #perm "\")\n\t"
+
+#define GDP_FMA2(w0,w1,w2,w3, s0,s1) \
+    "v_fmac_f32_dpp %[d0], " #s0 ", " #w0 " quad_perm:[0,0,0,0] row_mask:0xf bank_mask:0xf\n\t" \
+    "v_fmac_f32_dpp %[d1], " #s1 ", " #w0 " quad_perm:[0,0,0,0] row_mask:0xf bank_mask:0xf\n\t" \
+    "v_fmac_f32_dpp %[d0], " #s0 ", " #w1 " quad_perm:[1,1,1,1] row_mask:0xf bank_mask:0xf\n\t" \
+    "v_fmac_f32_dpp %[d1], " #s1 ", " #w1 " quad_perm:[1,1,1,1] row_mask:0xf bank_mask:0xf\n\t" \
+    "v_fmac_f32_dpp %[d0], " #s0 ", " #w2 " quad_perm:[2,2,2,2] row_mask:0xf bank_mask:0xf\n\t" \
+    "v_fmac_f32_dpp %[d1], " #s1 ", " #w2 " quad_perm:[2,2,2,2] row_mask:0xf bank_mask:0xf\n\t" \
+    "v_fmac_f32_dpp %[d0], " #s0 ", " #w3 " quad_perm:[3,3,3,3] row_mask:0xf bank_mask:0xf\n\t" \
+    "v_fmac_f32_dpp %[d1], " #s1 ", " #w3 " quad_perm:[3,3,3,3] row_mask:0xf bank_mask:0xf\n\t"
+
+__device__ __forceinline__ void gdp_dot_pipe2(
+    float (&d)[2], const float (&z)[2][2], unsigned addr_wq) {
+    asm volatile(
+        GDP_RD_WQ(59,60,61,62, v63,v64, %[z00],%[z10],  0, 1, 2, 3, 000pp)
+        GDP_RD_WQ(65,66,67,68, v69,v70, %[z00],%[z10],  4, 5, 6, 7, 001pp)
+        "s_waitcnt lgkmcnt(4)\n\t" GDP_FMA2(v59,v60,v61,v62, v63,v64)
+        GDP_RD_WQ(59,60,61,62, v63,v64, %[z00],%[z10],  8, 9,10,11, 010pp)
+        "s_waitcnt lgkmcnt(4)\n\t" GDP_FMA2(v65,v66,v67,v68, v69,v70)
+        GDP_RD_WQ(65,66,67,68, v69,v70, %[z00],%[z10], 12,13,14,15, 011pp)
+        "s_waitcnt lgkmcnt(4)\n\t" GDP_FMA2(v59,v60,v61,v62, v63,v64)
+        GDP_RD_WQ(59,60,61,62, v63,v64, %[z00],%[z10], 16,17,18,19, 100pp)
+        "s_waitcnt lgkmcnt(4)\n\t" GDP_FMA2(v65,v66,v67,v68, v69,v70)
+        GDP_RD_WQ(65,66,67,68, v69,v70, %[z00],%[z10], 20,21,22,23, 101pp)
+        "s_waitcnt lgkmcnt(4)\n\t" GDP_FMA2(v59,v60,v61,v62, v63,v64)
+        GDP_RD_WQ(59,60,61,62, v63,v64, %[z00],%[z10], 24,25,26,27, 110pp)
+        "s_waitcnt lgkmcnt(4)\n\t" GDP_FMA2(v65,v66,v67,v68, v69,v70)
+        GDP_RD_WQ(65,66,67,68, v69,v70, %[z00],%[z10], 28,29,30,31, 111pp)
+        "s_waitcnt lgkmcnt(4)\n\t" GDP_FMA2(v59,v60,v61,v62, v63,v64)
+        GDP_RD_WQ(59,60,61,62, v63,v64, %[z01],%[z11], 32,33,34,35, 000pp)
+        "s_waitcnt lgkmcnt(4)\n\t" GDP_FMA2(v65,v66,v67,v68, v69,v70)
+        GDP_RD_WQ(65,66,67,68, v69,v70, %[z01],%[z11], 36,37,38,39, 001pp)
+        "s_waitcnt lgkmcnt(4)\n\t" GDP_FMA2(v59,v60,v61,v62, v63,v64)
+        GDP_RD_WQ(59,60,61,62, v63,v64, %[z01],%[z11], 40,41,42,43, 010pp)
+        "s_waitcnt lgkmcnt(4)\n\t" GDP_FMA2(v65,v66,v67,v68, v69,v70)
+        GDP_RD_WQ(65,66,67,68, v69,v70, %[z01],%[z11], 44,45,46,47, 011pp)
+        "s_waitcnt lgkmcnt(4)\n\t" GDP_FMA2(v59,v60,v61,v62, v63,v64)
+        GDP_RD_WQ(59,60,61,62, v63,v64, %[z01],%[z11], 48,49,50,51, 100pp)
+        "s_waitcnt lgkmcnt(4)\n\t" GDP_FMA2(v65,v66,v67,v68, v69,v70)
+        GDP_RD_WQ(65,66,67,68, v69,v70, %[z01],%[z11], 52,53,54,55, 101pp)
+        "s_waitcnt lgkmcnt(4)\n\t" GDP_FMA2(v59,v60,v61,v62, v63,v64)
+        GDP_RD_WQ(59,60,61,62, v63,v64, %[z01],%[z11], 56,57,58,59, 110pp)
+        "s_waitcnt lgkmcnt(4)\n\t" GDP_FMA2(v65,v66,v67,v68, v69,v70)
+        GDP_RD_WQ(65,66,67,68, v69,v70, %[z01],%[z11], 60,61,62,63, 111pp)
+        "s_waitcnt lgkmcnt(4)\n\t" GDP_FMA2(v59,v60,v61,v62, v63,v64)
+        "s_waitcnt lgkmcnt(0)\n\t" GDP_FMA2(v65,v66,v67,v68, v69,v70)
+        : [d0]"+&v"(d[0]), [d1]"+&v"(d[1])
+        : [z00]"v"(z[0][0]), [z10]"v"(z[1][0]), [z01]"v"(z[0][1]), [z11]"v"(z[1][1]), [awq]"v"(addr_wq)
+        : "v59","v60","v61","v62","v63","v64","v65","v66","v67","v68","v69","v70"
+    );
 }
-#undef GDP_DPP
+
+#define GDP_KTA(m0,m1,m2,m3, s0,s1, o0,o1,o2,o3, perm) \
+    "ds_read2st64_b32 v[" #m0 ":" #m1 "], %[akt] offset0:" #o0 " offset1:" #o1 "\n\t" \
+    "ds_read2st64_b32 v[" #m2 ":" #m3 "], %[akt] offset0:" #o2 " offset1:" #o3 "\n\t" \
+    "ds_swizzle_b32 " #s0 ", %[e0] offset:swizzle(BITMASK_PERM,\"" #perm "\")\n\t" \
+    "ds_swizzle_b32 " #s1 ", %[e1] offset:swizzle(BITMASK_PERM,\"" #perm "\")\n\t"
+
+#define GDP_KTB(m4,m5,m6,m7, o4,o5,o6,o7) \
+    "ds_read2st64_b32 v[" #m4 ":" #m5 "], %[akt] offset0:" #o4 " offset1:" #o5 "\n\t" \
+    "ds_read2st64_b32 v[" #m6 ":" #m7 "], %[akt] offset0:" #o6 " offset1:" #o7 "\n\t"
+
+#define GDP_FMA_X(z0,z1, m0,m1,m2,m3, s0,s1) \
+    "v_fmac_f32_dpp %[" #z0 "], " #s0 ", " #m0 " quad_perm:[0,0,0,0] row_mask:0xf bank_mask:0xf\n\t" \
+    "v_fmac_f32_dpp %[" #z1 "], " #s1 ", " #m0 " quad_perm:[0,0,0,0] row_mask:0xf bank_mask:0xf\n\t" \
+    "v_fmac_f32_dpp %[" #z0 "], " #s0 ", " #m1 " quad_perm:[1,1,1,1] row_mask:0xf bank_mask:0xf\n\t" \
+    "v_fmac_f32_dpp %[" #z1 "], " #s1 ", " #m1 " quad_perm:[1,1,1,1] row_mask:0xf bank_mask:0xf\n\t" \
+    "v_fmac_f32_dpp %[" #z0 "], " #s0 ", " #m2 " quad_perm:[2,2,2,2] row_mask:0xf bank_mask:0xf\n\t" \
+    "v_fmac_f32_dpp %[" #z1 "], " #s1 ", " #m2 " quad_perm:[2,2,2,2] row_mask:0xf bank_mask:0xf\n\t" \
+    "v_fmac_f32_dpp %[" #z0 "], " #s0 ", " #m3 " quad_perm:[3,3,3,3] row_mask:0xf bank_mask:0xf\n\t" \
+    "v_fmac_f32_dpp %[" #z1 "], " #s1 ", " #m3 " quad_perm:[3,3,3,3] row_mask:0xf bank_mask:0xf\n\t"
+
+__device__ __forceinline__ void gdp_upd_pipe2(
+    float (&z)[2][2], const float (&e)[2], unsigned addr_kt) {
+    asm volatile(
+        GDP_KTA(59,60,61,62, v63,v64,  0, 2, 4, 6, 000pp)
+        GDP_KTB(65,66,67,68,           1, 3, 5, 7)
+        "s_waitcnt lgkmcnt(2)\n\t" GDP_FMA_X(z00,z10, v59,v60,v61,v62, v63,v64)
+        GDP_KTA(59,60,61,62, v69,v70,  8,10,12,14, 001pp)
+        "s_waitcnt lgkmcnt(4)\n\t" GDP_FMA_X(z01,z11, v65,v66,v67,v68, v63,v64)
+        GDP_KTB(65,66,67,68,           9,11,13,15)
+        "s_waitcnt lgkmcnt(2)\n\t" GDP_FMA_X(z00,z10, v59,v60,v61,v62, v69,v70)
+        GDP_KTA(59,60,61,62, v63,v64, 16,18,20,22, 010pp)
+        "s_waitcnt lgkmcnt(4)\n\t" GDP_FMA_X(z01,z11, v65,v66,v67,v68, v69,v70)
+        GDP_KTB(65,66,67,68,          17,19,21,23)
+        "s_waitcnt lgkmcnt(2)\n\t" GDP_FMA_X(z00,z10, v59,v60,v61,v62, v63,v64)
+        GDP_KTA(59,60,61,62, v69,v70, 24,26,28,30, 011pp)
+        "s_waitcnt lgkmcnt(4)\n\t" GDP_FMA_X(z01,z11, v65,v66,v67,v68, v63,v64)
+        GDP_KTB(65,66,67,68,          25,27,29,31)
+        "s_waitcnt lgkmcnt(2)\n\t" GDP_FMA_X(z00,z10, v59,v60,v61,v62, v69,v70)
+        GDP_KTA(59,60,61,62, v63,v64, 32,34,36,38, 100pp)
+        "s_waitcnt lgkmcnt(4)\n\t" GDP_FMA_X(z01,z11, v65,v66,v67,v68, v69,v70)
+        GDP_KTB(65,66,67,68,          33,35,37,39)
+        "s_waitcnt lgkmcnt(2)\n\t" GDP_FMA_X(z00,z10, v59,v60,v61,v62, v63,v64)
+        GDP_KTA(59,60,61,62, v69,v70, 40,42,44,46, 101pp)
+        "s_waitcnt lgkmcnt(4)\n\t" GDP_FMA_X(z01,z11, v65,v66,v67,v68, v63,v64)
+        GDP_KTB(65,66,67,68,          41,43,45,47)
+        "s_waitcnt lgkmcnt(2)\n\t" GDP_FMA_X(z00,z10, v59,v60,v61,v62, v69,v70)
+        "s_waitcnt lgkmcnt(0)\n\t" GDP_FMA_X(z01,z11, v65,v66,v67,v68, v69,v70)
+        : [z00]"+&v"(z[0][0]), [z01]"+&v"(z[0][1]), [z10]"+&v"(z[1][0]), [z11]"+&v"(z[1][1])
+        : [e0]"v"(e[0]), [e1]"v"(e[1]), [akt]"v"(addr_kt)
+        : "v59","v60","v61","v62","v63","v64","v65","v66","v67","v68","v69","v70"
+    );
+}
+#undef GDP_RD_WQ
+#undef GDP_FMA2
+#undef GDP_KTA
+#undef GDP_KTB
+#undef GDP_FMA_X
+
+// Runs inside `if (tok >= 0)`: quarters 0 & 2 are masked off (halving ds_read_b128 LDS traffic),
+// while quads 6,7,14,15 have all 4 lanes active so direct v_fmac_f32_dpp reads d0..d5 with 0 v_mov_b32_dpp.
+__device__ __forceinline__ void gdp_out_pipe1(
+    float & y, float d0, float d1, float d2, float d3, float d4, float d5, unsigned addr_qk, int tok) {
+    asm volatile(
+        "ds_read_b128 v[59:62], %[aqk] offset:0\n\t"
+        "ds_read_b128 v[63:66], %[aqk] offset:16\n\t"
+        "s_waitcnt lgkmcnt(1)\n\t"
+        "v_fmac_f32_dpp %[y], %[d0], v59 quad_perm:[0,0,0,0] row_mask:0xf bank_mask:0xf\n\t"
+        "v_fmac_f32_dpp %[y], %[d0], v60 quad_perm:[1,1,1,1] row_mask:0xf bank_mask:0xf\n\t"
+        "v_fmac_f32_dpp %[y], %[d0], v61 quad_perm:[2,2,2,2] row_mask:0xf bank_mask:0xf\n\t"
+        "v_mov_b32_e32 v67, %[y]\n\t"
+        "v_fmac_f32_dpp v67, %[d0], v62 quad_perm:[3,3,3,3] row_mask:0xf bank_mask:0xf\n\t"
+        "ds_read_b128 v[59:62], %[aqk] offset:32\n\t"
+        "v_cmp_le_i32_e32 vcc, 1, %[tok]\n\t"
+        "s_waitcnt lgkmcnt(1)\n\t"
+        "v_fmac_f32_dpp v67, %[d1], v63 quad_perm:[0,0,0,0] row_mask:0xf bank_mask:0xf\n\t"
+        "v_fmac_f32_dpp v67, %[d1], v64 quad_perm:[1,1,1,1] row_mask:0xf bank_mask:0xf\n\t"
+        "v_cndmask_b32_e32 %[y], %[y], v67, vcc\n\t"
+        "v_mov_b32_e32 v67, %[y]\n\t"
+        "v_fmac_f32_dpp v67, %[d1], v65 quad_perm:[2,2,2,2] row_mask:0xf bank_mask:0xf\n\t"
+        "v_fmac_f32_dpp v67, %[d1], v66 quad_perm:[3,3,3,3] row_mask:0xf bank_mask:0xf\n\t"
+        "ds_read_b128 v[63:66], %[aqk] offset:48\n\t"
+        "v_cmp_le_i32_e32 vcc, 2, %[tok]\n\t"
+        "s_waitcnt lgkmcnt(1)\n\t"
+        "v_fmac_f32_dpp v67, %[d2], v59 quad_perm:[0,0,0,0] row_mask:0xf bank_mask:0xf\n\t"
+        "v_cndmask_b32_e32 %[y], %[y], v67, vcc\n\t"
+        "v_mov_b32_e32 v67, %[y]\n\t"
+        "v_cmp_le_i32_e32 vcc, 3, %[tok]\n\t"
+        "v_fmac_f32_dpp v67, %[d2], v60 quad_perm:[1,1,1,1] row_mask:0xf bank_mask:0xf\n\t"
+        "v_fmac_f32_dpp v67, %[d2], v61 quad_perm:[2,2,2,2] row_mask:0xf bank_mask:0xf\n\t"
+        "v_fmac_f32_dpp v67, %[d2], v62 quad_perm:[3,3,3,3] row_mask:0xf bank_mask:0xf\n\t"
+        "v_cndmask_b32_e32 %[y], %[y], v67, vcc\n\t"
+        "ds_read_b128 v[59:62], %[aqk] offset:64\n\t"
+        "v_cmp_le_i32_e32 vcc, 4, %[tok]\n\t"
+        "s_waitcnt lgkmcnt(1)\n\t"
+        "v_mov_b32_e32 v67, %[y]\n\t"
+        "v_fmac_f32_dpp v67, %[d3], v63 quad_perm:[0,0,0,0] row_mask:0xf bank_mask:0xf\n\t"
+        "v_fmac_f32_dpp v67, %[d3], v64 quad_perm:[1,1,1,1] row_mask:0xf bank_mask:0xf\n\t"
+        "v_fmac_f32_dpp v67, %[d3], v65 quad_perm:[2,2,2,2] row_mask:0xf bank_mask:0xf\n\t"
+        "v_cndmask_b32_e32 %[y], %[y], v67, vcc\n\t"
+        "v_mov_b32_e32 v67, %[y]\n\t"
+        "v_fmac_f32_dpp v67, %[d3], v66 quad_perm:[3,3,3,3] row_mask:0xf bank_mask:0xf\n\t"
+        "ds_read_b128 v[63:66], %[aqk] offset:80\n\t"
+        "v_cmp_le_i32_e32 vcc, 5, %[tok]\n\t"
+        "s_waitcnt lgkmcnt(1)\n\t"
+        "v_fmac_f32_dpp v67, %[d4], v59 quad_perm:[0,0,0,0] row_mask:0xf bank_mask:0xf\n\t"
+        "v_fmac_f32_dpp v67, %[d4], v60 quad_perm:[1,1,1,1] row_mask:0xf bank_mask:0xf\n\t"
+        "v_cndmask_b32_e32 %[y], %[y], v67, vcc\n\t"
+        "v_mov_b32_e32 v67, %[y]\n\t"
+        "v_fmac_f32_dpp v67, %[d4], v61 quad_perm:[2,2,2,2] row_mask:0xf bank_mask:0xf\n\t"
+        "v_fmac_f32_dpp v67, %[d4], v62 quad_perm:[3,3,3,3] row_mask:0xf bank_mask:0xf\n\t"
+        "v_cmp_le_i32_e32 vcc, 6, %[tok]\n\t"
+        "s_waitcnt lgkmcnt(0)\n\t"
+        "v_fmac_f32_dpp v67, %[d5], v63 quad_perm:[0,0,0,0] row_mask:0xf bank_mask:0xf\n\t"
+        "v_cndmask_b32_e32 %[y], %[y], v67, vcc\n\t"
+        "v_mov_b32_e32 v67, %[y]\n\t"
+        "v_cmp_le_i32_e32 vcc, 7, %[tok]\n\t"
+        "v_fmac_f32_dpp v67, %[d5], v64 quad_perm:[1,1,1,1] row_mask:0xf bank_mask:0xf\n\t"
+        "v_fmac_f32_dpp v67, %[d5], v65 quad_perm:[2,2,2,2] row_mask:0xf bank_mask:0xf\n\t"
+        "v_fmac_f32_dpp v67, %[d5], v66 quad_perm:[3,3,3,3] row_mask:0xf bank_mask:0xf\n\t"
+        "v_cndmask_b32_e32 %[y], %[y], v67, vcc\n\t"
+        : [y]"+&v"(y)
+        : [d0]"v"(d0), [d1]"v"(d1), [d2]"v"(d2), [d3]"v"(d3), [d4]"v"(d4), [d5]"v"(d5),
+          [aqk]"v"(addr_qk), [tok]"v"(tok)
+        : "vcc", "v59","v60","v61","v62","v63","v64","v65","v66","v67"
+    );
+}
 
 // 16 value columns per group, W = 2 per wave. A wave keeps its columns' state and
 // innovations in registers and shares them with swizzle and DPP, so LDS holds
-// only the two matrices, and a WY block needs two barriers.
+// only the two matrices + bank-conflict-free transposed qk[B][L+4].
 // Lane = 32p+i. State: dimensions 2i+p and 64+2i+p. Dots: chain p of step i
 // (i < 24) or of output token i-24. Both chains are added across the halves.
 template<int B>
@@ -500,10 +672,10 @@ gdp_scan(const wy_tile<B> (* __restrict__ tiles)[HEADS], int n, int skip, bool f
          float * __restrict__ state, activations * __restrict__ rows,
          float * final, int group, float * checkpoint) {
     constexpr int L = R * B, T = 4 * B, W = 2, NT = 512, NW = STATE * T / 4 / NT, NK = (L * STATE / 4 + NT-1) / NT;
-    static_assert(B == 8 && order::wy_chains == 2 && STATE == 128);
+    static_assert(B == 8 && order::wy_chains == 2 && STATE == 128 && NW == 2 && NK == 2);
     __shared__ alignas(16) float wq[STATE][T];
     __shared__ alignas(16) float kt[L][2][2][32]; // step, dimension/64, parity, dimension%64/2
-    __shared__ float qk[L][B];
+    __shared__ alignas(16) float qk[B][L + 4];    // transposed & padded for 16-byte ds_read_b128
 
     const int tid = threadIdx.x, lane = tid & 63, i = lane & 31, p = lane >> 5, tok = i - L;
     const int h = blockIdx.y, v = blockIdx.x * 16 + (tid >> 6) * W;
@@ -512,68 +684,64 @@ gdp_scan(const wy_tile<B> (* __restrict__ tiles)[HEADS], int n, int skip, bool f
     for (int c = 0; c < W; ++c)
         #pragma unroll
         for (int x = 0; x < 2; ++x) z[c][x] = state[(h * V + v + c) * STATE + 64 * x + 2 * i + p];
+    const unsigned st_off = unsigned(((h * V + v) * STATE + 2 * i + p) * 4);
     auto store = [&](float * dst) {
+        const auto rD = gdp_buf_rsrc(dst, 0xffffffffu);
         #pragma unroll
         for (int c = 0; c < W; ++c)
             #pragma unroll
-            for (int x = 0; x < 2; ++x) dst[(h * V + v + c) * STATE + 64 * x + 2 * i + p] = z[c][x];
+            for (int x = 0; x < 2; ++x)
+                __builtin_amdgcn_raw_buffer_store_b32(__float_as_uint(z[c][x]), rD, st_off,
+                                                      unsigned((c * STATE + 64 * x) * 4), 0);
     };
 
-    gdp_v4f pw[NW], pk[NK];
+    const auto rT = gdp_buf_rsrc(&tiles[0][h], 0xffffffffu);
+    const unsigned tile_step = unsigned(sizeof(wy_tile<B>) * HEADS);
+    const unsigned tid16 = unsigned(tid) * 16u;
+    const unsigned off_u = unsigned((v * L + (i < L ? i : 0)) * 4);
+    const unsigned off_q = unsigned(tid) * 4u;
+    const unsigned off_p = unsigned(tid & 7) * 4u;
+
+    using u32x4 = unsigned int __attribute__((ext_vector_type(4)));
+    u32x4 pw[NW], pk[NK];
     float pu[W], pq, pp;
-    auto load = [&](int b) {
-        const auto & f = tiles[b][h];
-        #pragma unroll
-        for (int k = 0; k < NW; ++k) pw[k] = ((const gdp_v4f *)f.wq)[tid + k * NT];
-        #pragma unroll
-        for (int k = 0; k < NK; ++k)
-            if (tid + k * NT < L * STATE / 4) pk[k] = ((const gdp_v4f *)f.kt)[tid + k * NT];
-        #pragma unroll
-        for (int c = 0; c < W; ++c) pu[c] = f.u[v + c][i < L ? i : 0];
-        if (tid < L * B) pq = f.qk[0][tid];
-        pp = f.prefix[tid & 7];
+    auto load = [&](unsigned soff) {
+        pw[0] = __builtin_amdgcn_raw_buffer_load_b128(rT, tid16, soff + unsigned(offsetof(wy_tile<B>, wq)), 0);
+        pw[1] = __builtin_amdgcn_raw_buffer_load_b128(rT, tid16, soff + unsigned(offsetof(wy_tile<B>, wq)) + NT * 16u, 0);
+        pk[0] = __builtin_amdgcn_raw_buffer_load_b128(rT, tid16, soff + unsigned(offsetof(wy_tile<B>, kt)), 0);
+        if (tid + NT < L * STATE / 4)
+            pk[1] = __builtin_amdgcn_raw_buffer_load_b128(rT, tid16, soff + unsigned(offsetof(wy_tile<B>, kt)) + NT * 16u, 0);
+        pu[0] = __uint_as_float(__builtin_amdgcn_raw_buffer_load_b32(rT, off_u, soff + unsigned(offsetof(wy_tile<B>, u)), 0));
+        pu[1] = __uint_as_float(__builtin_amdgcn_raw_buffer_load_b32(rT, off_u, soff + unsigned(offsetof(wy_tile<B>, u)) + unsigned(L * 4), 0));
+        if (tid < L * B)
+            pq = __uint_as_float(__builtin_amdgcn_raw_buffer_load_b32(rT, off_q, soff + unsigned(offsetof(wy_tile<B>, qk)), 0));
+        pp = __uint_as_float(__builtin_amdgcn_raw_buffer_load_b32(rT, off_p, soff + unsigned(offsetof(wy_tile<B>, prefix)), 0));
     };
 
     const int blocks = (n + B - 1) / B;
-    if (blocks) load(0);
+    if (blocks) load(0u);
     auto step = [&](int b, int len, auto whole) {
         constexpr bool Whole = decltype(whole)::value;
         if (b == group) store(checkpoint);
         if (final && b == blocks - 1) store(state); // live P-1
-        #pragma unroll
-        for (int k = 0; k < NW; ++k) ((gdp_v4f *)wq)[tid + k * NT] = pw[k];
+        ((u32x4 *)&wq[0][0])[tid]      = pw[0];
+        ((u32x4 *)&wq[0][0])[tid + NT] = pw[1];
         #pragma unroll
         for (int k = 0; k < NK; ++k) {
             const int at = tid + k * NT, x = at >> 4 & 1, j = at >> 5;
             if (at >= L * STATE / 4) continue;
-            *(gdp_v2f *)&kt[j][x][0][2 * (at & 15)] = gdp_v2f{pk[k].x, pk[k].z};
-            *(gdp_v2f *)&kt[j][x][1][2 * (at & 15)] = gdp_v2f{pk[k].y, pk[k].w};
+            const float4 * v4 = (const float4 *)&pk[k];
+            *(gdp_v2f *)&kt[j][x][0][2 * (at & 15)] = gdp_v2f{v4->x, v4->z};
+            *(gdp_v2f *)&kt[j][x][1][2 * (at & 15)] = gdp_v2f{v4->y, v4->w};
         }
-        if (tid < L * B) qk[0][tid] = pq;
-        float delta[W], dot[W] = {};
-        #pragma unroll
-        for (int c = 0; c < W; ++c) delta[c] = pu[c];
+        if (tid < L * B) qk[tid & 7][tid >> 3] = pq;
+        float delta[W] = {pu[0], pu[1]}, dot[W] = {};
         const float prefix = pp;
         __syncthreads();
-        if (b + 1 < blocks) load(b + 1);
+        if (b + 1 < blocks) load(unsigned(b + 1) * tile_step);
 
-        // Reads run one group of 4 ahead of their use.
-        float s[17][W], w[17][4];
-        auto read = [&](auto g) {
-            constexpr int G = decltype(g)::value;
-            if constexpr (G < 16) {
-                #pragma unroll
-                for (int c = 0; c < W; ++c) s[G][c] = gdp_cast<3, G % 8 * 4>(z[c][G / 8]);
-                #pragma unroll
-                for (int k = 0; k < 4; ++k) w[G][k] = wq[2 * (G * 4 + k)][lane];
-            }
-        };
-        read(gdp_int<0>{});
-        gdp_each<16>([&](auto g) {
-            constexpr int G = decltype(g)::value;
-            read(gdp_int<G + 1>{});
-            gdp_fma4<W>(dot, s[G], w[G]);
-        });
+        gdp_dot_pipe2(dot, z, (unsigned)(uintptr_t)&wq[0][lane]);
+
         #pragma unroll
         for (int c = 0; c < W; ++c) {
             dot[c] += __uint_as_float(__builtin_amdgcn_ds_bpermute((lane ^ 32) * 4, __float_as_uint(dot[c])));
@@ -582,41 +750,23 @@ gdp_scan(const wy_tile<B> (* __restrict__ tiles)[HEADS], int n, int skip, bool f
 
         // Outputs. Each half of the wave has half of its columns.
         const int row = b * B + tok - skip;
-        const bool out = tok >= 0 && (Whole || tok < len) && row >= 0;
-        float y[W / 2], e[W / 2];
-        #pragma unroll
-        for (int c = 0; c < W / 2; ++c) {
-            y[c] = prefix * (p ? dot[W / 2 + c] : dot[c]);
-            e[c] = p ? delta[W / 2 + c] : delta[c];
-        }
-        gdp_each<B>([&](auto s) {
-            constexpr int J = decltype(s)::value * R;
-            float d[R][W / 2], q[R];
-            #pragma unroll
-            for (int r = 0; r < R; ++r) q[r] = qk[J + r][lane & 7];
-            gdp_each<R>([&](auto r) {
-                constexpr int K = decltype(r)::value;
-                #pragma unroll
-                for (int c = 0; c < W / 2; ++c) d[K][c] = gdp_cast<0, J + K>(e[c]);
-            });
-            if (out && J <= tok * R) {
-                #pragma unroll
-                for (int r = 0; r < R; ++r)
-                    #pragma unroll
-                    for (int c = 0; c < W / 2; ++c) y[c] = fmaf(q[r], d[r][c], y[c]);
-            }
-        });
-        if (out) {
-            #pragma unroll
-            for (int c = 0; c < W / 2; ++c)
-                rows[row].output[h * V + v + p * (W / 2) + c] = y[c] * (1.f / sqrtf(float(STATE)));
+        const float eh = p ? delta[1] : delta[0];
+        const float d0 = gdp_cast<3,  0>(eh), d1 = gdp_cast<3,  4>(eh), d2 = gdp_cast<3,  8>(eh);
+        const float d3 = gdp_cast<3, 12>(eh), d4 = gdp_cast<3, 16>(eh), d5 = gdp_cast<3, 20>(eh);
+        if (tok >= 0) {
+            float y = prefix * (p ? dot[1] : dot[0]);
+            gdp_out_pipe1(y, d0, d1, d2, d3, d4, d5, (unsigned)(uintptr_t)&qk[lane & 7][0], tok);
+            if ((Whole || tok < len) && row >= 0)
+                rows[row].output[h * V + v + p] = y * (1.f / sqrtf(float(STATE)));
         }
 
         if (Whole || flush) {
             const float scale = __uint_as_float(__builtin_amdgcn_readlane(__float_as_uint(prefix), Whole ? B - 1 : len - 1));
             #pragma unroll
             for (int c = 0; c < W; ++c) { z[c][0] *= scale; z[c][1] *= scale; }
-            if (!Whole) {
+            if constexpr (Whole) {
+                gdp_upd_pipe2(z, delta, (unsigned)(uintptr_t)&kt[0][0][0][lane]);
+            } else {
                 gdp_each<L>([&](auto j) {
                     constexpr int J = decltype(j)::value;
                     #pragma unroll
@@ -627,25 +777,6 @@ gdp_scan(const wy_tile<B> (* __restrict__ tiles)[HEADS], int n, int skip, bool f
                             z[c][1] = fmaf(d, kt[J][1][0][lane], z[c][1]);
                         }
                     }
-                });
-            } else {
-                float d[L / 4 + 1][W], m[L / 4 + 1][2][4];
-                auto read = [&](auto g) {
-                    constexpr int G = decltype(g)::value;
-                    if constexpr (G < L / 4) {
-                        #pragma unroll
-                        for (int c = 0; c < W; ++c) d[G][c] = gdp_cast<3, G * 4>(delta[c]);
-                        #pragma unroll
-                        for (int k = 0; k < 4; ++k)
-                            #pragma unroll
-                            for (int x = 0; x < 2; ++x) m[G][x][k] = kt[G * 4 + k][x][0][lane];
-                    }
-                };
-                read(gdp_int<0>{});
-                gdp_each<L / 4>([&](auto g) {
-                    constexpr int G = decltype(g)::value;
-                    read(gdp_int<G + 1>{});
-                    gdp_fma4x2<W>(z, d[G], m[G]);
                 });
             }
         }
