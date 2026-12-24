@@ -102,7 +102,7 @@ from the fastest check:
   stand-in encoder returns token embeddings, so an image prompt must give the tokens of the
   same text prompt. It also covers cache reuse and an encoder that dies.
 - `python3 tests/mistral5/vision.py PROJECTOR IMAGE...` compares the encoder on the cards with
-  an FP32 forward in numpy. It needs `build/m5_vision` (command at the top of `vision.cpp`), not
+  an FP32 forward in numpy, at 560 pixels or up to `--edge 1540`. It needs `build/m5_vision` (command at the top of `vision.cpp`), not
   the model.
 - `python3 tests/mistral5/image_pause.py MODEL --save FILE` records a few answers without images;
   `MODEL --against FILE --mmproj PROJECTOR IMAGE...` repeats them with images encoded in the

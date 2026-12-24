@@ -39,10 +39,12 @@ def forward(tensors, image):
         b = f"v.blk.{layer}."
         y = rms(x, g(b+"ln1.weight"))
         q, k, v = ((y@g(b+f"attn_{z}.weight").T).reshape(N, 16, 128).transpose(1, 0, 2) for z in "qkv")
-        s = turn(q)@turn(k).transpose(0, 2, 1)/np.float32(128**.5)
-        s = np.exp(s-s.max(-1, keepdims=True))
-        s /= s.sum(-1, keepdims=True)
-        x = x+(s@v).transpose(1, 0, 2).reshape(N, 2048)@g(b+"attn_out.weight").T
+        q, k, heads = turn(q), turn(k), []
+        for h in range(16):             # one at a time: N x N scores each
+            s = q[h]@k[h].T/np.float32(128**.5)
+            s = np.exp(s-s.max(-1, keepdims=True))
+            heads.append(s/s.sum(-1, keepdims=True)@v[h])
+        x = x+np.concatenate(heads, -1)@g(b+"attn_out.weight").T
         y = rms(x, g(b+"ln2.weight"))
         gate = np.clip(y@g(b+"ffn_gate.weight").T, -80, None)
         x = x+(gate/(1+np.exp(-gate))*(y@g(b+"ffn_up.weight").T))@g(b+"ffn_down.weight").T
@@ -58,6 +60,7 @@ def main():
     ap.add_argument("projector")
     ap.add_argument("images", nargs="+")
     ap.add_argument("--tool", default="build/m5_vision")
+    ap.add_argument("--edge", type=int, default=560, help="longest side; 1540 is the projector's largest")
     a = ap.parse_args()
     tensors = {t.name: t.data for t in gguf.GGUFReader(a.projector).tensors}
     bad = 0
@@ -65,11 +68,11 @@ def main():
         images = []
         for i, name in enumerate(a.images):
             im = Image.open(name).convert("RGB")
-            scale = min(1, 560/max(im.size))
+            scale = min(1, a.edge/max(im.size))
             im = im.resize([max(1, round(s*scale/28))*28 for s in im.size])
             im.save(f"{tmp}/{i}.png")
             images.append(im)
-        subprocess.run([a.tool, a.projector, "1000", tmp, *(f"{tmp}/{i}.png" for i in range(len(images)))], check=True)
+        subprocess.run([a.tool, a.projector, "0", tmp, *(f"{tmp}/{i}.png" for i in range(len(images)))], check=True)
         with concurrent.futures.ThreadPoolExecutor(3) as pool:
             for i, want in enumerate(pool.map(lambda im: forward(tensors, im), images)):
                 got = np.fromfile(f"{tmp}/{i}.f32", np.float32).reshape(-1, want.shape[-1])

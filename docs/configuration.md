@@ -63,7 +63,7 @@ variable is on for any value but `0`.
 | `QZ_SW_DSPROBE` | `1024` | Qwen: MTP tokens before a blind DSpine probe outside the triggers; doubled up to 8192 each time DSpine is left by rate within 4 windows, reset after a longer DSpine stretch. `0`: no blind probes |
 | `QZ_SW_PROBE` | `64` | Inkling: single steps before DSpark is tried again, doubled up to 2048 when it is left again soon after |
 | `QZ_IMG_CACHE` | `128` | Encoded images the engine keeps (least recently used out), and so the most images one request can carry. Host memory: 4 x hidden bytes per image token, 8 KB on Qwen4 (about 11 MB for a 1,365-token screenshot, 32 MB for a 4,096-token image) |
-| `QZ_IMG_MIN_TOKENS`, `QZ_IMG_MAX_TOKENS` | `8`, `4096` | Fewest and most tokens an image resizes to; each token takes a context row. Inkling reads only the maximum. NemoChonk too, with a default of `1000` |
+| `QZ_IMG_MIN_TOKENS`, `QZ_IMG_MAX_TOKENS` | `8`, `4096` | Fewest and most tokens an image resizes to; each token takes a context row. Inkling reads only the maximum. NemoChonk too; its default is the projector's full size on the cards (3,025 plus a break per line of patches) and `1000` on the CPU |
 | `QZ_IMG_CPU` | off | NemoChonk: `1` encodes images in a CPU process instead of on the cards. Needs `make mtmd` |
 | `QZ_IMG_THREADS` | half the hardware threads | NemoChonk: threads of the CPU image encoder |
 | `QZ_MTMD` | `../mtmd/quartz-mtmd` from the library | NemoChonk: path of the CPU image encoder |

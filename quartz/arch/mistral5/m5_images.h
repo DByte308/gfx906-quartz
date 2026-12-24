@@ -46,20 +46,20 @@ struct image_store {
 
     bool attach(const char * mmproj, [[maybe_unused]] ref_engine & e) {
         if (on) return false;
-        // At this size an image takes 1.4 s on the cards and about 20 s on the CPU.
-        const int limit = qz_env_int("QZ_IMG_MAX_TOKENS", 1000);
-        if (limit < 1) { fprintf(stderr, "mistral5: QZ_IMG_MAX_TOKENS must be positive\n"); return false; }
+        // By default the cards take the projector's full size. The CPU needs about 20 s for 1000 tokens.
+        const int set = qz_env_int("QZ_IMG_MAX_TOKENS", 0), limit = set ? set : 1000;
+        if (set < 0) { fprintf(stderr, "mistral5: QZ_IMG_MAX_TOKENS must be positive\n"); return false; }
 #if QZ_NC == 2
         if (!qz_env_on("QZ_IMG_CPU")) {
             vit::encoder::room r[2];
             rooms(e, r);
-            if (cards.load(mmproj, limit, r)) {
+            if (cards.load(mmproj, set, r)) {
                 if (cards.width() != D) {
                     fprintf(stderr, "mistral5: projector width %d is not the model's %d\n", cards.width(), D);
                     cards.release();
                     return false;
                 }
-                fprintf(stderr, "mistral5: images on the two cards, at most %d tokens each\n", limit);
+                fprintf(stderr, "mistral5: images on the two cards, at most %d tokens each\n", cards.limit());
                 on_cpu = false;
                 return on = true;
             }

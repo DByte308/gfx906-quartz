@@ -143,10 +143,12 @@ each tensor's shape and type. Qwen3.8's loader rejects tensors it cannot slice.
   scaled down only above 4096 tokens.
 - NemoChonk: images are encoded on the two cards. The projector (`mmproj-F16.gguf`) stays in 3.3 GB of pinned
   host RAM and its layers pass one by one through the memory that prompts use, so it takes no
-  VRAM of its own. Measured: 0.5 s for 431 tokens, 1.0 s for 747, 1.4 s for 987; a running answer
+  VRAM of its own. Measured: 0.5 s for 431 tokens, 1.0 s for 747, 1.4 s for 987, 2.3 s for 1,484, 6.9 s for 3,079; a running answer
   pauses for that time. With `QZ_IMG_CPU=1` (after `make mtmd`) a CPU process encodes instead:
-  7 s and 14 s for the first two on a 12-core Threadripper 5945WX, without the pause. Images are
-  scaled down to 1,000 tokens unless `QZ_IMG_MAX_TOKENS` says otherwise. The chat template takes
+  7 s and 14 s for the first two on a 12-core Threadripper 5945WX, without the pause. On the
+  cards an image is scaled down only above 1540 pixels on its longest side, the projector's limit,
+  or when the prompt workspace is too small; on the CPU, above 1,000 tokens. `QZ_IMG_MAX_TOKENS`
+  sets another limit. The chat template takes
   them in user messages only.
 
 ## Licensing

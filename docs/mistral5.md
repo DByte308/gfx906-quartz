@@ -129,7 +129,7 @@ The draft for token t + 1, as llama.cpp builds it:
 `--mmproj` loads a `pixtral` projector: 30 layers of width 2,048, 16 heads, a gated FFN of 6,144,
 14-pixel patches with a 2D rotary position, then 2 x 2 patches merged into one row of 3,072. One
 break row separates the lines of patches, and the server adds `[IMG_END]`. Images are resized
-as llama.cpp does it (`bicubic_opencv`), to at most `QZ_IMG_MAX_TOKENS` rows.
+as llama.cpp does it (`bicubic_opencv`), to at most 1540 pixels on the longest side and `QZ_IMG_MAX_TOKENS` rows.
 
 The encoder (`m5_vision.h`, `m5_vision_kernels.h`) owns no VRAM:
 
@@ -152,8 +152,10 @@ The encoder (`m5_vision.h`, `m5_vision_kernels.h`) owns no VRAM:
 | 246 | 0.36 s | 3.2 s |
 | 431 | 0.53 s | 6.6 s |
 | 747 | 0.99 s | 14.0 s |
+| 1,484 | 2.3 s | |
+| 3,079 | 6.9 s | |
 
-An image that arrives during a long prompt also waits for the current chunk: up to 2.8 s in all
+An image that arrives during a long prompt also waits for the current chunk: up to 1.5 s more
 in the tests. The encoded rows are kept in host memory (`QZ_IMG_CACHE`), and the prefix cache keys
 them by the image's content.
 

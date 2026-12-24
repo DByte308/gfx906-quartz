@@ -360,8 +360,10 @@ public:
         layers.clear();
     }
     int width() const { return out_width; }
+    int limit() const { return tokens; }      // merged patches per image
 
-    // Reads the projector into pinned memory. False, with the reason: use the CPU encoder.
+    // Reads the projector into pinned memory. A limit of 0 is the largest image the projector
+    // takes, or the largest the workspace has room for. False, with the reason: use the CPU encoder.
     bool load(const char * path, int limit, const room (&r)[CARDS]) {
         auto no = [&](const std::string & why) {
             fprintf(stderr, "mistral5: no image encoder on the cards: %s\n", why.c_str());
@@ -372,7 +374,6 @@ public:
         if (!g.open(path)) return no("cannot open the projector");
         int nl = 0;
         if (const auto why = parse(g, nl); !why.empty()) return no(why);
-        tokens = limit;
         const auto pieces = place(nl);
 
         // Tensors this graph does not know (a bias, say) would be ignored in silence.
@@ -395,6 +396,8 @@ public:
 
         plan p;
         arena_bytes = std::min(r[0].bytes, r[1].bytes);
+        if (!limit) for (limit = (edge/PATCH/MERGE)*(edge/PATCH/MERGE); limit > 1000 && !layout(4*limit, p);) limit -= 25;
+        tokens = limit;
         if (!layout(4*limit, p))
             return no("the prompt workspace is too small for " + std::to_string(limit) + " tokens (QZ_IMG_MAX_TOKENS, QZ_M5_CHUNK)");
 
