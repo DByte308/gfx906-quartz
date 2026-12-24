@@ -124,6 +124,39 @@ The draft for token t + 1, as llama.cpp builds it:
   context that fits and the exact bytes per card
   ([requirements](requirements.md#memory)).
 
+### Images
+
+`--mmproj` loads a `pixtral` projector: 30 layers of width 2,048, 16 heads, a gated FFN of 6,144,
+14-pixel patches with a 2D rotary position, then 2 x 2 patches merged into one row of 3,072. One
+break row separates the lines of patches, and the server adds `[IMG_END]`. Images are resized
+as llama.cpp does it (`bicubic_opencv`), to at most `QZ_IMG_MAX_TOKENS` rows.
+
+The encoder (`m5_vision.h`, `m5_vision_kernels.h`) owns no VRAM:
+
+- **Weights** stay in pinned host memory, already cut for the two cards. One layer at a time is
+  copied into the prompt workspace.
+- **Workspace.** Between two prefill chunks or decode steps it holds only the unfinished
+  Householder groups and the last hidden rows. The encoder saves that region to host memory and
+  puts it back, so the paused request goes on with the same bits.
+- **Split.** Each card computes 8 heads and half of the FFN columns. The FP32 partial sums are
+  swapped twice per layer and added in the same order on both cards.
+- **Arithmetic.** GEMMs take FP16 inputs and add in FP32 (`v_dot2_f32_f16`). The FFN products
+  reach 62,000 on real images, near the FP16 limit of 65,504, so each row is stored over a power
+  of two. The softmax is stored times 32,768 to stay above the subnormals.
+- **Accuracy** against an FP32 forward: relative error 0.7 to 2.1 % on five test images. The CPU
+  encoder of llama.cpp gives 0.2 to 1.2 % on the same ones, and activations rounded to BF16 gave
+  2.8 % on the one image where that was tried.
+
+| Image rows | Two cards at 178 W | CPU (Threadripper 5945WX, 12 cores) |
+|---:|---:|---:|
+| 246 | 0.36 s | 3.2 s |
+| 431 | 0.53 s | 6.6 s |
+| 747 | 0.99 s | 14.0 s |
+
+An image that arrives during a long prompt also waits for the current chunk: up to 2.8 s in all
+in the tests. The encoded rows are kept in host memory (`QZ_IMG_CACHE`), and the prefix cache keys
+them by the image's content.
+
 ## How it is checked
 
 - **A reference path.** `m5_ref.h` is slow and simple, one token at a time. Every
@@ -139,5 +172,8 @@ The draft for token t + 1, as llama.cpp builds it:
   - Against single-device llama.cpp the agreement is reported: median logit
     cosine 0.99984 on the fixed prompt set. On the 2,046-token boundary prompt the
     split sums alone flip two decisions.
+- **The image encoder** is compared with an FP32 forward in numpy (`vision.py`), and text that an
+  encode interrupts must come out token for token as without it (`image_pause.py`); see
+  [testing](testing.md).
 - **Chunk size changes no bits** (2,048, 512 or 7 rows per chunk), and MTP on or
   off gives the same tokens.

@@ -136,6 +136,8 @@ server log, not a dropped connection.
   engine's image cache. Its encode and its generate hold the image lock together:
   another request's encode cannot evict them, and more than that in one request is a 400. Text-only
   requests do not wait on it. An image request is never sliced or batched.
+  On NemoChonk a new image pauses the request that runs for the time of the encode; one that is
+  still cached does not.
 - `timings` follows llama-server: tokens from the prefix cache, prompt and
   decode counts, times and speeds.
 - `usage.prompt_tokens_details.cached_tokens` is the number of prompt tokens put back

@@ -6,7 +6,7 @@
 The stand-in encoder (this file, started by libquartz through QZ_MTMD) takes a list of
 token ids as the "image" and returns their embeddings. A prompt with that image is then
 the text prompt with those tokens, and the answers must be the same, token for token.
-Both MI50s must be idle. About a minute with the load.
+Both MI50s must be idle. About 80 seconds with the load.
 """
 import json
 import os

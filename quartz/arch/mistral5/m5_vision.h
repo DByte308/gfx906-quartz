@@ -100,10 +100,9 @@ class encoder {
     // Byte offsets into a card's pinned copy. Weights are [output][input].
     struct layer { size_t qkv, out, up, down, ln1, ln2, end; };
     std::vector<layer> layers;
-    size_t patch = 0, pre_ln = 0, first_end = 0;                          // both cards
+    size_t patch = 0, pre_ln = 0, first_end = 0, layers_end = 0;          // both cards
     size_t mm_norm = 0, merger = 0, mm1 = 0, mm2 = 0, last_end = 0;       // card 0
     void * pinned[CARDS]{}, * staging = nullptr;
-    size_t staging_bytes = 0;
     std::vector<float> line_break;
     hipEvent_t event[CARDS]{};
     unsigned char * arena[CARDS]{};
@@ -190,6 +189,11 @@ class encoder {
     template<class Out> static void multiply(int m, int n, int batch, const product & g) {
         gemm<Out><<<dim3((m+TILE_M-1)/TILE_M, (n+TILE_N-1)/TILE_N, batch), 256>>>(g);
     }
+    // out[m][n] = a[m][k] w[n][k], all of them dense
+    template<class Out> static void dense(int m, int n, int k, const __half * a, const __half * w, Out * out,
+                                          const float * scale = nullptr) {
+        multiply<Out>(m, n, 1, {a, size_t(k), 0, w, size_t(k), 0, out, size_t(n), 0, scale, 0, 1.f, k});
+    }
 
     void attention(int c, const layer & l, const plan & p, int across) const {
         const size_t w = p.weights - l.qkv;     // this layer's offsets, moved into the workspace
@@ -198,8 +202,7 @@ class encoder {
         auto * s = at<float>(c, p.scores), * scale = at<float>(c, p.scale);
         auto * pr = at<__half>(c, p.probs);
         auto * wide = at<float>(c, p.wide);
-        multiply<float>(p.rows, 3*CARD_WIDTH, 1, {at<__half>(c, p.norm), WIDTH, 0, at<__half>(c, l.qkv+w), WIDTH, 0,
-                         wide, 3*CARD_WIDTH, 0, nullptr, 0, 1.f, WIDTH});
+        dense(p.rows, 3*CARD_WIDTH, WIDTH, at<__half>(c, p.norm), at<__half>(c, l.qkv+w), wide);
         rotate<<<p.pad, 256>>>(wide, qk, vt, at<float2>(c, p.turns), p.rows, p.pad, across);
         const float by = 1.f/std::sqrt(float(HDIM));
         for (int h = 0; h < CARD_HEADS; h += p.batch) {
@@ -215,8 +218,7 @@ class encoder {
                                  o + size_t(r)*CARD_WIDTH + h*HDIM, CARD_WIDTH, HDIM, scale, size_t(p.block), 1.f, p.pad});
             }
         }
-        multiply<float>(p.rows, WIDTH, 1, {o, CARD_WIDTH, 0, at<__half>(c, l.out+w), CARD_WIDTH, 0,
-                        at(c, p.part), WIDTH, 0, nullptr, 0, 1.f, CARD_WIDTH});
+        dense(p.rows, WIDTH, CARD_WIDTH, o, at<__half>(c, l.out+w), at<float>(c, p.part));
     }
 
     void feed_forward(int c, const layer & l, const plan & p) const {
@@ -225,11 +227,9 @@ class encoder {
         auto * wide = at<float>(c, f.take(size_t(p.pad)*2*CARD_HIDDEN*4));
         auto * h = at<__half>(c, f.take(size_t(p.pad)*CARD_HIDDEN*2));
         auto * scale = at<float>(c, f.take(size_t(p.pad)*4));
-        multiply<float>(p.rows, 2*CARD_HIDDEN, 1, {at<__half>(c, p.norm), WIDTH, 0, at<__half>(c, l.up+w), WIDTH, 0,
-                         wide, 2*CARD_HIDDEN, 0, nullptr, 0, 1.f, WIDTH});
+        dense(p.rows, 2*CARD_HIDDEN, WIDTH, at<__half>(c, p.norm), at<__half>(c, l.up+w), wide);
         swiglu<<<p.rows, 256>>>(wide, h, scale);
-        multiply<float>(p.rows, WIDTH, 1, {h, CARD_HIDDEN, 0, at<__half>(c, l.down+w), CARD_HIDDEN, 0,
-                        at(c, p.part), WIDTH, 0, scale, 0, 1.f, CARD_HIDDEN});
+        dense(p.rows, WIDTH, CARD_HIDDEN, h, at<__half>(c, l.down+w), at<float>(c, p.part), scale);
     }
 
     // Add both cards' partial sums to x and normalize it for the next step.
@@ -243,14 +243,13 @@ class encoder {
         cursor g{p.scratch};
         auto * wide = at<float>(c, g.take(size_t(p.pad)*PIXELS_PAD*4));
         auto * half = at<__half>(c, g.take(size_t(p.pad)*PIXELS_PAD*2));
-        const size_t n = size_t(p.rows)*PIXELS_PAD, w = p.weights - patch;
+        const size_t n = size_t(p.rows)*PIXELS_PAD;
         upload(c, patch, first_end, p.weights);
         VIT_HIP(hipMemcpyAsync(wide, patches, n*4, hipMemcpyHostToDevice, nullptr));
         to_half<<<(n+255)/256, 256>>>(wide, half, n);
         auto * x = at<float>(c, p.x);
-        multiply<float>(p.rows, WIDTH, 1, {half, PIXELS_PAD, 0, at<__half>(c, patch+w), PIXELS_PAD, 0,
-                        x, WIDTH, 0, nullptr, 0, 1.f, PIXELS_PAD});
-        add_norm<float><<<p.rows, 256>>>(x, nullptr, nullptr, at<float>(c, pre_ln+w), eps, x);
+        dense(p.rows, WIDTH, PIXELS_PAD, half, at<__half>(c, p.weights), x);
+        add_norm<float><<<p.rows, 256>>>(x, nullptr, nullptr, at<float>(c, p.weights+pre_ln-patch), eps, x);
     }
 
     // Card 0 merges 2 x 2 patches and projects them to the model's width.
@@ -263,45 +262,19 @@ class encoder {
         auto * act = at<__half>(0, m.take(size_t(pad)*out_width*2));
         auto * out = at<float>(0, m.take(size_t(pad)*out_width*4));
         unfold<<<t, 256>>>(at<__half>(0, p.norm), wide, across);
-        multiply<__half>(t, WIDTH, 1, {wide, 4*WIDTH, 0, at<__half>(0, merger+w), 4*WIDTH, 0,
-                         mid, WIDTH, 0, nullptr, 0, 1.f, 4*WIDTH});
-        multiply<float>(t, out_width, 1, {mid, WIDTH, 0, at<__half>(0, mm1+w), WIDTH, 0,
-                         out, size_t(out_width), 0, nullptr, 0, 1.f, WIDTH});
+        dense(t, WIDTH, 4*WIDTH, wide, at<__half>(0, merger+w), mid);
+        dense(t, out_width, WIDTH, mid, at<__half>(0, mm1+w), out);
         const size_t n = size_t(t)*out_width;
         gelu<<<(n+255)/256, 256>>>(out, act, n);
-        multiply<float>(t, out_width, 1, {act, size_t(out_width), 0, at<__half>(0, mm2+w), size_t(out_width), 0,
-                        out, size_t(out_width), 0, nullptr, 0, 1.f, out_width});
+        dense(t, out_width, out_width, act, at<__half>(0, mm2+w), out);
         return out;
     }
 
-public:
-    struct room { unsigned char * base; size_t bytes, keep, keep_bytes; };   // a card's workspace, and what must survive
+    // Part of a tensor on a card: `rows` outputs from `row0`, `cols` inputs from `col0`.
+    struct piece { std::string name; int64_t in, out; int card; int64_t row0, rows, col0, cols, stride; size_t at; ggml_type type; };
 
-    encoder() = default;
-    encoder(const encoder &) = delete;
-    ~encoder() { release(); }
-    void release() {
-        for (int c = 0; c < CARDS; ++c) {
-            if (pinned[c]) { qz_mem_host_del(pinned[c]); (void) qz_host_free(pinned[c]); }
-            if (event[c]) (void) hipEventDestroy(event[c]);
-            pinned[c] = nullptr;
-            event[c] = nullptr;
-        }
-        if (staging) (void) qz_host_free(staging);
-        staging = nullptr;
-        layers.clear();
-    }
-    int width() const { return out_width; }
-
-    // Reads the projector into pinned memory. False, with the reason: use the CPU encoder.
-    bool load(const char * path, int limit, const room (&r)[CARDS]) {
-        auto no = [&](const std::string & why) {
-            fprintf(stderr, "mistral5: no image encoder on the cards: %s\n", why.c_str());
-            release();
-            return false;
-        };
-        qz_gguf g;
-        if (!g.open(path)) return no("cannot open the projector");
+    // Why this projector cannot run here; empty if it can.
+    std::string parse(const qz_gguf & g, int & nl) {
         const std::string v = "clip.vision.";
         std::string type = g.str("clip.projector_type");
         if (type.empty()) type = g.str("clip.vision.projector_type");
@@ -311,22 +284,23 @@ public:
             int(g.u32((v+"patch_size").c_str())) != PATCH ||
             int(g.u32((v+"spatial_merge_size").c_str(), 1)) != MERGE || !g.flag("clip.use_silu") ||
             g.str((v+"image_resize_algo").c_str()) != "bicubic_opencv")
-            return no("the projector has another shape");
-        const int nl = int(g.u32((v+"block_count").c_str()));
+            return "the projector has another shape";
+        nl = int(g.u32((v+"block_count").c_str()));
         edge = int(g.u32((v+"preproc_image_size").c_str()));
         eps = g.f32((v+"attention.layer_norm_epsilon").c_str(), 1e-5f);
         out_width = int(g.u32((v+"projection_dim").c_str()));
-        tokens = limit;
         for (const char * k : {"clip.vision.image_mean", "clip.vision.image_std"}) {
             const int64_t id = g.key(k);
             if (id < 0 || gguf_get_kv_type(g.ctx, id) != GGUF_TYPE_ARRAY || gguf_get_arr_type(g.ctx, id) != GGUF_TYPE_FLOAT32 ||
-                gguf_get_arr_n(g.ctx, id) != 3) return no("no image mean or deviation");
+                gguf_get_arr_n(g.ctx, id) != 3) return "no image mean or deviation";
             memcpy(strstr(k, "mean") ? mean : dev, gguf_get_arr_data(g.ctx, id), sizeof mean);
         }
-        if (nl < 1 || edge < 1 || out_width < TILE_N || out_width%TILE_N) return no("the projector has another shape");
+        if (nl < 1 || edge < 1 || out_width < TILE_N || out_width%TILE_N) return "the projector has another shape";
+        return "";
+    }
 
-        // Where every tensor goes: `parts` outputs from `row0`, `cols` inputs from `col0`.
-        struct piece { std::string name; int64_t in, out; int card; int64_t row0, rows, col0, cols, stride; size_t at; ggml_type type; };
+    // Where every tensor goes. Sets the offsets above.
+    std::vector<piece> place(int nl) {
         std::vector<piece> pieces;
         size_t end = 0;
         auto put = [&](const std::string & name, int64_t in, int64_t out, bool split_rows, bool split_cols,
@@ -359,35 +333,65 @@ public:
             l.end = end;
             layers.push_back(l);
         }
-        const size_t shared = end;
+        layers_end = end;
         mm_norm = put("mm.input_norm.weight", WIDTH, 1, false, false, 0, F32, 0);
         merger = put("mm.patch_merger.weight", 4*WIDTH, WIDTH, false, false, 0, F16, 0);
         mm1 = put("mm.1.weight", WIDTH, out_width, false, false, 0, F16, 0);
         mm2 = put("mm.2.weight", out_width, out_width, false, false, 0, F16, 0);
         last_end = end;
+        return pieces;
+    }
+
+public:
+    struct room { unsigned char * base; size_t bytes, keep, keep_bytes; };   // a card's workspace, and what must survive
+
+    encoder() = default;
+    encoder(const encoder &) = delete;
+    ~encoder() { release(); }
+    void release() {
+        for (int c = 0; c < CARDS; ++c) {
+            if (pinned[c]) { qz_mem_host_del(pinned[c]); (void) qz_host_free(pinned[c]); }
+            if (event[c]) (void) hipEventDestroy(event[c]);
+            pinned[c] = nullptr;
+            event[c] = nullptr;
+        }
+        if (staging) (void) qz_host_free(staging);
+        staging = nullptr;
+        layers.clear();
+    }
+    int width() const { return out_width; }
+
+    // Reads the projector into pinned memory. False, with the reason: use the CPU encoder.
+    bool load(const char * path, int limit, const room (&r)[CARDS]) {
+        auto no = [&](const std::string & why) {
+            fprintf(stderr, "mistral5: no image encoder on the cards: %s\n", why.c_str());
+            release();
+            return false;
+        };
+        qz_gguf g;
+        if (!g.open(path)) return no("cannot open the projector");
+        int nl = 0;
+        if (const auto why = parse(g, nl); !why.empty()) return no(why);
+        tokens = limit;
+        const auto pieces = place(nl);
 
         // Tensors this graph does not know (a bias, say) would be ignored in silence.
-        std::set<std::string> known{"v.token_embd.img_break"};
+        const char * const row_end = "v.token_embd.img_break";
+        std::set<std::string> known{row_end};
         for (auto & p : pieces) known.insert(p.name);
-        for (int64_t i = 0; i < gguf_get_n_tensors(g.ctx); ++i)
-            if (!known.count(gguf_get_tensor_name(g.ctx, i)))
-                return no(std::string("unknown tensor ") + gguf_get_tensor_name(g.ctx, i));
         std::map<std::string, int64_t> ids;
-        for (auto & name : known) {
-            int64_t id = -1;
-            for (int64_t i = 0; i < gguf_get_n_tensors(g.ctx) && id < 0; ++i)
-                if (name == gguf_get_tensor_name(g.ctx, i)) id = i;
-            if (id < 0) return no("no tensor " + name);
-            ids[name] = id;
+        for (int64_t i = 0; i < gguf_get_n_tensors(g.ctx); ++i) {
+            const std::string name = gguf_get_tensor_name(g.ctx, i);
+            if (!known.count(name)) return no("unknown tensor " + name);
+            ids[name] = i;
         }
-        auto count = [&](int64_t id) {
-            const int64_t * ne = gguf_get_tensor_ne(g.ctx, id);
-            return ne[0]*ne[1]*ne[2]*ne[3];
+        for (auto & name : known) if (!ids.count(name)) return no("no tensor " + name);
+        auto is = [&](const std::string & name, int64_t count, ggml_type type) {
+            const int64_t * ne = gguf_get_tensor_ne(g.ctx, ids[name]);
+            return ne[0]*ne[1]*ne[2]*ne[3] == count && gguf_get_tensor_type(g.ctx, ids[name]) == type;
         };
-        for (auto & p : pieces) if (count(ids[p.name]) != p.in*p.out || gguf_get_tensor_type(g.ctx, ids[p.name]) != p.type)
-            return no("unexpected size or type of " + p.name);
-        const int64_t brk = ids["v.token_embd.img_break"];
-        if (count(brk) != out_width || gguf_get_tensor_type(g.ctx, brk) != F32) return no("unexpected break row");
+        for (auto & p : pieces) if (!is(p.name, p.in*p.out, p.type)) return no("unexpected size or type of " + p.name);
+        if (!is(row_end, out_width, GGML_TYPE_F32)) return no("unexpected break row");
 
         plan p;
         arena_bytes = std::min(r[0].bytes, r[1].bytes);
@@ -407,7 +411,7 @@ public:
             }
             return true;
         };
-        const size_t bytes[CARDS] = {last_end, shared};
+        const size_t bytes[CARDS] = {last_end, layers_end};
         for (int c = 0; ok && c < CARDS; ++c) {
             on(c);
             ok = qz_host_alloc(&pinned[c], bytes[c]) == hipSuccess;
@@ -415,13 +419,13 @@ public:
             qz_mem_host_add(pinned[c], qz_host_cpu(pinned[c]), bytes[c], "vision");
             ok = hipEventCreateWithFlags(&event[c], hipEventDisableTiming) == hipSuccess;
         }
-        staging_bytes = std::max(size_t(limit)*4*PIXELS_PAD*4 + size_t(edge/PATCH+1)*HDIM/2*sizeof(float2),
-                                 size_t(limit)*out_width*4) + r[0].keep_bytes + r[1].keep_bytes;
+        const size_t staging_bytes = std::max(size_t(limit)*4*PIXELS_PAD*4 + size_t(edge/PATCH+1)*HDIM/2*sizeof(float2),
+                                              size_t(limit)*out_width*4) + r[0].keep_bytes + r[1].keep_bytes;
         ok = ok && qz_host_alloc(&staging, staging_bytes) == hipSuccess;
         std::atomic<bool> good{ok};
         if (ok) each(int(pieces.size()), [&](int i) {
             const auto & p = pieces[i];
-            const size_t e = p.type == F16 ? 2 : 4;
+            const size_t e = p.type == GGML_TYPE_F16 ? 2 : 4;
             auto * dst = static_cast<char *>(qz_host_cpu(pinned[p.card])) + p.at;
             const int64_t id = ids.at(p.name);
             if (p.cols == p.in && p.stride == p.in) {
@@ -436,7 +440,7 @@ public:
             }
         });
         line_break.resize(out_width);
-        good = good && read(brk, line_break.data(), line_break.size()*4);
+        good = good && read(ids[row_end], line_break.data(), line_break.size()*4);
         for (int f : files) if (f >= 0) close(f);
         return good || no("not enough pinned memory, or the file cannot be read");
     }

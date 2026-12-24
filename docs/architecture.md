@@ -260,6 +260,7 @@ feed-forward columns each, partial sums swapped twice per layer. The projector s
 host memory and passes layer by layer through the prompt workspace, which holds nothing between
 two prefill chunks or decode steps but a small region that is saved around the encode. So an
 image pauses the running request and leaves its tokens unchanged. A CPU process (`helpers/mtmd`,
-over llama.cpp's libmtmd) is the fallback. The engine keeps the image rows in pinned host memory, and the prefill and
-the MTP block read them there in place of the token embedding. The forward pass, the split over the cards and the checks are in
+over llama.cpp's libmtmd) is the fallback. The engine keeps the image rows in pinned host
+memory, and the prefill and the MTP block read them there in place of the token embedding. The
+forward pass, the split over the cards, the image encoder and the checks are in
 [NemoChonk-Nano-95B-A7B](mistral5.md).

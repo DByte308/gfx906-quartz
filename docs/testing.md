@@ -104,8 +104,9 @@ from the fastest check:
 - `python3 tests/mistral5/vision.py PROJECTOR IMAGE...` compares the encoder on the cards with
   an FP32 forward in numpy. It needs `build/m5_vision` (command at the top of `vision.cpp`), not
   the model.
-- `tests/mistral5/image_pause.py` encodes images in the middle of an answer and of a long prompt:
-  the text must be the one recorded without images.
+- `python3 tests/mistral5/image_pause.py MODEL --save FILE` records a few answers without images;
+  `MODEL --against FILE --mmproj PROJECTOR IMAGE...` repeats them with images encoded in the
+  middle of an answer and of a long prompt. The tokens must be the same.
 - `QZ_M5_MSCHK=1` replays every decode step on the reference path and compares it bit for
   bit; `QZ_M5_GDP_MODE`, `QZ_M5_DSA_MODE` and `QZ_M5_MOE_MODE` set to `check` do it for
   prefill ([configuration](configuration.md#testing-and-logs)).

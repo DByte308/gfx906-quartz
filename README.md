@@ -159,7 +159,7 @@ The forward pass is described in [docs/architecture.md](docs/architecture.md#qwe
 | **Long context** | The 8 attention layers have one K/V head and an indexer: attention is dense up to 2048 keys, then over the 2048 the indexer selects. Each card stores the K/V rows of every other position. Default context 805,888 positions with MTP, 1,048,576 (the training length) without; the most that fits on two 32 GB cards is 867,328 / 1,048,576 (787,456 with MTP and 4096-token chunks) |
 | **Prefix cache and sessions** | Recurrent-state checkpoints at chunk ends, message starts and answer ends in pinned host memory; K/V in 64-row pages; a displaced conversation parks and resumes exactly |
 | **Chat** | The GGUF's template, `[THINK]` reasoning (`reasoning_effort` low / high / max) and `[TOOL_CALLS]` tool calls |
-| **Images** | With `--mmproj`: the Pixtral encoder runs on both cards in the memory that prompts use, with its weights in host RAM, so it takes no extra VRAM. 1.0 s for a 750-token image; up to 1,000 tokens each by default (`QZ_IMG_MAX_TOKENS`) |
+| **Images** | With `--mmproj`: the Pixtral encoder runs on both cards inside the memory that prompts use, with its weights streamed from host RAM, so images take no VRAM even at the largest context. About 0.5 s for a 640x488 photo and 1.0 s for 900x600 (431 and 747 tokens); up to 1,000 tokens per image by default (`QZ_IMG_MAX_TOKENS`). A CPU encoder is the fallback (`make mtmd`) |
 | **Not yet** | Continuous batching. Four cards (`make tp4`) are checked on emulated cards only |
 
 Speeds in one Pi coding session on 2x MI50 at 178 W (40 requests, sampled, MTP on, 4096-token
@@ -201,6 +201,7 @@ The forward pass is described in [docs/mistral5.md](docs/mistral5.md).
 - A C++17 compiler, Python 3 with `jinja2`
 - The target model GGUF; optionally the draft and the vision projector
 - For Qwen4, about 25 GB of free host RAM: its engram table is pinned there
+- For images on NemoChonk, 3.3 GB of free host RAM: its projector is pinned there
 
 Memory per model and context is in the [requirements guide](docs/requirements.md).
 

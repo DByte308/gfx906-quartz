@@ -105,9 +105,10 @@ with `--mmproj` on Qwen.
 - `make` builds `build/bin/libquartz.so` with `hipcc`; `make tp4` builds the
   4-card library into `build/tp4`. A library runs one card count only. rocBLAS serves the
   vision encoders and Qwen4's prefill indexer. These builds use no cmake, no submodule and no llama.cpp tree.
-- `make mtmd` builds `build/mtmd/quartz-mtmd`, an optional CPU image encoder for NemoChonk, used
-  when the encoder on the cards cannot take the projector or `QZ_IMG_CPU=1` is set. It fetches one pinned llama.cpp commit into `build/llama.cpp` (or takes a
-  checkout of it: `make mtmd LLAMA_CPP=<dir>`) and needs cmake and a C++ compiler, no ROCm.
+- `make mtmd` builds `build/mtmd/quartz-mtmd`, an optional CPU image encoder for NemoChonk. It
+  serves when the encoder on the cards cannot take the projector, on four cards, and with
+  `QZ_IMG_CPU=1`. The build fetches one pinned llama.cpp commit into `build/llama.cpp` (or takes
+  a checkout of it: `make mtmd LLAMA_CPP=<dir>`) and needs cmake and a C++ compiler, no ROCm.
 - Use `make -j"$(nproc)"` or `make -j"$(nproc)" tp4` to compile source files in
   parallel. Each build directory caches its own objects, and editing a header
   rebuilds the objects that include it.
@@ -140,7 +141,7 @@ each tensor's shape and type. Qwen3.8's loader rejects tensors it cannot slice.
   embeddings and features, so it must match the target.
 - Inkling: images keep their size, padded to a multiple of 40 px, and are
   scaled down only above 4096 tokens.
-- NemoChonk: images are encoded on the two cards. The projector (F16) stays in 3.3 GB of pinned
+- NemoChonk: images are encoded on the two cards. The projector (`mmproj-F16.gguf`) stays in 3.3 GB of pinned
   host RAM and its layers pass one by one through the memory that prompts use, so it takes no
   VRAM of its own. Measured: 0.5 s for 431 tokens, 1.0 s for 747, 1.4 s for 987; a running answer
   pauses for that time. With `QZ_IMG_CPU=1` (after `make mtmd`) a CPU process encodes instead:

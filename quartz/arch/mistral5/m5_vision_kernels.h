@@ -90,6 +90,14 @@ __device__ __forceinline__ float row_sum(float q, float (&red)[4]) {
     return (red[0]+red[1]) + (red[2]+red[3]);
 }
 
+__device__ __forceinline__ float row_max(float m, float (&red)[4]) {
+    #pragma unroll
+    for (int off = 32; off; off >>= 1) m = fmaxf(m, __shfl_xor(m, off, 64));
+    if (!(threadIdx.x & 63)) red[threadIdx.x >> 6] = m;
+    __syncthreads();
+    return fmaxf(fmaxf(red[0], red[1]), fmaxf(red[2], red[3]));
+}
+
 // out = RMSNorm(x) * w, after x += a + b if there are partial sums to add. The two cards
 // add them in the same order, so their copies of x stay equal.
 template<class Out>
@@ -115,8 +123,7 @@ __global__ void __launch_bounds__(256) add_norm(float * x, const float * a, cons
 }
 
 // wide[row][q, k, v] to FP16: rotated q and k in qk[row][2][CARD_WIDTH], and v by column in
-// vt[head][HDIM][pad].
-// The rotation pairs neighbours: pairs 0-31 of a head turn with the patch's line, 32-63
+// vt[head][HDIM][pad]. The rotation pairs neighbours: pairs 0-31 of a head turn with the patch's line, 32-63
 // with its column. Rows past the image become zero.
 __global__ void __launch_bounds__(256) rotate(const float * wide, __half * qk, __half * vt, const float2 * turns,
                                               int rows, int pad, int across) {
@@ -147,12 +154,8 @@ __global__ void __launch_bounds__(256) softmax(const float * s, __half * p, floa
     const size_t at = size_t(blockIdx.x)*pad;
     float m = -INFINITY;
     for (int j = threadIdx.x; j < rows; j += 256) m = fmaxf(m, s[at+j]);
-    #pragma unroll
-    for (int off = 32; off; off >>= 1) m = fmaxf(m, __shfl_xor(m, off, 64));
-    if (!(threadIdx.x & 63)) red[threadIdx.x >> 6] = m;
-    __syncthreads();
-    m = fmaxf(fmaxf(red[0], red[1]), fmaxf(red[2], red[3]));
-    __syncthreads();
+    m = row_max(m, red);
+    __syncthreads();     // red is used again
     float sum = 0.f;
     for (int j = threadIdx.x; j < pad; j += 256) {
         const float e = j < rows ? expf(s[at+j]-m) : 0.f;
@@ -163,7 +166,7 @@ __global__ void __launch_bounds__(256) softmax(const float * s, __half * p, floa
     if (!threadIdx.x) scale[blockIdx.x] = 1.f/(sum*SOFT);
 }
 
-// h[row][gate, up] to silu(gate) * up. Real images reach 53,000, near the end of FP16, so
+// h[row][gate, up] to silu(gate) * up. Real images reach 62,000, near the end of FP16, so
 // each row is stored over a power of two, which goes to scale.
 __global__ void __launch_bounds__(256) swiglu(const float * h, __half * out, float * scale) {
     __shared__ float red[4];
@@ -176,11 +179,7 @@ __global__ void __launch_bounds__(256) swiglu(const float * h, __half * out, flo
         v[i] = g/(1.f+expf(-g)) * p[CARD_HIDDEN+i*256+threadIdx.x];
         m = fmaxf(m, fabsf(v[i]));
     }
-    #pragma unroll
-    for (int off = 32; off; off >>= 1) m = fmaxf(m, __shfl_xor(m, off, 64));
-    if (!(threadIdx.x & 63)) red[threadIdx.x >> 6] = m;
-    __syncthreads();
-    m = fmaxf(fmaxf(red[0], red[1]), fmaxf(red[2], red[3]));
+    m = row_max(m, red);
     const int e = m > 0.f ? 14 - ilogbf(m) : 0;      // the largest is in [2^14, 2^15)
     #pragma unroll
     for (int i = 0; i < N; ++i)
