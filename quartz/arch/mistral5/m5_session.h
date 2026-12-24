@@ -107,6 +107,7 @@ inline void context::store_init() {
     };
     h.invalidate_drafter = [](int) {};
     swap_hk.boundary = e.message_start;
+    swap_hk.images = true;     // keyed by content, and every slice places its rows again
     swap_hk.min_host_rows = 1; // a yielded decode needs its own row, even for a short suffix
     swap_hk.restore_blob = [this](int c, const char * src, int, qz_pcache::slot & sn) {
         for (size_t j = 0; j < prefix.blobs.size(); ++j) {
@@ -147,10 +148,10 @@ inline void context::map_rows(bool & mapped, int a) {
         throw std::runtime_error("out of KV pages");
 }
 
-inline int context::prompt_rows(const int32_t * prompt, int n, int max_new, qz_stats & st, sampling * draws) {
+inline int context::prompt_rows(const int32_t * prompt, const std::vector<uint64_t> & keys, int n, int max_new,
+                                qz_stats & st, sampling * draws) {
     if (prefix.slots.empty()) return prefill(e, prompt, n, aborted, st, draws);
     const int chunk = e.chunk_limit;
-    const std::vector<uint64_t> keys(prompt, prompt+n);
     if (!req_slice) res.y_prev = -1;
     win.init(n, max_new, 0, max_ctx());
     qz_seq_begin(seq, prefix, swap_hk, res, keys, req_id);

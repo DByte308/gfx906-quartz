@@ -8,15 +8,21 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <cinttypes>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <initializer_list>
+#include <map>
 #include <set>
 #include <string>
+#include <thread>
 #include <vector>
+
+#include <fcntl.h>
+#include <unistd.h>
 
 #include "arch.h"
 #include "gguf.h"
@@ -27,5 +33,7 @@
 #include "core/spec_accept.h"
 #include "loader.h"
 #include "preflight.h"
+#include "stb/stb_image.h"   // implementation in vision/qwen3vl.cpp
+#include "vision/mtmd_client.h"
 
 #include "m5_order.h"

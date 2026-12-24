@@ -149,6 +149,7 @@ The forward pass is described in [docs/architecture.md](docs/architecture.md#qwe
 | Role | Model |
 |:---|:---|
 | **Target** | [NemoChonk-Nano-95B-A7B-Preview Q8_0/MXFP4/MTP](https://huggingface.co/sh0wie/NemoChonk-Nano-95B-A7B-Preview-Q8_0-MXFP4-MTP-GGUF) (`nemochonk`, 55.2 GB): dense weights Q8_0, the 512 experts per layer MXFP4, with the MTP block |
+| **Vision projector** *(optional)* | [NemoChonk mmproj](https://huggingface.co/unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF/blob/main/mmproj-F16.gguf) (F16, 3.3 GB, in host RAM), passed with `--mmproj` |
 
 | Feature | Details |
 |:---|:---|
@@ -158,7 +159,8 @@ The forward pass is described in [docs/architecture.md](docs/architecture.md#qwe
 | **Long context** | The 8 attention layers have one K/V head and an indexer: attention is dense up to 2048 keys, then over the 2048 the indexer selects. Each card stores the K/V rows of every other position. Default context 805,888 positions with MTP, 1,048,576 (the training length) without; the most that fits on two 32 GB cards is 867,328 / 1,048,576 (787,456 with MTP and 4096-token chunks) |
 | **Prefix cache and sessions** | Recurrent-state checkpoints at chunk ends, message starts and answer ends in pinned host memory; K/V in 64-row pages; a displaced conversation parks and resumes exactly |
 | **Chat** | The GGUF's template, `[THINK]` reasoning (`reasoning_effort` low / high / max) and `[TOOL_CALLS]` tool calls |
-| **Not yet** | Images (the GGUF has no vision tensors), continuous batching. Four cards (`make tp4`) are checked on emulated cards only |
+| **Images** | With `--mmproj`: the Pixtral encoder runs on both cards in the memory that prompts use, with its weights in host RAM, so it takes no extra VRAM. 1.0 s for a 750-token image; up to 1,000 tokens each by default (`QZ_IMG_MAX_TOKENS`) |
+| **Not yet** | Continuous batching. Four cards (`make tp4`) are checked on emulated cards only |
 
 Speeds in one Pi coding session on 2x MI50 at 178 W (40 requests, sampled, MTP on, 4096-token
 chunks), by the context each request reached:
@@ -269,7 +271,7 @@ curl http://127.0.0.1:8090/v1/chat/completions \
   }'
 ```
 
-Images (needs `--mmproj`; Qwen3.8, Inkling and Qwen4) use OpenAI content parts:
+Images (needs `--mmproj`) use OpenAI content parts:
 
 ```bash
 curl http://127.0.0.1:8090/v1/chat/completions \

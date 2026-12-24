@@ -101,6 +101,10 @@ struct qz_ctx {
     virtual void decode_batch(qz_req * const *, int) {}
     virtual int    vision_attach(const char *) { return -1; }
     virtual int    image_add(const void *, size_t, int *, int *) { return -1; }
+    // a cached image, without waiting for the running request; -1 when it has to be encoded
+    virtual int    image_find(const void *, size_t, int *, int *) { return -1; }
+    // the encoder uses no card: qz_image_add then runs beside a generate, on its caller's thread
+    virtual bool   images_on_cpu() const { return false; }
     virtual double image_last_ms() const { return 0.0; }
     // KV residency for the server's /stats (qz_kv_stats): the rows of KV the engine
     // physically holds right now, and the context ceiling. The archs with a sequence

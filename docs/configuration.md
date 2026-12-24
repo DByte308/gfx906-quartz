@@ -26,7 +26,7 @@ stay bit-equal to each other. A build rather than a switch so the f16 build's ke
 | `--model` | required | Target GGUF |
 | `--drafter` | unset | Draft GGUF: DSpine for Qwen3.8, DSpark for Inkling, DFlash2 for Qwen4 (`--dspine` is an alias) |
 | `--check-drafter` | off | Validate the Qwen4 target and DFlash2 draft GGUF from `--model` and `--drafter`, then exit before GPU setup. Exit code 0 means the files passed preflight. |
-| `--mmproj` | unset | Vision projector (`qwen3vl_merger` for Qwen, `inkling2v` for Inkling); enables image input |
+| `--mmproj` | unset | Vision projector (`qwen3vl_merger` for Qwen, `inkling2v` for Inkling, `pixtral` for NemoChonk); enables image input |
 | `--lib` | `build/bin/libquartz.so` | Engine library; with `--tp 4`, `build/tp4/libquartz.so` |
 | `--tp` | `2` (or `QZ_TP`) | Cards in tensor parallel: `2`, or `4` (experimental; needs `make tp4` and P2P on every pair, no `--mmproj`). Qwen4 runs 4 cards as two TP2 pairs in a pipeline (cards 0,1 layers 0-19, cards 2,3 layers 20-39 + head + MTP), plain or MTP only (no `--drafter`); not yet validated on four physical GPUs |
 | `--host`, `--port` | `127.0.0.1`, `8090` | Bind address; with a key set (`QZ_API_KEY_FILE` below) every endpoint but `/health` asks for it |
@@ -63,7 +63,10 @@ variable is on for any value but `0`.
 | `QZ_SW_DSPROBE` | `1024` | Qwen: MTP tokens before a blind DSpine probe outside the triggers; doubled up to 8192 each time DSpine is left by rate within 4 windows, reset after a longer DSpine stretch. `0`: no blind probes |
 | `QZ_SW_PROBE` | `64` | Inkling: single steps before DSpark is tried again, doubled up to 2048 when it is left again soon after |
 | `QZ_IMG_CACHE` | `128` | Encoded images the engine keeps (least recently used out), and so the most images one request can carry. Host memory: 4 x hidden bytes per image token, 8 KB on Qwen4 (about 11 MB for a 1,365-token screenshot, 32 MB for a 4,096-token image) |
-| `QZ_IMG_MIN_TOKENS`, `QZ_IMG_MAX_TOKENS` | `8`, `4096` | Fewest and most tokens an image resizes to; each token takes a context row. Inkling reads only the maximum |
+| `QZ_IMG_MIN_TOKENS`, `QZ_IMG_MAX_TOKENS` | `8`, `4096` | Fewest and most tokens an image resizes to; each token takes a context row. Inkling reads only the maximum. NemoChonk too, with a default of `1000` |
+| `QZ_IMG_CPU` | off | NemoChonk: `1` encodes images in a CPU process instead of on the cards. Needs `make mtmd` |
+| `QZ_IMG_THREADS` | half the hardware threads | NemoChonk: threads of the CPU image encoder |
+| `QZ_MTMD` | `../mtmd/quartz-mtmd` from the library | NemoChonk: path of the CPU image encoder |
 | `QZ_START_RETRIES` | `3` | Start attempts when the server crashes or hangs before it is ready; `0` runs without the supervisor. A peer check that hangs is its own case: one restart with `QZ_LINK=host`, in the default mode only |
 | `QZ_RUN_RESTARTS` | `5` | Restarts after the server dies once it is ready: a device error ends the process. Each wait is 5 s, doubled per consecutive quick death up to 60 s; a run of 10 minutes clears the count. `0` never restarts |
 | `QZ_START_TIMEOUT` | `180` | Seconds to wait for each start attempt |

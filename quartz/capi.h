@@ -90,11 +90,11 @@ typedef struct qz_model_info {
 } qz_model_info;
 int      qz_model_info_get(const qz_ctx * c, qz_model_info * out);   // 0 ok
 
-// images (projector GGUF, e.g. qwen3vl_merger for qwen35)
+// images (projector GGUF: qwen3vl_merger for qwen35 and qwen4, inkling2v, pixtral for mistral5)
 int      qz_vision_attach(qz_ctx * c, const char * mmproj);   // 0 ok
 // encodes an image (jpg / png / bmp / gif) into the LRU cache (QZ_IMG_CACHE entries,
 // default 128: qz_model_info.img_cache) and returns
-// its id, or -1. nx * ny is the number of <|image_pad|> tokens the prompt needs.
+// its id, or -1. nx * ny is the number of img_pad tokens the prompt needs.
 int      qz_image_add(qz_ctx * c, const void * bytes, size_t n, int * nx, int * ny);
 double   qz_image_last_ms(const qz_ctx * c);                  // last encode, 0 on a hit
 // like qz_generate_s, but the k-th run of img_pad tokens takes images[k]

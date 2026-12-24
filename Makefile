@@ -14,7 +14,7 @@ OBJECTS := $(addprefix $(BIN)/obj/,$(SOURCES:.cpp=.o))
 DEPS    := $(OBJECTS:.o=.d)
 CONFIG  := $(BIN)/obj/build-config
 
-.PHONY: all lib tp4 tp4_tp kvq8 tp4-kvq8 clean FORCE
+.PHONY: all lib tp4 tp4_tp kvq8 tp4-kvq8 mtmd clean FORCE
 .DELETE_ON_ERROR:
 all: lib
 lib: $(BIN)/libquartz.so
@@ -39,6 +39,18 @@ tp4-kvq8:
 # Qwen4 on four cards as one 4-way tensor-parallel group (Q4_TP 4, no stages), into build/tp4_tp
 tp4_tp:
 	$(MAKE) BIN=build/tp4_tp CXXFLAGS="$(CXXFLAGS) -DQZ_NC=4 -DQZ_QWEN4_TP4" lib
+
+# NemoChonk's image encoder: a separate CPU program over llama.cpp's libmtmd, which is
+# fetched into build/ (or point LLAMA_CPP at a checkout of that commit)
+LLAMA_CPP ?= build/llama.cpp
+LLAMA_REV := d3b8b1d7ade42f50a92ff964f469385b182dc79b
+mtmd:
+	@[ -d $(LLAMA_CPP) ] || { git init -q $(LLAMA_CPP) && \
+		git -C $(LLAMA_CPP) fetch --depth 1 https://github.com/ggml-org/llama.cpp $(LLAMA_REV) && \
+		git -C $(LLAMA_CPP) checkout -q --detach FETCH_HEAD; } || { rm -rf $(LLAMA_CPP); exit 1; }
+	cmake -S helpers/mtmd -B build/mtmd/cmake -DLLAMA_CPP=$(abspath $(LLAMA_CPP)) -DCMAKE_BUILD_TYPE=Release
+	cmake --build build/mtmd/cmake --target quartz-mtmd -j $(shell nproc)
+	cp build/mtmd/cmake/quartz-mtmd build/mtmd/quartz-mtmd
 
 # Rebuild cached objects if the compiler or flags change in this output directory.
 quote = '$(subst ','"'"',$(1))'

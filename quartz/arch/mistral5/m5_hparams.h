@@ -3,6 +3,7 @@
 
 constexpr int NL = 40, NLA = NL + 1;   // trunk, then the optional NextN block
 constexpr int D = 3072, VOCAB = 262144, HC = 3;
+constexpr int IMG = 10;                // [IMG], one per image row
 constexpr int HQ = 16, HD = 256, IDX_HEADS = 4, IDX_DIM = 128;
 constexpr int GROUPS = 24, STATE = 128, INNER = 1536, CONV = 4, R = 3;  // GDP updates
 constexpr int NE = 512, LATENT = 768, FF = 12288, FF_EXP = 4096;

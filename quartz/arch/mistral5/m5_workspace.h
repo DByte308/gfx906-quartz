@@ -56,6 +56,7 @@ struct buffers {
     float (*final_history)[NH] = nullptr;
     router_ties * ties = nullptr;
     unsigned char * arena = nullptr;
+    size_t arena_bytes = 0;
 
     // Non-owning views into arena.
     activations * rows = nullptr;
@@ -237,5 +238,14 @@ struct buffers {
         M5_HIP(hipMalloc((void **)&arena, bytes));
         qz_mem_add(arena, bytes, nullptr);
         layout(ctx, chunk, mtp);
+        arena_bytes = bytes;
+    }
+
+    // What a paused or cached conversation still has in the arena: the unfinished WY groups
+    // up to the last hidden rows. Everything else is free between two requests.
+    size_t live_from() const { return reinterpret_cast<unsigned char *>(tails) - arena; }
+    size_t live_bytes() const {
+        const void * end = mtp_hidden ? static_cast<const void *>(mtp_hidden + VERIFY_ROWS*D) : winner + 1;
+        return static_cast<const unsigned char *>(end) - arena - live_from();
     }
 };

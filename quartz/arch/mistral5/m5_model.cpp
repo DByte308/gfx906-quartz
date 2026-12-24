@@ -11,6 +11,7 @@ namespace m5 {
 #include "m5_cycle.h"
 #include "m5_mtp.h"
 #include "m5_mtp_check.h"
+#include "m5_images.h"
 
 struct context final : qz_ctx {
     ref_engine e;
@@ -21,6 +22,7 @@ struct context final : qz_ctx {
     qz_seq_swap_hooks swap_hk;
     qz_seq_resident res;
     qz_seq_window win;
+    image_store pictures;
     enum blob { gdp_state, conv_history, wy_pending, wy_count, mtp_hidden };
     static constexpr int decode_claim = 255;
 
@@ -28,7 +30,8 @@ struct context final : qz_ctx {
     void store_init();
     void set_carry(int rows);
     void map_rows(bool & mapped, int a);
-    int prompt_rows(const int32_t * prompt, int n, int max_new, qz_stats & st, sampling * draws);
+    int prompt_rows(const int32_t * prompt, const std::vector<uint64_t> & keys, int n, int max_new,
+                    qz_stats & st, sampling * draws);
     bool keyed_sampling() const override { return true; }
     bool supports_yield() const override { return seq.on; }
     void kv_stats(int & resident, int & total) const override {
@@ -42,10 +45,33 @@ struct context final : qz_ctx {
         snprintf(out->name, sizeof out->name, "%s", e.hp.name.c_str());
         out->n_vocab = VOCAB;
         out->max_ctx = max_ctx();
-        out->img_pad = -1;
-        out->vision = out->img_cache = 0;
+        out->img_pad = IMG;
+        out->vision = pictures.on;
+        out->img_cache = qz_img_cache_cap();
         out->dspine = e.mtp;
     }
+    int vision_attach(const char * mmproj) override { return pictures.attach(mmproj, e) ? 0 : -1; }
+    bool images_on_cpu() const override { return pictures.on_cpu; }
+    int image_find(const void * bytes, size_t n, int * nx, int * ny) override {
+        int rows = 0;
+        const int id = pictures.on ? pictures.find(image_store::hash_of(bytes, n), rows) : -1;
+        if (id >= 0) { if (nx) *nx = rows; if (ny) *ny = 1; }
+        return id;
+    }
+    int image_add(const void * bytes, size_t n, int * nx, int * ny) override {
+        if (failed) return -1;
+        int rows = 0, id = -1;
+        try {
+            id = pictures.add(bytes, n, rows, e);
+        } catch (const std::exception & ex) {
+            fprintf(stderr, "mistral5: image: %s\n", ex.what());
+            failed = true;
+        }
+        if (nx) *nx = rows;
+        if (ny) *ny = 1;
+        return id;
+    }
+    double image_last_ms() const override { return pictures.last_ms; }
     void abort() override { aborted = true; }
     void clear_abort() override { aborted = false; }  // scheduler holds its lock
 
@@ -80,7 +106,6 @@ struct context final : qz_ctx {
         if (smp && !qz_sampling_from_c(smp, spec)) return fail("the sampler chain is not supported");
         if (n_prompt > max_ctx() || max_new > max_ctx() - n_prompt) return fail("prompt and output exceed the context");
         if (n_stop < 0 || (n_stop && !stop)) return fail("invalid stop arguments");
-        if (n_images) return fail("image input is not supported");
         if (std::any_of(prompt, prompt + n_prompt, [](int id) { return id < 0 || id >= VOCAB; }))
             return fail("prompt contains an invalid token id");
         if (failed) return fail("the engine needs to be recreated after a forward error");
@@ -92,7 +117,11 @@ struct context final : qz_ctx {
                 return fail("prompt and output exceed the KV pool");
             std::unique_ptr<sampling> draws;
             if (smp) draws = std::make_unique<sampling>(spec);
-            int32_t next = prompt_rows(prompt, n_prompt, max_new, st, draws.get());
+            std::vector<int32_t> ids(prompt, prompt+n_prompt);
+            std::vector<uint64_t> keys(prompt, prompt+n_prompt);
+            if (n_images && !pictures.place(ids, keys, images, n_images)) return finish(-1);
+            e.images = pictures.pinned;
+            int32_t next = prompt_rows(ids.data(), keys, n_prompt, max_new, st, draws.get());
             decode = clock::now();
             st.prefill_ms = std::chrono::duration<double, std::milli>(decode - start).count();
             if (aborted) return finish(2);

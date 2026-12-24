@@ -155,6 +155,7 @@ int qz_kv_stats(qz_ctx * c, int * resident_tokens, int * total_ctx_tokens) {
 }
 
 // the image calls touch the GPU: they run where the requests run, never next to one
+// (images_on_cpu: an encoder that does not)
 int qz_vision_attach(qz_ctx * c, const char * mmproj) {
     if (!c || !mmproj) return -1;
     int rc = -1;
@@ -165,6 +166,8 @@ int qz_vision_attach(qz_ctx * c, const char * mmproj) {
 int qz_image_add(qz_ctx * c, const void * bytes, size_t n, int * nx, int * ny) {
     if (!c || !bytes || !n) return -1;
     int rc = -1;
+    if (c->images_on_cpu()) return c->image_add(bytes, n, nx, ny);
+    if ((rc = c->image_find(bytes, n, nx, ny)) >= 0) return rc;
     c->sched.exclusive([&] { rc = c->image_add(bytes, n, nx, ny); });
     return rc;
 }

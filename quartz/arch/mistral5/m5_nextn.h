@@ -33,7 +33,8 @@ __device__ __forceinline__ double nextn_sum(double sum) {
 template<bool Input>
 __global__ void nextn_pack(const activations * rows, nextn_q8 * panel, float eps,
                            const float * norm, const float * hnorm = nullptr, const float * prev = nullptr,
-                           q8_matrix embedding = {}, const int * ids = nullptr) {
+                           q8_matrix embedding = {}, const int * ids = nullptr,
+                           const float * images = nullptr) {
     constexpr int T = order::decode_rms_threads;
     static_assert(D % T == 0);
     const int t = blockIdx.y, off = blockIdx.x * D;
@@ -44,10 +45,7 @@ __global__ void nextn_pack(const activations * rows, nextn_q8 * panel, float eps
     #pragma unroll
     for (int j = 0; j < D/T; ++j) {
         const int i = threadIdx.x + j*T;
-        if (Input && !off) {
-            const int at = ids[t]*D+i;
-            v[j] = __half2float(embedding.scales[at/32])*float(embedding.values[at]);
-        } else v[j] = x[i];
+        v[j] = Input && !off ? prompt_embed(embedding, images, ids[t], i) : x[i];
         ss += double(v[j]*v[j]);
     }
     const float inv = 1.f/sqrtf(float(nextn_sum(ss)/D)+eps);
@@ -228,7 +226,7 @@ inline void seed_nextn(ref_engine & e, const int * ids, int start, int n, bool s
         ref_check(hipMemcpyAsync(tokens, ids+first, count*sizeof(int), hipMemcpyHostToDevice), "NextN prompt IDs");
         const int tiles = (count+127)/128;
         nextn_pack<true><<<dim3(2,count),256>>>(b, panel, e.hp.rms_eps, k.nextn.enorm, k.nextn.hnorm,
-                                                first ? k.rows[first-1].xn : h, k.embedding, tokens);
+                                                first ? k.rows[first-1].xn : h, k.embedding, tokens, e.images);
         nextn_project<2*D><<<dim3(D/16*8,tiles),256>>>(panel, count, b, k.nextn.eh);
         nextn_pack<false><<<dim3(1,count),256>>>(b, panel, e.hp.rms_eps, l.attn.norm);
         nextn_project<D><<<dim3((2*HD+IDX_DIM)/16*8,tiles),256>>>(panel, count, b, l.k, l.v, l.index_k);

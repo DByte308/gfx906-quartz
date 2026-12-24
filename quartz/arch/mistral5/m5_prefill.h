@@ -20,12 +20,11 @@ static prefill_mode mode_of(const char * var) {
 #include "m5_sampling.h"
 
 // Input IDs occupy the start of the idle assignment plan until the
-// embedding kernel completes. Its table is immutable pinned host memory.
-__global__ void prefill_embed(q8_matrix table, const int * ids, activations * rows) {
+// embedding kernel completes. Token and image rows are pinned host memory.
+__global__ void prefill_embed(q8_matrix table, const int * ids, const float * images, activations * rows) {
     const int t = blockIdx.x;
     for (int j = threadIdx.x; j < D; j += blockDim.x) {
-        const int at = ids[t]*D+j;
-        const float x = __half2float(table.scales[at/32]) * float(table.values[at]);
+        const float x = prompt_embed(table, images, ids[t], j);
         for (int s = 0; s < HC; ++s) rows[t].streams[s*D+j] = x;
     }
 }
@@ -850,7 +849,7 @@ struct prefill_chunk {
             k.b = k.rows + m-1;
             k.x = k.exchange + m-1;
             ref_check(hipMemcpyAsync(k.plan.slot, prompt, m*sizeof(int), hipMemcpyHostToDevice), "prompt IDs");
-            prefill_embed<<<m,256>>>(k.embedding, k.plan.slot, k.rows);
+            prefill_embed<<<m,256>>>(k.embedding, k.plan.slot, e.images, k.rows);
         }
         for (int i = 0; i < NL; ++i) {
             if (aborted) throw cancelled{};

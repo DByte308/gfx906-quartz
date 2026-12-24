@@ -406,13 +406,14 @@ class Engine:
         return out
 
     def expand_images(self, prompt, imgs):
-        """Expand each <|image_pad|> to nx * ny tokens, one pad per image."""
+        """Expand each image token of the template to one per row of its image."""
         out, k = [], 0
+        end = self.tokenize(self.dialect.image_end) if self.dialect.image_end else []
         for t in prompt:
             if t == self.img_pad:
                 if k >= len(imgs):
                     raise ValueError("more image tokens than images")
-                out += [t] * (imgs[k][1] * imgs[k][2])
+                out += [t] * (imgs[k][1] * imgs[k][2]) + end
                 k += 1
             else:
                 out.append(t)
@@ -2224,7 +2225,7 @@ def main():
     ap.add_argument("--top-p", type=float, default=None,
                     help="default top-p; Inkling: 1.0, anything else: 0.95")
     ap.add_argument("--min-p", type=float, default=0.0, help="default min-p")
-    ap.add_argument("--mmproj", default=None, help="vision projector GGUF (Qwen: qwen3vl_merger, Inkling: inkling2v): image input in chat")
+    ap.add_argument("--mmproj", default=None, help="vision projector GGUF (Qwen: qwen3vl_merger, Inkling: inkling2v, NemoChonk: pixtral): image input in chat")
     ap.add_argument("--drafter", default=None, help="draft GGUF (Qwen3.8: DSpine, Inkling: DSpark, Qwen4: experimental DFlash2)")
     ap.add_argument("--check-drafter", action="store_true", help="validate the Qwen4 DFlash2 GGUF and exit before GPU setup")
     ap.add_argument("--dspine", dest="drafter", help=argparse.SUPPRESS)   # the old name, kept for scripts

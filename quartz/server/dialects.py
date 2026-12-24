@@ -31,6 +31,7 @@ class Dialect:
     special_pieces = False      # decode control tokens into the text (the parser reads them)
     template_tags = ()
     control = ()                # the control tokens the parser acts on
+    image_end = None            # the control token after an image's rows
 
     # The server puts this noncharacter before the text of each token in `control`. The
     # same words written out in an answer, as when the model quotes a prompt, stay text.
@@ -413,7 +414,8 @@ class Mistral(Dialect):
     template_tags = ("<s>", "</s>", "[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]",
                      "[AVAILABLE_TOOLS]", "[/AVAILABLE_TOOLS]", "[MODEL_SETTINGS]", "[/MODEL_SETTINGS]",
                      "[INST]", "[/INST]", "[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]",
-                     "[TOOL_RESULTS]", "[/TOOL_RESULTS]")
+                     "[TOOL_RESULTS]", "[/TOOL_RESULTS]", "[IMG]", "[IMG_BREAK]", "[IMG_END]")
+    image_end = "[IMG_END]"
     _reason_tags = frozenset((b"[THINK]", b"[/THINK]"))
     _tool_tags = frozenset((b"[TOOL_CALLS]", b"[ARGS]"))
     control = ("[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]")

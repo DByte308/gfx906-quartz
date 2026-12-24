@@ -62,23 +62,23 @@
     "spills": 0,
     "vgpr": 12
   },
-  "_ZN2m510nextn_packILb0EEEvPKNS_11activationsEPNS_8nextn_q8EfPKfS7_S7_NS_9q8_matrixEPKi": {
+  "_ZN2m510nextn_packILb0EEEvPKNS_11activationsEPNS_8nextn_q8EfPKfS7_S7_NS_9q8_matrixEPKiS7_": {
     "lds": 32,
-    "name": "void m5::nextn_pack<false>(m5::activations const*, m5::nextn_q8*, float, float const*, float const*, float const*, m5::q8_matrix, int const*)",
+    "name": "void m5::nextn_pack<false>(m5::activations const*, m5::nextn_q8*, float, float const*, float const*, float const*, m5::q8_matrix, int const*, float const*)",
     "reloads": 0,
     "scratch": 0,
     "sgpr": 14,
     "spills": 0,
     "vgpr": 24
   },
-  "_ZN2m510nextn_packILb1EEEvPKNS_11activationsEPNS_8nextn_q8EfPKfS7_S7_NS_9q8_matrixEPKi": {
+  "_ZN2m510nextn_packILb1EEEvPKNS_11activationsEPNS_8nextn_q8EfPKfS7_S7_NS_9q8_matrixEPKiS7_": {
     "lds": 32,
-    "name": "void m5::nextn_pack<true>(m5::activations const*, m5::nextn_q8*, float, float const*, float const*, float const*, m5::q8_matrix, int const*)",
+    "name": "void m5::nextn_pack<true>(m5::activations const*, m5::nextn_q8*, float, float const*, float const*, float const*, m5::q8_matrix, int const*, float const*)",
     "reloads": 0,
     "scratch": 0,
-    "sgpr": 25,
+    "sgpr": 27,
     "spills": 0,
-    "vgpr": 36
+    "vgpr": 35
   },
   "_ZN2m510pair_smallEPKNS_12exchange_rowEiijPNS_10pair_inboxES4_": {
     "lds": 0,
@@ -503,14 +503,14 @@
     "spills": 0,
     "vgpr": 113
   },
-  "_ZN2m513prefill_embedENS_9q8_matrixEPKiPNS_11activationsE": {
+  "_ZN2m513prefill_embedENS_9q8_matrixEPKiPKfPNS_11activationsE": {
     "lds": 0,
-    "name": "m5::prefill_embed(m5::q8_matrix, int const*, m5::activations*)",
+    "name": "m5::prefill_embed(m5::q8_matrix, int const*, float const*, m5::activations*)",
     "reloads": 0,
     "scratch": 0,
-    "sgpr": 13,
+    "sgpr": 16,
     "spills": 0,
-    "vgpr": 13
+    "vgpr": 12
   },
   "_ZN2m513ref_decode_q8ENS_9q8_matrixEPKNS_8q8_inputEPfi": {
     "lds": 0,
@@ -916,6 +916,96 @@
     "sgpr": 24,
     "spills": 0,
     "vgpr": 24
+  },
+  "_ZN2m53vit4geluEPKfP6__halfm": {
+    "lds": 0,
+    "name": "m5::vit::gelu(float const*, __half*, unsigned long)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 8,
+    "spills": 0,
+    "vgpr": 8
+  },
+  "_ZN2m53vit4gemmI6__halfEEvNS0_7productE": {
+    "lds": 12288,
+    "name": "void m5::vit::gemm<__half>(m5::vit::product)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 98,
+    "spills": 0,
+    "vgpr": 68
+  },
+  "_ZN2m53vit4gemmIfEEvNS0_7productE": {
+    "lds": 12288,
+    "name": "void m5::vit::gemm<float>(m5::vit::product)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 98,
+    "spills": 0,
+    "vgpr": 67
+  },
+  "_ZN2m53vit6rotateEPKfP6__halfS4_PK15HIP_vector_typeIfLj2EEiii": {
+    "lds": 0,
+    "name": "m5::vit::rotate(float const*, __half*, __half*, HIP_vector_type<float, 2u> const*, int, int, int)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 23,
+    "spills": 0,
+    "vgpr": 20
+  },
+  "_ZN2m53vit6swigluEPKfP6__halfPf": {
+    "lds": 16,
+    "name": "m5::vit::swiglu(float const*, __half*, float*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 15,
+    "spills": 0,
+    "vgpr": 50
+  },
+  "_ZN2m53vit6unfoldEPK6__halfPS1_i": {
+    "lds": 0,
+    "name": "m5::vit::unfold(__half const*, __half*, int)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 13,
+    "spills": 0,
+    "vgpr": 6
+  },
+  "_ZN2m53vit7softmaxEPKfP6__halfPfii": {
+    "lds": 16,
+    "name": "m5::vit::softmax(float const*, __half*, float*, int, int)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 18,
+    "spills": 0,
+    "vgpr": 20
+  },
+  "_ZN2m53vit7to_halfEPKfP6__halfm": {
+    "lds": 0,
+    "name": "m5::vit::to_half(float const*, __half*, unsigned long)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 8,
+    "spills": 0,
+    "vgpr": 5
+  },
+  "_ZN2m53vit8add_normI6__halfEEvPfPKfS5_S5_fPT_": {
+    "lds": 16,
+    "name": "void m5::vit::add_norm<__half>(float*, float const*, float const*, float const*, float, __half*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 16,
+    "spills": 0,
+    "vgpr": 18
+  },
+  "_ZN2m53vit8add_normIfEEvPfPKfS4_S4_fPT_": {
+    "lds": 16,
+    "name": "void m5::vit::add_norm<float>(float*, float const*, float const*, float const*, float, float*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 16,
+    "spills": 0,
+    "vgpr": 18
   },
   "_ZN2m57moe_mmqILb0ELi4ELi64ELi1ELi2EEEvNS_9mx_matrixENS_8moe_planENS_8mx_panelEPNS_11activationsE": {
     "lds": 9792,

@@ -98,6 +98,14 @@ from the fastest check:
   the baseline: `--update` accepts every new number.
 - `tests/mistral5/workspace.cpp` checks the memory layout on the host. The build command is
   at the top of the file.
+- `python3 tests/mistral5/images.py MODEL` checks the image path without a projector: a
+  stand-in encoder returns token embeddings, so an image prompt must give the tokens of the
+  same text prompt. It also covers cache reuse and an encoder that dies.
+- `python3 tests/mistral5/vision.py PROJECTOR IMAGE...` compares the encoder on the cards with
+  an FP32 forward in numpy. It needs `build/m5_vision` (command at the top of `vision.cpp`), not
+  the model.
+- `tests/mistral5/image_pause.py` encodes images in the middle of an answer and of a long prompt:
+  the text must be the one recorded without images.
 - `QZ_M5_MSCHK=1` replays every decode step on the reference path and compares it bit for
   bit; `QZ_M5_GDP_MODE`, `QZ_M5_DSA_MODE` and `QZ_M5_MOE_MODE` set to `check` do it for
   prefill ([configuration](configuration.md#testing-and-logs)).

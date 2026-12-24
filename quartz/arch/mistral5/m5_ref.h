@@ -175,6 +175,7 @@ inline void engine_card::output(int rank, float eps) {
 struct ref_engine : engine {
     std::filesystem::path tap_dir;
     std::string prompt;
+    const float * images = nullptr;   // the prompt's image rows, pinned host memory
 
     // The one-row reference keeps its synchronization points but uses
     // the same write-only transport, including on a host link.

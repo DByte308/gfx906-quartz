@@ -12,7 +12,7 @@ commands are in the [README](../README.md), flags and environment variables in
 | Toolchain | ROCm (`hipcc`, HIP runtime, rocBLAS, rocPRIM headers), a C++17 compiler. Tested on TheRock HIP 7.14 | build, run |
 | Model (`--model`) | Qwen3.8-27B or a fine-tune as Q8_0 GGUF with the nextn (MTP) block, ~28 GB; Inkling-2-Mini as Q8_0 GGUF, ~28 GB; Qwen4-35B-A3B Q8_0 as a 2-file split GGUF (model 38.2 GB + engram table 21.8 GB), passed as its first file; NemoChonk-Nano-95B-A7B-Preview as the Q8_0/MXFP4/MTP GGUF, 55.2 GB | all |
 | Drafter (`--drafter`) | Qwen3.8: DSpine draft GGUF, ~2.1 GB. Inkling: DSpark draft GGUF, ~0.4 GB. Qwen4: DFlash2 draft GGUF (or omit to use the built-in MTP block) | speculative decode |
-| Projector (`--mmproj`) | Qwen3.8: `qwen3vl_merger` GGUF, ~0.9 GB. Inkling: `inkling2v` GGUF, ~0.6 GB. Qwen4: the Qwen4-35B-A3B `qwen3vl_merger` GGUF, ~0.9 GB | images |
+| Projector (`--mmproj`) | Qwen3.8: `qwen3vl_merger` GGUF, ~0.9 GB. Inkling: `inkling2v` GGUF, ~0.6 GB. Qwen4: the Qwen4-35B-A3B `qwen3vl_merger` GGUF, ~0.9 GB. NemoChonk: `pixtral` GGUF, 3.3 GB | images |
 | Host RAM | Qwen4: about 25 GB free, for the 22.7 GB it pins. NemoChonk: about 1 GB pinned (token embedding and prefix checkpoints) | Qwen4, NemoChonk |
 | Runtime | Python 3 with `jinja2` | server |
 
@@ -104,7 +104,10 @@ with `--mmproj` on Qwen.
 
 - `make` builds `build/bin/libquartz.so` with `hipcc`; `make tp4` builds the
   4-card library into `build/tp4`. A library runs one card count only. rocBLAS serves the
-  vision encoders and Qwen4's prefill indexer. There is no cmake, no submodule and no llama.cpp tree.
+  vision encoders and Qwen4's prefill indexer. These builds use no cmake, no submodule and no llama.cpp tree.
+- `make mtmd` builds `build/mtmd/quartz-mtmd`, an optional CPU image encoder for NemoChonk, used
+  when the encoder on the cards cannot take the projector or `QZ_IMG_CPU=1` is set. It fetches one pinned llama.cpp commit into `build/llama.cpp` (or takes a
+  checkout of it: `make mtmd LLAMA_CPP=<dir>`) and needs cmake and a C++ compiler, no ROCm.
 - Use `make -j"$(nproc)"` or `make -j"$(nproc)" tp4` to compile source files in
   parallel. Each build directory caches its own objects, and editing a header
   rebuilds the objects that include it.
@@ -137,6 +140,13 @@ each tensor's shape and type. Qwen3.8's loader rejects tensors it cannot slice.
   embeddings and features, so it must match the target.
 - Inkling: images keep their size, padded to a multiple of 40 px, and are
   scaled down only above 4096 tokens.
+- NemoChonk: images are encoded on the two cards. The projector (F16) stays in 3.3 GB of pinned
+  host RAM and its layers pass one by one through the memory that prompts use, so it takes no
+  VRAM of its own. Measured: 0.5 s for 431 tokens, 1.0 s for 747, 1.4 s for 987; a running answer
+  pauses for that time. With `QZ_IMG_CPU=1` (after `make mtmd`) a CPU process encodes instead:
+  7 s and 14 s for the first two on a 12-core Threadripper 5945WX, without the pause. Images are
+  scaled down to 1,000 tokens unless `QZ_IMG_MAX_TOKENS` says otherwise. The chat template takes
+  them in user messages only.
 
 ## Licensing
 

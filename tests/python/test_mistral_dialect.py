@@ -160,6 +160,24 @@ class MistralTest(unittest.TestCase):
             self.assertEqual(self.d.left_thinking(marked(raw), False), close)
         self.assertIsNone(self.d.left_thinking(marked("[THINK]a[/THINK]") + "the word [THINK]", False))
 
+    def test_images(self):
+        ids = {"[IMG]": 10, "[IMG_END]": 13}
+        eng = SimpleNamespace(dialect=self.d, img_pad=10, tokenize=lambda t: [ids[t]])
+        # The end token keeps two images side by side two runs.
+        self.assertEqual(server.Engine.expand_images(eng, [1, 10, 10, 2], [(0, 7, 1), (1, 1, 1)]),
+                         [1] + [10] * 7 + [13, 10, 13, 2])
+        with self.assertRaises(ValueError):
+            server.Engine.expand_images(eng, [1, 10], [])
+        with self.assertRaises(ValueError):
+            server.Engine.expand_images(eng, [1], [(0, 7, 1)])
+        eng = SimpleNamespace(dialect=dialects.Dialect(), img_pad=10)
+        self.assertEqual(server.Engine.expand_images(eng, [1, 10, 2], [(0, 3, 2)]), [1] + [10] * 6 + [2])
+        # Image blocks survive the merge of adjacent turns, and typed markers stay text.
+        block = {"type": "image_url", "image_url": {"url": "data:,x"}}
+        turns = self.d.normalize([turn("user", [block]), turn("user", "what?")])
+        self.assertEqual(turns[0]["content"][0], block)
+        self.assertNotIn("[IMG]", server.escape_specials("a [IMG] b", self.d.template_tags))
+
 
 if __name__ == "__main__":
     unittest.main()

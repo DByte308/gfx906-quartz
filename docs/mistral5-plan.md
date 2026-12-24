@@ -253,7 +253,7 @@ Sub-stages, each gated bitwise against R1:
 - Continuous batching on the step loop (batching plan, qwen4 first).
 - KV split across cards: K/V done (`nemochonk-kv-split.md` step 3), index keys open. Q8_0 cache as opt-in.
 - Expert placement: TP vs EP vs hybrid (SYNC P1).
-- Vision: Pixtral encoder on the RX 6800 XT (SYNC P1), needs an mmproj file.
+- Vision: the Pixtral encoder runs on the two cards inside the prompt workspace, weights streamed from host RAM (`m5_vision.h`); the CPU encoder (`make mtmd`, `QZ_IMG_CPU=1`) is the fallback.
 - MTP depth scheduler (SYNC P2).
 
 ## Open decisions

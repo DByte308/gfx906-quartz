@@ -35,6 +35,15 @@ struct q8_input {
 
 // One pinned Q8_0 row. Expand each half scale, multiply by its signed byte
 // in FP32 and initialize the three streams with the same value.
+// A prompt id is a token, or image row r as image_row(r). -1 stays free: the prefix
+// cache compares ids with it for "no boundary".
+__host__ __device__ constexpr int image_row(int r) { return -2-r; }
+__device__ __forceinline__ float prompt_embed(q8_matrix table, const float * images, int id, int j) {
+    if (id < 0) return images[size_t(image_row(id))*D + j];
+    const int at = id*D + j;
+    return __half2float(table.scales[at/32])*float(table.values[at]);
+}
+
 __global__ void ref_embed(q8_matrix table, int id, float * streams) {
     for (int i = threadIdx.x; i < D; i += blockDim.x) {
         const int at = id * D + i;
