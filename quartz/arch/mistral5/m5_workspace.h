@@ -75,7 +75,7 @@ struct buffers {
     // Floats a scan may use from dsa_scores on: its own tile, up to kv_part, up to kv_inbox.
     size_t dsa_floats = 0, dsa_floats_part = 0, dsa_floats_inbox = 0;
     int32_t * dsa_own = nullptr, * dsa_count = nullptr;  // selected rows on this card
-    float * kv_part = nullptr, * kv_inbox = nullptr;     // [row][PART], own and from the peer
+    float * kv_part = nullptr, * kv_inbox = nullptr;     // [row][group][PART], own and from the peers
     int32_t * dsa_ids = nullptr, * stripes = nullptr;
     uint8_t * keep = nullptr;
     int32_t * index_ids = nullptr;
@@ -167,10 +167,11 @@ struct buffers {
                 w.put(tile, dsa_own, size_t(n)*INDEX_K, "dsa-own-rows", W::mqa);
                 w.put(tile, dsa_count, n, "dsa-own-counts", W::mqa);
             }
-            w.put(tile, kv_part, size_t(n)*PART, "mqa-part", W::mqa);
-            const size_t inbox = size_t(n)*PART*sizeof(float), part = tile - inbox;
+            w.put(tile, kv_part, size_t(n)*kv_out::stride, "mqa-part", W::mqa);
+            // One part for every group that arrives, over all hops.
+            const size_t part = tile - size_t(n)*kv_out::stride*sizeof(float), inbox = size_t(n)*(KV_NC-1)*PART*sizeof(float);
             if (w.bytes > inbox) tile = std::max(tile, (w.bytes - inbox) & ~size_t(255));
-            w.put(tile, kv_inbox, size_t(n)*PART, "mqa-inbox", W::mqa);
+            w.put(tile, kv_inbox, size_t(n)*(KV_NC-1)*PART, "mqa-inbox", W::mqa);
             if (ctx > INDEX_K) {
                 dsa_floats_part = room(part);
                 dsa_floats_inbox = room(tile - inbox);

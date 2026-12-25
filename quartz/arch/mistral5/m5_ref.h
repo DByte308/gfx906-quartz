@@ -186,24 +186,22 @@ struct ref_engine : engine {
     }
 
     // Swap the partial softmaxes through the host, then merge them in
-    // rank order and project the joined heads.
+    // rank order, pair by pair, and project the joined heads.
     void join_heads(int layer) {
-        if constexpr (KV_NC > 1) {
-            std::vector<float> data(PART);
-            for (int c = 0; c < QZ_NC; ++c) {
-                card[c].on();
-                M5_HIP(hipMemcpy(data.data(), card[c].parts()+(c^1)*PART, PART*sizeof(float), hipMemcpyDeviceToHost));
-                card[c^1].on();
-                M5_HIP(hipMemcpy(card[c^1].parts()+2*PART, data.data(), PART*sizeof(float), hipMemcpyHostToDevice));
-            }
-            for (int c = 0; c < QZ_NC; ++c) {
-                auto & k = card[c];
-                k.on();
-                const float * mine = k.parts()+c*PART, * peer = k.parts()+2*PART;
-                ref_heads_merge<<<LOCAL_Q, HD>>>(c ? peer : mine, c ? mine : peer, k.b->heads);
-                k.quantize(k.b->heads, LOCAL_Q*HD);
-                k.decode_project(k.layers[layer].out, k.x->part);
-            }
+        std::vector<float> data(PART);
+        for (auto & from : card) for (auto & to : card) {
+            from.on();
+            M5_HIP(hipMemcpy(data.data(), from.parts()+to.rank*PART, PART*sizeof(float), hipMemcpyDeviceToHost));
+            to.on();
+            M5_HIP(hipMemcpy(to.parts()+(KV_NC+from.rank)*PART, data.data(), PART*sizeof(float), hipMemcpyHostToDevice));
+        }
+        for (auto & k : card) {
+            k.on();
+            float * all = k.parts()+KV_NC*PART;
+            for (int n = KV_NC/2; n; n /= 2) for (int i = 0; i < n; ++i)
+                ref_heads_merge<<<LOCAL_Q, HD>>>(all+2*i*PART, all+(2*i+1)*PART, n == 1 ? k.b->heads : all+i*PART, n == 1);
+            k.quantize(k.b->heads, LOCAL_Q*HD);
+            k.decode_project(k.layers[layer].out, k.x->part);
         }
     }
 
@@ -572,7 +570,7 @@ __global__ void ref_prefill_index(ref_kv cache, const activations * b, int n, fl
 // Thread zero performs the online recurrence explicitly. The other
 // threads accumulate two independent value dimensions in list order.
 __global__ void ref_online(ref_kv cache, const activations * rows, const int32_t * ids,
-                           int start, float * out, float * part, float * peer) {
+                           int start, float * out, kv_out dst_parts) {
     static_assert(order::mqa_prefill == order::kind::online_f32 && order::mqa_sparse == order::kind::online_dot2 &&
                   order::online_keys == 4);
     const int h = blockIdx.x, t = blockIdx.y, j = threadIdx.x, lane = j%32;
@@ -627,7 +625,7 @@ __global__ void ref_online(ref_kv cache, const activations * rows, const int32_t
         __syncthreads();
     }
     if constexpr (KV_NC > 1) {
-        float * dst = (h/LOCAL_Q == cache.rank ? part : peer) + size_t(t)*PART;
+        float * dst = dst_parts.at(cache.rank, t, h/LOCAL_Q);
         const int g = h%LOCAL_Q;
         dst[g*HD+j] = y[0];
         dst[g*HD+j+128] = y[1];

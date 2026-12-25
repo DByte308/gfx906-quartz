@@ -233,12 +233,12 @@
     "spills": 0,
     "vgpr": 16
   },
-  "_ZN2m510ref_onlineENS_6ref_kvEPKNS_11activationsEPKiiPfS6_S6_": {
+  "_ZN2m510ref_onlineENS_6ref_kvEPKNS_11activationsEPKiiPfNS_6kv_outE": {
     "lds": 28,
-    "name": "m5::ref_online(m5::ref_kv, m5::activations const*, int const*, int, float*, float*, float*)",
+    "name": "m5::ref_online(m5::ref_kv, m5::activations const*, int const*, int, float*, m5::kv_out)",
     "reloads": 0,
     "scratch": 0,
-    "sgpr": 41,
+    "sgpr": 42,
     "spills": 0,
     "vgpr": 64
   },
@@ -755,14 +755,14 @@
     "spills": 0,
     "vgpr": 64
   },
-  "_ZN2m515ref_heads_mergeEPKfS1_Pf": {
+  "_ZN2m515ref_heads_mergeEPKfS1_Pfb": {
     "lds": 0,
-    "name": "m5::ref_heads_merge(float const*, float const*, float*)",
+    "name": "m5::ref_heads_merge(float const*, float const*, float*, bool)",
     "reloads": 0,
     "scratch": 0,
-    "sgpr": 16,
+    "sgpr": 18,
     "spills": 0,
-    "vgpr": 12
+    "vgpr": 14
   },
   "_ZN2m516gdp_copy_outputsEPNS_11activationsEb": {
     "lds": 0,
@@ -1097,12 +1097,12 @@
     "spills": 0,
     "vgpr": 9
   },
-  "_ZN2m58dsa_joinEPNS_11activationsEPKfS3_ib": {
+  "_ZN2m58dsa_joinILi1EEEvPNS_11activationsEPfPKfS3_ib": {
     "lds": 0,
-    "name": "m5::dsa_join(m5::activations*, float const*, float const*, int, bool)",
+    "name": "void m5::dsa_join<1>(m5::activations*, float*, float const*, float*, int, bool)",
     "reloads": 0,
     "scratch": 0,
-    "sgpr": 20,
+    "sgpr": 16,
     "spills": 0,
     "vgpr": 14
   },

@@ -26,7 +26,7 @@ int main() {
                 throw std::logic_error("host page slice mismatch");
             end += bytes;
         });
-        if (end != (KV_NC == 2 ? (draft ? 442368 : 393216) : draft ? 737280 : 655360)) return 1;
+        if (end != (size_t(MQA_LAYERS+draft)*2*(2*HD/KV_NC+IDX_DIM)*PAGE)) return 1;
     }
 
     // Every live page is shared by a parked entry. Use a synthetic page

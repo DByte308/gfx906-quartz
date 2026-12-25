@@ -495,10 +495,21 @@ struct prefill_chunk {
         auto join = [&](int first, int n, bool online = false) {
             if (KV_NC == 1) return;
             e.link.barrier(e.link.delivered);
+            // The second hop lands behind the chunk's first one.
+            const size_t row = size_t(first)*kv_out::stride, second = size_t(m)*kv_out::stride + size_t(first)*PART;
+            if (KV_NC == 4) e.link.barrier(e.link.available, 2);
             for (auto & k : e.card) {
                 k.on();
                 const float * in = qz_link == QZ_LINK_HOST ? (const float *)(e.link.inbox[k.rank]+1) : k.kv_inbox;
-                dsa_join<<<n, HD>>>(k.rows+first, k.kv_part + size_t(first)*PART, in + size_t(first)*PART, k.rank, online);
+                float * next = KV_NC == 4 ? e.card[k.rank^2].kv_inbox + second : nullptr;
+                dsa_join<1><<<n, HD>>>(k.rows+first, k.kv_part + row, in + row, next, k.rank, online);
+            }
+            if constexpr (KV_NC == 4) {
+                e.link.barrier(e.link.delivered, 2);
+                for (auto & k : e.card) {
+                    k.on();
+                    dsa_join<2><<<n, HD>>>(k.rows+first, k.kv_part + row, k.kv_inbox + second, nullptr, k.rank, online);
+                }
             }
         };
         if (whole) open();

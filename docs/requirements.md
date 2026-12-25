@@ -85,7 +85,8 @@ MTP block's), and one
 workspace that the prefill stages and decode share: 0.54 GB with 2,048-row prefill
 chunks, 1.07 GB with 4,096 (`QZ_M5_CHUNK`). The two cards hold the same
 amounts. K/V rows alternate between the two cards by position and the indexer keys
-are on both: 6,144 bytes per position per card without MTP, 6,912 with it, so
+are on both: 6,144 bytes per position per card without MTP, 6,912 with it (4,096 and 4,608 on
+four cards), so
 5.6 GB at the default 805,888 positions (6.4 GB at 1,048,576 without MTP). The
 token embedding (0.86 GB, Q8_0) is one copy in pinned host RAM for both cards, and the prefix checkpoints take about 0.14 GB per card more. The
 start computes the largest context that fits (the full 1,048,576 positions

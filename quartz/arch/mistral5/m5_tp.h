@@ -6,10 +6,9 @@ static_assert(GROUPS % QZ_NC == 0 && HQ % QZ_NC == 0 && VOCAB % QZ_NC == 0);
 static_assert(INNER % (32 * QZ_NC) == 0 && LATENT % (32 * QZ_NC) == 0 &&
               FF % (32 * QZ_NC) == 0 && FF_EXP % (32 * QZ_NC) == 0);
 
-// TP2 splits the MQA keys and values by position: rank p%2 stores row p,
-// and every 64-row page holds 32 rows per card. Index keys stay whole on
-// both cards. TP4 still replicates everything.
-constexpr int KV_NC = QZ_NC == 2 ? 2 : 1;
+// The MQA keys and values are split by position: rank p%KV_NC stores row p,
+// and every page of 64 rows holds an equal share per card. Index keys stay whole on all cards.
+constexpr int KV_NC = QZ_NC;
 
 static bool tp_spec(const hparams & h, const char * name, int card, qz_slice & s) {
     // Each repeat owns a separate contiguous range, e.g. one per expert or GDP update.
