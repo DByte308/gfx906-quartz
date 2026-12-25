@@ -96,11 +96,8 @@ struct alignas(16) activations {
 static_assert(LOCAL_EXP >= LATENT && LOCAL_Q * HD * sizeof(float) >= (2 * HD + IDX_DIM) * sizeof(__half));
 
 struct exchange_row {
-    float part[D], update[D];
-#if QZ_NC == 4
-    // Large prefill/R1 pushes, indexed by relative sender as in xchg.h.
-    float inbox[QZ_NC-1][D];
-#endif
+    // Hop h of a large prefill/R1 sum lands in update+(h-1)*D. The total replaces the first.
+    float part[D], update[QZ_NC/2*D];
 };
 struct head_result { ref_choice local, merged; };
 

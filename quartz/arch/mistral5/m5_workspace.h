@@ -133,7 +133,7 @@ struct buffers {
         w.put(group, plan.count, 4, "moe-counts", W::mmq);
         w.put(group, plan.jobs, slots/4+NE, "moe-jobs", W::mmq);
 
-        // Large TP2 pushes target update. TP4 has one inbox per peer.
+        // Large pushes target update, one landing row per hop.
         // Each hop waits for earlier readers before overwriting a slot,
         // then signals delivery before the consumer reads it.
         w.put(at, exchange, out, "exchange", W::dense | W::moe | token);

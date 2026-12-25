@@ -377,9 +377,9 @@
     "spills": 0,
     "vgpr": 18
   },
-  "_ZN2m512dsa_push_idsEPKiPii": {
+  "_ZN2m512dsa_push_idsEPKiPiiii": {
     "lds": 0,
-    "name": "m5::dsa_push_ids(int const*, int*, int)",
+    "name": "m5::dsa_push_ids(int const*, int*, int, int, int)",
     "reloads": 0,
     "scratch": 0,
     "sgpr": 13,
@@ -1304,9 +1304,9 @@
     "spills": 0,
     "vgpr": 3
   },
-  "_ZN2m59pair_pushEPKNS_12exchange_rowEPfii": {
+  "_ZN2m59pair_pushILi1EEEvPNS_12exchange_rowEPfiii": {
     "lds": 0,
-    "name": "m5::pair_push(m5::exchange_row const*, float*, int, int)",
+    "name": "void m5::pair_push<1>(m5::exchange_row*, float*, int, int, int)",
     "reloads": 0,
     "scratch": 0,
     "sgpr": 14,

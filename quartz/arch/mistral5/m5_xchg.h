@@ -24,7 +24,7 @@ __host__ __device__ constexpr int peer_k(int me, int hop) {
 }
 
 struct incoming {
-    const float * data;
+    float * data;
     int stride;
 
     __device__ float sum(int rank, int t, int j, float local) const {
@@ -63,36 +63,26 @@ __global__ void pair_small(const exchange_row * src, int width, int n, unsigned 
 
 // The producers write strided rows, so copy only the live columns.
 // Each thread reads locally and issues aligned stores to the other inbox.
-__global__ void pair_push(const exchange_row * src, float * dst, int stride, int width) {
+// The second hop first adds the pair in rank order, and keeps that sum in
+// part for the final (possibly fused) reduction.
+template<int Hop>
+__global__ void pair_push(exchange_row * src, float * dst, int stride, int width, [[maybe_unused]] int rank) {
     const int t = blockIdx.x;
     for (int j = 4*threadIdx.x; j < width; j += 4*blockDim.x) {
         float4 v;
         __builtin_memcpy(&v, src[t].part+j, sizeof(v));
-        __builtin_memcpy(dst+t*stride+j, &v, sizeof(v));
-    }
-    __threadfence_system();
-}
-
-#if QZ_NC == 4
-// Each sender reads its own partial and local inbox. Hop 2 keeps
-// the same pair sum locally for the final (possibly fused) reduction.
-template<int Hop>
-__global__ void push_hop(exchange_row * src, exchange_row * dst, int rank, int width) {
-    const int t = blockIdx.x, k = peer_k(rank, Hop);
-    for (int j = threadIdx.x; j < width; j += blockDim.x) {
-        float v = src[t].part[j];
         if constexpr (Hop == 2) {
-            const float other = src[t].inbox[peer_k(rank, 1)-1][j];
-            v = (rank & 1) ? other + v : v + other;
-            src[t].part[j] = v;
+            float4 o;
+            __builtin_memcpy(&o, src[t].update+j, sizeof(o));
+            v = rank & 1 ? float4{o.x+v.x, o.y+v.y, o.z+v.z, o.w+v.w} : float4{v.x+o.x, v.y+o.y, v.z+o.z, v.w+o.w};
+            __builtin_memcpy(src[t].part+j, &v, sizeof(v));
         }
-        QZ_XCK(qz_xck_store(rank, k, Hop == 1 ? XS_PUSH : XS_HOP2));
-        dst[t].inbox[qz_xslot_in_peer(QZ_NC,k)][j] = v;
+        QZ_XCK(qz_xck_store(rank, peer_k(rank, Hop), Hop == 1 ? XS_PUSH : XS_HOP2));
+        __builtin_memcpy(dst+t*stride+j, &v, sizeof(v));
     }
     __threadfence_system();
     QZ_XCK(qz_xck_end(rank));
 }
-#endif
 
 __global__ void pair_head(const ref_choice * src, pair_inbox * peer,
                           [[maybe_unused]] int rank, [[maybe_unused]] int hop) {
@@ -117,8 +107,8 @@ struct pair_exchange {
     void init(engine_card * pair, int capacity) {
         if (cards) return;
         cards = pair;
-        // TP2 large pushes reuse update on the reader, or a mapped,
-        // coherent extension of the mailbox on a host link.
+        // Large pushes reuse update on the reader, or a mapped,
+        // coherent extension of the mailbox on a host link (TP2 only).
         const size_t extra = qz_link == QZ_LINK_HOST ? std::min(capacity, CHUNK)*D*sizeof(float) : 0;
         for (int c = 0; c < QZ_NC; ++c) {
             cards[c].on();
@@ -156,27 +146,34 @@ struct pair_exchange {
         }
     }
 
-    // The first barrier releases the previous inbox generation only
-    // after its readers finish. The second publishes the new one and
-    // keeps each local source live through both transfers.
-    void send(int m, int width, incoming (&in)[QZ_NC], int offset = 0) {
-#if QZ_NC == 4
-        // Each hop has its own reader-owned slot. In particular, wait
-        // for the cross partner's previous reader before its next push.
-        for (int hop : {1,2}) {
-            barrier(available, hop);
+    // Where a hop's large push lands on card c.
+    incoming landing(int c, int hop = 1, int offset = 0) const {
+        if (qz_link == QZ_LINK_HOST) return {(float *)(inbox[c]+1), D};
+        return {cards[c].exchange[offset].update + (hop-1)*D, int(sizeof(exchange_row)/sizeof(float))};
+    }
+
+    // One hop of a large sum. The first barrier releases the previous
+    // inbox generation only after its readers finish. The second
+    // publishes the new one and keeps each local source live through
+    // both transfers. Producers that push hop 1 themselves enter at
+    // the second barrier.
+    template<int Hop>
+    void push(int m, int width, incoming (&in)[QZ_NC], int offset, bool pushed = false) {
+        if (!pushed) {
+            barrier(available, Hop);
             for (int c = 0; c < QZ_NC; ++c) {
                 cards[c].on();
-                auto * src = cards[c].exchange+offset;
-                auto * dst = cards[c^hop].exchange+offset;
-                if (hop == 1) push_hop<1><<<m,256>>>(src, dst, c, width);
-                else push_hop<2><<<m,256>>>(src, dst, c, width);
-                in[c] = {src->inbox[1], int(sizeof(exchange_row)/sizeof(float))};
+                const auto to = landing(c^Hop, Hop, offset);
+                pair_push<Hop><<<m, 256>>>(cards[c].exchange+offset, to.data, to.stride, width, c);
             }
-            barrier(delivered, hop);
         }
-#else
-        if (m*width <= SMALL_SUM) {
+        barrier(delivered, Hop);
+        for (int c = 0; c < QZ_NC; ++c) in[c] = landing(c, Hop, offset);
+    }
+
+    void send(int m, int width, incoming (&in)[QZ_NC], int offset = 0, bool pushed = false) {
+        // Two virtual cards share a default stream, so only TP2 may poll in it.
+        if (QZ_NC == 2 && m*width <= SMALL_SUM) {
             ++ticket;
             for (int c = 0; c < QZ_NC; ++c) {
                 cards[c].on();
@@ -185,17 +182,8 @@ struct pair_exchange {
             }
             return;
         }
-        barrier(available);
-        for (int c = 0; c < QZ_NC; ++c) {
-            cards[c].on();
-            const int dst = c^1;
-            float * ptr = qz_link == QZ_LINK_HOST ? (float *)(inbox[dst]+1) : cards[dst].exchange->update;
-            const int stride = qz_link == QZ_LINK_HOST ? D : int(sizeof(exchange_row)/sizeof(float));
-            pair_push<<<m, 256>>>(cards[c].exchange, ptr, stride, width);
-            in[dst] = {ptr, stride};
-        }
-        barrier(delivered);
-#endif
+        push<1>(m, width, in, offset, pushed);
+        if constexpr (QZ_NC == 4) push<2>(m, width, in, offset);
     }
 
     void reduce(int m, int width, int offset = 0) {
@@ -226,7 +214,7 @@ struct pair_exchange {
 
     // Called only at a host result boundary, after this queue drains.
     void check(int c) {
-        if (QZ_NC == 4 || !ticket) return;
+        if (!ticket) return;
         unsigned fault;
         M5_HIP(hipMemcpy(&fault, &inbox[c]->fault, sizeof(fault), hipMemcpyDefault));
         if (fault) throw std::runtime_error("TP2 mailbox timeout on card " + std::to_string(c));

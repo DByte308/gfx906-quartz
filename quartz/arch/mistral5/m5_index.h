@@ -135,10 +135,16 @@ __device__ __forceinline__ unsigned cycle_or(unsigned x) {
            __builtin_amdgcn_readlane(x, 32) | __builtin_amdgcn_readlane(x, 48);
 }
 
-// Merge the best INDEX_K of both cards for one row in one workgroup. All
+// From here every card scans its own share of the prefix. A share then has
+// at least INDEX_K positions.
+__host__ __device__ constexpr bool index_split(int pos) { return pos+1 >= QZ_NC*INDEX_K; }
+
+// Merge the best INDEX_K of two sides for one row in one workgroup. All
 // 2*INDEX_K keys stay in registers, in position order. The digits start at
-// the highest bit in which any two keys differ.
-__device__ __forceinline__ void cycle_index_merge(const float * scores, int * selected, const float * peer_scores,
+// the highest bit in which any two keys differ. Keep also stores the peer's
+// scores by position, for a further hop to send.
+template<bool Keep>
+__device__ __forceinline__ void cycle_index_merge(float * scores, int * selected, const float * peer_scores,
                                                   const int * peer_ids, bool upper, unsigned * hist, int tx) {
     // Most keys share a few digits. Neighbouring lanes count them in separate
     // LDS banks. hist holds 256*copies words.
@@ -160,6 +166,10 @@ __device__ __forceinline__ void cycle_index_merge(const float * scores, int * se
         }
         #pragma unroll
         for (int m = 0; m < M; ++m) a[m] = qz_gp(scores)[mine[m]];
+        if constexpr (Keep) {
+            #pragma unroll
+            for (int m = 0; m < M; ++m) qz_gp(scores)[theirs[m]] = b[m];
+        }
         #pragma unroll
         for (int m = 0; m < M; ++m) {
             const unsigned x = ref_index_key(a[m]), y = ref_index_key(b[m]);

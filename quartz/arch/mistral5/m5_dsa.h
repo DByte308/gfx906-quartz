@@ -1361,20 +1361,23 @@ static void dsa_cache(engine_card & k, const ref_layer & l, int start, int m, fl
     }
 }
 
-// P2P swap of selected top-2048 key IDs for TP2-split prefill indexing.
-__global__ void dsa_push_ids(const int32_t * __restrict__ src, int32_t * __restrict__ dst, int rows) {
+// P2P push of selected top-2048 key IDs for split prefill indexing.
+__global__ void dsa_push_ids(const int32_t * __restrict__ src, int32_t * __restrict__ dst, int rows,
+                             [[maybe_unused]] int rank, [[maybe_unused]] int hop) {
     const int t = blockIdx.x;
     if (t >= rows) return;
     static_assert(INDEX_K % 4 == 0);
     for (int j = 4*threadIdx.x; j < INDEX_K; j += 4*blockDim.x) {
         int4 v;
         __builtin_memcpy(&v, src + size_t(t)*INDEX_K + j, sizeof(v));
+        QZ_XCK(qz_xck_store(rank, peer_k(rank, hop), hop == 1 ? XS_PUSH : XS_HOP2));
         __builtin_memcpy(dst + size_t(t)*INDEX_K + j, &v, sizeof(v));
     }
     __threadfence_system();
+    QZ_XCK(qz_xck_end(rank));
 }
 
-// Minimum prefix length where TP2-splitting prefill indexing beats the P2P ID swap.
+// Minimum prefix length where splitting prefill indexing between the cards beats the P2P ID swap.
 constexpr int P1_SPLIT_MIN = 8192;
 
 // Each tile ends at its own visible prefix. No score for padding or a

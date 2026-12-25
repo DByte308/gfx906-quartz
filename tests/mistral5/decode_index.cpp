@@ -49,9 +49,9 @@ template<int V, int T> __global__ void __launch_bounds__(256, 2) scan(arg a) {
         }
     } else cycle_index_scan<T>(sq, iw, a.c, lo, a.hi, n, a.out, tx, blockIdx.x, gridDim.x);
 }
-template<int> __global__ void __launch_bounds__(256, 2) merge(const float * s, int * sel, const float * ps, const int * pi, int upper) {
+template<int Keep> __global__ void __launch_bounds__(256, 2) merge(float * s, int * sel, const float * ps, const int * pi, int upper) {
     __shared__ unsigned hist[4096];
-    cycle_index_merge(s, sel, ps, pi, upper, hist, threadIdx.x);
+    cycle_index_merge<Keep != 0>(s, sel, ps, pi, upper, hist, threadIdx.x);
 }
 }
 using namespace m5;
@@ -95,7 +95,12 @@ int main() {
         HIP(hipMemcpy(ds, s.data(), L*4, hipMemcpyHostToDevice)); HIP(hipMemcpy(dps, ps.data(), INDEX_K*4, hipMemcpyHostToDevice)); HIP(hipMemcpy(dpi, half[!upper].data(), INDEX_K*4, hipMemcpyHostToDevice));
         HIP(hipMemcpy(di, half[upper].data(), INDEX_K*4, hipMemcpyHostToDevice));
         merge<0><<<1,256>>>(ds, di, dps, dpi, upper); std::vector<int> got(INDEX_K); HIP(hipMemcpy(got.data(), di, INDEX_K*4, hipMemcpyDeviceToHost));
-        const bool ok = got == want; bad += !ok;
+        // Keep fills in the peer's scores, which this card never computed.
+        std::vector<float> own = s, back(L); for (int x : half[!upper]) own[x] = -1.f;
+        HIP(hipMemcpy(ds, own.data(), L*4, hipMemcpyHostToDevice)); HIP(hipMemcpy(di, half[upper].data(), INDEX_K*4, hipMemcpyHostToDevice));
+        merge<1><<<1,256>>>(ds, di, dps, dpi, upper); std::vector<int> kept(INDEX_K);
+        HIP(hipMemcpy(kept.data(), di, INDEX_K*4, hipMemcpyDeviceToHost)); HIP(hipMemcpy(back.data(), ds, L*4, hipMemcpyDeviceToHost));
+        const bool ok = got == want && kept == want && back == s; bad += !ok;
         const auto t0 = std::chrono::steady_clock::now(); for (int i = 0; i < 500; ++i) merge<0><<<1,256>>>(ds, di, dps, dpi, upper); HIP(hipDeviceSynchronize());
         printf("merge kind %d upper %d %s  %.1f us with launch\n", kind, upper, ok ? "ok" : "BAD", std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now()-t0).count()/500);
     }

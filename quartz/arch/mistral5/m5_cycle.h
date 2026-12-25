@@ -259,6 +259,9 @@ struct cycle_grid {
         const int s = ticket&1;
         const int offset = draft ? SMALL_SUM-2*D : 0;
         const int total_n = with_routed ? (n + LATENT) : n;
+        // The first of two hops sums into update, never in place: another
+        // block may still be pushing the row. The second hop pushes that sum.
+        static_assert(QZ_NC == 2 || sizeof(p.x->update) >= (D+LATENT)*sizeof(float));
         auto routed_sum = [&](int t, int lj) {
             const auto & x = p.b[t];
             float sum = 0.f;
@@ -279,7 +282,7 @@ struct cycle_grid {
                     float4 sum4{a4.x+b4.x, a4.y+b4.y, a4.z+b4.z, a4.w+b4.w};
                     __builtin_memcpy(dst+j, &sum4, sizeof(float4));
                 } else {
-                    __builtin_memcpy(dst+j, p.x[t].part+j, sizeof(float4));
+                    __builtin_memcpy(dst+j, (Hop == 1 ? p.x[t].part : p.x[t].update)+j, sizeof(float4));
                 }
             }
             if (with_routed) {
@@ -289,7 +292,7 @@ struct cycle_grid {
                         float4 v{routed_sum(t,j), routed_sum(t,j+1), routed_sum(t,j+2), routed_sum(t,j+3)};
                         __builtin_memcpy(dst+n+j, &v, sizeof(float4));
                     } else {
-                        __builtin_memcpy(dst+n+j, p.b[t].latent_part+j, sizeof(float4));
+                        __builtin_memcpy(dst+n+j, p.x[t].update+n+j, sizeof(float4));
                     }
                 }
             }
@@ -308,10 +311,11 @@ struct cycle_grid {
             __syncthreads();
             const float * src = path.mine->slot[s].data + offset + t*total_n;
             if (j < n) {
-                const float x = (Hop == 1 && add_latent) ? (p.x[t].part[j] + p.b[t].latent_part[j]) : p.x[t].part[j];
+                const float x = (Hop == 1 && add_latent) ? (p.x[t].part[j] + p.b[t].latent_part[j])
+                                                     : Hop == 1 ? p.x[t].part[j] : p.x[t].update[j];
                 const float z = __builtin_nontemporal_load(src+j);
                 const float y = (a.rank & Hop) ? __fadd_rn(z,x) : __fadd_rn(x,z);
-                if constexpr (Hop*2 < QZ_NC) p.x[t].part[j] = y;
+                if constexpr (Hop*2 < QZ_NC) p.x[t].update[j] = y;
                 else if (!hc) p.b[t].streams[j] += y;
                 else {
                     float old[HC];
@@ -324,10 +328,10 @@ struct cycle_grid {
                 }
             } else {
                 const int lj = j - n;
-                const float x = (Hop == 1) ? routed_sum(t, lj) : p.b[t].latent_part[lj];
+                const float x = (Hop == 1) ? routed_sum(t, lj) : p.x[t].update[j];
                 const float z = __builtin_nontemporal_load(src+j);
                 const float y = (a.rank & Hop) ? __fadd_rn(z,x) : __fadd_rn(x,z);
-                if constexpr (Hop*2 < QZ_NC) p.b[t].latent_part[lj] = y;
+                if constexpr (Hop*2 < QZ_NC) p.x[t].update[j] = y;
                 else p.b[t].latent[lj] = y;
             }
         }
@@ -850,7 +854,7 @@ struct cycle_grid {
         const int j = tx, lane = j%WAVE, wave = j/WAVE;
         const int r = bx%T, group = bx/T;
         const int groups = (gridDim.x+T-1-r)/T;
-        const int hi = (a.rank || !split) ? hi_0 + r : hi_0;
+        const int hi = (a.rank == QZ_NC-1 || !split) ? hi_0 + r : hi_0;
         const int span = (hi - lo + groups - 1)/groups;
         const int start = lo + span*group, end = min(start+span, hi);
         const float * scores = p.scores+r*(a.pos+T);
@@ -924,10 +928,9 @@ struct cycle_grid {
         static_assert(order::decode_index == order::kind::dot2_f16 && LOCAL_Q >= T);
         static_assert(IDX_DIM == 128 && T * IDX_HEADS * IDX_DIM * sizeof(__half) <= sizeof(sh.sm));
         const int n = a.pos+T;
-        const bool split = (QZ_NC == 2) && (a.pos + 1 >= 2 * INDEX_K);
-        const int mid = (a.pos + 1) / 2;
-        const int lo = split && a.rank ? mid : 0;
-        const int hi_max = split && !a.rank ? mid : n;
+        const bool split = index_split(a.pos), last = a.rank == QZ_NC-1;
+        const int lo = split ? (a.pos + 1) * a.rank / QZ_NC : 0;
+        const int hi_max = split && !last ? (a.pos + 1) * (a.rank + 1) / QZ_NC : n;
         // Stage index_query[T][IDX_HEADS][IDX_DIM] as FP16 into idle sm[] LDS so each
         // 16-lane group loads one coalesced 256-byte key row once across all 4 heads.
         __half * sq = reinterpret_cast<__half *>(sh.sm);
@@ -958,14 +961,21 @@ struct cycle_grid {
             bar(phase::mqa);
             return;
         }
-        // D1: each card selects its local top-INDEX_K from [lo, hi_r),
-        // swaps the local top-INDEX_K (score, pos) pairs over P2P, and
-        // merges both sorted halves to the bit-identical global top-INDEX_K.
-        select_range<false>(lo, a.rank ? a.pos+1 : mid, true);
+        // D1: each card selects its local top-INDEX_K from its own range.
+        // Neighbouring ranges then merge pair by pair, which gives the
+        // bit-identical global top-INDEX_K.
+        select_range<false>(lo, last ? a.pos+1 : hi_max, true);
         bar(phase::mqa);
         ++ticket;
+        index_hop<1>(n);
+        if constexpr (QZ_NC == 4) index_hop<2>(n);
+    }
+
+    // Swap the best (score, pos) pairs with one peer and merge them.
+    template<int Hop>
+    __device__ __forceinline__ void index_hop(int n) {
         const int s = ticket & 1;
-        const auto path = a.links.path[0];
+        const auto path = a.links.path[Hop-1];
         const int offset = draft ? SMALL_SUM - 2*D : 0;
         const int xblocks = draft ? 1 : (INDEX_K / CYCLE_THREADS);
         static_assert(INDEX_K / CYCLE_THREADS <= D / 256);
@@ -979,21 +989,23 @@ struct cycle_grid {
                 int * dst_p = reinterpret_cast<int *>(dst_s + INDEX_K);
                 for (int i = start + tx; i < start + span; i += CYCLE_THREADS) {
                     const int pos = sel[i];
+                    QZ_XCK(qz_xck_store(a.rank, peer_k(a.rank,Hop), Hop == 1 ? XS_PUSH : XS_HOP2));
                     dst_s[i] = p.scores[r*n + pos];
                     dst_p[i] = pos;
                 }
             }
             __threadfence_system();
+            QZ_XCK(qz_xck_end(a.rank));
             __syncthreads();
-            if (!tx) signal<1>(bx);
+            if (!tx) signal<Hop>(bx);
             __syncthreads();
         } else cycle_warm_code((bx - xblocks)*CYCLE_THREADS + tx);
         bar(phase::mqa);
-        // Rank 0 holds the lower positions. One workgroup merges each row.
+        // The lower rank holds the lower positions. One workgroup merges each row.
         if (bx < T) {
             const float * peer = path.mine->slot[s].data + offset + bx * (2 * INDEX_K);
-            cycle_index_merge(p.scores + bx*n, selection(bx), peer, reinterpret_cast<const int *>(peer + INDEX_K),
-                              a.rank != 0, reinterpret_cast<unsigned *>(scratch()), tx);
+            cycle_index_merge<(Hop*2 < QZ_NC)>(p.scores + bx*n, selection(bx), peer, reinterpret_cast<const int *>(peer + INDEX_K),
+                                               (a.rank & Hop) != 0, reinterpret_cast<unsigned *>(scratch()), tx);
         }
         bar(phase::mqa);
     }
@@ -1742,7 +1754,7 @@ inline int launch_cycle(ref_engine & e, int id, int pos, bool trace, sampling * 
     }
     e.resident_boundary(true);
     cycle_result out[QZ_NC];
-    const unsigned expected = 73u + (KV_NC > 1 ? unsigned(MQA_LAYERS) : 0u) + ((QZ_NC == 2 && pos + 1 >= 2 * INDEX_K) ? unsigned(MQA_LAYERS) : 0u);
+    const unsigned expected = 73u + (KV_NC > 1 ? unsigned(MQA_LAYERS) : 0u) + (index_split(pos) ? unsigned(MQA_LAYERS) : 0u);
     for (int c = 0; c < QZ_NC; ++c) {
         auto & k = e.card[c];
         k.on();
