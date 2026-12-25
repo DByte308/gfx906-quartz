@@ -388,6 +388,7 @@ struct nc_ctx final : qz_ctx {
                 slots[s] = L[s]->slot;
             }
             if (engine.engram.enabled) {
+                engine.cancel_engram_prefetch();
                 std::vector<int32_t> saved_hist;
                 saved_hist.swap(engine.engram.hist);
                 for (int s = 0; s < nb; ++s) {
@@ -395,17 +396,11 @@ struct nc_ctx final : qz_ctx {
                     engine.engram.hist.swap(bslots[sl].eng_hist);
                     engine.engram.prepare_tokens(
                         &toks[s], pos[s], 1,
-                        engine.C[0].eng_raw_h + (size_t) s * nc::NC_ENG_TOK_BYTES,
-                        engine.C[0].eng_keep_h + s);
+                        engine.eng_pkt_slot(0) + (size_t) s * nc::NC_ENG_PKT_BYTES);
                     engine.engram.hist.swap(bslots[sl].eng_hist);
                 }
                 engine.engram.hist.swap(saved_hist);
-                for (int c = 0; c < nc::nc_engine::TP; ++c) {
-                    (void) hipSetDevice(qz_dev_of(c));
-                    auto & K = engine.C[c];
-                    (void) hipMemcpyAsync(K.eng_raw_d, engine.C[0].eng_raw_h, (size_t) nb * nc::NC_ENG_TOK_BYTES, hipMemcpyHostToDevice, K.st);
-                    (void) hipMemcpyAsync(K.eng_keep_d, engine.C[0].eng_keep_h, (size_t) nb * sizeof(float), hipMemcpyHostToDevice, K.st);
-                }
+                engine.upload_engram_h2d(nb, 0);
                 (void) hipSetDevice(qz_dev_of(0));
             }
             engine.run_batch_graph(toks, pos, slots, nb, pred, sync_mtp);
@@ -547,10 +542,17 @@ struct nc_ctx final : qz_ctx {
             int next_tok = 0;
             const float * const * img_ptrs = n_images > 0 ? img_dev : nullptr;
             std::vector<float> tick_mtph;
+            auto calc_chunk_m = [&](int pos) -> int {
+                int cm = std::min(batch_tick ? 1024 : nc::nc_engine::M_MAX, n_prompt - pos);
+                if (head_cut > pos && head_cut < pos + cm) cm = head_cut - pos;
+                if (tail_cut > pos && tail_cut < pos + cm) cm = tail_cut - pos;
+                return cm;
+            };
             for (int p0 = p_start; p0 < n_prompt; ) {
                 const bool ab = aborted.load() || (enter_abort && enter_abort->load());
                 const bool yl = !ab && (cap_slot < 0) && yield_flag.load();
                 if (ab || yl) {
+                    if (engine.engram.enabled) engine.cancel_engram_prefetch(p0);
                     if (!prefix.slots.empty() && p0 > 0) {
                         prefix.forget_past(p0);
                         prefix.keys.assign(pkeys.begin(), pkeys.begin() + p0 + 1);
@@ -566,6 +568,7 @@ struct nc_ctx final : qz_ctx {
                     return finish(2);
                 }
                 if (batch_tick && p0 > p_start) {
+                    if (engine.engram.enabled) engine.cancel_engram_prefetch(p0);
                     const size_t mb = (size_t) engine.hp.n_embd;
                     if (need_mtp && engine.C[0].mtp_h) {
                         tick_mtph.resize(mb);
@@ -585,16 +588,19 @@ struct nc_ctx final : qz_ctx {
                         (void) hipSetDevice(qz_dev_of(0));
                     }
                 }
-                int m = std::min(batch_tick ? 1024 : nc::nc_engine::M_MAX, n_prompt - p0);
-                if (head_cut > p0 && head_cut < p0 + m) m = head_cut - p0;
-                if (tail_cut > p0 && tail_cut < p0 + m) m = tail_cut - p0;
+                const int m = calc_chunk_m(p0);
                 const bool last = (p0 + m == n_prompt);
+                const int next_p0 = p0 + m;
+                const int next_m  = (!last && !batch_tick) ? calc_chunk_m(next_p0) : 0;
                 next_tok = engine.forward_chunk(prompt + p0, m, p0, last, img_ptrs,
-                                                n_images > 0 ? (irow.data() + p0) : nullptr, need_mtp);
+                                                n_images > 0 ? (irow.data() + p0) : nullptr, need_mtp,
+                                                next_m > 0 ? (prompt + next_p0) : nullptr, next_p0, next_m,
+                                                (next_m > 0 && n_images > 0) ? (irow.data() + next_p0) : nullptr);
                 ++st.prefill_cycles;
                 p0 += m;
                 if (!prefix.slots.empty() && !(last && tail_cut > 0)) prefix.take(p0);
             }
+            if (engine.engram.enabled) engine.wait_engram_prefetch(false);
             if (!prefix.slots.empty()) prefix.keys = pkeys;
             if (seq.on) seq.live_rows = (int) prefix.keys.size();
             const auto t1 = std::chrono::steady_clock::now();

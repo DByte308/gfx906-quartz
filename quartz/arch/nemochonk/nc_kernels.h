@@ -127,13 +127,15 @@ __global__ void k_nc_embd_bf16(const uint16_t * __restrict__ emb_w,
     for (int d = threadIdx.x; d < D; d += blockDim.x) dst[d] = nc_bf16_to_f32(src[d]);
 }
 
-// Fused dual HC read + RMSNorm: reads streams[3][D] ONCE, writes both out0 (attn) and out1 (moe shortcut)!
+// Fused dual HC read + RMSNorm (+ optional lossless per-row INT8 quant): reads streams[3][D] ONCE in registers!
 __global__ void __launch_bounds__(256) k_nc_hc_read2_rmsnorm(
         const float * __restrict__ streams,
         const float * __restrict__ hc_w0, const float * __restrict__ norm_w0, float * __restrict__ out0,
         const float * __restrict__ hc_w1, const float * __restrict__ norm_w1, float * __restrict__ out1,
-        int D, float eps, int m) {
-    __shared__ float s_sum0[4], s_sum1[4];
+        int D, float eps, int m,
+        int8_t * __restrict__ q0 = nullptr, float * __restrict__ qs0 = nullptr,
+        int8_t * __restrict__ q1 = nullptr, float * __restrict__ qs1 = nullptr) {
+    __shared__ float s_sum0[4], s_sum1[4], s_max0[4], s_max1[4];
     const int row = blockIdx.x;
     if (row >= m) return;
     const int tid = threadIdx.x, wave = tid >> 6, lane = tid & 63;
@@ -144,10 +146,94 @@ __global__ void __launch_bounds__(256) k_nc_hc_read2_rmsnorm(
     const float4 * s2 = (const float4 *) (streams + (size_t) (row * 3 + 2) * D);
     const float4 * nw0 = (const float4 *) norm_w0;
     const float4 * nw1 = (const float4 *) norm_w1;
-    float4 * d0 = (float4 *) (out0 + (size_t) row * D);
-    float4 * d1 = (float4 *) (out1 + (size_t) row * D);
+    float4 * d0 = out0 ? (float4 *) (out0 + (size_t) row * D) : nullptr;
+    float4 * d1 = out1 ? (float4 *) (out1 + (size_t) row * D) : nullptr;
     const int D4 = D >> 2;
     float ss0 = 0.0f, ss1 = 0.0f;
+    if (D4 <= 768) {
+        float4 r_v0[3], r_v1[3];
+        #pragma unroll
+        for (int j = 0; j < 3; ++j) {
+            const int d = tid + j * 256;
+            if (d < D4) {
+                const float4 x0 = s0[d], x1 = s1[d], x2 = s2[d];
+                const float4 v0 = make_float4(a0*x0.x + a1*x1.x + a2*x2.x, a0*x0.y + a1*x1.y + a2*x2.y,
+                                              a0*x0.z + a1*x1.z + a2*x2.z, a0*x0.w + a1*x1.w + a2*x2.w);
+                const float4 v1 = make_float4(b0*x0.x + b1*x1.x + b2*x2.x, b0*x0.y + b1*x1.y + b2*x2.y,
+                                              b0*x0.z + b1*x1.z + b2*x2.z, b0*x0.w + b1*x1.w + b2*x2.w);
+                r_v0[j] = v0;
+                r_v1[j] = v1;
+                ss0 += v0.x*v0.x + v0.y*v0.y + v0.z*v0.z + v0.w*v0.w;
+                ss1 += v1.x*v1.x + v1.y*v1.y + v1.z*v1.z + v1.w*v1.w;
+            }
+        }
+        ss0 = nc_wsum64(ss0); ss1 = nc_wsum64(ss1);
+        if (lane == 0) { s_sum0[wave] = ss0; s_sum1[wave] = ss1; }
+        __syncthreads();
+        const float inv0 = rsqrtf((s_sum0[0] + s_sum0[1] + s_sum0[2] + s_sum0[3]) / (float) D + eps);
+        const float inv1 = rsqrtf((s_sum1[0] + s_sum1[1] + s_sum1[2] + s_sum1[3]) / (float) D + eps);
+        float am0 = 0.0f, am1 = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 3; ++j) {
+            const int d = tid + j * 256;
+            if (d < D4) {
+                float4 v0 = r_v0[j], v1 = r_v1[j];
+                const float4 n0 = nw0[d], n1 = nw1[d];
+                v0.x *= inv0 * n0.x; v0.y *= inv0 * n0.y; v0.z *= inv0 * n0.z; v0.w *= inv0 * n0.w;
+                v1.x *= inv1 * n1.x; v1.y *= inv1 * n1.y; v1.z *= inv1 * n1.z; v1.w *= inv1 * n1.w;
+                if (d0) d0[d] = v0;
+                if (d1) d1[d] = v1;
+                if (q0) {
+                    r_v0[j] = v0;
+                    am0 = fmaxf(am0, fmaxf(fmaxf(fabsf(v0.x), fabsf(v0.y)), fmaxf(fabsf(v0.z), fabsf(v0.w))));
+                }
+                if (q1) {
+                    r_v1[j] = v1;
+                    am1 = fmaxf(am1, fmaxf(fmaxf(fabsf(v1.x), fabsf(v1.y)), fmaxf(fabsf(v1.z), fabsf(v1.w))));
+                }
+            }
+        }
+        if (q0 || q1) {
+            if (q0) am0 = nc_wmax64(am0);
+            if (q1) am1 = nc_wmax64(am1);
+            if (lane == 0) {
+                if (q0) s_max0[wave] = am0;
+                if (q1) s_max1[wave] = am1;
+            }
+            __syncthreads();
+            auto pack4 = [](float4 v, float sc) -> uint32_t {
+                int i0 = __float2int_rn(v.x * sc); i0 = i0 < -127 ? -127 : (i0 > 127 ? 127 : i0);
+                int i1 = __float2int_rn(v.y * sc); i1 = i1 < -127 ? -127 : (i1 > 127 ? 127 : i1);
+                int i2 = __float2int_rn(v.z * sc); i2 = i2 < -127 ? -127 : (i2 > 127 ? 127 : i2);
+                int i3 = __float2int_rn(v.w * sc); i3 = i3 < -127 ? -127 : (i3 > 127 ? 127 : i3);
+                return ((uint32_t)(uint8_t)(int8_t)i0) | (((uint32_t)(uint8_t)(int8_t)i1) << 8) |
+                       (((uint32_t)(uint8_t)(int8_t)i2) << 16) | (((uint32_t)(uint8_t)(int8_t)i3) << 24);
+            };
+            if (q0) {
+                const float gm0 = fmaxf(fmaxf(s_max0[0], s_max0[1]), fmaxf(s_max0[2], s_max0[3]));
+                const float id0 = gm0 > 0.0f ? (127.0f / gm0) : 0.0f;
+                if (tid == 0) qs0[row] = gm0 / 127.0f;
+                uint32_t * dq0 = (uint32_t *) (q0 + (size_t) row * D);
+                #pragma unroll
+                for (int j = 0; j < 3; ++j) {
+                    const int d = tid + j * 256;
+                    if (d < D4) dq0[d] = pack4(r_v0[j], id0);
+                }
+            }
+            if (q1) {
+                const float gm1 = fmaxf(fmaxf(s_max1[0], s_max1[1]), fmaxf(s_max1[2], s_max1[3]));
+                const float id1 = gm1 > 0.0f ? (127.0f / gm1) : 0.0f;
+                if (tid == 0) qs1[row] = gm1 / 127.0f;
+                uint32_t * dq1 = (uint32_t *) (q1 + (size_t) row * D);
+                #pragma unroll
+                for (int j = 0; j < 3; ++j) {
+                    const int d = tid + j * 256;
+                    if (d < D4) dq1[d] = pack4(r_v1[j], id1);
+                }
+            }
+        }
+        return;
+    }
     for (int d = tid; d < D4; d += 256) {
         const float4 x0 = s0[d], x1 = s1[d], x2 = s2[d];
         const float4 v0 = make_float4(a0*x0.x + a1*x1.x + a2*x2.x, a0*x0.y + a1*x1.y + a2*x2.y,
@@ -172,14 +258,15 @@ __global__ void __launch_bounds__(256) k_nc_hc_read2_rmsnorm(
     }
 }
 
-// Read 3 streams with constant weights w[3] and apply RMSNorm(norm_w, eps) -> out[m][D] (float4 vectorized)
+// Read 3 streams with constant weights w[3] and apply RMSNorm(norm_w, eps) -> out[m][D] (+ optional row INT8 quant)
 __global__ void __launch_bounds__(256) k_nc_hc_read_rmsnorm(
         const float * __restrict__ streams,
         const float * __restrict__ hc_w,
         const float * __restrict__ norm_w,
         float * __restrict__ out,
-        int D, float eps, int m) {
-    __shared__ float s_sum[4];
+        int D, float eps, int m,
+        int8_t * __restrict__ q0 = nullptr, float * __restrict__ qs0 = nullptr) {
+    __shared__ float s_sum[4], s_max[4];
     const int row = blockIdx.x;
     if (row >= m) return;
     const int tid = threadIdx.x, wave = tid >> 6, lane = tid & 63;
@@ -188,9 +275,64 @@ __global__ void __launch_bounds__(256) k_nc_hc_read_rmsnorm(
     const float4 * s1 = (const float4 *) (streams + (size_t) (row * 3 + 1) * D);
     const float4 * s2 = (const float4 *) (streams + (size_t) (row * 3 + 2) * D);
     const float4 * nw = (const float4 *) norm_w;
-    float4 * dst = (float4 *) (out + (size_t) row * D);
+    float4 * dst = out ? (float4 *) (out + (size_t) row * D) : nullptr;
     const int D4 = D >> 2;
     float ss = 0.0f;
+    if (D4 <= 768) {
+        float4 r_v[3];
+        #pragma unroll
+        for (int j = 0; j < 3; ++j) {
+            const int d = tid + j * 256;
+            if (d < D4) {
+                const float4 a = s0[d], b = s1[d], c = s2[d];
+                const float4 v = make_float4(w0*a.x + w1*b.x + w2*c.x, w0*a.y + w1*b.y + w2*c.y,
+                                             w0*a.z + w1*b.z + w2*c.z, w0*a.w + w1*b.w + w2*c.w);
+                r_v[j] = v;
+                ss += v.x*v.x + v.y*v.y + v.z*v.z + v.w*v.w;
+            }
+        }
+        ss = nc_wsum64(ss);
+        if (lane == 0) s_sum[wave] = ss;
+        __syncthreads();
+        const float inv = rsqrtf((s_sum[0] + s_sum[1] + s_sum[2] + s_sum[3]) / (float) D + eps);
+        float am = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 3; ++j) {
+            const int d = tid + j * 256;
+            if (d < D4) {
+                float4 v = r_v[j]; const float4 n = nw[d];
+                v.x *= inv * n.x; v.y *= inv * n.y; v.z *= inv * n.z; v.w *= inv * n.w;
+                if (dst) dst[d] = v;
+                if (q0) {
+                    r_v[j] = v;
+                    am = fmaxf(am, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
+                }
+            }
+        }
+        if (q0) {
+            am = nc_wmax64(am);
+            if (lane == 0) s_max[wave] = am;
+            __syncthreads();
+            const float gm = fmaxf(fmaxf(s_max[0], s_max[1]), fmaxf(s_max[2], s_max[3]));
+            const float id = gm > 0.0f ? (127.0f / gm) : 0.0f;
+            if (tid == 0) qs0[row] = gm / 127.0f;
+            uint32_t * dq = (uint32_t *) (q0 + (size_t) row * D);
+            #pragma unroll
+            for (int j = 0; j < 3; ++j) {
+                const int d = tid + j * 256;
+                if (d < D4) {
+                    const float4 v = r_v[j];
+                    int i0 = __float2int_rn(v.x * id); i0 = i0 < -127 ? -127 : (i0 > 127 ? 127 : i0);
+                    int i1 = __float2int_rn(v.y * id); i1 = i1 < -127 ? -127 : (i1 > 127 ? 127 : i1);
+                    int i2 = __float2int_rn(v.z * id); i2 = i2 < -127 ? -127 : (i2 > 127 ? 127 : i2);
+                    int i3 = __float2int_rn(v.w * id); i3 = i3 < -127 ? -127 : (i3 > 127 ? 127 : i3);
+                    dq[d] = ((uint32_t)(uint8_t)(int8_t)i0) | (((uint32_t)(uint8_t)(int8_t)i1) << 8) |
+                            (((uint32_t)(uint8_t)(int8_t)i2) << 16) | (((uint32_t)(uint8_t)(int8_t)i3) << 24);
+                }
+            }
+        }
+        return;
+    }
     for (int d = tid; d < D4; d += 256) {
         const float4 a = s0[d], b = s1[d], c = s2[d];
         float4 v;

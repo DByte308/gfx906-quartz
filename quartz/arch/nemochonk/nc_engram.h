@@ -9,17 +9,22 @@
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <limits>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -29,26 +34,38 @@
 
 namespace nc {
 
-static constexpr int NC_ENG_N_EMBD     = 3072;
-static constexpr int NC_ENG_N_STREAM   = 3;
-static constexpr int NC_ENG_N_GRAM     = 4;
-static constexpr int NC_ENG_HEADS_PER  = 8;
-static constexpr int NC_ENG_N_COLS     = (NC_ENG_N_GRAM - 1) * NC_ENG_HEADS_PER; // 24
-static constexpr int NC_ENG_HEAD_DIM   = 256;
-static constexpr int NC_ENG_ROW_DIM    = NC_ENG_N_COLS * NC_ENG_HEAD_DIM;        // 6144
-static constexpr int NC_ENG_KV_ROWS    = NC_ENG_N_EMBD * (NC_ENG_N_STREAM + 1);  // 12288
-static constexpr int NC_ENG_Q8_BLK_SZ  = 32;
-static constexpr int NC_ENG_Q8_BLK_B   = 34;                                     // fp16 scale + 32 int8
-static constexpr int NC_ENG_ROW_BYTES  = (NC_ENG_HEAD_DIM / NC_ENG_Q8_BLK_SZ) * NC_ENG_Q8_BLK_B; // 272
-static constexpr int NC_ENG_TOK_BYTES  = NC_ENG_N_COLS * NC_ENG_ROW_BYTES;       // 6528 bytes/token raw Q8_0
+static constexpr int NC_ENG_N_EMBD      = 3072;
+static constexpr int NC_ENG_N_STREAM    = 3;
+static constexpr int NC_ENG_N_GRAM      = 4;
+static constexpr int NC_ENG_HEADS_PER   = 8;
+static constexpr int NC_ENG_N_COLS      = (NC_ENG_N_GRAM - 1) * NC_ENG_HEADS_PER; // 24
+static constexpr int NC_ENG_HEAD_DIM    = 256;
+static constexpr int NC_ENG_ROW_DIM     = NC_ENG_N_COLS * NC_ENG_HEAD_DIM;        // 6144
+static constexpr int NC_ENG_KV_ROWS     = NC_ENG_N_EMBD * (NC_ENG_N_STREAM + 1);  // 12288
+static constexpr int NC_ENG_Q8_BLK_SZ   = 32;
+static constexpr int NC_ENG_Q8_BLK_B    = 34;                                     // fp16 scale + 32 int8
+static constexpr int NC_ENG_ROW_BYTES   = (NC_ENG_HEAD_DIM / NC_ENG_Q8_BLK_SZ) * NC_ENG_Q8_BLK_B; // 272
+static constexpr int NC_ENG_TOK_BYTES   = NC_ENG_N_COLS * NC_ENG_ROW_BYTES;       // 6528 bytes/token raw Q8_0
+static constexpr int NC_ENG_PKT_RAW_OFF = 16;                                     // 16B header: float keep at +0
+static constexpr int NC_ENG_PKT_BYTES   = NC_ENG_PKT_RAW_OFF + NC_ENG_TOK_BYTES;  // 6544 bytes/token (16B-aligned)
+
+__device__ __forceinline__ uint32_t nc_eng_pack4_i8(float4 v, float sc) {
+    int i0 = __float2int_rn(v.x * sc); i0 = i0 < -127 ? -127 : (i0 > 127 ? 127 : i0);
+    int i1 = __float2int_rn(v.y * sc); i1 = i1 < -127 ? -127 : (i1 > 127 ? 127 : i1);
+    int i2 = __float2int_rn(v.z * sc); i2 = i2 < -127 ? -127 : (i2 > 127 ? 127 : i2);
+    int i3 = __float2int_rn(v.w * sc); i3 = i3 < -127 ? -127 : (i3 > 127 ? 127 : i3);
+    return ((uint32_t)(uint8_t)(int8_t) i0) |
+           (((uint32_t)(uint8_t)(int8_t) i1) << 8) |
+           (((uint32_t)(uint8_t)(int8_t) i2) << 16) |
+           (((uint32_t)(uint8_t)(int8_t) i3) << 24);
+}
 
 // ---- GPU Kernels for Layer-1 Engram Injection ----
 
-    // Unpack raw GGML Q8_0 Engram rows [m, 24 * 272B] -> contiguous (aq[m, 6144], as[m, 192])
+// Unpack unified Engram packets [m, 6544B] -> contiguous (aq[m, 6144], as[m, 192])
 // Grid: <<<m, 256>>>
 __global__ void __launch_bounds__(256) k_nc_engram_unpack_q8_raw(
-        const uint8_t * __restrict__ raw,
-        const float * __restrict__ keep,
+        const uint8_t * __restrict__ pkt,
         int8_t * __restrict__ aq,
         float * __restrict__ as,
         int m) {
@@ -56,38 +73,48 @@ __global__ void __launch_bounds__(256) k_nc_engram_unpack_q8_raw(
     if (row >= m) return;
     const int tid = threadIdx.x, sub = tid >> 5, lane = tid & 31;
     const int nblk = NC_ENG_ROW_DIM >> 5; // 192 blocks of 32 per token
-    const bool alive = (keep[row] > 0.0f);
-    const uint8_t * rbase = raw + (size_t) row * NC_ENG_TOK_BYTES;
+    const uint8_t * p = pkt + (size_t) row * NC_ENG_PKT_BYTES;
+    const bool alive = (*(const float *) p > 0.0f);
+    const uint8_t * rbase = p + NC_ENG_PKT_RAW_OFF;
     int8_t * qdst = aq + (size_t) row * NC_ENG_ROW_DIM;
     float  * sdst = as + (size_t) row * nblk;
-    for (int b = sub; b < nblk; b += 8) {
-        if (alive) {
+    if (alive) {
+        for (int b = sub; b < nblk; b += 8) {
             const uint8_t * bp = rbase + (size_t) b * NC_ENG_Q8_BLK_B;
             uint16_t h = (uint16_t) bp[0] | ((uint16_t) bp[1] << 8);
             __half hf;
             memcpy(&hf, &h, 2);
             qdst[(b << 5) + lane] = (int8_t) bp[2 + lane];
             if (lane == 0) sdst[b] = __half2float(hf);
-        } else {
+        }
+    } else {
+        for (int b = sub; b < nblk; b += 8) {
             qdst[(b << 5) + lane] = 0;
             if (lane == 0) sdst[b] = 0.0f;
         }
     }
 }
 
-// Batched 0-LDS Q8_0 GEMV for Engram W_kv when n = 1..4 (loads each weight block ONCE!).
-// Grid: <<<(N + 3) / 4, 256>>>
+// Batched 0-LDS Zero-Spill Q8_0 GEMV for Engram W_kv when n = 1..6 (supports TP4 row-sharding + dead-token skip!).
+// Grid: <<<(N_loc + 3) / 4, 256>>>
 template <int NT>
-__global__ __launch_bounds__(256, 8) void k_nc_engram_gemv_q8_rpb4_batch(
+__global__ __launch_bounds__(256, 4) void k_nc_engram_gemv_q8_rpb4_batch(
+        const uint8_t * __restrict__ pkt,
         const int8_t * __restrict__ aq,
         const float * __restrict__ as,
         const int8_t * __restrict__ qv,
         const __half * __restrict__ qs,
         float * __restrict__ dst,
-        int K, int N) {
+        int K, int N_loc, int dst_stride, int dst_off) {
+    bool any_alive = false;
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        if (*(const float *)(pkt + (size_t) t * NC_ENG_PKT_BYTES) > 0.0f) any_alive = true;
+    }
+    if (!any_alive) return;
     const int tid = threadIdx.x, wave = tid >> 6, lane = tid & 63;
     const int r = blockIdx.x * 4 + wave;
-    if (r >= N) return;
+    if (r >= N_loc) return;
     const int n16 = K >> 4, nblk = K >> 5;
     const int4 * w4 = (const int4 *) (qv + (size_t) r * K);
     const __half * qsr = qs + (size_t) r * nblk;
@@ -109,31 +136,88 @@ __global__ __launch_bounds__(256, 8) void k_nc_engram_gemv_q8_rpb4_batch(
     #pragma unroll
     for (int t = 0; t < NT; ++t) {
         const float v = nc_wsum64(sum[t]);
-        if (lane == 0) dst[(size_t) t * N + r] = v;
+        if (lane == 0) dst[(size_t) t * dst_stride + dst_off + r] = v;
     }
 }
 
-// Layer-1 Engram contrastive gate + residual injection into streams[m][3][D].
-// Matches NemoSand llama.cpp math bit-for-bit:
-//   dot  = sum_d( rmsnorm(x_s) * rmsnorm(key_s) * w_gate[s] ) / sqrt(D)
-//   gate = sigmoid( sqrt(max(|dot|, 1e-6)) * (dot < 0 ? -1 : 1) )
-//   if (tau > 0) gate = clamp(gate - tau, 0, 1)
-//   gate *= smask[s] * keep[row] * alpha
-//   streams[row*3 + s][d] += val[row][d] * gate
-// When smask2_only == true, kv holds only [m, 6144] = {key[stream 2], val} (2x less GEMV/GEMM!).
+// 2-Hop Contention-Free TP4 P2P All-Gather (c^1 then c^3) of uncached FP32 eng_kv_ag[NT][4 * N_loc] (bit-exact!).
+// Grid: <<<1, 256>>>
+template <int NT>
+__global__ __launch_bounds__(256) void k_nc_engram_p2p_ag_tp4(
+        const uint8_t * __restrict__ pkt,
+        float * __restrict__ my_ag,
+        float * __restrict__ peer1_ag,
+        float * __restrict__ peer2_ag,
+        uint32_t * __restrict__ my_f0, uint32_t * __restrict__ my_f1,
+        uint32_t * __restrict__ p1_f0, uint32_t * __restrict__ p2_f1,
+        const uint32_t * __restrict__ base_d, uint32_t seq_off,
+        int rank, int N_loc) {
+    const int tid = threadIdx.x;
+    const uint32_t seq = (base_d ? *base_d : 0u) + seq_off;
+    bool any_alive = false;
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        if (*(const float *)(pkt + (size_t) t * NC_ENG_PKT_BYTES) > 0.0f) any_alive = true;
+    }
+    const int n4 = N_loc >> 2;
+    float4 * my4 = (float4 *) my_ag;
+    float4 * p14 = (float4 *) peer1_ag;
+    float4 * p24 = (float4 *) peer2_ag;
+
+    if (any_alive) {
+        const int tot1 = NT * n4;
+        for (int i = tid; i < tot1; i += 256) {
+            const int t = (NT == 1) ? 0 : (i / n4);
+            const int c4 = (NT == 1) ? i : (i % n4);
+            const size_t off = (size_t) (t * 4 + rank) * n4 + c4;
+            p14[off] = my4[off];
+        }
+        __threadfence_system();
+    }
+    __syncthreads();
+    if (tid == 0) {
+        __hip_atomic_store(p1_f0, seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        while (__hip_atomic_load(my_f0, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < seq)
+            __builtin_amdgcn_s_sleep(0);
+    }
+    __syncthreads();
+    if (any_alive) {
+        __builtin_amdgcn_buffer_wbinvl1();
+        const int s_pair = rank & ~1;
+        const int pair4 = 2 * n4;
+        const int tot2 = NT * pair4;
+        for (int i = tid; i < tot2; i += 256) {
+            const int t = (NT == 1) ? 0 : (i / pair4);
+            const int c4 = (NT == 1) ? i : (i % pair4);
+            const size_t off = (size_t) (t * 4 + s_pair) * n4 + c4;
+            p24[off] = my4[off];
+        }
+        __threadfence_system();
+    }
+    __syncthreads();
+    if (tid == 0) {
+        __hip_atomic_store(p2_f1, seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        while (__hip_atomic_load(my_f1, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < seq)
+            __builtin_amdgcn_s_sleep(0);
+    }
+    __syncthreads();
+    if (any_alive) __builtin_amdgcn_buffer_wbinvl1();
+}
+
+// Layer-1 Engram contrastive gate + residual injection into streams[m][3][D] (Prefill path).
 // Grid: <<<m, 256>>>
 __global__ void __launch_bounds__(256) k_nc_engram_gate_apply(
         float * __restrict__ streams,
         const float * __restrict__ kv,
         const float * __restrict__ w_gate,
-        const float * __restrict__ keep,
+        const uint8_t * __restrict__ pkt,
         float alpha, float tau,
         float sm0, float sm1, float sm2,
         float rms_eps, int D, int m, bool smask2_only) {
     __shared__ float sm_x[4], sm_k[4], sm_d[4];
     const int row = blockIdx.x;
     if (row >= m) return;
-    const float kp = keep[row];
+    const float kp = *(const float *)(pkt + (size_t) row * NC_ENG_PKT_BYTES);
     if (kp <= 0.0f || alpha == 0.0f) return;
     const int tid = threadIdx.x, wave = tid >> 6, lane = tid & 63;
     const int D4 = D >> 2;
@@ -177,6 +261,151 @@ __global__ void __launch_bounds__(256) k_nc_engram_gate_apply(
             }
         }
         __syncthreads();
+    }
+}
+
+// Fused Layer-1 Engram gate + dual/single HC read + RMSNorm + per-32 Q8_0 quant (Decode / MTP Verify / Batch Decode).
+// Eliminates 3 separate kernel launches & 3 full HBM2 round-trips while keeping 100.000% bit-exact IEEE-754 order!
+// Grid: <<<m, 256>>>
+__global__ void __launch_bounds__(256) k_nc_engram_gate_hc_q8(
+        float * __restrict__ streams,
+        const float * __restrict__ kv,
+        const float * __restrict__ w_gate,
+        const uint8_t * __restrict__ pkt,
+        float alpha, float tau,
+        float sm0, float sm1, float sm2,
+        float rms_eps, int D, int m, bool smask2_only,
+        const float * __restrict__ hc_w0, const float * __restrict__ nw0,
+        float * __restrict__ out0, int8_t * __restrict__ aq0, float * __restrict__ as0,
+        const float * __restrict__ hc_w1, const float * __restrict__ nw1,
+        float * __restrict__ out1, int8_t * __restrict__ aq1, float * __restrict__ as1) {
+    __shared__ float sm_x[4], sm_k[4], sm_d[4];
+    const int row = blockIdx.x;
+    if (row >= m) return;
+    const int tid = threadIdx.x, wave = tid >> 6, lane = tid & 63;
+    const int D4 = D >> 2;
+    const float kp = *(const float *)(pkt + (size_t) row * NC_ENG_PKT_BYTES);
+    if (kp > 0.0f && alpha != 0.0f) {
+        const float smask[3] = { sm0, sm1, sm2 };
+        const size_t kv_stride = smask2_only ? (size_t) (2 * D) : (size_t) (4 * D);
+        const float * kv_row = kv + (size_t) row * kv_stride;
+        const float4 * val4 = (const float4 *) (kv_row + (smask2_only ? (size_t) D : (size_t) (3 * D)));
+        const float inv_sqrt_d = rsqrtf((float) D);
+        for (int s = 0; s < 3; ++s) {
+            if (smask[s] == 0.0f) continue;
+            float4 * x4 = (float4 *) (streams + (size_t) (row * 3 + s) * D);
+            const float4 * k4 = (const float4 *) (kv_row + (smask2_only ? (size_t) 0 : (size_t) s * D));
+            const float4 * g4 = (const float4 *) (w_gate + (size_t) s * D);
+            float sx = 0.0f, sk = 0.0f, sd = 0.0f;
+            for (int d = tid; d < D4; d += 256) {
+                const float4 xv = x4[d], kvv = k4[d], gv = g4[d];
+                sx += xv.x*xv.x + xv.y*xv.y + xv.z*xv.z + xv.w*xv.w;
+                sk += kvv.x*kvv.x + kvv.y*kvv.y + kvv.z*kvv.z + kvv.w*kvv.w;
+                sd += xv.x*kvv.x*gv.x + xv.y*kvv.y*gv.y + xv.z*kvv.z*gv.z + xv.w*kvv.w*gv.w;
+            }
+            sx = nc_wsum64(sx); sk = nc_wsum64(sk); sd = nc_wsum64(sd);
+            if (lane == 0) { sm_x[wave] = sx; sm_k[wave] = sk; sm_d[wave] = sd; }
+            __syncthreads();
+            const float inv_x = rsqrtf((sm_x[0] + sm_x[1] + sm_x[2] + sm_x[3]) / (float) D + rms_eps);
+            const float inv_k = rsqrtf((sm_k[0] + sm_k[1] + sm_k[2] + sm_k[3]) / (float) D + rms_eps);
+            const float dot = (sm_d[0] + sm_d[1] + sm_d[2] + sm_d[3]) * inv_x * inv_k * inv_sqrt_d;
+            const float mag = sqrtf(fmaxf(fabsf(dot), 1e-6f));
+            const float sgn = (dot < 0.0f) ? -1.0f : 1.0f;
+            float gate = 1.0f / (1.0f + __expf(-(mag * sgn)));
+            if (tau > 0.0f) gate = fminf(1.0f, fmaxf(0.0f, gate - tau));
+            gate *= smask[s] * kp * alpha;
+            if (gate != 0.0f) {
+                for (int d = tid; d < D4; d += 256) {
+                    float4 xv = x4[d]; const float4 vv = val4[d];
+                    xv.x = __builtin_fmaf(vv.x, gate, xv.x);
+                    xv.y = __builtin_fmaf(vv.y, gate, xv.y);
+                    xv.z = __builtin_fmaf(vv.z, gate, xv.z);
+                    xv.w = __builtin_fmaf(vv.w, gate, xv.w);
+                    x4[d] = xv;
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    const float a0 = hc_w0[0], a1 = hc_w0[1], a2 = hc_w0[2];
+    const float b0 = hc_w1 ? hc_w1[0] : 0.0f, b1 = hc_w1 ? hc_w1[1] : 0.0f, b2 = hc_w1 ? hc_w1[2] : 0.0f;
+    const float4 * s0 = (const float4 *) (streams + (size_t) (row * 3 + 0) * D);
+    const float4 * s1 = (const float4 *) (streams + (size_t) (row * 3 + 1) * D);
+    const float4 * s2 = (const float4 *) (streams + (size_t) (row * 3 + 2) * D);
+    const float4 * n0 = (const float4 *) nw0;
+    const float4 * n1 = hc_w1 ? (const float4 *) nw1 : nullptr;
+    float4 * d0 = out0 ? (float4 *) (out0 + (size_t) row * D) : nullptr;
+    float4 * d1 = (hc_w1 && out1) ? (float4 *) (out1 + (size_t) row * D) : nullptr;
+    const int nblk = D >> 5;
+
+    float4 r_v0[3], r_v1[3];
+    float ss0 = 0.0f, ss1 = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < 3; ++j) {
+        const int d = tid + j * 256;
+        if (d < D4) {
+            const float4 x0 = s0[d], x1 = s1[d], x2 = s2[d];
+            const float4 v0 = make_float4(a0*x0.x + a1*x1.x + a2*x2.x, a0*x0.y + a1*x1.y + a2*x2.y,
+                                          a0*x0.z + a1*x1.z + a2*x2.z, a0*x0.w + a1*x1.w + a2*x2.w);
+            r_v0[j] = v0;
+            ss0 += v0.x*v0.x + v0.y*v0.y + v0.z*v0.z + v0.w*v0.w;
+            if (hc_w1) {
+                const float4 v1 = make_float4(b0*x0.x + b1*x1.x + b2*x2.x, b0*x0.y + b1*x1.y + b2*x2.y,
+                                              b0*x0.z + b1*x1.z + b2*x2.z, b0*x0.w + b1*x1.w + b2*x2.w);
+                r_v1[j] = v1;
+                ss1 += v1.x*v1.x + v1.y*v1.y + v1.z*v1.z + v1.w*v1.w;
+            }
+        }
+    }
+    ss0 = nc_wsum64(ss0);
+    if (hc_w1) ss1 = nc_wsum64(ss1);
+    if (lane == 0) { sm_x[wave] = ss0; if (hc_w1) sm_k[wave] = ss1; }
+    __syncthreads();
+    const float inv0 = rsqrtf((sm_x[0] + sm_x[1] + sm_x[2] + sm_x[3]) / (float) D + rms_eps);
+    const float inv1 = hc_w1 ? rsqrtf((sm_k[0] + sm_k[1] + sm_k[2] + sm_k[3]) / (float) D + rms_eps) : 0.0f;
+
+    #pragma unroll
+    for (int j = 0; j < 3; ++j) {
+        const int d = tid + j * 256;
+        float4 v0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (d < D4) {
+            v0 = r_v0[j]; const float4 g0 = n0[d];
+            v0.x *= inv0 * g0.x; v0.y *= inv0 * g0.y; v0.z *= inv0 * g0.z; v0.w *= inv0 * g0.w;
+            if (d0) d0[d] = v0;
+        }
+        if (aq0) {
+            float am = fmaxf(fmaxf(fabsf(v0.x), fabsf(v0.y)), fmaxf(fabsf(v0.z), fabsf(v0.w)));
+            am = fmaxf(am, __shfl_xor(am, 1, 64));
+            am = fmaxf(am, __shfl_xor(am, 2, 64));
+            am = fmaxf(am, __shfl_xor(am, 4, 64));
+            if (d < D4) {
+                const float sc = am / 127.0f;
+                const float id = am > 0.0f ? (127.0f / am) : 0.0f;
+                ((uint32_t *)(aq0 + (size_t) row * D))[d] = nc_eng_pack4_i8(v0, id);
+                if ((lane & 7) == 0) as0[(size_t) row * nblk + (d >> 3)] = sc;
+            }
+        }
+        if (hc_w1) {
+            float4 v1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (d < D4) {
+                v1 = r_v1[j]; const float4 g1 = n1[d];
+                v1.x *= inv1 * g1.x; v1.y *= inv1 * g1.y; v1.z *= inv1 * g1.z; v1.w *= inv1 * g1.w;
+                if (d1) d1[d] = v1;
+            }
+            if (aq1) {
+                float am = fmaxf(fmaxf(fabsf(v1.x), fabsf(v1.y)), fmaxf(fabsf(v1.z), fabsf(v1.w)));
+                am = fmaxf(am, __shfl_xor(am, 1, 64));
+                am = fmaxf(am, __shfl_xor(am, 2, 64));
+                am = fmaxf(am, __shfl_xor(am, 4, 64));
+                if (d < D4) {
+                    const float sc = am / 127.0f;
+                    const float id = am > 0.0f ? (127.0f / am) : 0.0f;
+                    ((uint32_t *)(aq1 + (size_t) row * D))[d] = nc_eng_pack4_i8(v1, id);
+                    if ((lane & 7) == 0) as1[(size_t) row * nblk + (d >> 3)] = sc;
+                }
+            }
+        }
     }
 }
 
@@ -326,21 +555,22 @@ struct nc_ds41_bpe {
     static bool is_ascii_ws(unsigned char c)     { return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f'; }
     static bool is_ascii_ps(unsigned char c)     { return c >= 0x21 && c <= 0x7E && !is_ascii_letter(c) && !is_ascii_digit(c); }
 
-    static void push_byte_encoded(std::vector<std::string> & chunks, const std::string & s, size_t a, size_t b) {
+    static void push_byte_encoded(std::vector<std::string> & chunks, size_t & n_chunks, const std::string & s, size_t a, size_t b) {
         if (a >= b) return;
         static const std::vector<std::string> lut = []() {
             std::vector<std::string> v(256);
             for (int i = 0; i < 256; ++i) v[i] = unicode_byte_to_utf8((uint8_t) i);
             return v;
         }();
-        std::string out;
-        out.reserve((b - a) * 2);
+        if (n_chunks == chunks.size()) chunks.emplace_back();
+        std::string & out = chunks[n_chunks++];
+        out.clear();
+        if (out.capacity() < (b - a) * 2) out.reserve((b - a) * 2);
         for (size_t i = a; i < b; ++i) out.append(lut[(unsigned char) s[i]]);
-        chunks.push_back(std::move(out));
     }
 
-    static bool split_ds41_ascii(const std::string & s, std::vector<std::string> & chunks) {
-        chunks.clear();
+    static bool split_ds41_ascii(const std::string & s, std::vector<std::string> & chunks, size_t & n_chunks) {
+        n_chunks = 0;
         const size_t n = s.size();
         for (size_t i = 0; i < n; ++i) if ((unsigned char) s[i] >= 0x80) return false;
 
@@ -353,7 +583,7 @@ struct nc_ds41_bpe {
                 if (is_ascii_ps(c) && i + 1 < b && is_ascii_letter((unsigned char) s[i + 1])) {
                     size_t j = i + 2;
                     while (j < b && is_ascii_letter((unsigned char) s[j])) ++j;
-                    push_byte_encoded(chunks, s, i, j);
+                    push_byte_encoded(chunks, n_chunks, s, i, j);
                     i = j;
                     continue;
                 }
@@ -361,14 +591,14 @@ struct nc_ds41_bpe {
                 if (is_ascii_letter(c)) {
                     size_t j = i + 1;
                     while (j < b && is_ascii_letter((unsigned char) s[j])) ++j;
-                    push_byte_encoded(chunks, s, i, j);
+                    push_byte_encoded(chunks, n_chunks, s, i, j);
                     i = j;
                     continue;
                 }
                 if (c != '\r' && c != '\n' && !is_ascii_ps(c) && i + 1 < b && is_ascii_letter((unsigned char) s[i + 1])) {
                     size_t j = i + 2;
                     while (j < b && is_ascii_letter((unsigned char) s[j])) ++j;
-                    push_byte_encoded(chunks, s, i, j);
+                    push_byte_encoded(chunks, n_chunks, s, i, j);
                     i = j;
                     continue;
                 }
@@ -377,7 +607,7 @@ struct nc_ds41_bpe {
                     size_t j = (c == ' ') ? (i + 2) : (i + 1);
                     while (j < b && is_ascii_ps((unsigned char) s[j])) ++j;
                     while (j < b && (s[j] == '\r' || s[j] == '\n')) ++j;
-                    push_byte_encoded(chunks, s, i, j);
+                    push_byte_encoded(chunks, n_chunks, s, i, j);
                     i = j;
                     continue;
                 }
@@ -390,23 +620,23 @@ struct nc_ds41_bpe {
                         ++j;
                     }
                     if (last_nl != b) {
-                        push_byte_encoded(chunks, s, i, last_nl);
+                        push_byte_encoded(chunks, n_chunks, s, i, last_nl);
                         i = last_nl;
                         continue;
                     }
                     // Branch 5: \s+(?!\S)  (if whitespace run followed by non-ws, leave 1 ws for next token)
                     if (j < b && (j - i) > 1) {
-                        push_byte_encoded(chunks, s, i, j - 1);
+                        push_byte_encoded(chunks, n_chunks, s, i, j - 1);
                         i = j - 1;
                         continue;
                     }
                     // Branch 6: \s+
-                    push_byte_encoded(chunks, s, i, j);
+                    push_byte_encoded(chunks, n_chunks, s, i, j);
                     i = j;
                     continue;
                 }
                 // Fallback: single byte (shouldn't happen for ASCII)
-                push_byte_encoded(chunks, s, i, i + 1);
+                push_byte_encoded(chunks, n_chunks, s, i, i + 1);
                 ++i;
             }
         };
@@ -416,7 +646,7 @@ struct nc_ds41_bpe {
             if (is_ascii_digit((unsigned char) s[pos])) {
                 size_t j = pos;
                 while (j < n && (j - pos) < 3 && is_ascii_digit((unsigned char) s[j])) ++j;
-                push_byte_encoded(chunks, s, pos, j);
+                push_byte_encoded(chunks, n_chunks, s, pos, j);
                 pos = j;
             } else {
                 size_t j = pos;
@@ -428,19 +658,22 @@ struct nc_ds41_bpe {
         return true;
     }
 
-    // Encode a UTF-8 string into DeepSeek-V4.1 BPE token IDs (thread-safe when cache is thread-local).
+    // Encode a UTF-8 string into DeepSeek-V4.1 BPE token IDs (zero-alloc when scratch vectors are reused).
     void encode(const std::string & utf8, std::vector<int32_t> & out,
+                std::vector<std::string> & chunks_buf,
                 std::vector<std::string> & syms, std::vector<int32_t> & ids,
                 std::vector<int32_t> & tmp_ids,
                 std::unordered_map<std::string, std::vector<int32_t>> * cache = nullptr) const {
         out.clear();
         if (!loaded || utf8.empty()) return;
-        std::vector<std::string> chunks;
-        if (!split_ds41_ascii(utf8, chunks)) {
-            chunks = unicode_regex_split(utf8, pre_re, /*byte_encode=*/true);
+        size_t n_chunks = 0;
+        if (!split_ds41_ascii(utf8, chunks_buf, n_chunks)) {
+            chunks_buf = unicode_regex_split(utf8, pre_re, /*byte_encode=*/true);
+            n_chunks = chunks_buf.size();
         }
         auto * use_map = cache ? cache : &chunk_cache;
-        for (const auto & w : chunks) {
+        for (size_t ci = 0; ci < n_chunks; ++ci) {
+            const auto & w = chunks_buf[ci];
             if (w.empty()) continue;
             auto direct = vocab.find(w);
             if (direct != vocab.end()) {
@@ -454,7 +687,6 @@ struct nc_ds41_bpe {
                     continue;
                 }
             }
-            // Split w into UTF-8 codepoints (each GPT-2 byte-encoded char is 1 codepoint)
             syms.clear();
             ids.clear();
             for (size_t i = 0; i < w.size(); ) {
@@ -497,9 +729,9 @@ struct nc_ds41_bpe {
     }
 
     void encode(const std::string & utf8, std::vector<int32_t> & out) const {
-        std::vector<std::string> syms;
+        std::vector<std::string> chunks_buf, syms;
         std::vector<int32_t> ids, tmp_ids;
-        encode(utf8, out, syms, ids, tmp_ids, &chunk_cache);
+        encode(utf8, out, chunks_buf, syms, ids, tmp_ids, &chunk_cache);
     }
 };
 
@@ -529,6 +761,7 @@ struct nc_engram_host {
 
     // Read-only mmap of DeepSeek-V4.1-Flash-1214-engram-Q8_0.gguf_file
     int fd = -1;
+    int pidfd = -1;
     uint8_t * mmap_ptr = nullptr;
     size_t mmap_len = 0;
 
@@ -539,9 +772,65 @@ struct nc_engram_host {
     // Causal token history for active sequence
     std::vector<int32_t> hist;
 
+    // Persistent zero-allocation worker scratch + persistent 8-worker prefill pool
+    static constexpr int MAX_WORKERS = 8;
+    struct worker_scratch {
+        std::string utf8;
+        std::vector<std::string> chunks;
+        std::vector<std::string> syms;
+        std::vector<int32_t> ds_ids;
+        std::vector<int32_t> ids;
+        std::vector<int32_t> tmp_ids;
+        std::vector<int32_t> rids;
+        std::vector<uint8_t> dead;
+        std::vector<uintptr_t> pages;
+        std::vector<struct iovec> iov;
+        std::unordered_map<std::string, std::vector<int32_t>> bpe_cache;
+        bool inited = false;
+
+        void ensure_init() {
+            if (inited) return;
+            utf8.reserve(512);
+            chunks.reserve(64);
+            syms.reserve(64);
+            ds_ids.reserve(128);
+            ids.reserve(64);
+            tmp_ids.reserve(64);
+            pages.reserve(16384);
+            iov.reserve(16384);
+            bpe_cache.reserve(16384);
+            inited = true;
+        }
+    };
+    worker_scratch sc[MAX_WORKERS];
+    std::vector<std::thread> workers;
+    std::mutex pool_mtx;
+    std::condition_variable cv_go, cv_done;
+    uint64_t job_gen = 0;
+    int job_p0 = 0, job_b0 = 0, job_b1 = 0, job_chunk = 0;
+    bool job_skip_dec = false;
+    uint8_t * job_dst_pkt = nullptr;
+    int active_bg = 0;
+    int done_bg = 0;
+    bool stop_pool = false;
+
     ~nc_engram_host() { close_mmap(); }
 
+    void stop_workers() {
+        {
+            std::lock_guard<std::mutex> lk(pool_mtx);
+            stop_pool = true;
+            ++job_gen;
+        }
+        cv_go.notify_all();
+        for (auto & th : workers) if (th.joinable()) th.join();
+        workers.clear();
+        stop_pool = false;
+    }
+
     void close_mmap() {
+        stop_workers();
+        if (pidfd >= 0) { ::close(pidfd); pidfd = -1; }
         if (mmap_ptr && mmap_ptr != MAP_FAILED) { munmap(mmap_ptr, mmap_len); mmap_ptr = nullptr; }
         if (fd >= 0) { close(fd); fd = -1; }
         mmap_len = 0;
@@ -724,6 +1013,10 @@ struct nc_engram_host {
         }
         // Disable sequential read-ahead on random 4 KB Engram lookups (avoids 32x USB read amplification!)
         ::madvise(mmap_ptr, mmap_len, MADV_RANDOM);
+#ifdef SYS_pidfd_open
+        pidfd = (int) ::syscall(SYS_pidfd_open, ::getpid(), 0);
+#endif
+        sc[0].ensure_init();
         enabled = true;
         fprintf(stderr, "nemochonk: NemoSand Engram ENABLED (slot0 L1 | alpha=%.2f tau=%.3f smask=%.1f,%.1f,%.1f%s%s | %.1f GB mmap)\n",
                 alpha, tau, smask[0], smask[1], smask[2],
@@ -803,11 +1096,182 @@ struct nc_engram_host {
         for (int i = 0; i < n_cached; ++i) hist[i] = (int32_t) (uint32_t) pkeys[i];
     }
 
-    // Prepare raw Q8_0 Engram rows [m, 6528 B] + keep[m] for tokens[0..m-1] at positions p0..p0+m-1.
+    void batch_willneed(std::vector<uintptr_t> & pages, std::vector<struct iovec> & iov_buf) const {
+        if (pages.empty()) return;
+        std::sort(pages.begin(), pages.end());
+        pages.erase(std::unique(pages.begin(), pages.end()), pages.end());
+        iov_buf.clear();
+        uintptr_t run_start = pages[0];
+        size_t run_len = 4096ULL;
+        for (size_t i = 1; i < pages.size(); ++i) {
+            if (pages[i] == run_start + run_len) {
+                run_len += 4096ULL;
+            } else {
+                iov_buf.push_back({ (void *) run_start, run_len });
+                run_start = pages[i];
+                run_len = 4096ULL;
+            }
+        }
+        iov_buf.push_back({ (void *) run_start, run_len });
+#ifdef SYS_process_madvise
+        if (pidfd >= 0) {
+            size_t idx = 0;
+            bool ok = true;
+            while (idx < iov_buf.size()) {
+                const size_t cnt = std::min<size_t>(1024, iov_buf.size() - idx);
+                const ssize_t rc = ::syscall(SYS_process_madvise, pidfd, iov_buf.data() + idx, cnt, MADV_WILLNEED, 0u);
+                if (rc < 0) { ok = false; break; }
+                idx += cnt;
+            }
+            if (ok) return;
+        }
+#endif
+        for (const auto & v : iov_buf) {
+            ::madvise(v.iov_base, v.iov_len, MADV_WILLNEED);
+        }
+    }
+
+    void work_slice(int p0, int i0, int i1, bool skip_dec, uint8_t * dst_pkt, worker_scratch & ws) const {
+        if (i0 >= i1) return;
+        ws.ensure_init();
+        const int n = i1 - i0;
+        if ((int) ws.rids.size() < n * NC_ENG_N_COLS) ws.rids.resize((size_t) n * NC_ENG_N_COLS);
+        if ((int) ws.dead.size() < n) ws.dead.resize((size_t) n);
+        ws.pages.clear();
+
+        const uint8_t * base = mmap_ptr + data_offset;
+        const uintptr_t pmask = ~(uintptr_t) 4095ULL;
+
+        // Phase 1: Zero-alloc BPE + 24-head 4-gram hash (persistent per-worker word cache!)
+        for (int idx = 0; idx < n; ++idx) {
+            const int i = i0 + idx;
+            const int pos = p0 + i;
+            const int32_t tk = hist[(size_t) pos];
+            const bool dead = skip_dec || tk < 0 || (size_t) tk >= nano_ctrl.size() || nano_ctrl[(size_t) tk] != 0;
+            ws.dead[(size_t) idx] = dead ? 1 : 0;
+            *(float *)(dst_pkt + (size_t) i * NC_ENG_PKT_BYTES) = dead ? 0.0f : 1.0f;
+            if (dead) continue;
+
+            int start = std::max(0, pos - (window_tokens - 1));
+            for (int k = pos; k >= start; --k) {
+                const int32_t t = hist[(size_t) k];
+                if (t < 0 || (size_t) t >= nano_ctrl.size() || nano_ctrl[(size_t) t] != 0) {
+                    start = k + 1;
+                    break;
+                }
+            }
+            ws.utf8.clear();
+            for (int k = start; k <= pos; ++k) ws.utf8.append(nano_pieces[(size_t) hist[(size_t) k]]);
+            ds_bpe.encode(ws.utf8, ws.ds_ids, ws.chunks, ws.syms, ws.ids, ws.tmp_ids, &ws.bpe_cache);
+            int32_t * r = ws.rids.data() + (size_t) idx * NC_ENG_N_COLS;
+            hash_slot0(ws.ds_ids, false, r);
+            for (int c = 0; c < NC_ENG_N_COLS; ++c) {
+                const int32_t rid = r[c];
+                if (rid >= 0 && (uint64_t) rid < engram_ne1) {
+                    const uint8_t * ptr = base + (uint64_t) rid * (uint64_t) NC_ENG_ROW_BYTES;
+                    const uintptr_t pa = ((uintptr_t) ptr) & pmask;
+                    const uintptr_t pe = ((uintptr_t) (ptr + NC_ENG_ROW_BYTES - 1)) & pmask;
+                    ws.pages.push_back(pa);
+                    if (pe != pa) ws.pages.push_back(pe);
+                }
+            }
+        }
+
+        // Phase 2: Sorted, deduplicated, coalesced vector MADV_WILLNEED (1 syscall for decode, ~10/worker for 4K prefill!)
+        batch_willneed(ws.pages, ws.iov);
+
+        // Phase 3: Zero-dequant raw Q8_0 memcpy into 16B-aligned unified pinned packet
+        for (int idx = 0; idx < n; ++idx) {
+            if (ws.dead[(size_t) idx]) continue;
+            const int i = i0 + idx;
+            uint8_t * dst_tok = dst_pkt + (size_t) i * NC_ENG_PKT_BYTES + NC_ENG_PKT_RAW_OFF;
+            const int32_t * r = ws.rids.data() + (size_t) idx * NC_ENG_N_COLS;
+            for (int c = 0; c < NC_ENG_N_COLS; ++c) {
+                const int32_t rid = r[c];
+                uint8_t * dst_col = dst_tok + (size_t) c * NC_ENG_ROW_BYTES;
+                if (rid >= 0 && (uint64_t) rid < engram_ne1) {
+                    memcpy(dst_col, base + (uint64_t) rid * (uint64_t) NC_ENG_ROW_BYTES, NC_ENG_ROW_BYTES);
+                } else {
+                    memset(dst_col, 0, NC_ENG_ROW_BYTES);
+                }
+            }
+        }
+    }
+
+    void ensure_workers(int n_thr) {
+        const int need_bg = n_thr - 1;
+        if ((int) workers.size() >= need_bg) return;
+        for (int t = (int) workers.size() + 1; t <= need_bg; ++t) {
+            workers.emplace_back([this, t]() {
+                sc[t].ensure_init();
+                uint64_t seen = 0;
+                while (true) {
+                    int p0_l = 0, i0_l = 0, i1_l = 0;
+                    bool skip_l = false, active = false;
+                    uint8_t * dst_l = nullptr;
+                    {
+                        std::unique_lock<std::mutex> lk(pool_mtx);
+                        cv_go.wait(lk, [&]() { return job_gen != seen; });
+                        seen = job_gen;
+                        if (stop_pool) return;
+                        if (t <= active_bg) {
+                            active = true;
+                            p0_l = job_p0;
+                            i0_l = job_b0 + t * job_chunk;
+                            i1_l = std::min(job_b1, i0_l + job_chunk);
+                            skip_l = job_skip_dec;
+                            dst_l = job_dst_pkt;
+                        }
+                    }
+                    if (active) {
+                        if (i0_l < i1_l) work_slice(p0_l, i0_l, i1_l, skip_l, dst_l, sc[t]);
+                        std::unique_lock<std::mutex> lk(pool_mtx);
+                        if (++done_bg == active_bg) {
+                            lk.unlock();
+                            cv_done.notify_one();
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    void dispatch_range(int p0, int b0, int b1, bool skip_dec, uint8_t * dst_pkt, int n_thr) {
+        const int len = b1 - b0;
+        if (len <= 0) return;
+        if (n_thr <= 1 || len < 64) {
+            work_slice(p0, b0, b1, skip_dec, dst_pkt, sc[0]);
+            return;
+        }
+        ensure_workers(n_thr);
+        const int chunk = (len + n_thr - 1) / n_thr;
+        {
+            std::lock_guard<std::mutex> lk(pool_mtx);
+            job_p0 = p0;
+            job_b0 = b0;
+            job_b1 = b1;
+            job_chunk = chunk;
+            job_skip_dec = skip_dec;
+            job_dst_pkt = dst_pkt;
+            active_bg = n_thr - 1;
+            done_bg = 0;
+            ++job_gen;
+        }
+        cv_go.notify_all();
+        work_slice(p0, b0, std::min(b1, b0 + chunk), skip_dec, dst_pkt, sc[0]);
+        {
+            std::unique_lock<std::mutex> lk(pool_mtx);
+            cv_done.wait(lk, [&]() { return done_bg == active_bg; });
+        }
+    }
+
+    // Prepare unified Engram packets [m, 6544 B] for tokens[0..m-1] at positions p0..p0+m-1.
     void prepare_tokens(const int32_t * toks, int p0, int m,
-                        uint8_t * dst_q8_raw, float * dst_keep,
-                        const int32_t * irow = nullptr) {
-        if (!enabled || !mmap_ptr) return;
+                        uint8_t * dst_pkt,
+                        const int32_t * irow = nullptr,
+                        int mb0_split = 0,
+                        const std::function<void()> & on_mb0_ready = {}) {
+        if (!enabled || !mmap_ptr || m <= 0) return;
         if (p0 == 0) hist.clear();
         if ((int) hist.size() < p0 + m) hist.resize((size_t) (p0 + m), -1);
         for (int i = 0; i < m; ++i) {
@@ -818,92 +1282,17 @@ struct nc_engram_host {
         const bool skip_dec = prefill_only && (m == 1);
         static const bool prof = (getenv("QZ_NC_ENGRAM_PROF") != nullptr && atoi(getenv("QZ_NC_ENGRAM_PROF")) != 0);
         const auto tp0 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-        std::vector<int32_t> all_rids((size_t) m * NC_ENG_N_COLS, -1);
-        std::vector<uint8_t> is_dead((size_t) m, 1);
+        const int n_thr = (m >= 64) ? std::min(MAX_WORKERS, std::max(1, (int) std::thread::hardware_concurrency())) : 1;
 
-        const uint8_t * base = mmap_ptr + data_offset;
-        const uintptr_t pmask = ~(uintptr_t) 4095ULL;
-
-        auto work_range = [&](int i0, int i1, bool is_mt) {
-            std::string utf8;
-            utf8.reserve(512);
-            std::vector<int32_t> ds_ids, ids_s, tmp_s;
-            ds_ids.reserve(128);
-            std::vector<std::string> syms_s;
-            std::unordered_map<std::string, std::vector<int32_t>> local_cache;
-            if (is_mt) local_cache.reserve(4096);
-            auto * cache_ptr = is_mt ? &local_cache : &ds_bpe.chunk_cache;
-
-            // Phase 1: BPE + 24-head 4-gram hash (with per-thread chunk cache!)
-            for (int i = i0; i < i1; ++i) {
-                const int pos = p0 + i;
-                const int32_t tk = hist[(size_t) pos];
-                const bool dead = skip_dec || tk < 0 || (size_t) tk >= nano_ctrl.size() || nano_ctrl[(size_t) tk] != 0;
-                is_dead[(size_t) i] = dead ? 1 : 0;
-                dst_keep[i] = dead ? 0.0f : 1.0f;
-                if (dead) continue;
-
-                int start = std::max(0, pos - (window_tokens - 1));
-                for (int k = pos; k >= start; --k) {
-                    const int32_t t = hist[(size_t) k];
-                    if (t < 0 || (size_t) t >= nano_ctrl.size() || nano_ctrl[(size_t) t] != 0) {
-                        start = k + 1;
-                        break;
-                    }
-                }
-                utf8.clear();
-                for (int k = start; k <= pos; ++k) utf8.append(nano_pieces[(size_t) hist[(size_t) k]]);
-                ds_bpe.encode(utf8, ds_ids, syms_s, ids_s, tmp_s, cache_ptr);
-                hash_slot0(ds_ids, false, all_rids.data() + (size_t) i * NC_ENG_N_COLS);
-            }
-            // Phase 2: Batch MADV_WILLNEED for this slice (concurrent across all threads + rows!)
-            for (int i = i0; i < i1; ++i) {
-                if (is_dead[(size_t) i]) continue;
-                const int32_t * r = all_rids.data() + (size_t) i * NC_ENG_N_COLS;
-                for (int c = 0; c < NC_ENG_N_COLS; ++c) {
-                    const int32_t rid = r[c];
-                    if (rid >= 0 && (uint64_t) rid < engram_ne1) {
-                        const uint8_t * ptr = base + (uint64_t) rid * (uint64_t) NC_ENG_ROW_BYTES;
-                        uintptr_t pa = ((uintptr_t) ptr) & pmask;
-                        uintptr_t pe = ((uintptr_t) (ptr + NC_ENG_ROW_BYTES - 1)) & pmask;
-                        ::madvise((void *) pa, (pe - pa) + 4096ULL, MADV_WILLNEED);
-                    }
-                }
-            }
-            // Phase 3: Zero-dequant raw Q8_0 memcpy into pinned host buffer
-            for (int i = i0; i < i1; ++i) {
-                uint8_t * dst_tok = dst_q8_raw + (size_t) i * NC_ENG_TOK_BYTES;
-                if (is_dead[(size_t) i]) {
-                    memset(dst_tok, 0, NC_ENG_TOK_BYTES);
-                    continue;
-                }
-                const int32_t * r = all_rids.data() + (size_t) i * NC_ENG_N_COLS;
-                for (int c = 0; c < NC_ENG_N_COLS; ++c) {
-                    const int32_t rid = r[c];
-                    uint8_t * dst_col = dst_tok + (size_t) c * NC_ENG_ROW_BYTES;
-                    if (rid >= 0 && (uint64_t) rid < engram_ne1) {
-                        memcpy(dst_col, base + (uint64_t) rid * (uint64_t) NC_ENG_ROW_BYTES, NC_ENG_ROW_BYTES);
-                    } else {
-                        memset(dst_col, 0, NC_ENG_ROW_BYTES);
-                    }
-                }
-            }
-        };
-
-        const int n_thr = (m >= 64) ? std::min(8, std::max(1, (int) std::thread::hardware_concurrency())) : 1;
-        if (n_thr == 1) {
-            work_range(0, m, false);
+        if (mb0_split > 0 && mb0_split < m) {
+            dispatch_range(p0, 0, mb0_split, skip_dec, dst_pkt, n_thr);
+            if (on_mb0_ready) on_mb0_ready();
+            dispatch_range(p0, mb0_split, m, skip_dec, dst_pkt, n_thr);
         } else {
-            std::vector<std::thread> pool;
-            pool.reserve((size_t) n_thr);
-            const int chunk = (m + n_thr - 1) / n_thr;
-            for (int t = 0; t < n_thr; ++t) {
-                const int i0 = t * chunk;
-                const int i1 = std::min(m, i0 + chunk);
-                if (i0 < i1) pool.emplace_back(work_range, i0, i1, true);
-            }
-            for (auto & th : pool) th.join();
+            dispatch_range(p0, 0, m, skip_dec, dst_pkt, n_thr);
+            if (on_mb0_ready) on_mb0_ready();
         }
+
         if (prof) {
             const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
             static int cnt = 0;
