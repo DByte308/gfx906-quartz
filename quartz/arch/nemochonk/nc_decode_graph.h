@@ -1573,6 +1573,24 @@ __global__ __launch_bounds__(256) void k_nc_quant_f16_to_q4(
     if (lane == 0) q4s[blk] = __float2half_rn(d);
 }
 
+// Load-time Q8_0 -> Q4_0 (identical nibble/scale layout as k_nc_quant_f16_to_q4)
+__global__ __launch_bounds__(256) void k_nc_quant_q8_to_q4(
+        const int8_t * __restrict__ qv, const __half * __restrict__ qs,
+        uint8_t * __restrict__ q4v, __half * __restrict__ q4s, int n_blk) {
+    const int blk = blockIdx.x * 8 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (blk >= n_blk) return;
+    const float v = (float) qv[(size_t) blk * 32 + lane] * __half2float(qs[blk]);
+    const float am = nc_amax32(fabsf(v));
+    const float d = am / 7.0f;
+    const float id = am > 0.0f ? (7.0f / am) : 0.0f;
+    int q = __float2int_rn(v * id);
+    q = (q < -7 ? -7 : (q > 7 ? 7 : q)) + 8; // [1..15]
+    const int q_hi = __shfl_xor(q, 16, 32);
+    if (lane < 16) q4v[(size_t) blk * 16 + lane] = (uint8_t) (q | (q_hi << 4));
+    if (lane == 0) q4s[blk] = __float2half_rn(d);
+}
+
 __device__ __forceinline__ int32_t nc_dg_q4_dot32_i32(const int4 a0, const int4 a1, const uint4 wv, int32_t sub8) {
     const uint32_t m = 0x0F0F0F0Fu;
     int32_t d = 0;

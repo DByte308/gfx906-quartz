@@ -686,6 +686,51 @@ __global__ void __launch_bounds__(256) k_nc_gemv_f16(
 }
 
 template <bool ACC = false, bool ACT = false>
+__global__ void __launch_bounds__(256) k_nc_gemv_q8(
+        const float * __restrict__ A,
+        const int8_t * __restrict__ Wq,
+        const __half * __restrict__ Ws,
+        float * __restrict__ C,
+        int K, int N, int m, float scale = 1.0f) {
+    const int row = blockIdx.y;
+    const int n = blockIdx.x * 4 + (threadIdx.x >> 6);
+    const int lane = threadIdx.x & 63;
+    if (row >= m || n >= N) return;
+    const float * a = A + (size_t) row * K;
+    const int8_t * wq = Wq + (size_t) n * K;
+    const __half * ws = Ws + (size_t) n * (K >> 5);
+    float sum = 0.0f;
+    const int nblk = K >> 5;
+    if ((K & 31) == 0 && ((((uintptr_t) a | (uintptr_t) wq) & 3u) == 0)) {
+        const float4 * a4 = (const float4 *) a;
+        const int32_t * w4 = (const int32_t *) wq;
+        const int k4 = K >> 2;
+        for (int i = lane; i < k4; i += 64) {
+            const float d = __half2float(ws[i >> 3]);
+            const int32_t p = w4[i];
+            const float4 av = a4[i];
+            float psum = av.x * (float) (int8_t) (p & 0xFF)
+                       + av.y * (float) (int8_t) ((p >> 8) & 0xFF)
+                       + av.z * (float) (int8_t) ((p >> 16) & 0xFF)
+                       + av.w * (float) (int8_t) ((p >> 24) & 0xFF);
+            sum = __builtin_fmaf(psum, d, sum);
+        }
+    } else {
+        for (int k = lane; k < K; k += 64) {
+            const float d = __half2float(ws[k >> 5]);
+            sum = __builtin_fmaf(a[k], (float) wq[k] * d, sum);
+        }
+    }
+    (void) nblk;
+    sum = nc_wsum64(sum) * scale;
+    if constexpr (ACT) sum = nc_relu_sqr_clamp16(sum);
+    if (lane == 0) {
+        if constexpr (ACC) C[(size_t) row * N + n] += sum;
+        else               C[(size_t) row * N + n]  = sum;
+    }
+}
+
+template <bool ACC = false, bool ACT = false>
 __global__ void __launch_bounds__(256) k_nc_gemv_f16_32(
         const float * __restrict__ A,
         const __half * __restrict__ W,

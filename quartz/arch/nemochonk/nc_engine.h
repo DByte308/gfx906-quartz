@@ -30,6 +30,33 @@ static __global__ void __launch_bounds__(256) k_nc_f16_to_row_i8(
     }
 }
 
+// Per-row Q8_0 -> INT8 weight quantization (load-time, 1 block/row)
+static __global__ void __launch_bounds__(256) k_nc_q8_to_row_i8(
+        const int8_t * __restrict__ qv, const __half * __restrict__ qs,
+        int8_t * __restrict__ dst, float * __restrict__ sc, int K) {
+    __shared__ float sm[4];
+    const int r = blockIdx.x, tid = threadIdx.x, wave = tid >> 6, lane = tid & 63;
+    const int8_t * rq = qv + (size_t) r * K;
+    const __half * rs = qs + (size_t) r * (K >> 5);
+    float am = 0.0f;
+    for (int i = tid; i < K; i += 256) {
+        const float v = (float) rq[i] * __half2float(rs[i >> 5]);
+        am = fmaxf(am, fabsf(v));
+    }
+    am = nc_wmax64(am);
+    if (lane == 0) sm[wave] = am;
+    __syncthreads();
+    const float g = fmaxf(fmaxf(sm[0], sm[1]), fmaxf(sm[2], sm[3]));
+    const float id = g > 0.0f ? (127.0f / g) : 0.0f;
+    if (tid == 0) sc[r] = g / 127.0f;
+    int8_t * out = dst + (size_t) r * K;
+    for (int i = tid; i < K; i += 256) {
+        const float v = (float) rq[i] * __half2float(rs[i >> 5]);
+        int iv = __float2int_rn(v * id);
+        out[i] = (int8_t) (iv < -127 ? -127 : (iv > 127 ? 127 : iv));
+    }
+}
+
 // Per-row FP32/FP16 -> INT8 activation quantization (optional fused ReLU^2-clamp16!)
 template <bool RELU_SQR = false, typename SRC_T = float>
 static __global__ void __launch_bounds__(256) k_nc_quant_row_i8(
@@ -291,6 +318,7 @@ static __global__ void __launch_bounds__(256) k_nc_quant_q8_relu_sqr(
 // - Reads EXISTING decode Q8_0 weights (0 extra VRAM, 100% lossless per-32 Q8_0!)
 // - BM=128 (N) x BN=64 (M) x BK=64 (2 Q8_0 blocks), 8x4 tile, ds_read_b128, 100%-coalesced float4 epilogue!
 // - Requires K % 64 == 0, N % 4 == 0; supports arbitrary M!
+template <bool ACC = false>
 static __global__ void __launch_bounds__(256, 2) k_nc_pf_gemm_q8_g32(
         const int8_t * __restrict__ A, const float * __restrict__ sa, int M,
         const int8_t * __restrict__ W, const __half * __restrict__ sw, int N,
@@ -378,10 +406,22 @@ static __global__ void __launch_bounds__(256, 2) k_nc_pf_gemm_q8_g32(
         const int mm = m0 + a_off_lds + j;
         if (mm < M) {
             float * row_c = C + (size_t) mm * N + n0 + w_off_lds;
-            if (n0 + w_off_lds + 4 <= N)
-                *(float4 *) row_c = make_float4(facc[0][j], facc[1][j], facc[2][j], facc[3][j]);
-            if (n0 + w_off_lds + 36 <= N)
-                *(float4 *) (row_c + 32) = make_float4(facc[4][j], facc[5][j], facc[6][j], facc[7][j]);
+            if (n0 + w_off_lds + 4 <= N) {
+                if constexpr (ACC) {
+                    const float4 cur = *(const float4 *) row_c;
+                    *(float4 *) row_c = make_float4(cur.x + facc[0][j], cur.y + facc[1][j], cur.z + facc[2][j], cur.w + facc[3][j]);
+                } else {
+                    *(float4 *) row_c = make_float4(facc[0][j], facc[1][j], facc[2][j], facc[3][j]);
+                }
+            }
+            if (n0 + w_off_lds + 36 <= N) {
+                if constexpr (ACC) {
+                    const float4 cur = *(const float4 *) (row_c + 32);
+                    *(float4 *) (row_c + 32) = make_float4(cur.x + facc[4][j], cur.y + facc[5][j], cur.z + facc[6][j], cur.w + facc[7][j]);
+                } else {
+                    *(float4 *) (row_c + 32) = make_float4(facc[4][j], facc[5][j], facc[6][j], facc[7][j]);
+                }
+            }
         }
     }
 }
@@ -401,6 +441,8 @@ static __global__ void __launch_bounds__(256, 2) k_nc_pf_gemm_q8_g32(
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace nc {
@@ -498,6 +540,7 @@ struct nc_card {
     qz_lora::lora_pair lora_out;
     float * lora_h = nullptr;
     std::vector<void *> lora_allocs;
+    std::vector<void *> owned_bufs;
     int8_t * out_qv = nullptr;
     __half * out_qs = nullptr;
     const float * output_norm = nullptr;
@@ -621,6 +664,7 @@ struct nc_engine {
 
     hparams hp;
     nc_card C[TP];
+    void * tok_embd_bf16_host = nullptr;
     nc_engram_host engram;
     int capacity = 0;
     int kv_cap = 0;
@@ -653,25 +697,9 @@ struct nc_engine {
                 if (l.w_att_qkv) (void) qz_dfree(l.w_att_qkv);
                 if (l.w_rtr_lat) (void) qz_dfree(l.w_rtr_lat);
                 if (l.ffn_gate_inp_f16) (void) qz_dfree(l.ffn_gate_inp_f16);
-                void * q8p[] = { l.w_qkvgab_qv, l.w_qkvgab_qs, l.wo_qv, l.wo_qs,
-                                 l.wq_qv, l.wq_qs, l.wk_qv, l.wk_qs, l.wv_qv, l.wv_qs, l.ik_qv, l.ik_qs,
-                                 l.ffn_up_qv, l.ffn_up_qs, l.ffn_dn_qv, l.ffn_dn_qs,
-                                 l.lat_dn_qv, l.lat_dn_qs, l.lat_up_qv, l.lat_up_qs,
-                                 l.sh_up_qv, l.sh_up_qs, l.sh_dn_qv, l.sh_dn_qs, l.rtr_qv, l.rtr_qs,
-                                 l.w_rtr_lat_qv, l.w_rtr_lat_qs, l.idx_q_b_qv, l.idx_q_b_qs,
-                                 l.eh_proj_qv, l.eh_proj_qs,
-                                 l.w_qkvgab_r8, l.w_qkvgab_rs, l.w_att_qkv_r8, l.w_att_qkv_rs, l.wo_r8, l.wo_rs,
-                                 l.w_rtr_lat_r8, l.w_rtr_lat_rs, l.sh_up_r8, l.sh_up_rs,
-                                 l.sh_dn_r8, l.sh_dn_rs, l.ffn_up_r8, l.ffn_up_rs,
-                                 l.ffn_dn_r8, l.ffn_dn_rs, l.idx_q_b_r8, l.idx_q_b_rs,
-                                 l.lat_up_r8, l.lat_up_rs,
-                                 l.w_qkvgab_q4v, l.w_qkvgab_q4s, l.wo_q4v, l.wo_q4s,
-                                 l.sh_up_q4v, l.sh_up_q4s, l.sh_dn_q4v, l.sh_dn_q4s,
-                                 l.ffn_up_q4v, l.ffn_up_q4s, l.ffn_dn_q4v, l.ffn_dn_q4s };
-                for (void * p : q8p) if (p) (void) qz_dfree(p);
             }
-            if (K.out_qv) (void) qz_dfree(K.out_qv);
-            if (K.out_qs) (void) qz_dfree(K.out_qs);
+            for (void * p : K.owned_bufs) if (p) (void) qz_dfree(p);
+            K.owned_bufs.clear();
             for (auto * p : K.kc) if (p) (void) qz_dfree(p);
             for (auto * p : K.vc) if (p) (void) qz_dfree(p);
             for (auto * p : K.ikc) if (p) (void) qz_dfree(p);
@@ -744,6 +772,7 @@ struct nc_engine {
             if (K.st_ar)      (void) hipStreamDestroy(K.st_ar);
             if (K.st) (void) hipStreamDestroy(K.st);
         }
+        if (tok_embd_bf16_host) { (void) qz_host_free(tok_embd_bf16_host); tok_embd_bf16_host = nullptr; }
     }
 
     static bool parse_blk(const char * name, int & il, std::string & suffix) {
@@ -779,7 +808,7 @@ struct nc_engine {
         h_att_loc = hp.n_head / TP;
         h_ssm_loc = hp.ssm_n_group / TP;
         nvl = (hp.n_vocab + TP - 1) / TP;
-        capacity = (max_ctx > 0) ? max_ctx : std::min(32768, hp.n_ctx_train);
+        capacity = (max_ctx > 0) ? max_ctx : std::min(TP == 4 ? 262144 : 131072, hp.n_ctx_train);
         kv_sharded = (TP == 4 && qz_link == QZ_LINK_P2P && hp.n_head == 16 && hp.head_dim == 256 &&
                       (!getenv("QZ_NC_SP_KV") || atoi(getenv("QZ_NC_SP_KV")) != 0));
         kv_cap = kv_sharded ? ((capacity + TP - 1) / TP) : capacity;
@@ -820,8 +849,23 @@ struct nc_engine {
             }
         }
 
-        // Configure TP slicing for each card
-        auto make_slice = [this](const char * name, int card, int64_t ne1, qz_slice & sl) -> bool {
+        // Configure TP slicing for each card (Q8_0/MXFP4 col indices are 32-element blocks, BF16/F16/F32 are elements)
+        std::unordered_map<std::string, enum ggml_type> tensor_types;
+        {
+            const int64_t nt = gguf_get_n_tensors(g.ctx);
+            tensor_types.reserve((size_t) nt * 2);
+            for (int64_t ti = 0; ti < nt; ++ti)
+                tensor_types.emplace(gguf_get_tensor_name(g.ctx, ti), gguf_get_tensor_type(g.ctx, ti));
+        }
+        auto fill_cols = [&tensor_types](const char * name, int start_el, int count_el, qz_slice & sl) {
+            auto it = tensor_types.find(name);
+            const int cu = (it != tensor_types.end() && it->second == GGML_TYPE_Q8_0) ? 32 : 1;
+            const int s = start_el / cu;
+            const int n = count_el / cu;
+            sl.cols.resize(n);
+            for (int i = 0; i < n; ++i) sl.cols[i] = s + i;
+        };
+        auto make_slice = [this, &fill_cols](const char * name, int card, int64_t ne1, qz_slice & sl) -> bool {
             if (strcmp(name, "output.weight") == 0) {
                 sl.rows.resize(nvl);
                 for (int i = 0; i < nvl; ++i) {
@@ -891,8 +935,7 @@ struct nc_engine {
                     return true;
                 }
                 if (suf == "attn_output.weight") {
-                    sl.cols.resize(hl * v);
-                    for (int i = 0; i < hl * v; ++i) sl.cols[i] = card * hl * v + i;
+                    fill_cols(name, card * hl * v, hl * v, sl);
                     return true;
                 }
             } else {
@@ -904,8 +947,7 @@ struct nc_engine {
                 }
                 if (suf == "attn_output.weight") {
                     const int q_loc = h_att_loc * hp.head_dim;
-                    sl.cols.resize(q_loc);
-                    for (int i = 0; i < q_loc; ++i) sl.cols[i] = card * q_loc + i;
+                    fill_cols(name, card * q_loc, q_loc, sl);
                     return true;
                 }
             }
@@ -917,8 +959,7 @@ struct nc_engine {
             }
             if (suf == "ffn_down.weight") {
                 const int fl = hp.n_ff[il] / TP;
-                sl.cols.resize(fl);
-                for (int i = 0; i < fl; ++i) sl.cols[i] = card * fl + i;
+                fill_cols(name, card * fl, fl, sl);
                 return true;
             }
             if (suf == "ffn_up_shexp.weight") {
@@ -929,14 +970,12 @@ struct nc_engine {
             }
             if (suf == "ffn_down_shexp.weight") {
                 const int fl = hp.n_ff_exp[il] / TP;
-                sl.cols.resize(fl);
-                for (int i = 0; i < fl; ++i) sl.cols[i] = card * fl + i;
+                fill_cols(name, card * fl, fl, sl);
                 return true;
             }
             if (suf == "ffn_latent_up.weight") {
                 const int dl = hp.moe_latent / TP;
-                sl.cols.resize(dl);
-                for (int i = 0; i < dl; ++i) sl.cols[i] = card * dl + i;
+                fill_cols(name, card * dl, dl, sl);
                 return true;
             }
             if (suf == "ffn_up_exps.weight") {
@@ -960,9 +999,82 @@ struct nc_engine {
         std::vector<qz_load_target> targets;
         for (int c = 0; c < TP; ++c) {
             C[c].L.slice = make_slice;
+            C[c].L.mxfp4_raw = true;
+            qz_host_once(C[c].L, c, "token_embd.weight");
             targets.push_back({&C[c].L, C[c].dev, c});
         }
         if (!qz_load_weights(path, g, targets)) return false;
+        for (int c = 1; c < TP; ++c) qz_host_share(C[c].L, C[0].L, "token_embd.weight");
+
+        // If token_embd.weight is Q8_0, dequantize once into a shared pinned-host BF16 table (0 VRAM!).
+        if (const qz_dev_tensor * te = C[0].L.get("token_embd.weight"); te && te->type == GGML_TYPE_Q8_0) {
+            const size_t n_rows = (size_t) te->ne1;
+            const size_t n_cols = (size_t) te->ne0;
+            const size_t n_blk_row = n_cols >> 5;
+            NC_CHECK(qz_host_alloc(&tok_embd_bf16_host, n_rows * n_cols * sizeof(uint16_t)));
+            const int8_t * src_v = (const int8_t *) (te->host ? qz_host_cpu(te->vals) : nullptr);
+            const uint16_t * src_s = (const uint16_t *) (te->host ? qz_host_cpu(te->scal) : nullptr);
+            std::vector<int8_t> tmp_v;
+            std::vector<uint16_t> tmp_s;
+            if (!src_v || !src_s) {
+                tmp_v.resize(n_rows * n_cols);
+                tmp_s.resize(n_rows * n_blk_row);
+                on(0);
+                NC_CHECK(hipMemcpy(tmp_v.data(), te->vals, tmp_v.size(), hipMemcpyDeviceToHost));
+                NC_CHECK(hipMemcpy(tmp_s.data(), te->scal, tmp_s.size() * sizeof(uint16_t), hipMemcpyDeviceToHost));
+                src_v = tmp_v.data();
+                src_s = tmp_s.data();
+            }
+            uint16_t * dst_bf16 = (uint16_t *) qz_host_cpu(tok_embd_bf16_host);
+            auto fp16_to_f32 = [](uint16_t h) -> float {
+                const uint32_t s = (uint32_t)(h & 0x8000u) << 16;
+                uint32_t e = (h >> 10) & 0x1Fu;
+                uint32_t m = h & 0x03FFu;
+                uint32_t u;
+                if (e == 0) {
+                    if (m == 0) u = s;
+                    else {
+                        e = 1;
+                        while ((m & 0x0400u) == 0) { m <<= 1; --e; }
+                        m &= 0x03FFu;
+                        u = s | ((e + 112u) << 23) | (m << 13);
+                    }
+                } else if (e == 31) {
+                    u = s | 0x7F800000u | (m << 13);
+                } else {
+                    u = s | ((e + 112u) << 23) | (m << 13);
+                }
+                float f;
+                memcpy(&f, &u, sizeof(f));
+                return f;
+            };
+            const unsigned n_thr = std::max(1u, std::min(8u, std::thread::hardware_concurrency()));
+            std::vector<std::thread> ths;
+            ths.reserve(n_thr);
+            for (unsigned t = 0; t < n_thr; ++t) {
+                const size_t r0 = (n_rows * t) / n_thr;
+                const size_t r1 = (n_rows * (t + 1)) / n_thr;
+                ths.emplace_back([&, r0, r1]() {
+                    for (size_t r = r0; r < r1; ++r) {
+                        const int8_t * rv = src_v + r * n_cols;
+                        const uint16_t * rs = src_s + r * n_blk_row;
+                        uint16_t * out = dst_bf16 + r * n_cols;
+                        for (size_t b = 0; b < n_blk_row; ++b) {
+                            const float sc = fp16_to_f32(rs[b]);
+                            const int8_t * bv = rv + (b << 5);
+                            uint16_t * bo = out + (b << 5);
+                            for (int i = 0; i < 32; ++i) {
+                                const float v = (float) bv[i] * sc;
+                                uint32_t u;
+                                memcpy(&u, &v, sizeof(u));
+                                bo[i] = (uint16_t)((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+                            }
+                        }
+                    }
+                });
+            }
+            for (auto & th : ths) th.join();
+        }
 
         // Bind tensors and allocate caches & scratch
         auto get_w = [](const qz_loader & L, const std::string & name, bool req = true) -> nc_w {
@@ -991,7 +1103,9 @@ struct nc_engine {
         for (int c = 0; c < TP; ++c) {
             on(c);
             auto & K = C[c];
-            K.tok_embd     = get_w(K.L, "token_embd.weight");
+            K.tok_embd     = tok_embd_bf16_host
+                             ? nc_w{tok_embd_bf16_host, nullptr, GGML_TYPE_BF16, hp.n_embd, hp.n_vocab}
+                             : get_w(K.L, "token_embd.weight");
             K.output       = get_w(K.L, "output.weight");
             K.output_norm  = get_f(K.L, "output_norm.weight");
             K.hc_head_read = get_f(K.L, "hc_head_read.weight");
@@ -1301,119 +1415,195 @@ struct nc_engine {
                     }
                 }
             }
-            // Optional load-time Q8_0 trunk shadows for 2x decode HBM2 BW + 38.1 TOPS W8A8 prefill
-            // Default ON on TP4; default OFF on TP2 (saves ~3.4 GB/card on 2x32GB cards; opt-in via QZ_NC_Q8_TRUNK=1)
+            // Optional load-time Q8_0 trunk shadows for 2x decode HBM2 BW + 38.1 TOPS W8A8 prefill.
+            // On native Q8_0 GGUFs, Q8_0 weights are zero-copy aliased on BOTH TP=4 and TP=2 (0 extra VRAM)!
             const char * q8e = getenv("QZ_NC_Q8_TRUNK");
+            const bool is_q8_gguf = (K.output.type == GGML_TYPE_Q8_0);
             const bool use_q8_trunk = q8e ? (atoi(q8e) != 0) : (TP == 4);
             const char * w8e = getenv("QZ_NC_W8A8");
             const bool use_w8a8 = (!w8e || atoi(w8e) != 0);
             const char * q4de = getenv("QZ_NC_Q4_DEC");
             const bool use_q4_dec = (TP == 4) && (!q4de || atoi(q4de) != 0);
             if constexpr (TP == 4 || TP == 2) {
-                if (use_q8_trunk) {
-                    auto make_q8 = [&](const __half * src, int N, int K_dim, int8_t *& qv, __half *& qs) {
+                if (use_q8_trunk || is_q8_gguf) {
+                    auto alloc_owned = [&](auto *& ptr, size_t bytes, const char * tag) {
+                        NC_CHECK(qz_dmalloc(&ptr, bytes, tag));
+                        K.owned_bufs.push_back(ptr);
+                    };
+                    auto make_q8_f16 = [&](const __half * src, int N, int K_dim, int8_t *& qv, __half *& qs) {
                         if (!src || N <= 0 || K_dim <= 0 || (K_dim & 31) != 0) return;
                         const size_t n_el = (size_t) N * K_dim;
                         const int n_blk = (int) (n_el >> 5);
-                        NC_CHECK(qz_dmalloc(&qv, n_el * sizeof(int8_t), "nc q8v"));
-                        NC_CHECK(qz_dmalloc(&qs, (size_t) n_blk * sizeof(__half), "nc q8s"));
+                        alloc_owned(qv, n_el * sizeof(int8_t), "nc q8v");
+                        alloc_owned(qs, (size_t) n_blk * sizeof(__half), "nc q8s");
                         k_nc_quant_f16_to_q8<<<(n_blk + 7) / 8, 256, 0, K.st>>>(src, qv, qs, n_blk);
                     };
-                    auto make_q4 = [&](const __half * src, int N, int K_dim, uint8_t *& q4v, __half *& q4s) {
+                    auto bind_q8 = [&](const nc_w & w, int8_t *& qv, __half *& qs) {
+                        if (w.type == GGML_TYPE_Q8_0 && w.v && w.s && (w.K & 31) == 0) {
+                            qv = const_cast<int8_t *>((const int8_t *) w.v);
+                            qs = const_cast<__half *>((const __half *) w.s);
+                        } else if (use_q8_trunk && w.type == GGML_TYPE_F16) {
+                            make_q8_f16((const __half *) w.v, w.N, w.K, qv, qs);
+                        }
+                    };
+                    auto make_q4_f16 = [&](const __half * src, int N, int K_dim, uint8_t *& q4v, __half *& q4s) {
                         if (!use_q4_dec || !src || N <= 0 || K_dim <= 0 || (K_dim & 31) != 0) return;
                         const size_t n_el = (size_t) N * K_dim;
                         const int n_blk = (int) (n_el >> 5);
-                        NC_CHECK(qz_dmalloc(&q4v, (n_el >> 1) * sizeof(uint8_t), "nc q4v"));
-                        NC_CHECK(qz_dmalloc(&q4s, (size_t) n_blk * sizeof(__half), "nc q4s"));
+                        alloc_owned(q4v, (n_el >> 1) * sizeof(uint8_t), "nc q4v");
+                        alloc_owned(q4s, (size_t) n_blk * sizeof(__half), "nc q4s");
                         k_nc_quant_f16_to_q4<<<(n_blk + 7) / 8, 256, 0, K.st>>>(src, q4v, q4s, n_blk);
                     };
-                    auto make_r8 = [&](const __half * src, int N, int K_dim, int8_t *& r8, float *& rs) {
-                        if (!use_w8a8 || !src || N <= 0 || K_dim <= 0 || (K_dim & 63) != 0 || (N & 3) != 0) return;
-                        NC_CHECK(qz_dmalloc(&r8, (size_t) N * K_dim * sizeof(int8_t), "nc r8v"));
-                        NC_CHECK(qz_dmalloc(&rs, (size_t) N * sizeof(float), "nc r8s"));
+                    auto make_q4_q8 = [&](const int8_t * qv, const __half * qs, int N, int K_dim, uint8_t *& q4v, __half *& q4s) {
+                        if (!use_q4_dec || !qv || !qs || N <= 0 || K_dim <= 0 || (K_dim & 31) != 0) return;
+                        const size_t n_el = (size_t) N * K_dim;
+                        const int n_blk = (int) (n_el >> 5);
+                        alloc_owned(q4v, (n_el >> 1) * sizeof(uint8_t), "nc q4v");
+                        alloc_owned(q4s, (size_t) n_blk * sizeof(__half), "nc q4s");
+                        k_nc_quant_q8_to_q4<<<(n_blk + 7) / 8, 256, 0, K.st>>>(qv, qs, q4v, q4s, n_blk);
+                    };
+                    auto build_q4 = [&](const nc_w & w, uint8_t *& q4v, __half *& q4s) {
+                        if (w.type == GGML_TYPE_Q8_0) make_q4_q8((const int8_t *) w.v, (const __half *) w.s, w.N, w.K, q4v, q4s);
+                        else if (w.type == GGML_TYPE_F16) make_q4_f16((const __half *) w.v, w.N, w.K, q4v, q4s);
+                    };
+                    auto make_r8_f16 = [&](const __half * src, int N, int K_dim, int8_t *& r8, float *& rs) {
+                        if (!use_q8_trunk || !use_w8a8 || !src || N <= 0 || K_dim <= 0 || (K_dim & 63) != 0 || (N & 3) != 0) return;
+                        alloc_owned(r8, (size_t) N * K_dim * sizeof(int8_t), "nc r8v");
+                        alloc_owned(rs, (size_t) N * sizeof(float), "nc r8s");
                         k_nc_f16_to_row_i8<<<N, 256, 0, K.st>>>(src, r8, rs, K_dim);
                     };
-                    if (K.output.type == GGML_TYPE_F16)
-                        make_q8((const __half *) K.output.v, K.output.N, K.output.K, K.out_qv, K.out_qs);
+                    auto make_r8_q8 = [&](const int8_t * qv, const __half * qs, int N, int K_dim, int8_t *& r8, float *& rs) {
+                        if (!use_q8_trunk || !use_w8a8 || !qv || !qs || N <= 0 || K_dim <= 0 || (K_dim & 63) != 0 || (N & 3) != 0) return;
+                        alloc_owned(r8, (size_t) N * K_dim * sizeof(int8_t), "nc r8v");
+                        alloc_owned(rs, (size_t) N * sizeof(float), "nc r8s");
+                        k_nc_q8_to_row_i8<<<N, 256, 0, K.st>>>(qv, qs, r8, rs, K_dim);
+                    };
+                    auto build_r8 = [&](const nc_w & w, int8_t *& r8, float *& rs) {
+                        if (w.type == GGML_TYPE_Q8_0) make_r8_q8((const int8_t *) w.v, (const __half *) w.s, w.N, w.K, r8, rs);
+                        else if (w.type == GGML_TYPE_F16) make_r8_f16((const __half *) w.v, w.N, w.K, r8, rs);
+                    };
+                    bind_q8(K.output, K.out_qv, K.out_qs);
                     for (int il = 0; il < hp.n_layer_all; ++il) {
                         auto & l = K.ly[il];
-                        if (l.is_mtp && l.nextn_eh_proj.type == GGML_TYPE_F16)
-                            make_q8((const __half *) l.nextn_eh_proj.v, l.nextn_eh_proj.N, l.nextn_eh_proj.K, l.eh_proj_qv, l.eh_proj_qs);
-                        if (l.is_recr && l.w_qkvgab) {
+                        if (l.is_mtp) bind_q8(l.nextn_eh_proj, l.eh_proj_qv, l.eh_proj_qs);
+                        if (l.is_recr) {
                             const int n_raw = l.wq.N + l.wk.N + l.wv.N + l.wg.N + l.ssm_alpha.N + l.ssm_beta.N;
-                            make_q8(l.w_qkvgab, n_raw, D, l.w_qkvgab_qv, l.w_qkvgab_qs);
+                            const int n_pad = (n_raw + 63) & ~63;
+                            if (l.w_qkvgab) {
+                                make_q8_f16(l.w_qkvgab, n_pad, D, l.w_qkvgab_qv, l.w_qkvgab_qs);
+                                if (il < hp.n_layer) {
+                                    make_r8_f16(l.w_qkvgab, n_pad, D, l.w_qkvgab_r8, l.w_qkvgab_rs);
+                                    make_q4_f16(l.w_qkvgab, n_raw, D, l.w_qkvgab_q4v, l.w_qkvgab_q4s);
+                                }
+                            } else if (il < hp.n_layer && l.wq.type == GGML_TYPE_Q8_0 && l.wk.type == GGML_TYPE_Q8_0 &&
+                                       l.wv.type == GGML_TYPE_Q8_0 && l.wg.type == GGML_TYPE_Q8_0 &&
+                                       l.ssm_alpha.type == GGML_TYPE_Q8_0 && l.ssm_beta.type == GGML_TYPE_Q8_0) {
+                                l.n_qkvgab = n_pad;
+                                const int nb_row = D >> 5;
+                                alloc_owned(l.w_qkvgab_qv, (size_t) n_pad * D * sizeof(int8_t), "nc qkvgab q8v");
+                                alloc_owned(l.w_qkvgab_qs, (size_t) n_pad * nb_row * sizeof(__half), "nc qkvgab q8s");
+                                NC_CHECK(hipMemsetAsync(l.w_qkvgab_qv, 0, (size_t) n_pad * D * sizeof(int8_t), K.st));
+                                NC_CHECK(hipMemsetAsync(l.w_qkvgab_qs, 0, (size_t) n_pad * nb_row * sizeof(__half), K.st));
+                                size_t off_v = 0, off_s = 0;
+                                auto cp_q8 = [&](const nc_w & w) {
+                                    const size_t nv = (size_t) w.N * D;
+                                    const size_t ns = (size_t) w.N * nb_row;
+                                    NC_CHECK(hipMemcpyAsync(l.w_qkvgab_qv + off_v, w.v, nv * sizeof(int8_t), hipMemcpyDeviceToDevice, K.st));
+                                    NC_CHECK(hipMemcpyAsync(l.w_qkvgab_qs + off_s, w.s, ns * sizeof(__half), hipMemcpyDeviceToDevice, K.st));
+                                    off_v += nv; off_s += ns;
+                                };
+                                cp_q8(l.wq); cp_q8(l.wk); cp_q8(l.wv); cp_q8(l.wg); cp_q8(l.ssm_alpha); cp_q8(l.ssm_beta);
+                                if constexpr (TP == 4) {
+                                    make_r8_q8(l.w_qkvgab_qv, l.w_qkvgab_qs, n_pad, D, l.w_qkvgab_r8, l.w_qkvgab_rs);
+                                    make_q4_q8(l.w_qkvgab_qv, l.w_qkvgab_qs, n_raw, D, l.w_qkvgab_q4v, l.w_qkvgab_q4s);
+                                }
+                            }
+                            bind_q8(l.wo, l.wo_qv, l.wo_qs);
                             if (il < hp.n_layer) {
-                                make_r8(l.w_qkvgab, n_raw, D, l.w_qkvgab_r8, l.w_qkvgab_rs);
-                                make_q4(l.w_qkvgab, n_raw, D, l.w_qkvgab_q4v, l.w_qkvgab_q4s);
+                                build_r8(l.wo, l.wo_r8, l.wo_rs);
+                                build_q4(l.wo, l.wo_q4v, l.wo_q4s);
                             }
-                            if (l.wo.type == GGML_TYPE_F16) {
-                                make_q8((const __half *) l.wo.v, l.wo.N, l.wo.K, l.wo_qv, l.wo_qs);
-                                if (il < hp.n_layer) {
-                                    make_r8((const __half *) l.wo.v, l.wo.N, l.wo.K, l.wo_r8, l.wo_rs);
-                                    make_q4((const __half *) l.wo.v, l.wo.N, l.wo.K, l.wo_q4v, l.wo_q4s);
-                                }
+                        } else {
+                            if (l.w_att_qkv && l.n_att_qkv > 0 && il < hp.n_layer) {
+                                make_r8_f16(l.w_att_qkv, l.n_att_qkv, D, l.w_att_qkv_r8, l.w_att_qkv_rs);
+                            } else if (TP == 4 && use_q8_trunk && use_w8a8 && il < hp.n_layer && (D & 63) == 0 &&
+                                       l.wq.type == GGML_TYPE_Q8_0 && l.wk.type == GGML_TYPE_Q8_0 &&
+                                       l.wv.type == GGML_TYPE_Q8_0 && l.idx_k.type == GGML_TYPE_Q8_0 &&
+                                       l.idx_proj.v && l.idx_proj.type == GGML_TYPE_F32) {
+                                const int n_raw = l.wq.N + l.wk.N + l.wv.N + l.idx_k.N + l.idx_proj.N;
+                                const int n_pad = (n_raw + 63) & ~63;
+                                l.n_att_qkv = n_pad;
+                                alloc_owned(l.w_att_qkv_r8, (size_t) n_pad * D * sizeof(int8_t), "nc att_qkv r8v");
+                                alloc_owned(l.w_att_qkv_rs, (size_t) n_pad * sizeof(float), "nc att_qkv r8s");
+                                NC_CHECK(hipMemsetAsync(l.w_att_qkv_r8, 0, (size_t) n_pad * D * sizeof(int8_t), K.st));
+                                NC_CHECK(hipMemsetAsync(l.w_att_qkv_rs, 0, (size_t) n_pad * sizeof(float), K.st));
+                                int row_off = 0;
+                                auto put_q8_r8 = [&](const nc_w & w) {
+                                    k_nc_q8_to_row_i8<<<w.N, 256, 0, K.st>>>(
+                                        (const int8_t *) w.v, (const __half *) w.s,
+                                        l.w_att_qkv_r8 + (size_t) row_off * D, l.w_att_qkv_rs + row_off, D);
+                                    row_off += w.N;
+                                };
+                                put_q8_r8(l.wq); put_q8_r8(l.wk); put_q8_r8(l.wv); put_q8_r8(l.idx_k);
+                                k_nc_quant_row_i8<false, float><<<l.idx_proj.N, 256, 0, K.st>>>(
+                                    (const float *) l.idx_proj.v,
+                                    l.w_att_qkv_r8 + (size_t) row_off * D, l.w_att_qkv_rs + row_off, D);
                             }
-                        } else if (!l.is_recr) {
-                            if (l.w_att_qkv && l.n_att_qkv > 0 && il < hp.n_layer)
-                                make_r8(l.w_att_qkv, l.n_att_qkv, D, l.w_att_qkv_r8, l.w_att_qkv_rs);
-                            if (l.wq.type == GGML_TYPE_F16)    make_q8((const __half *) l.wq.v, l.wq.N, l.wq.K, l.wq_qv, l.wq_qs);
-                            if (l.wk.type == GGML_TYPE_F16)    make_q8((const __half *) l.wk.v, l.wk.N, l.wk.K, l.wk_qv, l.wk_qs);
-                            if (l.wv.type == GGML_TYPE_F16)    make_q8((const __half *) l.wv.v, l.wv.N, l.wv.K, l.wv_qv, l.wv_qs);
-                            if (l.idx_k.type == GGML_TYPE_F16) make_q8((const __half *) l.idx_k.v, l.idx_k.N, l.idx_k.K, l.ik_qv, l.ik_qs);
-                            if (l.idx_q_b.type == GGML_TYPE_F16) {
-                                make_q8((const __half *) l.idx_q_b.v, l.idx_q_b.N, l.idx_q_b.K, l.idx_q_b_qv, l.idx_q_b_qs);
-                                if (il < hp.n_layer) make_r8((const __half *) l.idx_q_b.v, l.idx_q_b.N, l.idx_q_b.K, l.idx_q_b_r8, l.idx_q_b_rs);
-                            }
-                            if (l.wo.type == GGML_TYPE_F16) {
-                                make_q8((const __half *) l.wo.v, l.wo.N, l.wo.K, l.wo_qv, l.wo_qs);
-                                if (il < hp.n_layer) {
-                                    make_r8((const __half *) l.wo.v, l.wo.N, l.wo.K, l.wo_r8, l.wo_rs);
-                                    make_q4((const __half *) l.wo.v, l.wo.N, l.wo.K, l.wo_q4v, l.wo_q4s);
-                                }
+                            bind_q8(l.wq, l.wq_qv, l.wq_qs);
+                            bind_q8(l.wk, l.wk_qv, l.wk_qs);
+                            bind_q8(l.wv, l.wv_qv, l.wv_qs);
+                            bind_q8(l.idx_k, l.ik_qv, l.ik_qs);
+                            bind_q8(l.idx_q_b, l.idx_q_b_qv, l.idx_q_b_qs);
+                            if (il < hp.n_layer) build_r8(l.idx_q_b, l.idx_q_b_r8, l.idx_q_b_rs);
+                            bind_q8(l.wo, l.wo_qv, l.wo_qs);
+                            if (il < hp.n_layer) {
+                                build_r8(l.wo, l.wo_r8, l.wo_rs);
+                                build_q4(l.wo, l.wo_q4v, l.wo_q4s);
                             }
                         }
                         if (l.has_ffn && !l.is_moe) {
-                            if (l.ffn_up.type == GGML_TYPE_F16) {
-                                make_q8((const __half *) l.ffn_up.v, l.ffn_up.N, l.ffn_up.K, l.ffn_up_qv, l.ffn_up_qs);
-                                if (il < hp.n_layer) {
-                                    make_r8((const __half *) l.ffn_up.v, l.ffn_up.N, l.ffn_up.K, l.ffn_up_r8, l.ffn_up_rs);
-                                    make_q4((const __half *) l.ffn_up.v, l.ffn_up.N, l.ffn_up.K, l.ffn_up_q4v, l.ffn_up_q4s);
-                                }
+                            bind_q8(l.ffn_up, l.ffn_up_qv, l.ffn_up_qs);
+                            if (il < hp.n_layer) {
+                                build_r8(l.ffn_up, l.ffn_up_r8, l.ffn_up_rs);
+                                build_q4(l.ffn_up, l.ffn_up_q4v, l.ffn_up_q4s);
                             }
-                            if (l.ffn_down.type == GGML_TYPE_F16) {
-                                make_q8((const __half *) l.ffn_down.v, l.ffn_down.N, l.ffn_down.K, l.ffn_dn_qv, l.ffn_dn_qs);
-                                if (il < hp.n_layer) {
-                                    make_r8((const __half *) l.ffn_down.v, l.ffn_down.N, l.ffn_down.K, l.ffn_dn_r8, l.ffn_dn_rs);
-                                    make_q4((const __half *) l.ffn_down.v, l.ffn_down.N, l.ffn_down.K, l.ffn_dn_q4v, l.ffn_dn_q4s);
-                                }
+                            bind_q8(l.ffn_down, l.ffn_dn_qv, l.ffn_dn_qs);
+                            if (il < hp.n_layer) {
+                                build_r8(l.ffn_down, l.ffn_dn_r8, l.ffn_dn_rs);
+                                build_q4(l.ffn_down, l.ffn_dn_q4v, l.ffn_dn_q4s);
                             }
                         }
                         if (l.has_ffn && l.is_moe) {
                             if (l.ffn_gate_inp_f16)
-                                make_q8(l.ffn_gate_inp_f16, hp.n_expert, D, l.rtr_qv, l.rtr_qs);
+                                make_q8_f16(l.ffn_gate_inp_f16, hp.n_expert, D, l.rtr_qv, l.rtr_qs);
+                            bind_q8(l.ffn_latent_down, l.lat_dn_qv, l.lat_dn_qs);
                             if (l.w_rtr_lat && l.n_rtr_lat > 0) {
-                                make_q8(l.w_rtr_lat, l.n_rtr_lat, D, l.w_rtr_lat_qv, l.w_rtr_lat_qs);
-                                if (il < hp.n_layer) make_r8(l.w_rtr_lat, l.n_rtr_lat, D, l.w_rtr_lat_r8, l.w_rtr_lat_rs);
+                                make_q8_f16(l.w_rtr_lat, l.n_rtr_lat, D, l.w_rtr_lat_qv, l.w_rtr_lat_qs);
+                                if (il < hp.n_layer) make_r8_f16(l.w_rtr_lat, l.n_rtr_lat, D, l.w_rtr_lat_r8, l.w_rtr_lat_rs);
+                            } else if (l.rtr_qv && l.lat_dn_qv && l.ffn_latent_down.K == D) {
+                                l.n_rtr_lat = hp.n_expert + l.ffn_latent_down.N;
+                                const int nb_row = D >> 5;
+                                alloc_owned(l.w_rtr_lat_qv, (size_t) l.n_rtr_lat * D * sizeof(int8_t), "nc rtr_lat q8v");
+                                alloc_owned(l.w_rtr_lat_qs, (size_t) l.n_rtr_lat * nb_row * sizeof(__half), "nc rtr_lat q8s");
+                                const size_t v0 = (size_t) hp.n_expert * D, v1 = (size_t) l.ffn_latent_down.N * D;
+                                const size_t s0 = (size_t) hp.n_expert * nb_row, s1 = (size_t) l.ffn_latent_down.N * nb_row;
+                                NC_CHECK(hipMemcpyAsync(l.w_rtr_lat_qv,      l.rtr_qv,    v0 * sizeof(int8_t), hipMemcpyDeviceToDevice, K.st));
+                                NC_CHECK(hipMemcpyAsync(l.w_rtr_lat_qv + v0, l.lat_dn_qv, v1 * sizeof(int8_t), hipMemcpyDeviceToDevice, K.st));
+                                NC_CHECK(hipMemcpyAsync(l.w_rtr_lat_qs,      l.rtr_qs,    s0 * sizeof(__half), hipMemcpyDeviceToDevice, K.st));
+                                NC_CHECK(hipMemcpyAsync(l.w_rtr_lat_qs + s0, l.lat_dn_qs, s1 * sizeof(__half), hipMemcpyDeviceToDevice, K.st));
+                                if (il < hp.n_layer) make_r8_q8(l.w_rtr_lat_qv, l.w_rtr_lat_qs, l.n_rtr_lat, D, l.w_rtr_lat_r8, l.w_rtr_lat_rs);
                             }
-                            if (l.ffn_latent_down.type == GGML_TYPE_F16)
-                                make_q8((const __half *) l.ffn_latent_down.v, l.ffn_latent_down.N, l.ffn_latent_down.K, l.lat_dn_qv, l.lat_dn_qs);
-                            if (l.ffn_latent_up.type == GGML_TYPE_F16) {
-                                make_q8((const __half *) l.ffn_latent_up.v, l.ffn_latent_up.N, l.ffn_latent_up.K, l.lat_up_qv, l.lat_up_qs);
-                                if (il < hp.n_layer) make_r8((const __half *) l.ffn_latent_up.v, l.ffn_latent_up.N, l.ffn_latent_up.K, l.lat_up_r8, l.lat_up_rs);
+                            bind_q8(l.ffn_latent_up, l.lat_up_qv, l.lat_up_qs);
+                            if (il < hp.n_layer) build_r8(l.ffn_latent_up, l.lat_up_r8, l.lat_up_rs);
+                            bind_q8(l.ffn_up_shexp, l.sh_up_qv, l.sh_up_qs);
+                            if (il < hp.n_layer) {
+                                build_r8(l.ffn_up_shexp, l.sh_up_r8, l.sh_up_rs);
+                                build_q4(l.ffn_up_shexp, l.sh_up_q4v, l.sh_up_q4s);
                             }
-                            if (l.ffn_up_shexp.type == GGML_TYPE_F16) {
-                                make_q8((const __half *) l.ffn_up_shexp.v, l.ffn_up_shexp.N, l.ffn_up_shexp.K, l.sh_up_qv, l.sh_up_qs);
-                                if (il < hp.n_layer) {
-                                    make_r8((const __half *) l.ffn_up_shexp.v, l.ffn_up_shexp.N, l.ffn_up_shexp.K, l.sh_up_r8, l.sh_up_rs);
-                                    make_q4((const __half *) l.ffn_up_shexp.v, l.ffn_up_shexp.N, l.ffn_up_shexp.K, l.sh_up_q4v, l.sh_up_q4s);
-                                }
-                            }
-                            if (l.ffn_down_shexp.type == GGML_TYPE_F16) {
-                                make_q8((const __half *) l.ffn_down_shexp.v, l.ffn_down_shexp.N, l.ffn_down_shexp.K, l.sh_dn_qv, l.sh_dn_qs);
-                                if (il < hp.n_layer) {
-                                    make_r8((const __half *) l.ffn_down_shexp.v, l.ffn_down_shexp.N, l.ffn_down_shexp.K, l.sh_dn_r8, l.sh_dn_rs);
-                                    make_q4((const __half *) l.ffn_down_shexp.v, l.ffn_down_shexp.N, l.ffn_down_shexp.K, l.sh_dn_q4v, l.sh_dn_q4s);
-                                }
+                            bind_q8(l.ffn_down_shexp, l.sh_dn_qv, l.sh_dn_qs);
+                            if (il < hp.n_layer) {
+                                build_r8(l.ffn_down_shexp, l.sh_dn_r8, l.sh_dn_rs);
+                                build_q4(l.ffn_down_shexp, l.sh_dn_q4v, l.sh_dn_q4s);
                             }
                         }
                     }
@@ -1693,6 +1883,7 @@ struct nc_engine {
     }
 
     // 0-extra-VRAM 22.8-TOPS Q8_0 (per-32) gfx906 prefill GEMM (fallback when QZ_NC_W8A8=0)
+    template <bool ACC = false>
     void gemm_q8_g32_pf(int c, const float * A, const int8_t * qv, const __half * qs, float * dst,
                         int m, int K_dim, int N_dim, bool reuse_a = false) {
         auto & K = C[c];
@@ -1701,13 +1892,28 @@ struct nc_engine {
             k_nc_quant_q8<<<dim3((nblk + 7) / 8, m), 256, 0, K.st>>>(A, K.pf_Ag, K.pf_sag, K_dim, m);
         }
         const dim3 grid((N_dim + 127) / 128, (m + 63) / 64);
-        k_nc_pf_gemm_q8_g32<<<grid, 256, 0, K.st>>>(K.pf_Ag, K.pf_sag, m, qv, qs, N_dim, K_dim, dst);
+        k_nc_pf_gemm_q8_g32<ACC><<<grid, 256, 0, K.st>>>(K.pf_Ag, K.pf_sag, m, qv, qs, N_dim, K_dim, dst);
     }
 
     template <bool ACC = false, bool ACT = false>
     void gemm(int c, const float * A, const nc_w & W, float * dst, int m, float scale = 1.0f, bool reuse_a = false) {
         auto & K = C[c];
-        if (W.type == GGML_TYPE_F16) {
+        if (W.type == GGML_TYPE_Q8_0) {
+            if (m >= 16 && !ACT && scale == 1.0f && (W.K & 63) == 0 && (W.N & 3) == 0) {
+                gemm_q8_g32_pf<ACC>(c, A, (const int8_t *) W.v, (const __half *) W.s, dst, m, W.K, W.N, reuse_a);
+            } else if (m == 1 && !ACT && scale == 1.0f && (W.K & 31) == 0) {
+                if (!reuse_a) {
+                    const int nblk = W.K >> 5;
+                    k_nc_quant_q8<<<(nblk + 7) / 8, 256, 0, K.st>>>(A, K.pf_Ag, K.pf_sag, W.K, 1);
+                }
+                k_nc_dec_gemv_q8_rpb4<ACC><<<(W.N + 3) / 4, 256, 0, K.st>>>(
+                    K.pf_Ag, K.pf_sag, (const int8_t *) W.v, (const __half *) W.s, dst, W.K, W.N);
+            } else {
+                const dim3 grid((W.N + 3) / 4, m);
+                k_nc_gemv_q8<ACC, ACT><<<grid, 256, 0, K.st>>>(
+                    A, (const int8_t *) W.v, (const __half *) W.s, dst, W.K, W.N, m, scale);
+            }
+        } else if (W.type == GGML_TYPE_F16) {
             if (m >= 16 && !ACT && K.rb) {
                 if (!reuse_a) {
                     const int n_a = m * W.K;
@@ -2630,15 +2836,23 @@ struct nc_engine {
             k_nc_hc_read_raw<<<m, 256, 0, K.st>>>(K.streams, K.hc_head_read, K.upd, D, m);
             // If p0 > 0, populate boundary position p0-1 using saved K.mtp_h[0] and toks[0]
             if (p0 > 0 && p0 - 1 < capacity) {
-                k_nc_mtp_eh_concat_f16<<<1, 256, 0, K.st>>>(
-                    (const uint16_t *) K.tok_embd.v, K.toks_d, K.mtp_h,
-                    ml.nextn_enorm, ml.nextn_hnorm, (__half *) K.q_buf, D, hp.rms_eps, 1, ie, ir);
-                rocblas_gemm_ex(K.rb, rocblas_operation_transpose, rocblas_operation_none,
-                                D, 1, 2 * D, &ah, ml.nextn_eh_proj.v, rocblas_datatype_f16_r, 2 * D,
-                                K.q_buf, rocblas_datatype_f16_r, 2 * D, &bh,
-                                K.c_f16, rocblas_datatype_f16_r, D, K.c_f16, rocblas_datatype_f16_r, D,
-                                rocblas_datatype_f16_r, rocblas_gemm_algo_standard, 0, 0);
-                k_nc_f16_to_f32<false><<<((D >> 2) + 255) / 256, 256, 0, K.st>>>(K.c_f16, K.mtp_x, D);
+                if (ml.nextn_eh_proj.type == GGML_TYPE_Q8_0) {
+                    k_nc_mtp_eh_concat_q8<<<1, 256, 0, K.st>>>(
+                        (const uint16_t *) K.tok_embd.v, K.toks_d, K.mtp_h,
+                        ml.nextn_enorm, ml.nextn_hnorm, K.aq_eh, K.as_eh, D, hp.rms_eps, 1, ie, ir);
+                    k_nc_dec_gemv_q8_rpb4<false><<<(D + 3) / 4, 256, 0, K.st>>>(
+                        K.aq_eh, K.as_eh, ml.eh_proj_qv, ml.eh_proj_qs, K.mtp_x, 2 * D, D);
+                } else {
+                    k_nc_mtp_eh_concat_f16<<<1, 256, 0, K.st>>>(
+                        (const uint16_t *) K.tok_embd.v, K.toks_d, K.mtp_h,
+                        ml.nextn_enorm, ml.nextn_hnorm, (__half *) K.q_buf, D, hp.rms_eps, 1, ie, ir);
+                    rocblas_gemm_ex(K.rb, rocblas_operation_transpose, rocblas_operation_none,
+                                    D, 1, 2 * D, &ah, ml.nextn_eh_proj.v, rocblas_datatype_f16_r, 2 * D,
+                                    K.q_buf, rocblas_datatype_f16_r, 2 * D, &bh,
+                                    K.c_f16, rocblas_datatype_f16_r, D, K.c_f16, rocblas_datatype_f16_r, D,
+                                    rocblas_datatype_f16_r, rocblas_gemm_algo_standard, 0, 0);
+                    k_nc_f16_to_f32<false><<<((D >> 2) + 255) / 256, 256, 0, K.st>>>(K.c_f16, K.mtp_x, D);
+                }
                 k_nc_rmsnorm<<<1, 256, 0, K.st>>>(K.mtp_x, ml.attn_norm, K.mtp_x, D, hp.rms_eps, 1);
                 gemm(c, K.mtp_x, ml.wk, K.k_buf, 1, 1.0f, false);
                 gemm(c, K.mtp_x, ml.wv, K.v_buf, 1, 1.0f, true);
@@ -2652,16 +2866,34 @@ struct nc_engine {
             const int nm = m - 1;
             for (int off = 0; off < nm && p0 + off < capacity; off += 2048) {
                 const int b = std::min(2048, std::min(nm - off, capacity - (p0 + off)));
-                k_nc_mtp_eh_concat_f16<<<b, 256, 0, K.st>>>(
-                    (const uint16_t *) K.tok_embd.v, K.toks_d + 1 + off, K.upd + (size_t) off * D,
-                    ml.nextn_enorm, ml.nextn_hnorm, (__half *) K.a_bf16, D, hp.rms_eps, b,
-                    ie, ir ? (ir + 1 + off) : nullptr);
-                rocblas_gemm_ex(K.rb, rocblas_operation_transpose, rocblas_operation_none,
-                                D, b, 2 * D, &ah, ml.nextn_eh_proj.v, rocblas_datatype_f16_r, 2 * D,
-                                K.a_bf16, rocblas_datatype_f16_r, 2 * D, &bh,
-                                K.c_f16, rocblas_datatype_f16_r, D, K.c_f16, rocblas_datatype_f16_r, D,
-                                rocblas_datatype_f16_r, rocblas_gemm_algo_standard, 0, 0);
-                k_nc_f16_to_f32<false><<<(((b * D) >> 2) + 255) / 256, 256, 0, K.st>>>(K.c_f16, K.cur, b * D);
+                if (ml.nextn_eh_proj.type == GGML_TYPE_Q8_0) {
+                    k_nc_mtp_eh_concat_q8<<<b, 256, 0, K.st>>>(
+                        (const uint16_t *) K.tok_embd.v, K.toks_d + 1 + off, K.upd + (size_t) off * D,
+                        ml.nextn_enorm, ml.nextn_hnorm, K.pf_Ag, K.pf_sag, D, hp.rms_eps, b,
+                        ie, ir ? (ir + 1 + off) : nullptr);
+                    if (b >= 16) {
+                        const dim3 grid((D + 127) / 128, (b + 63) / 64);
+                        k_nc_pf_gemm_q8_g32<false><<<grid, 256, 0, K.st>>>(
+                            K.pf_Ag, K.pf_sag, b, ml.eh_proj_qv, ml.eh_proj_qs, D, 2 * D, K.cur);
+                    } else {
+                        for (int bi = 0; bi < b; ++bi) {
+                            k_nc_dec_gemv_q8_rpb4<false><<<(D + 3) / 4, 256, 0, K.st>>>(
+                                K.pf_Ag + (size_t) bi * (2 * D), K.pf_sag + (size_t) bi * ((2 * D) >> 5),
+                                ml.eh_proj_qv, ml.eh_proj_qs, K.cur + (size_t) bi * D, 2 * D, D);
+                        }
+                    }
+                } else {
+                    k_nc_mtp_eh_concat_f16<<<b, 256, 0, K.st>>>(
+                        (const uint16_t *) K.tok_embd.v, K.toks_d + 1 + off, K.upd + (size_t) off * D,
+                        ml.nextn_enorm, ml.nextn_hnorm, (__half *) K.a_bf16, D, hp.rms_eps, b,
+                        ie, ir ? (ir + 1 + off) : nullptr);
+                    rocblas_gemm_ex(K.rb, rocblas_operation_transpose, rocblas_operation_none,
+                                    D, b, 2 * D, &ah, ml.nextn_eh_proj.v, rocblas_datatype_f16_r, 2 * D,
+                                    K.a_bf16, rocblas_datatype_f16_r, 2 * D, &bh,
+                                    K.c_f16, rocblas_datatype_f16_r, D, K.c_f16, rocblas_datatype_f16_r, D,
+                                    rocblas_datatype_f16_r, rocblas_gemm_algo_standard, 0, 0);
+                    k_nc_f16_to_f32<false><<<(((b * D) >> 2) + 255) / 256, 256, 0, K.st>>>(K.c_f16, K.cur, b * D);
+                }
                 k_nc_rmsnorm<<<b, 256, 0, K.st>>>(K.cur, ml.attn_norm, K.cur, D, hp.rms_eps, b);
                 gemm(c, K.cur, ml.wk, K.k_buf, b, 1.0f, false);
                 gemm(c, K.cur, ml.wv, K.v_buf, b, 1.0f, true);
@@ -3955,6 +4187,20 @@ struct nc_engine {
                                                          hp.n_expert, hp.n_expert_used, hp.expert_scale,
                                                          hp.expert_norm, hp.router_bias_on_logits, len);
                     if (c == 0) P.mark(7);
+                } else if (len == 1 && l.rtr_qv && l.lat_dn_qv && (D & 31) == 0) {
+                    k_nc_quant_q8<<<((D >> 5) + 7) / 8, 256, 0, K.st>>>(shortcut_mb, K.pf_Ag, K.pf_sag, D, 1);
+                    k_nc_dec_gemv_q8_rpb4<false><<<(hp.n_expert + 3) / 4, 256, 0, K.st>>>(
+                        K.pf_Ag, K.pf_sag, l.rtr_qv, l.rtr_qs, K.router_lg, D, hp.n_expert);
+                    k_nc_router_topk<<<1, 64, 0, K.st>>>(K.router_lg, l.ffn_exp_probs_b, K.exp_ids, K.exp_wts,
+                                                         hp.n_expert, hp.n_expert_used, hp.expert_scale,
+                                                         hp.expert_norm, hp.router_bias_on_logits, 1);
+                    if (c == 0) P.mark(7);
+                    k_nc_dec_gemv_q8_rpb4<false><<<(hp.moe_latent + 3) / 4, 256, 0, K.st>>>(
+                        K.pf_Ag, K.pf_sag, l.lat_dn_qv, l.lat_dn_qs, K.latent, D, hp.moe_latent);
+                    if (l.lora_lat_dn) l.lora_lat_dn.apply_f32(shortcut_mb, K.latent, K.lora_h, 1, K.st);
+                    const int nblk_lat = hp.moe_latent / 32;
+                    k_nc_quant_q8<<<dim3((nblk_lat + 7) / 8, 1), 256, 0, K.st>>>(K.latent, K.aq, K.as, hp.moe_latent, 1);
+                    if (c == 0) P.mark(8);
                 } else {
                     if (len >= 16 && K.rb && l.ffn_gate_inp_f16) {
                         nc_w wf16 = l.ffn_gate_inp;
@@ -3968,7 +4214,7 @@ struct nc_engine {
                                                          hp.n_expert, hp.n_expert_used, hp.expert_scale,
                                                          hp.expert_norm, hp.router_bias_on_logits, len);
                     if (c == 0) P.mark(7);
-                    gemm(c, shortcut_mb, l.ffn_latent_down, K.latent, len, 1.0f, true);
+                    gemm(c, shortcut_mb, l.ffn_latent_down, K.latent, len, 1.0f, l.ffn_latent_down.type == GGML_TYPE_F16 && len >= 16);
                     if (l.lora_lat_dn) l.lora_lat_dn.apply_f32(shortcut_mb, K.latent, K.lora_h, len, K.st);
                     const int nblk_lat = hp.moe_latent / 32;
                     k_nc_quant_q8<<<dim3((nblk_lat + 7) / 8, len), 256, 0, K.st>>>(K.latent, K.aq, K.as, hp.moe_latent, len);
@@ -4363,9 +4609,21 @@ struct nc_engine {
             auto & K = C[c];
             k_nc_hc_read_rmsnorm<<<1, 256, 0, K.st>>>(
                 K.streams + (size_t) (m - 1) * 3 * D, K.hc_head_read, K.output_norm, K.cur, D, hp.rms_eps, 1);
-            gemm(c, K.cur, K.output, K.logits, 1);
             const int valid = std::min(nvl, std::max(0, hp.n_vocab - c * nvl));
-            k_nc_argmax<<<1, 256, 0, K.st>>>(K.logits, valid, c * nvl, K.argmax_v, K.argmax_i);
+            if (K.out_qv && !K.lora_out) {
+                const int n_blk = (valid + 31) / 32;
+                k_nc_quant_q8<<<((D >> 5) + 7) / 8, 256, 0, K.st>>>(K.cur, K.aq_cur, K.as_cur, D, 1);
+                k_nc_lm_head_q8_preq_argmax<<<n_blk, 256, 0, K.st>>>(
+                    K.aq_cur, K.as_cur, K.out_qv, K.out_qs,
+                    K.logits, (int32_t *) (K.logits + n_blk),
+                    D, valid, c * nvl);
+                k_nc_argmax_reduce<<<1, 256, 0, K.st>>>(
+                    K.logits, (const int32_t *) (K.logits + n_blk), n_blk,
+                    K.argmax_v, K.argmax_i);
+            } else {
+                gemm(c, K.cur, K.output, K.logits, 1);
+                k_nc_argmax<<<1, 256, 0, K.st>>>(K.logits, valid, c * nvl, K.argmax_v, K.argmax_i);
+            }
             NC_CHECK(hipMemcpyAsync(K.argmax_vh, K.argmax_v, sizeof(float), hipMemcpyDeviceToHost, K.st));
             NC_CHECK(hipMemcpyAsync(K.argmax_ih, K.argmax_i, sizeof(int32_t), hipMemcpyDeviceToHost, K.st));
         }

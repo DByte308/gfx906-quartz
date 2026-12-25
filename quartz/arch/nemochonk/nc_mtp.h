@@ -1780,4 +1780,57 @@ __global__ __launch_bounds__(256) void k_nc_mtp_eh_concat_f16(
     }
 }
 
+// A6. Prefill Q8_0 helper: concat(RMSNorm(emb[toks[row]], enorm), RMSNorm(h_in[row], hnorm)) -> Q8_0 (out_q8[m][2*D], out_qs[m][2*D/32])
+//     Grid: <<<m, 256>>> (8 sub-warps of 32 threads -> 1 block of 32 per sub-warp iteration!)
+__global__ __launch_bounds__(256) void k_nc_mtp_eh_concat_q8(
+        const uint16_t * __restrict__ tok_embd, const int32_t * __restrict__ toks,
+        const float * __restrict__ h_in,
+        const float * __restrict__ enorm, const float * __restrict__ hnorm,
+        int8_t * __restrict__ out_q8, float * __restrict__ out_qs,
+        int D, float rms_eps, int m,
+        const float * __restrict__ img_embd = nullptr,
+        const int32_t * __restrict__ irow = nullptr) {
+    __shared__ float sm_e[4], sm_h[4];
+    const int row = blockIdx.x;
+    if (row >= m) return;
+    const int tid = threadIdx.x, wave = tid >> 6, lane = tid & 63;
+    const int sub = tid >> 5, lane32 = tid & 31;
+    const int ir = irow ? irow[row] : -1;
+    const float * isrc = (ir >= 0 && img_embd) ? (img_embd + (size_t) ir * D) : nullptr;
+    const int tok = toks[row];
+    const uint16_t * esrc = tok_embd + (size_t) tok * D;
+    const float * hsrc = h_in + (size_t) row * D;
+    float sse = 0.0f, ssh = 0.0f;
+    for (int d = tid; d < D; d += 256) {
+        const float ev = isrc ? isrc[d] : nc_bf16_to_f32(esrc[d]), hv = hsrc[d];
+        sse += ev * ev; ssh += hv * hv;
+    }
+    sse = nc_wsum64(sse); ssh = nc_wsum64(ssh);
+    if (lane == 0) { sm_e[wave] = sse; sm_h[wave] = ssh; }
+    __syncthreads();
+    const float inve = rsqrtf((sm_e[0] + sm_e[1] + sm_e[2] + sm_e[3]) / (float) D + rms_eps);
+    const float invh = rsqrtf((sm_h[0] + sm_h[1] + sm_h[2] + sm_h[3]) / (float) D + rms_eps);
+    const int nblk = D >> 5;
+    int8_t * dq = out_q8 + (size_t) row * (2 * D);
+    float * ds = out_qs + (size_t) row * (2 * nblk);
+    for (int b = sub; b < nblk; b += 8) {
+        const int d = (b << 5) + lane32;
+        const float ev = (isrc ? isrc[d] : nc_bf16_to_f32(esrc[d])) * inve * enorm[d];
+        const float ame = nc_amax32(fabsf(ev));
+        const float ide = ame > 0.0f ? (127.0f / ame) : 0.0f;
+        int ive = __float2int_rn(ev * ide);
+        ive = ive < -127 ? -127 : (ive > 127 ? 127 : ive);
+        dq[d] = (int8_t) ive;
+        if (lane32 == 0) ds[b] = ame / 127.0f;
+
+        const float hv = hsrc[d] * invh * hnorm[d];
+        const float amh = nc_amax32(fabsf(hv));
+        const float idh = amh > 0.0f ? (127.0f / amh) : 0.0f;
+        int ivh = __float2int_rn(hv * idh);
+        ivh = ivh < -127 ? -127 : (ivh > 127 ? 127 : ivh);
+        dq[D + d] = (int8_t) ivh;
+        if (lane32 == 0) ds[nblk + b] = amh / 127.0f;
+    }
+}
+
 } // namespace nc
