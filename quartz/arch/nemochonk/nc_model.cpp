@@ -313,17 +313,19 @@ struct nc_ctx final : qz_ctx {
         return true;
     }
 
+    static int get_cfg_mtp_k() {
+        const char * e = getenv("QZ_NC_MTP");
+        if (!e) return -1; // default: adaptive depth 1..3 (or 1..5 with QZ_NC_MTP=4/5)
+        int v = atoi(e);
+        return v < 0 ? 0 : (v > (nc::NC_MTP_MAX_T - 1) ? (nc::NC_MTP_MAX_T - 1) : v);
+    }
+
     void decode_batch(qz_req * const * rs, int n) override {
         if (!engine.init_batch_slots()) {
             for (int k = 0; k < n; ++k) sched.batch_requeue(rs[k]);
             return;
         }
-        const int cfg_mtp_k = []() {
-            const char * e = getenv("QZ_NC_MTP");
-            if (!e) return -1;
-            int v = atoi(e);
-            return v < 0 ? 0 : (v > (nc::NC_MTP_MAX_T - 1) ? (nc::NC_MTP_MAX_T - 1) : v);
-        }();
+        const int cfg_mtp_k = get_cfg_mtp_k();
         const bool sync_mtp = ((cfg_mtp_k < 0 || cfg_mtp_k > 0) && engine.has_mtp());
         int oop_before = 0;
         std::vector<qz_bstream> B;
@@ -466,12 +468,7 @@ struct nc_ctx final : qz_ctx {
             if (n_images > 0 && !image_rows(prompt, n_prompt, images, n_images, irow, pkeys))
                 return finish(-1);
 
-            const int cfg_mtp_k = []() {
-                const char * e = getenv("QZ_NC_MTP");
-                if (!e) return -1; // default: adaptive depth 1..3 (or 1..5 with QZ_NC_MTP=4/5)
-                int v = atoi(e);
-                return v < 0 ? 0 : (v > (nc::NC_MTP_MAX_T - 1) ? (nc::NC_MTP_MAX_T - 1) : v);
-            }();
+            const int cfg_mtp_k = get_cfg_mtp_k();
             const bool mtp_auto = (cfg_mtp_k < 0);
             const bool mtp_enabled = ((mtp_auto || cfg_mtp_k > 0) && engine.has_mtp());
             const bool can_mtp = (mtp_enabled && n_prompt >= 2);

@@ -34,18 +34,15 @@ struct hparams {
     int ssm_d_inner = 0;
     int ssm_d_state = 128;
     int ssm_n_group = 0;
-    int ssm_r = 3;              // Householder updates per token
     float ssm_decay_min = 0.0f; // < 0 means clamp g to [ssm_decay_min, 0]
 
     // Latent MoE
     int n_expert = 0;
     int n_expert_used = 0;
-    int n_expert_shared = 1;
     int moe_latent = 0;
     float expert_scale = 1.0f;
     bool expert_norm = true;
     bool router_bias_on_logits = false;
-    float relu_clamp = 16.0f;
 
     // Per-block arrays (size n_layer_all)
     std::vector<int> n_head_kv;
@@ -111,7 +108,6 @@ struct hparams {
 
         n_expert        = get_i("nemochonk.expert_count", 0);
         n_expert_used   = get_i("nemochonk.expert_used_count", 0);
-        n_expert_shared = get_i("nemochonk.expert_shared_count", 1);
         moe_latent      = get_i("nemochonk.moe_latent_size", 0);
         expert_scale    = get_f("nemochonk.expert_weights_scale", 1.0f);
         expert_norm     = g.flag("nemochonk.expert_weights_norm", true);

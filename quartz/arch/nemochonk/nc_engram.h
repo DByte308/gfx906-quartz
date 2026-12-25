@@ -727,12 +727,6 @@ struct nc_ds41_bpe {
             out.insert(out.end(), tmp_ids.begin(), tmp_ids.end());
         }
     }
-
-    void encode(const std::string & utf8, std::vector<int32_t> & out) const {
-        std::vector<std::string> chunks_buf, syms;
-        std::vector<int32_t> ids, tmp_ids;
-        encode(utf8, out, chunks_buf, syms, ids, tmp_ids, &chunk_cache);
-    }
 };
 
 struct nc_engram_host {
