@@ -688,7 +688,8 @@ PROC_ROOT = "/proc"
 
 STATS = {"mu": threading.Lock(), "in_flight": 0, "last": None,
          "totals": {"requests": 0, "prompt_tokens": 0, "gen_tokens": 0, "prefill_s": 0.0,
-                    "decode_s": 0.0, "cache_hit_tokens": 0, "aborted": 0, "errors": 0}}
+                    "decode_s": 0.0, "decode_cycles": 0, "cache_hit_tokens": 0,
+                    "aborted": 0, "errors": 0}}
 
 
 def num(text, scale=1.0, cast=float):
@@ -1052,6 +1053,97 @@ def stats_json():
             "uptime_s": uptime_s(), "pid": os.getpid(),
             "lib": os.path.basename(Handler.args.lib) if getattr(Handler, "args", None) else None,
             "key": {"set": Handler.key is not None}}
+
+
+def metrics_text():
+    """GET /metrics: Prometheus exposition for Quartz and llama-server Grafana dashboards.
+    Reads only in-memory counters and scheduler depth (zero sysfs/SMU polling on 5s scrapes)."""
+    eng = getattr(Handler, "eng", None)
+    live = live_numbers()
+    queued, running = (eng.sched_stats() if eng is not None else (None, None))
+    with STATS["mu"]:
+        in_flight, last, totals = STATS["in_flight"], STATS["last"], dict(STATS["totals"])
+    now = time.time()
+    busy = live["running"] if live.get("running") is not None else in_flight
+    deferred = queued if queued is not None else max(0, in_flight - (running or 0))
+    dec_tps = float(live["decode_tps"] or 0.0)
+    pf_tps = 0.0
+    tpr = 0.0
+    if last:
+        tpr = float(last.get("tokens_per_cycle") or 0.0)
+        if now - (last.get("when") or 0) <= 6:
+            if not dec_tps:
+                dec_tps = float(last.get("predicted_per_second") or 0.0)
+            pf_tps = float(last.get("prompt_per_second") or 0.0)
+        elif busy > 0 and live["decoding"] == 0:
+            pf_tps = float(last.get("prompt_per_second") or 0.0)
+    max_ctx = (getattr(eng, "max_ctx", 0) or 0) if eng is not None else 0
+    n_dec = totals.get("decode_cycles") or totals["requests"]
+    lines = [
+        "# HELP llamacpp:prompt_tokens_total Number of prompt tokens processed.",
+        "# TYPE llamacpp:prompt_tokens_total counter",
+        "llamacpp:prompt_tokens_total %d" % totals["prompt_tokens"],
+        "# HELP llamacpp:prompt_tokens_cached_total Number of prompt tokens served from cache.",
+        "# TYPE llamacpp:prompt_tokens_cached_total counter",
+        "llamacpp:prompt_tokens_cached_total %d" % totals["cache_hit_tokens"],
+        "# HELP llamacpp:prompt_seconds_total Prompt prefill time in seconds.",
+        "# TYPE llamacpp:prompt_seconds_total counter",
+        "llamacpp:prompt_seconds_total %.3f" % totals["prefill_s"],
+        "# HELP llamacpp:tokens_predicted_total Number of generation tokens processed.",
+        "# TYPE llamacpp:tokens_predicted_total counter",
+        "llamacpp:tokens_predicted_total %d" % totals["gen_tokens"],
+        "# HELP llamacpp:tokens_predicted_seconds_total Predict decode time in seconds.",
+        "# TYPE llamacpp:tokens_predicted_seconds_total counter",
+        "llamacpp:tokens_predicted_seconds_total %.3f" % totals["decode_s"],
+        "# HELP llamacpp:n_decode_total Total number of decode cycles.",
+        "# TYPE llamacpp:n_decode_total counter",
+        "llamacpp:n_decode_total %d" % n_dec,
+        "# HELP llamacpp:n_tokens_max Context ceiling.",
+        "# TYPE llamacpp:n_tokens_max gauge",
+        "llamacpp:n_tokens_max %d" % max_ctx,
+        "# HELP llamacpp:prompt_tokens_seconds Prompt throughput tok/s.",
+        "# TYPE llamacpp:prompt_tokens_seconds gauge",
+        "llamacpp:prompt_tokens_seconds %.1f" % pf_tps,
+        "# HELP llamacpp:predicted_tokens_seconds Live decode throughput tok/s.",
+        "# TYPE llamacpp:predicted_tokens_seconds gauge",
+        "llamacpp:predicted_tokens_seconds %.1f" % dec_tps,
+        "# HELP llamacpp:requests_processing Number of requests currently processing.",
+        "# TYPE llamacpp:requests_processing gauge",
+        "llamacpp:requests_processing %d" % busy,
+        "# HELP llamacpp:requests_deferred Number of requests waiting in queue.",
+        "# TYPE llamacpp:requests_deferred gauge",
+        "llamacpp:requests_deferred %d" % deferred,
+        "# HELP llamacpp:n_busy_slots_per_decode Active streams decoding.",
+        "# TYPE llamacpp:n_busy_slots_per_decode gauge",
+        "llamacpp:n_busy_slots_per_decode %d" % max(busy, live["decoding"]),
+        "# HELP quartz_requests_total Total completed requests.",
+        "# TYPE quartz_requests_total counter",
+        "quartz_requests_total %d" % totals["requests"],
+        "# HELP quartz_tokens_per_round Last decode tokens accepted per MTP/draft round.",
+        "# TYPE quartz_tokens_per_round gauge",
+        "quartz_tokens_per_round %.2f" % tpr,
+    ]
+    return ("\n".join(lines) + "\n").encode("utf-8")
+
+
+def props_json():
+    eng = getattr(Handler, "eng", None)
+    max_ctx = (getattr(eng, "max_ctx", None) or 0) if eng is not None else 0
+    vis = bool(eng is not None and (getattr(eng, "vision", False)
+                                    or (getattr(eng, "info", None) and eng.info.vision)))
+    return {"default_generation_settings": {"n_ctx": max_ctx},
+            "total_slots": 1,
+            "model_path": Handler.model_id,
+            "modalities": {"vision": vis, "audio": False}}
+
+
+def slots_json():
+    eng = getattr(Handler, "eng", None)
+    max_ctx = (getattr(eng, "max_ctx", None) or 0) if eng is not None else 0
+    with STATS["mu"]:
+        in_flight, totals = STATS["in_flight"], STATS["totals"]["requests"]
+    return [{"id": 0, "is_processing": in_flight > 0, "healthy": True,
+             "n_ctx": max_ctx, "total_requests": totals}]
 
 
 class Progress:
@@ -1510,9 +1602,9 @@ class Handler(BaseHTTPRequestHandler):
         ctype = CONTENT_TYPES.get(os.path.splitext(found)[1].lower(), "application/octet-stream")
         self._file(200, body, ctype)
 
-    # The paths a key is not asked for: liveness, which answers a status and the card count
-    # and nothing of a session. A watchdog should reach it without a secret.
-    _OPEN_PATHS = ("/health", "/v1/health")
+    # The paths a key is not asked for: liveness and local Prometheus/slot scrapes, which
+    # answer status/counters and nothing of a session.
+    _OPEN_PATHS = ("/health", "/v1/health", "/metrics", "/props", "/slots")
 
     def _authorized(self):
         """The token check, in front of every endpoint. No key configured: every request
@@ -1548,6 +1640,12 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, {"status": "ok", "cards": self.args.tp})
         elif self.path == "/stats":
             self._json(200, stats_json())        # the monitor's answer: no engine contact
+        elif self.path == "/metrics":
+            self._file(200, metrics_text(), "text/plain; version=0.0.4; charset=utf-8")
+        elif self.path == "/props":
+            self._json(200, props_json())
+        elif self.path == "/slots":
+            self._json(200, slots_json())
         elif self.path == "/v1/models":
             self._json(200, {"object": "list", "data": [{"id": self.model_id, "object": "model",
                                                          "owned_by": "quartz", "max_ctx": self.eng.max_ctx}]})
@@ -1948,6 +2046,7 @@ class Handler(BaseHTTPRequestHandler):
             total["gen_tokens"] += st.n_gen
             total["prefill_s"] = round(total["prefill_s"] + st.prefill_ms / 1000.0, 3)
             total["decode_s"] = round(total["decode_s"] + st.decode_ms / 1000.0, 3)
+            total["decode_cycles"] += max(0, st.decode_cycles)
             total["cache_hit_tokens"] += t["cache_n"]
             if gone:
                 total["aborted"] += 1
