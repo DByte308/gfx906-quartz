@@ -75,44 +75,6 @@ __global__ void __launch_bounds__(256) k_nc_engram_unpack_q8_raw(
     }
 }
 
-// Batched 0-LDS Q8_0 GEMV for Engram W_kv when n = 1..4 (loads each weight block ONCE!).
-// Grid: <<<(N + 3) / 4, 256>>>
-template <int NT>
-__global__ __launch_bounds__(256, 8) void k_nc_engram_gemv_q8_rpb4_batch(
-        const int8_t * __restrict__ aq,
-        const float * __restrict__ as,
-        const int8_t * __restrict__ qv,
-        const __half * __restrict__ qs,
-        float * __restrict__ dst,
-        int K, int N) {
-    const int tid = threadIdx.x, wave = tid >> 6, lane = tid & 63;
-    const int r = blockIdx.x * 4 + wave;
-    if (r >= N) return;
-    const int n16 = K >> 4, nblk = K >> 5;
-    const int4 * w4 = (const int4 *) (qv + (size_t) r * K);
-    const __half * qsr = qs + (size_t) r * nblk;
-    float sum[NT];
-    #pragma unroll
-    for (int t = 0; t < NT; ++t) sum[t] = 0.0f;
-    #pragma unroll 2
-    for (int i = lane; i < n16; i += 64) {
-        const int b = i >> 1;
-        const int4 wv = w4[i];
-        const float ws = __half2float(qsr[b]);
-        #pragma unroll
-        for (int t = 0; t < NT; ++t) {
-            const int4 * a4 = (const int4 *) (aq + (size_t) t * K);
-            const float * ast = as + (size_t) t * nblk;
-            sum[t] = __builtin_fmaf((float) nc_dg_sdot4_16(a4[i], wv), ast[b] * ws, sum[t]);
-        }
-    }
-    #pragma unroll
-    for (int t = 0; t < NT; ++t) {
-        const float v = nc_wsum64(sum[t]);
-        if (lane == 0) dst[(size_t) t * N + r] = v;
-    }
-}
-
 // Layer-1 Engram contrastive gate + residual injection into streams[m][3][D].
 // Matches NemoSand llama.cpp math bit-for-bit:
 //   dot  = sum_d( rmsnorm(x_s) * rmsnorm(key_s) * w_gate[s] ) / sqrt(D)
@@ -494,12 +456,6 @@ struct nc_ds41_bpe {
             }
             out.insert(out.end(), tmp_ids.begin(), tmp_ids.end());
         }
-    }
-
-    void encode(const std::string & utf8, std::vector<int32_t> & out) const {
-        std::vector<std::string> syms;
-        std::vector<int32_t> ids, tmp_ids;
-        encode(utf8, out, syms, ids, tmp_ids, &chunk_cache);
     }
 };
 
