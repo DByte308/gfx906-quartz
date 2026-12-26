@@ -71,6 +71,7 @@ struct buffers {
     float (*final_state)[NS] = nullptr;
     float * gdp_snapshot = nullptr;
     float * scores = nullptr, * index_scores = nullptr, * logits = nullptr;
+    int32_t * allowed = nullptr;   // a schema's mask, one bit per local id
     float * dsa_scores = nullptr;
     // Floats a scan may use from dsa_scores on: its own tile, up to kv_part, up to kv_inbox.
     size_t dsa_floats = 0, dsa_floats_part = 0, dsa_floats_inbox = 0;
@@ -111,6 +112,7 @@ struct buffers {
         w.put(at, gemm_checks, max_checks, "gemm-checks", W::prefill);
         at = std::max(at, cycle);
         w.put(at, logits, (mtp ? VERIFY_ROWS : 1)*LOCAL_VOCAB, "logits", W::head | token);
+        w.put(at, allowed, LOCAL_VOCAB/32, "schema-mask", W::head | token);
         w.put(at, winner, 1, "head-exchange", W::head | W::decode);
         if (mtp) w.put(at, mtp_hidden, VERIFY_ROWS*D, "mtp-hidden", W::prefill | token);
 

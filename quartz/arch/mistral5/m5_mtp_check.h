@@ -69,7 +69,7 @@ struct mtp_check : cycle_check {
             // R1 leaves its draft in the ordinary logit plane. Choose
             // the second input independently without advancing the RNG.
             auto oracle = draws->draft;
-            prediction = sampling::reference(e, oracle, start+1);
+            prediction = draws->reference(e, oracle, start+1);
         }
         e.tap_dir = dir;
         e.prompt = name;

@@ -1,6 +1,7 @@
 /* Host-only store tests. No model or visible GPU needed.
    hipcc -O2 -std=c++17 -fno-strict-aliasing --offload-arch=gfx906 -Iquartz \
-       tests/mistral5/session.cpp quartz/loader.cpp quartz/core/link.cpp -o build/m5_session
+       -Ithird_party tests/mistral5/session.cpp -x none \
+       $(find build/bin/obj -name '*.o' ! -name 'm5_model*.o') -lrocblas -o build/m5_session     (after make lib)
    ROCR_VISIBLE_DEVICES="" build/m5_session
 */
 #include "arch/mistral5/m5_model.cpp"

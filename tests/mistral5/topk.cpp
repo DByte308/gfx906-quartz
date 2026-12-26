@@ -40,7 +40,7 @@ int main() {
             }
         }
         ref_check(hipMemcpy(logits, x.data(), x.size()*sizeof(float), hipMemcpyHostToDevice), "upload");
-        m5_topk_rows<<<QZ_TOPK_NB, TOPK_THREADS>>>(logits, LOCAL_VOCAB, candidates);
+        m5_topk<false><<<QZ_TOPK_NB, TOPK_THREADS>>>(logits, LOCAL_VOCAB, candidates, nullptr);
         ref_check(hipMemcpy(y.data(), candidates, y.size()*sizeof(float2), hipMemcpyDeviceToHost), "read");
         for (int b = 0; b < QZ_TOPK_NB; ++b) {
             std::vector<int> ids(chunk), got(QZ_TOPK);
@@ -62,6 +62,34 @@ int main() {
                                          " chunk " + std::to_string(b));
         }
     }
+    // A masked row selects as if every forbidden id were -inf.
+    std::vector<int32_t> bits(LOCAL_VOCAB/32);
+    int32_t * allowed;
+    std::vector<float2> want(sampling::count);
+    ref_check(hipMalloc(&allowed, bits.size()*sizeof(int32_t)), "mask");
+    for (int t = 0; t < 8; ++t) {
+        // Every id, none, one, then ever sparser random sets.
+        for (auto & w : bits) {
+            w = t == 0 ? -1 : 0;
+            for (int j = 0; t > 2 && j < 32; ++j) if (rng()%(1u << 2*(t-3)) == 0) w |= int32_t(1u << j);
+        }
+        if (t == 2) bits[1234] = int32_t(1u << 31);
+        std::vector<float> masked(LOCAL_VOCAB);
+        for (int i = 0; i < LOCAL_VOCAB; ++i) {
+            x[i] = normal(rng);
+            masked[i] = unsigned(bits[i/32]) >> i%32 & 1 ? x[i] : -INFINITY;
+        }
+        ref_check(hipMemcpy(allowed, bits.data(), bits.size()*sizeof(int32_t), hipMemcpyHostToDevice), "upload mask");
+        ref_check(hipMemcpy(logits, x.data(), x.size()*sizeof(float), hipMemcpyHostToDevice), "upload");
+        m5_topk<true><<<QZ_TOPK_NB, TOPK_THREADS>>>(logits, LOCAL_VOCAB, candidates, allowed);
+        ref_check(hipMemcpy(y.data(), candidates, y.size()*sizeof(float2), hipMemcpyDeviceToHost), "read");
+        ref_check(hipMemcpy(logits, masked.data(), x.size()*sizeof(float), hipMemcpyHostToDevice), "upload");
+        m5_topk<false><<<QZ_TOPK_NB, TOPK_THREADS>>>(logits, LOCAL_VOCAB, candidates, nullptr);
+        ref_check(hipMemcpy(want.data(), candidates, y.size()*sizeof(float2), hipMemcpyDeviceToHost), "read");
+        if (memcmp(y.data(), want.data(), y.size()*sizeof(float2)))
+            throw std::runtime_error("masked top-k mismatch in case " + std::to_string(t));
+    }
+    ref_check(hipFree(allowed), "free mask");
     ref_check(hipFree(logits), "free logits");
     ref_check(hipFree(candidates), "free candidates");
     printf("TP%d top-k PASS, %d chunks\n", QZ_NC, 32*QZ_TOPK_NB);
