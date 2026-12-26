@@ -1,8 +1,8 @@
-// Image encoder on the two cards (Pixtral, as llama.cpp's mtmd_graph_pixtral). It owns no
+// Image encoder on two or four cards (Pixtral, as llama.cpp's mtmd_graph_pixtral). It owns no
 // VRAM: the projector stays in pinned host memory and its layers pass one at a time through
 // the prompt workspace, which holds nothing but a few saved rows between two requests.
-// Each card computes half of the heads and half of the feed-forward columns, then both add
-// the two partial sums. Included inside namespace m5.
+// Each card computes its share of heads and feed-forward columns. The cards add their
+// partial sums in rank order. Included inside namespace m5.
 #pragma once
 #include "m5_vision_kernels.h"
 #define VIT_HIP(call) ref_check((call), #call)
@@ -100,9 +100,10 @@ class encoder {
     // Byte offsets into a card's pinned copy. Weights are [output][input].
     struct layer { size_t qkv, out, up, down, ln1, ln2, end; };
     std::vector<layer> layers;
-    size_t patch = 0, pre_ln = 0, first_end = 0, layers_end = 0;          // both cards
+    size_t patch = 0, pre_ln = 0, first_end = 0, layers_end = 0;          // all cards
     size_t mm_norm = 0, merger = 0, mm1 = 0, mm2 = 0, last_end = 0;       // card 0
     void * pinned[CARDS]{}, * staging = nullptr;
+    size_t saved[CARDS]{};        // offsets after the image in staging for the paused request
     std::vector<float> line_break;
     hipEvent_t event[CARDS]{};
     unsigned char * arena[CARDS]{};
@@ -120,7 +121,10 @@ class encoder {
     };
     struct plan {
         int rows, pad;                        // patches, and padded to a tile
-        size_t weights, x, norm, part, peer, turns, scratch;   // whole encode
+        size_t weights, x, norm, turns, scratch;              // whole encode
+        size_t part, peer;                                    // exchange after each projection
+        size_t hidden, gain;                                  // feed-forward
+        int ff_block;                                         // rows per gate + up projection
         size_t qk, vt, heads, scale, wide, scores, probs;      // attention; wide ends before the scores begin
         int batch, block;                                      // heads and rows per softmax launch
     };
@@ -134,23 +138,32 @@ class encoder {
         p.weights = c.take(most);
         p.x = c.take(n*WIDTH*4);
         p.norm = c.take(n*WIDTH*2);
-        p.part = c.take(n*WIDTH*4);
-        p.peer = c.take(n*WIDTH*4);
         p.turns = c.take(size_t(edge/PATCH+1)*HDIM/2*sizeof(float2));
         p.scratch = c.at;
         // feed-forward, patches, and the projection of the merged rows
         cursor f = c;
-        f.take(n*2*CARD_HIDDEN*4); f.take(n*CARD_HIDDEN*2); f.take(n*4);
+        p.hidden = f.take(n*CARD_HIDDEN*2);
+        p.gain = f.take(n*4);
         cursor g = c;
         g.take(n*PIXELS_PAD*4); g.take(n*PIXELS_PAD*2);
         cursor m = c;
         const size_t merged = up(rows/4, TILE_M);
         m.take(merged*4*WIDTH*2); m.take(merged*WIDTH*2); m.take(merged*out_width*2);
         m.take(merged*out_width*4);
-        if (std::max({f.at, g.at, m.at}) > arena_bytes) return false;
+        // The output GEMMs still read heads or hidden + gain. Everything past those
+        // inputs is free for the partial sum and inbox until add_norm consumes them.
+        p.heads = c.take(n*CARD_WIDTH*2);
+        cursor exchange{std::max(c.at, f.at)};
+        p.part = exchange.take(n*WIDTH*4);
+        p.peer = exchange.take(n*WIDTH*4);
+        if (std::max({g.at, m.at, exchange.at}) > arena_bytes) return false;
+        // Gate + up can use the entire exchange area before the down projection.
+        // Split by rows only for large images in a small prompt workspace.
+        const size_t gates = (arena_bytes-p.part)/(2*CARD_HIDDEN*4);
+        p.ff_block = int(std::min(n, gates/TILE_M*TILE_M));
+        if (!p.ff_block) return false;
         p.qk = c.take(n*2*CARD_WIDTH*2);
         p.vt = c.take(n*CARD_WIDTH*2);
-        p.heads = c.take(n*CARD_WIDTH*2);
         p.scale = c.take(n*CARD_HEADS*4);
         cursor q = c;
         p.wide = q.take(n*3*CARD_WIDTH*4);
@@ -172,18 +185,30 @@ class encoder {
                               hipMemcpyHostToDevice, nullptr));
     }
 
-    // Both cards reach this point before either goes on.
-    void meet() const {
+    // Record every event before queuing any wait, including on virtual cards sharing a stream.
+    void meet(int hop) const {
         for (int c = 0; c < CARDS; ++c) { on(c); VIT_HIP(hipEventRecord(event[c], nullptr)); }
-        for (int c = 0; c < CARDS; ++c) { on(c); VIT_HIP(hipStreamWaitEvent(nullptr, event[c^1], 0)); }
+        for (int c = 0; c < CARDS; ++c) { on(c); VIT_HIP(hipStreamWaitEvent(nullptr, event[c^hop], 0)); }
     }
 
-    // Give each card the other's partial sum. The first meeting ends the last use of it.
+    // One inbox per card. Wait for its last reader before overwriting it, then for
+    // delivery before adding. The last sum stays fused into add_norm on both builds.
     void swap(const plan & p) const {
-        meet();
-        for (int c = 0; c < CARDS; ++c)
-            VIT_HIP(qz_xcopy(at(c^1, p.peer), c^1, nullptr, at(c, p.part), c, nullptr, size_t(p.rows)*WIDTH*4));
-        meet();
+        const size_t bytes = size_t(p.rows)*WIDTH*sizeof(float);
+        for (int hop = 1; hop < CARDS; hop *= 2) {
+            meet(hop);
+            for (int c = 0; c < CARDS; ++c) {
+                on(c);   // the copy runs on the source's default stream
+                VIT_HIP(qz_xcopy(at(c^hop, p.peer), c^hop, nullptr, at(c, p.part), c, nullptr, bytes));
+            }
+            meet(hop);
+            if (hop == CARDS/2) break;
+            for (int c = 0; c < CARDS; ++c) {
+                on(c);
+                auto * part = at<float>(c, p.part), * peer = at<float>(c, p.peer);
+                ref_sum<<<p.rows, 256>>>(c & hop ? peer : part, c & hop ? part : peer, part, WIDTH);
+            }
+        }
     }
 
     template<class Out> static void multiply(int m, int n, int batch, const product & g) {
@@ -223,20 +248,22 @@ class encoder {
 
     void feed_forward(int c, const layer & l, const plan & p) const {
         const size_t w = p.weights - l.qkv;
-        cursor f{p.scratch};
-        auto * wide = at<float>(c, f.take(size_t(p.pad)*2*CARD_HIDDEN*4));
-        auto * h = at<__half>(c, f.take(size_t(p.pad)*CARD_HIDDEN*2));
-        auto * scale = at<float>(c, f.take(size_t(p.pad)*4));
-        dense(p.rows, 2*CARD_HIDDEN, WIDTH, at<__half>(c, p.norm), at<__half>(c, l.up+w), wide);
-        swiglu<<<p.rows, 256>>>(wide, h, scale);
-        dense(p.rows, WIDTH, CARD_HIDDEN, h, at<__half>(c, l.down+w), at<float>(c, p.part), scale);
+        auto * wide = at<float>(c, p.part);
+        auto * h = at<__half>(c, p.hidden);
+        auto * scale = at<float>(c, p.gain);
+        for (int r = 0; r < p.rows; r += p.ff_block) {
+            const int m = std::min(p.ff_block, p.rows-r);
+            dense(m, 2*CARD_HIDDEN, WIDTH, at<__half>(c, p.norm)+r*WIDTH, at<__half>(c, l.up+w), wide);
+            swiglu<<<m, 256>>>(wide, h+r*CARD_HIDDEN, scale+r);
+        }
+        dense(p.rows, WIDTH, CARD_HIDDEN, h, at<__half>(c, l.down+w), wide, scale);
     }
 
-    // Add both cards' partial sums to x and normalize it for the next step.
+    // Add p0 + p1 or (p0 + p1) + (p2 + p3) to x and normalize it for the next step.
     void add(int c, const plan & p, size_t norm) const {
         auto * part = at<float>(c, p.part), * peer = at<float>(c, p.peer);
-        add_norm<__half><<<p.rows, 256>>>(at<float>(c, p.x), c ? peer : part, c ? part : peer,
-                                          at<float>(c, norm), eps, at<__half>(c, p.norm));
+        if (c >= CARDS/2) std::swap(part, peer);
+        add_norm<__half><<<p.rows, 256>>>(at<float>(c, p.x), part, peer, at<float>(c, norm), eps, at<__half>(c, p.norm));
     }
 
     void first(int c, const plan & p, const float * patches) const {
@@ -395,7 +422,8 @@ public:
         if (!is(row_end, out_width, GGML_TYPE_F32)) return no("unexpected break row");
 
         plan p;
-        arena_bytes = std::min(r[0].bytes, r[1].bytes);
+        arena_bytes = r[0].bytes;
+        for (const auto & room : r) arena_bytes = std::min(arena_bytes, room.bytes);
         if (!limit) for (limit = (edge/PATCH/MERGE)*(edge/PATCH/MERGE); limit > 1000 && !layout(4*limit, p);) limit -= 25;
         tokens = limit;
         if (!layout(4*limit, p))
@@ -414,17 +442,19 @@ public:
             }
             return true;
         };
-        const size_t bytes[CARDS] = {last_end, layers_end};
         for (int c = 0; ok && c < CARDS; ++c) {
             on(c);
-            ok = qz_host_alloc(&pinned[c], bytes[c]) == hipSuccess;
+            const size_t bytes = c == 0 ? last_end : layers_end;
+            ok = qz_host_alloc(&pinned[c], bytes) == hipSuccess;
             if (!ok) { pinned[c] = nullptr; break; }
-            qz_mem_host_add(pinned[c], qz_host_cpu(pinned[c]), bytes[c], "vision");
+            qz_mem_host_add(pinned[c], qz_host_cpu(pinned[c]), bytes, "vision");
             ok = hipEventCreateWithFlags(&event[c], hipEventDisableTiming) == hipSuccess;
         }
-        const size_t staging_bytes = std::max(size_t(limit)*4*PIXELS_PAD*4 + size_t(edge/PATCH+1)*HDIM/2*sizeof(float2),
-                                              size_t(limit)*out_width*4) + r[0].keep_bytes + r[1].keep_bytes;
-        ok = ok && qz_host_alloc(&staging, staging_bytes) == hipSuccess;
+        cursor host;
+        host.take(std::max(size_t(limit)*4*PIXELS_PAD*4 + size_t(edge/PATCH+1)*HDIM/2*sizeof(float2),
+                           size_t(limit)*out_width*4));
+        for (int c = 0; c < CARDS; ++c) saved[c] = host.take(r[c].keep_bytes);
+        ok = ok && qz_host_alloc(&staging, host.at) == hipSuccess;
         std::atomic<bool> good{ok};
         if (ok) each(int(pieces.size()), [&](int i) {
             const auto & p = pieces[i];
@@ -466,13 +496,13 @@ public:
             return false;
         }
 
-        char * keep = static_cast<char *>(qz_host_cpu(staging));
+        auto * host = static_cast<char *>(qz_host_cpu(staging));
         for (int c = 0; c < CARDS; ++c) {
             arena[c] = r[c].base;
             on(c);
-            VIT_HIP(hipMemcpy(keep + c*r[0].keep_bytes, r[c].base+r[c].keep, r[c].keep_bytes, hipMemcpyDeviceToHost));
+            VIT_HIP(hipMemcpy(host+saved[c], r[c].base+r[c].keep, r[c].keep_bytes, hipMemcpyDeviceToHost));
         }
-        auto * stage = reinterpret_cast<float *>(keep + r[0].keep_bytes + r[1].keep_bytes);
+        auto * stage = reinterpret_cast<float *>(host);
         memcpy(stage, pic.patches.data(), pic.patches.size()*4);
         auto * turns = reinterpret_cast<float2 *>(stage + pic.patches.size());
         const int lines = std::max(pic.across, pic.down);
@@ -509,11 +539,11 @@ public:
         const float * out = last(p, pic.across);
         const int nx = pic.across/MERGE, ny = pic.down/MERGE;
         VIT_HIP(hipMemcpyAsync(stage, out, size_t(nx)*ny*out_width*4, hipMemcpyDeviceToHost, nullptr));
-        // The patches in the staging buffer are read before the first layer, so card 1 is done with them.
+        // All cards finished reading the patches before the first layer's exchanges.
         for (int c = 0; c < CARDS; ++c) { on(c); VIT_HIP(hipDeviceSynchronize()); }
         for (int c = 0; c < CARDS; ++c) {
             on(c);
-            VIT_HIP(hipMemcpy(r[c].base+r[c].keep, keep + c*r[0].keep_bytes, r[c].keep_bytes, hipMemcpyHostToDevice));
+            VIT_HIP(hipMemcpy(r[c].base+r[c].keep, host+saved[c], r[c].keep_bytes, hipMemcpyHostToDevice));
         }
         rows.resize(size_t(nx*ny+ny-1)*out_width);
         auto * dst = rows.data();

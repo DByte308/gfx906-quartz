@@ -426,11 +426,12 @@ __global__ void ref_dense_activation(float * x, int n, int stride = 0) {
     }
 }
 
-// One FP32 addition per component: shared + latent-up locally, then
-// rank 0 + rank 1 on both cards for every TP reduction.
+// One FP32 addition per component, one row per block. The destination may alias either input.
 template<order::kind O = order::cross_card>
 __global__ void ref_sum(const float * a, const float * b, float * y, int n) {
     static_assert(order::cpu<O>);
+    const int at = blockIdx.x*n;
+    a += at; b += at; y += at;
     for (int i = threadIdx.x; i < n; i += blockDim.x) y[i] = a[i] + b[i];
 }
 

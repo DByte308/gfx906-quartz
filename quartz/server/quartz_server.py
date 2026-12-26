@@ -2225,7 +2225,7 @@ def main():
     ap.add_argument("--top-p", type=float, default=None,
                     help="default top-p; Inkling: 1.0, anything else: 0.95")
     ap.add_argument("--min-p", type=float, default=0.0, help="default min-p")
-    ap.add_argument("--mmproj", default=None, help="vision projector GGUF (Qwen: qwen3vl_merger, Inkling: inkling2v, NemoChonk: pixtral): image input in chat")
+    ap.add_argument("--mmproj", default=None, help="vision projector GGUF (Qwen: qwen3vl_merger, Inkling: inkling2v, NemoChonk: pixtral). Only NemoChonk supports images with --tp 4")
     ap.add_argument("--drafter", default=None, help="draft GGUF (Qwen3.8: DSpine, Inkling: DSpark, Qwen4: experimental DFlash2)")
     ap.add_argument("--check-drafter", action="store_true", help="validate the Qwen4 DFlash2 GGUF and exit before GPU setup")
     ap.add_argument("--dspine", dest="drafter", help=argparse.SUPPRESS)   # the old name, kept for scripts
@@ -2253,8 +2253,6 @@ def main():
         check.argtypes = [ctypes.c_char_p, ctypes.c_char_p]
         check.restype = ctypes.c_int
         sys.exit(0 if check(os.fsencode(args.model), os.fsencode(args.drafter)) == 0 else 1)
-    if args.tp != 2 and args.mmproj:
-        ap.error("--mmproj is two cards only (the vision encoders split in two)")
     os.environ["QZ_TP"] = str(args.tp)           # read by the engine's device selection
     if args.reasoning_effort == "template":
         args.reasoning_effort = None

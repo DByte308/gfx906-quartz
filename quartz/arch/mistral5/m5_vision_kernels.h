@@ -7,8 +7,9 @@ namespace vit {
 constexpr int WIDTH = 2048, HIDDEN = 6144, HEADS = 16, HDIM = 128;
 constexpr int PATCH = 14, MERGE = 2;
 constexpr int PIXELS = 3*PATCH*PATCH, PIXELS_PAD = 608;   // K is a multiple of 32
-constexpr int CARDS = 2, CARD_HEADS = HEADS/CARDS, CARD_WIDTH = WIDTH/CARDS, CARD_HIDDEN = HIDDEN/CARDS;
+constexpr int CARDS = QZ_NC, CARD_HEADS = HEADS/CARDS, CARD_WIDTH = WIDTH/CARDS, CARD_HIDDEN = HIDDEN/CARDS;
 constexpr int TILE_M = 64, TILE_N = 128, STEP = 32;
+static_assert(CARD_HEADS*HDIM == CARD_WIDTH && CARD_WIDTH%TILE_N == 0 && CARD_HIDDEN%256 == 0);
 constexpr float SOFT = 32768.f;   // probabilities are stored scaled, above the FP16 subnormals
 
 // C[m][n] = sum over k of A[m][k] W[n][k], times scale[m] if given. One launch per
@@ -98,7 +99,7 @@ __device__ __forceinline__ float row_max(float m, float (&red)[4]) {
     return fmaxf(fmaxf(red[0], red[1]), fmaxf(red[2], red[3]));
 }
 
-// out = RMSNorm(x) * w, after x += a + b if there are partial sums to add. The two cards
+// out = RMSNorm(x) * w, after x += a + b if there are partial sums to add. All cards
 // add them in the same order, so their copies of x stay equal.
 template<class Out>
 __global__ void __launch_bounds__(256) add_norm(float * x, const float * a, const float * b,

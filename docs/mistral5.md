@@ -105,7 +105,7 @@ The draft for token t + 1, as llama.cpp builds it:
   Every sum across cards is card 0 + card 1 in FP32. A card only ever writes
   into the other's memory, never reads it. The Q8_0 embedding is one copy in
   pinned host memory for both cards. Four cards (`make tp4`) split the
-  weights four ways and keep all K/V rows on every card, with `(p0 + p1) + (p2 + p3)` sums in two hops.
+  weights and K/V rows four ways. They sum `(p0 + p1) + (p2 + p3)` in two hops.
 - **Prefill:** 4,096-row chunks, or 2,048 when the context needs the VRAM (`QZ_M5_CHUNK`).
   - Dense weights: hand-scheduled int8 GEMMs.
   - Experts: grouped Low2-MXFP4 GEMMs, sorted and packed on the GPU without a
@@ -133,17 +133,22 @@ as llama.cpp does it (`bicubic_opencv`), to at most 1540 pixels on the longest s
 
 The encoder (`m5_vision.h`, `m5_vision_kernels.h`) owns no VRAM:
 
-- **Weights** stay in pinned host memory, already cut for the two cards. One layer at a time is
+- **Weights** stay in pinned host memory, already split across the cards. One layer at a time is
   copied into the prompt workspace.
 - **Workspace.** Between two prefill chunks or decode steps it holds only the unfinished
   Householder groups and the last hidden rows. The encoder saves that region to host memory and
-  puts it back, so the paused request goes on with the same bits.
-- **Split.** Each card computes 8 heads and half of the FFN columns. The FP32 partial sums are
-  swapped twice per layer and added in the same order on both cards.
+  puts it back, so the paused request goes on with the same bits. The encoder reuses
+  scratch space for the exchange buffers and splits the gate and up projections by row
+  when needed. A full 1540 × 1540 image fits even with 2,048-row prefill chunks.
+- **Split.** Each card computes 8 heads and 3,072 FFN columns on TP2, or 4 heads and 1,536
+  columns on TP4. After attention and again after the FFN, each pair exchanges FP32 partials.
+  On TP4 the pairs then exchange their sums, so every card adds `(p0 + p1) + (p2 + p3)`.
+  Card 0 merges the patches and projects them to the model width.
 - **Arithmetic.** GEMMs take FP16 inputs and add in FP32 (`v_dot2_f32_f16`). The FFN products
   reach 62,000 on real images, near the FP16 limit of 65,504, so each row is stored over a power
   of two. The softmax is stored times 32,768 to stay above the subnormals.
-- **Accuracy** against an FP32 forward: relative error 0.7 to 2.1 % on five test images. The CPU
+- **Accuracy.** Against an FP32 forward on five test images, relative error ranged from
+  0.7 to 2.1 % on TP2 and 0.66 to 1.94 % on virtual TP4. The CPU
   encoder of llama.cpp gives 0.2 to 1.2 % on the same ones, and activations rounded to BF16 gave
   2.8 % on the one image where that was tried.
 
