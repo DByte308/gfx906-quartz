@@ -32,6 +32,8 @@ class Dialect:
     template_tags = ()
     control = ()                # the control tokens the parser acts on
     image_end = None            # the control token after an image's rows
+    # what stands before a structured answer: thinking opens, thinking closes, a tool call
+    schema_tags = (None, None, None)
 
     # The server puts this noncharacter before the text of each token in `control`. The
     # same words written out in an answer, as when the model quotes a prompt, stay text.
@@ -425,6 +427,7 @@ class Mistral(Dialect):
     _reason_tags = frozenset((b"[THINK]", b"[/THINK]"))
     _tool_tags = frozenset((b"[TOOL_CALLS]", b"[ARGS]"))
     control = ("[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]")
+    schema_tags = ("[THINK]", "[/THINK]", "[TOOL_CALLS]")
     _call_prefix = re.compile(MARK + r"\[TOOL_CALLS\]\s*([^\[\]\s]+?)\s*" + MARK + r"\[ARGS\]\s*")
 
     def output_specials(self, think_open, tools):

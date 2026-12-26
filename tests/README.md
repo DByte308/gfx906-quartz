@@ -20,6 +20,8 @@ nothing beyond the standard library.
     python3 tests/python/smoke_thinking_budget.py  # forced and natural thinking stops, token accounting, streaming
     python3 tests/python/smoke_cpu.py       # the cpu block: a delta over two /proc/stat reads
 
+    python3 tests/python/test_schema.py     # response_format: what reaches the engine, and every 400
+
     node    tests/node/sse_node_test.mjs      # the page's stream parser, on byte streams cut at hostile boundaries
     node    tests/node/monitor_node_test.mjs  # the monitor's shaping functions, on recorded and synthetic answers
 
