@@ -94,8 +94,9 @@ from the fastest check:
 
 - `python3 tests/mistral5/spill_check.py` compiles the kernels (no GPU) and fails when one
   uses more registers or spills more than `spill_baseline.json` records, or when a kernel
-  is missing or new. After an intended change run it with `--update` and read the diff of
-  the baseline: `--update` accepts every new number.
+  is missing or new in TP2. It also checks that the TP4 latent projection uses no scratch.
+  After an intended change, review the baseline diff carefully. `--update` accepts all
+  current TP2 counts.
 - `tests/mistral5/workspace.cpp` checks the memory layout on the host. The build command is
   at the top of the file.
 - `tests/mistral5/prefill_overlap.cpp` compares the two prefill schedules on the same

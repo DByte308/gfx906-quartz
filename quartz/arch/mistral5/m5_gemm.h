@@ -927,7 +927,8 @@ __global__ void latent_up_192(q8_matrix w, const int8_t * q, const float * scale
     const int row = blockIdx.x*blockDim.x+threadIdx.x, first = blockIdx.y*4;
     if (row >= w.rows) return;
     float sum[4] = {};
-    #pragma unroll
+    // Keep two scale groups live. Fully unrolling all six spills to scratch on gfx906.
+    #pragma unroll 2
     for (int g = 0; g < LOCAL_LATENT/32; ++g) {
         const int b = row*(LOCAL_LATENT/32)+g;
         qz_v4u weights[2];
