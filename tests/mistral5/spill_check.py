@@ -112,7 +112,7 @@ def print_table(kernels: dict) -> None:
 def check_tp4(kernels: dict) -> list:
     # The TP2 baseline cannot see the K=192 projection or TP4 register pressure.
     failures = []
-    for name in ("m5::latent_up_192",):
+    for name in ("m5::latent_up_192", "m5::m5_cycle", "m5::m5_draft", "void m5::m5_verify<2>"):
         matches = [k for k in kernels.values() if k["name"].split("(")[0] == name]
         if len(matches) != 1:
             failures.append(f"TP4: expected one {name}, found {len(matches)}")

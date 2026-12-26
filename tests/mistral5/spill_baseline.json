@@ -1128,7 +1128,7 @@
     "lds": 25480,
     "name": "m5::m5_cycle(m5::cycle_args)",
     "reloads": 0,
-    "scratch": 40,
+    "scratch": 0,
     "sgpr": 98,
     "spills": 0,
     "vgpr": 124
@@ -1137,7 +1137,7 @@
     "lds": 25480,
     "name": "m5::m5_draft(m5::cycle_args, m5::nextn_weights, float const*, float*)",
     "reloads": 0,
-    "scratch": 40,
+    "scratch": 0,
     "sgpr": 98,
     "spills": 0,
     "vgpr": 90
@@ -1272,7 +1272,7 @@
     "lds": 25504,
     "name": "void m5::m5_verify<2>(m5::cycle_args, m5::verify_storage, int)",
     "reloads": 1,
-    "scratch": 40,
+    "scratch": 8,
     "sgpr": 98,
     "spills": 1,
     "vgpr": 128

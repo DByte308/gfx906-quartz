@@ -125,9 +125,7 @@ struct cycle_args {
 };
 
 struct cycle_flags {
-    static constexpr int NC = QZ_NC;
-    int tp_card;
-    unsigned * xflag_mine, * xflag_px[NC-1];
+    unsigned * xflag_mine, * peer;
     int * xerr;
 };
 
@@ -212,18 +210,16 @@ struct cycle_grid {
             if (heads) return draft ? s.draft_kv : s.verify_kv;
             return draft ? &s.draft_ready : &s.verify_ready[0];
         };
-        cycle_flags f{a.rank, flag(path.mine), {}, a.control[0].result.error};
-        const int k = peer_k(a.rank, Hop);
-        f.xflag_px[k-1] = flag(path.peer);
-        return f;
+        // Each hop already identifies its peer. Indexing a local array by
+        // peer_k here forces private memory accesses in the persistent kernels.
+        return {flag(path.mine), flag(path.peer), a.control[0].result.error};
     }
 
     template<int Hop>
     __device__ __forceinline__ void send_flag(int slot_idx, bool heads = false) const {
         const auto f = make_flags<Hop>(heads);
-        const int k = peer_k(a.rank, Hop);
-        if constexpr (QZ_NC == 2) qz_xflag_b(f, ticket, slot_idx);
-        else qz_xflag_k(f, ticket, k, slot_idx);
+        __threadfence_system();
+        qz_xflag_release(a.rank, peer_k(a.rank, Hop), f.peer, ticket, slot_idx);
     }
 
     template<int Hop>
