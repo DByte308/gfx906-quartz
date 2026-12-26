@@ -120,7 +120,8 @@ int qz_generate_mm(qz_ctx * c, const int32_t * prompt, int n_prompt, const int *
 }
 
 int qz_submit(qz_ctx * c, const qz_req_c * r) {
-    return c && r ? c->sched.submit(*r) : -1;
+    if (!c || !r || (r->schema && !c->supports_schema())) return -1;
+    return c->sched.submit(*r);
 }
 
 int qz_submit_with_cut(qz_ctx * c, const qz_req_c * r, const int * keep) {
@@ -130,6 +131,8 @@ int qz_submit_with_cut(qz_ctx * c, const qz_req_c * r, const int * keep) {
 int qz_wait(qz_ctx * c, int id, qz_stats * out) {
     return c ? c->sched.wait(id, out) : -1;
 }
+
+int qz_schema_supported(const qz_ctx * c) { return c && c->supports_schema(); }
 
 void qz_abort_id(qz_ctx * c, int id) { if (c) c->sched.abort_id(id); }
 
