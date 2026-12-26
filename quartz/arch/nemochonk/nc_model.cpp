@@ -492,6 +492,7 @@ struct nc_ctx final : qz_ctx {
                     p_start = best->pos;
                     prefix.forget_past(p_start);
                     prefix.restore(*best);
+                    engine.invalidate_dec_meta();
                     engine.pos_cur = p_start;
                     engine.engram.restore_prefix(pkeys, p_start);
                     st.n_cached = p_start;

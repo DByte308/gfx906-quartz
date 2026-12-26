@@ -95,6 +95,52 @@ __global__ void __launch_bounds__(256) k_nc_engram_unpack_q8_raw(
     }
 }
 
+// Unified Single-Graph Decode/Verify Engram Mailbox Wait + Coalesced PCIe Read + Q8 Unpack into L2-hot (aq, as, pkt_hdr)!
+// Mailbox layout: uint32_t ready_seq at +0, m * 6544B unified packets at +64. Waits for ready_seq >= (uint32_t) meta_d[3].
+// Eliminates the L0/L1 HIP Graph split (4 hipGraphLaunch calls + 4 H2D hipMemcpyAsync submissions) on BOTH decode & verify!
+// Grid: <<<m, 256>>>
+__global__ void __launch_bounds__(256) k_nc_engram_wait_unpack_q8(
+        const uint8_t * __restrict__ mbox_d,
+        const int32_t * __restrict__ exp_seq_d,
+        uint8_t * __restrict__ pkt_hdr_out,
+        int8_t * __restrict__ aq,
+        float * __restrict__ as,
+        int m = 1) {
+    const int row = blockIdx.x;
+    if (row >= m) return;
+    const int tid = threadIdx.x, sub = tid >> 5, lane = tid & 31;
+    if (tid == 0) {
+        const uint32_t exp_seq = (uint32_t) (*exp_seq_d);
+        const uint32_t * seq_p = (const uint32_t *) mbox_d;
+        while (__hip_atomic_load(seq_p, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < exp_seq)
+            __builtin_amdgcn_s_sleep(1);
+    }
+    __syncthreads();
+    __builtin_amdgcn_buffer_wbinvl1();
+    const uint8_t * p = mbox_d + 64 + (size_t) row * NC_ENG_PKT_BYTES;
+    const float kp = *(const float *) p;
+    if (tid == 0) *(float *)(pkt_hdr_out + (size_t) row * NC_ENG_PKT_BYTES) = kp;
+    const int nblk = NC_ENG_ROW_DIM >> 5;
+    int8_t * qdst = aq + (size_t) row * NC_ENG_ROW_DIM;
+    float  * sdst = as + (size_t) row * nblk;
+    if (kp > 0.0f) {
+        const uint8_t * rbase = p + NC_ENG_PKT_RAW_OFF;
+        for (int b = sub; b < nblk; b += 8) {
+            const uint8_t * bp = rbase + (size_t) b * NC_ENG_Q8_BLK_B;
+            uint16_t h = (uint16_t) bp[0] | ((uint16_t) bp[1] << 8);
+            __half hf;
+            memcpy(&hf, &h, 2);
+            qdst[(b << 5) + lane] = (int8_t) bp[2 + lane];
+            if (lane == 0) sdst[b] = __half2float(hf);
+        }
+    } else {
+        for (int b = sub; b < nblk; b += 8) {
+            qdst[(b << 5) + lane] = 0;
+            if (lane == 0) sdst[b] = 0.0f;
+        }
+    }
+}
+
 // Batched 0-LDS Zero-Spill Q8_0 GEMV for Engram W_kv when n = 1..6 (supports TP4 row-sharding + dead-token skip!).
 // Grid: <<<(N_loc + 3) / 4, 256>>>
 template <int NT>
@@ -403,6 +449,192 @@ __global__ void __launch_bounds__(256) k_nc_engram_gate_hc_q8(
                     const float id = am > 0.0f ? (127.0f / am) : 0.0f;
                     ((uint32_t *)(aq1 + (size_t) row * D))[d] = nc_eng_pack4_i8(v1, id);
                     if ((lane & 7) == 0) as1[(size_t) row * nblk + (d >> 3)] = sc;
+                }
+            }
+        }
+    }
+}
+
+// Fused m=1 2-Hop TP4 P2P All-Gather + Contrastive Gate + Dual HC Read + RMSNorm + per-32 Q8_0 Quant (100% bit-exact!).
+// Merges k_nc_engram_p2p_ag_tp4<1> and k_nc_engram_gate_hc_q8 into 1 single <<<1, 256>>> launch!
+__global__ void __launch_bounds__(256) k_nc_engram_ag_gate_hc_q8_m1(
+        float * __restrict__ my_ag,
+        float * __restrict__ peer1_ag,
+        float * __restrict__ peer2_ag,
+        uint32_t * __restrict__ my_f0, uint32_t * __restrict__ my_f1,
+        uint32_t * __restrict__ p1_f0, uint32_t * __restrict__ p2_f1,
+        const uint32_t * __restrict__ base_d, uint32_t seq_off,
+        int rank, int N_loc,
+        float * __restrict__ streams,
+        const float * __restrict__ w_gate,
+        const uint8_t * __restrict__ pkt,
+        float alpha, float tau,
+        float sm0, float sm1, float sm2,
+        float rms_eps, int D, bool smask2_only,
+        const float * __restrict__ hc_w0, const float * __restrict__ nw0,
+        float * __restrict__ out0, int8_t * __restrict__ aq0, float * __restrict__ as0,
+        const float * __restrict__ hc_w1, const float * __restrict__ nw1,
+        float * __restrict__ out1, int8_t * __restrict__ aq1, float * __restrict__ as1) {
+    __shared__ float sm_x[4], sm_k[4], sm_d[4];
+    const int tid = threadIdx.x, wave = tid >> 6, lane = tid & 63;
+    const uint32_t seq = (base_d ? *base_d : 0u) + seq_off;
+    const float kp = *(const float *) pkt;
+    const bool any_alive = (kp > 0.0f);
+    const int n4 = N_loc >> 2;
+    float4 * my4 = (float4 *) my_ag;
+    float4 * p14 = (float4 *) peer1_ag;
+    float4 * p24 = (float4 *) peer2_ag;
+
+    if (any_alive) {
+        for (int i = tid; i < n4; i += 256) {
+            const size_t off = (size_t) rank * n4 + i;
+            p14[off] = my4[off];
+        }
+        __threadfence_system();
+    }
+    __syncthreads();
+    if (tid == 0) {
+        __hip_atomic_store(p1_f0, seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        while (__hip_atomic_load(my_f0, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < seq)
+            __builtin_amdgcn_s_sleep(0);
+    }
+    __syncthreads();
+    if (any_alive) {
+        __builtin_amdgcn_buffer_wbinvl1();
+        const int s_pair = rank & ~1;
+        const int pair4 = 2 * n4;
+        for (int i = tid; i < pair4; i += 256) {
+            const size_t off = (size_t) s_pair * n4 + i;
+            p24[off] = my4[off];
+        }
+        __threadfence_system();
+    }
+    __syncthreads();
+    if (tid == 0) {
+        __hip_atomic_store(p2_f1, seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        while (__hip_atomic_load(my_f1, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < seq)
+            __builtin_amdgcn_s_sleep(0);
+    }
+    __syncthreads();
+    if (any_alive) __builtin_amdgcn_buffer_wbinvl1();
+
+    const int D4 = D >> 2;
+    if (kp > 0.0f && alpha != 0.0f) {
+        const float smask[3] = { sm0, sm1, sm2 };
+        const float * kv_row = my_ag;
+        const float4 * val4 = (const float4 *) (kv_row + (smask2_only ? (size_t) D : (size_t) (3 * D)));
+        const float inv_sqrt_d = rsqrtf((float) D);
+        for (int s = 0; s < 3; ++s) {
+            if (smask[s] == 0.0f) continue;
+            float4 * x4 = (float4 *) (streams + (size_t) s * D);
+            const float4 * k4 = (const float4 *) (kv_row + (smask2_only ? (size_t) 0 : (size_t) s * D));
+            const float4 * g4 = (const float4 *) (w_gate + (size_t) s * D);
+            float sx = 0.0f, sk = 0.0f, sd = 0.0f;
+            for (int d = tid; d < D4; d += 256) {
+                const float4 xv = x4[d], kvv = k4[d], gv = g4[d];
+                sx += xv.x*xv.x + xv.y*xv.y + xv.z*xv.z + xv.w*xv.w;
+                sk += kvv.x*kvv.x + kvv.y*kvv.y + kvv.z*kvv.z + kvv.w*kvv.w;
+                sd += xv.x*kvv.x*gv.x + xv.y*kvv.y*gv.y + xv.z*kvv.z*gv.z + xv.w*kvv.w*gv.w;
+            }
+            sx = nc_wsum64(sx); sk = nc_wsum64(sk); sd = nc_wsum64(sd);
+            if (lane == 0) { sm_x[wave] = sx; sm_k[wave] = sk; sm_d[wave] = sd; }
+            __syncthreads();
+            const float inv_x = rsqrtf((sm_x[0] + sm_x[1] + sm_x[2] + sm_x[3]) / (float) D + rms_eps);
+            const float inv_k = rsqrtf((sm_k[0] + sm_k[1] + sm_k[2] + sm_k[3]) / (float) D + rms_eps);
+            const float dot = (sm_d[0] + sm_d[1] + sm_d[2] + sm_d[3]) * inv_x * inv_k * inv_sqrt_d;
+            const float mag = sqrtf(fmaxf(fabsf(dot), 1e-6f));
+            const float sgn = (dot < 0.0f) ? -1.0f : 1.0f;
+            float gate = 1.0f / (1.0f + __expf(-(mag * sgn)));
+            if (tau > 0.0f) gate = fminf(1.0f, fmaxf(0.0f, gate - tau));
+            gate *= smask[s] * kp * alpha;
+            if (gate != 0.0f) {
+                for (int d = tid; d < D4; d += 256) {
+                    float4 xv = x4[d]; const float4 vv = val4[d];
+                    xv.x = __builtin_fmaf(vv.x, gate, xv.x);
+                    xv.y = __builtin_fmaf(vv.y, gate, xv.y);
+                    xv.z = __builtin_fmaf(vv.z, gate, xv.z);
+                    xv.w = __builtin_fmaf(vv.w, gate, xv.w);
+                    x4[d] = xv;
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    const float a0 = hc_w0[0], a1 = hc_w0[1], a2 = hc_w0[2];
+    const float b0 = hc_w1 ? hc_w1[0] : 0.0f, b1 = hc_w1 ? hc_w1[1] : 0.0f, b2 = hc_w1 ? hc_w1[2] : 0.0f;
+    const float4 * s0 = (const float4 *) (streams + (size_t) 0 * D);
+    const float4 * s1 = (const float4 *) (streams + (size_t) 1 * D);
+    const float4 * s2 = (const float4 *) (streams + (size_t) 2 * D);
+    const float4 * n0 = (const float4 *) nw0;
+    const float4 * n1 = hc_w1 ? (const float4 *) nw1 : nullptr;
+    float4 * d0 = out0 ? (float4 *) out0 : nullptr;
+    float4 * d1 = (hc_w1 && out1) ? (float4 *) out1 : nullptr;
+
+    float4 r_v0[3], r_v1[3];
+    float ss0 = 0.0f, ss1 = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < 3; ++j) {
+        const int d = tid + j * 256;
+        if (d < D4) {
+            const float4 x0 = s0[d], x1 = s1[d], x2 = s2[d];
+            const float4 v0 = make_float4(a0*x0.x + a1*x1.x + a2*x2.x, a0*x0.y + a1*x1.y + a2*x2.y,
+                                          a0*x0.z + a1*x1.z + a2*x2.z, a0*x0.w + a1*x1.w + a2*x2.w);
+            r_v0[j] = v0;
+            ss0 += v0.x*v0.x + v0.y*v0.y + v0.z*v0.z + v0.w*v0.w;
+            if (hc_w1) {
+                const float4 v1 = make_float4(b0*x0.x + b1*x1.x + b2*x2.x, b0*x0.y + b1*x1.y + b2*x2.y,
+                                              b0*x0.z + b1*x1.z + b2*x2.z, b0*x0.w + b1*x1.w + b2*x2.w);
+                r_v1[j] = v1;
+                ss1 += v1.x*v1.x + v1.y*v1.y + v1.z*v1.z + v1.w*v1.w;
+            }
+        }
+    }
+    ss0 = nc_wsum64(ss0);
+    if (hc_w1) ss1 = nc_wsum64(ss1);
+    if (lane == 0) { sm_x[wave] = ss0; if (hc_w1) sm_k[wave] = ss1; }
+    __syncthreads();
+    const float inv0 = rsqrtf((sm_x[0] + sm_x[1] + sm_x[2] + sm_x[3]) / (float) D + rms_eps);
+    const float inv1 = hc_w1 ? rsqrtf((sm_k[0] + sm_k[1] + sm_k[2] + sm_k[3]) / (float) D + rms_eps) : 0.0f;
+
+    #pragma unroll
+    for (int j = 0; j < 3; ++j) {
+        const int d = tid + j * 256;
+        float4 v0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (d < D4) {
+            v0 = r_v0[j]; const float4 g0 = n0[d];
+            v0.x *= inv0 * g0.x; v0.y *= inv0 * g0.y; v0.z *= inv0 * g0.z; v0.w *= inv0 * g0.w;
+            if (d0) d0[d] = v0;
+        }
+        if (aq0) {
+            float am = fmaxf(fmaxf(fabsf(v0.x), fabsf(v0.y)), fmaxf(fabsf(v0.z), fabsf(v0.w)));
+            am = fmaxf(am, __shfl_xor(am, 1, 64));
+            am = fmaxf(am, __shfl_xor(am, 2, 64));
+            am = fmaxf(am, __shfl_xor(am, 4, 64));
+            if (d < D4) {
+                const float sc = am / 127.0f;
+                const float id = am > 0.0f ? (127.0f / am) : 0.0f;
+                ((uint32_t *) aq0)[d] = nc_eng_pack4_i8(v0, id);
+                if ((lane & 7) == 0) as0[d >> 3] = sc;
+            }
+        }
+        if (hc_w1) {
+            float4 v1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (d < D4) {
+                v1 = r_v1[j]; const float4 g1 = n1[d];
+                v1.x *= inv1 * g1.x; v1.y *= inv1 * g1.y; v1.z *= inv1 * g1.z; v1.w *= inv1 * g1.w;
+                if (d1) d1[d] = v1;
+            }
+            if (aq1) {
+                float am = fmaxf(fmaxf(fabsf(v1.x), fabsf(v1.y)), fmaxf(fabsf(v1.z), fabsf(v1.w)));
+                am = fmaxf(am, __shfl_xor(am, 1, 64));
+                am = fmaxf(am, __shfl_xor(am, 2, 64));
+                am = fmaxf(am, __shfl_xor(am, 4, 64));
+                if (d < D4) {
+                    const float sc = am / 127.0f;
+                    const float id = am > 0.0f ? (127.0f / am) : 0.0f;
+                    ((uint32_t *) aq1)[d] = nc_eng_pack4_i8(v1, id);
+                    if ((lane & 7) == 0) as1[d >> 3] = sc;
                 }
             }
         }
@@ -766,6 +998,15 @@ struct nc_engram_host {
     // Causal token history for active sequence
     std::vector<int32_t> hist;
 
+    // Exact 128-bit 4-gram host packet cache (4096 slots x 6544 B = 26.8 MB: skips BPE/madvise/24 mmap copies on repeated n-grams!)
+    static constexpr size_t PKT_CACHE_SLOTS = 4096;
+    struct pkt_cache_entry {
+        uint64_t k0 = 0;
+        uint64_t k1 = 0;
+        uint8_t  raw[NC_ENG_TOK_BYTES];
+    };
+    mutable std::vector<pkt_cache_entry> pkt_cache;
+
     // Persistent zero-allocation worker scratch + persistent 8-worker prefill pool
     static constexpr int MAX_WORKERS = 8;
     struct worker_scratch {
@@ -777,6 +1018,9 @@ struct nc_engram_host {
         std::vector<int32_t> tmp_ids;
         std::vector<int32_t> rids;
         std::vector<uint8_t> dead;
+        std::vector<uint8_t> cached;
+        std::vector<uint64_t> ck0, ck1;
+        std::vector<uint32_t> cslot;
         std::vector<uintptr_t> pages;
         std::vector<struct iovec> iov;
         std::unordered_map<std::string, std::vector<int32_t>> bpe_cache;
@@ -1010,6 +1254,7 @@ struct nc_engram_host {
 #ifdef SYS_pidfd_open
         pidfd = (int) ::syscall(SYS_pidfd_open, ::getpid(), 0);
 #endif
+        pkt_cache.resize(PKT_CACHE_SLOTS);
         sc[0].ensure_init();
         enabled = true;
         fprintf(stderr, "nemochonk: NemoSand Engram ENABLED (slot0 L1 | alpha=%.2f tau=%.3f smask=%.1f,%.1f,%.1f%s%s | %.1f GB mmap)\n",
@@ -1054,23 +1299,32 @@ struct nc_engram_host {
         return (int32_t) (offset + (uint32_t) (x % (uint64_t) prime));
     }
 
-    void hash_slot0(const std::vector<int32_t> & ds_ids, bool dead_cur, int32_t * out_rows) const {
+    void make_4gram_key(const std::vector<int32_t> & ds_ids, bool dead_cur,
+                        uint64_t toks_out[NC_ENG_N_GRAM],
+                        uint64_t & k0_out, uint64_t & k1_out, uint32_t & slot_out) const {
         auto cid = [&](int32_t t) -> int64_t {
             if (t < 0 || (size_t) t >= token_map.size()) return -1;
             return (int64_t) token_map[(size_t) t];
         };
         const int n_ds = (int) ds_ids.size();
-        uint64_t toks[NC_ENG_N_GRAM];
         bool blocked = dead_cur || n_ds <= 0;
         int64_t c0 = blocked ? -1 : cid(ds_ids[n_ds - 1]);
         blocked = blocked || (c0 == -1);
-        toks[0] = blocked ? (uint64_t) pad_mapped : (uint64_t) c0;
+        toks_out[0] = blocked ? (uint64_t) pad_mapped : (uint64_t) c0;
         for (int s = 1; s < NC_ENG_N_GRAM; ++s) {
             const int idx = n_ds - 1 - s;
             const int64_t c = (idx < 0) ? -1 : cid(ds_ids[idx]);
             blocked = blocked || (c == -1);
-            toks[s] = blocked ? (uint64_t) pad_mapped : (uint64_t) c;
+            toks_out[s] = blocked ? (uint64_t) pad_mapped : (uint64_t) c;
         }
+        k0_out = ((toks_out[0] & 0xFFFFFFFFULL) | ((toks_out[1] & 0xFFFFFFFFULL) << 32)) ^ 0x9e3779b97f4a7c15ULL;
+        k1_out = ((toks_out[2] & 0xFFFFFFFFULL) | ((toks_out[3] & 0xFFFFFFFFULL) << 32)) ^ 0xbf58476d1ce4e5b9ULL;
+        const uint64_t roll4 = (toks_out[0] * mult[0]) ^ (toks_out[1] * mult[1]) ^
+                               (toks_out[2] * mult[2]) ^ (toks_out[3] * mult[3]);
+        slot_out = (uint32_t) ((roll4 ^ (roll4 >> 32)) & (PKT_CACHE_SLOTS - 1));
+    }
+
+    void hash_from_toks(const uint64_t toks[NC_ENG_N_GRAM], int32_t * out_rows) const {
         uint64_t rolling = toks[0] * mult[0];
         for (int o = 1; o < NC_ENG_N_GRAM; ++o) {
             rolling ^= toks[o] * mult[o];
@@ -1081,6 +1335,14 @@ struct nc_engram_host {
                 out_rows[col] = rid;
             }
         }
+    }
+
+    void hash_slot0(const std::vector<int32_t> & ds_ids, bool dead_cur, int32_t * out_rows) const {
+        uint64_t toks[NC_ENG_N_GRAM];
+        uint64_t k0 = 0, k1 = 0;
+        uint32_t sl = 0;
+        make_4gram_key(ds_ids, dead_cur, toks, k0, k1, sl);
+        hash_from_toks(toks, out_rows);
     }
 
     void reset() { hist.clear(); }
@@ -1125,24 +1387,32 @@ struct nc_engram_host {
         }
     }
 
-    void work_slice(int p0, int i0, int i1, bool skip_dec, uint8_t * dst_pkt, worker_scratch & ws) const {
+    void work_slice(int p0, int i0, int i1, bool skip_dec, uint8_t * dst_pkt, worker_scratch & ws, bool use_pkt_cache = false) const {
         if (i0 >= i1) return;
         ws.ensure_init();
         const int n = i1 - i0;
         if ((int) ws.rids.size() < n * NC_ENG_N_COLS) ws.rids.resize((size_t) n * NC_ENG_N_COLS);
         if ((int) ws.dead.size() < n) ws.dead.resize((size_t) n);
+        const bool do_cache = use_pkt_cache && (pkt_cache.size() == PKT_CACHE_SLOTS);
+        if (do_cache) {
+            if ((int) ws.cached.size() < n) ws.cached.resize((size_t) n);
+            if ((int) ws.ck0.size() < n)    ws.ck0.resize((size_t) n);
+            if ((int) ws.ck1.size() < n)    ws.ck1.resize((size_t) n);
+            if ((int) ws.cslot.size() < n)  ws.cslot.resize((size_t) n);
+        }
         ws.pages.clear();
 
         const uint8_t * base = mmap_ptr + data_offset;
         const uintptr_t pmask = ~(uintptr_t) 4095ULL;
 
-        // Phase 1: Zero-alloc BPE + 24-head 4-gram hash (persistent per-worker word cache!)
+        // Phase 1: Zero-alloc BPE + exact 128-bit 4-gram packet cache lookup + 24-head hash on miss
         for (int idx = 0; idx < n; ++idx) {
             const int i = i0 + idx;
             const int pos = p0 + i;
             const int32_t tk = hist[(size_t) pos];
             const bool dead = skip_dec || tk < 0 || (size_t) tk >= nano_ctrl.size() || nano_ctrl[(size_t) tk] != 0;
             ws.dead[(size_t) idx] = dead ? 1 : 0;
+            if (do_cache) ws.cached[(size_t) idx] = 0;
             *(float *)(dst_pkt + (size_t) i * NC_ENG_PKT_BYTES) = dead ? 0.0f : 1.0f;
             if (dead) continue;
 
@@ -1157,8 +1427,24 @@ struct nc_engram_host {
             ws.utf8.clear();
             for (int k = start; k <= pos; ++k) ws.utf8.append(nano_pieces[(size_t) hist[(size_t) k]]);
             ds_bpe.encode(ws.utf8, ws.ds_ids, ws.chunks, ws.syms, ws.ids, ws.tmp_ids, &ws.bpe_cache);
+
+            uint64_t toks[NC_ENG_N_GRAM];
+            uint64_t k0 = 0, k1 = 0;
+            uint32_t csl = 0;
+            make_4gram_key(ws.ds_ids, false, toks, k0, k1, csl);
+            if (do_cache) {
+                const auto & ce = pkt_cache[(size_t) csl];
+                if (ce.k0 == k0 && ce.k1 == k1) {
+                    memcpy(dst_pkt + (size_t) i * NC_ENG_PKT_BYTES + NC_ENG_PKT_RAW_OFF, ce.raw, NC_ENG_TOK_BYTES);
+                    ws.cached[(size_t) idx] = 1;
+                    continue;
+                }
+                ws.ck0[(size_t) idx] = k0;
+                ws.ck1[(size_t) idx] = k1;
+                ws.cslot[(size_t) idx] = csl;
+            }
             int32_t * r = ws.rids.data() + (size_t) idx * NC_ENG_N_COLS;
-            hash_slot0(ws.ds_ids, false, r);
+            hash_from_toks(toks, r);
             for (int c = 0; c < NC_ENG_N_COLS; ++c) {
                 const int32_t rid = r[c];
                 if (rid >= 0 && (uint64_t) rid < engram_ne1) {
@@ -1171,12 +1457,12 @@ struct nc_engram_host {
             }
         }
 
-        // Phase 2: Sorted, deduplicated, coalesced vector MADV_WILLNEED (1 syscall for decode, ~10/worker for 4K prefill!)
+        // Phase 2: Sorted, deduplicated, coalesced vector MADV_WILLNEED (0 syscalls when 4-gram cache hits!)
         batch_willneed(ws.pages, ws.iov);
 
-        // Phase 3: Zero-dequant raw Q8_0 memcpy into 16B-aligned unified pinned packet
+        // Phase 3: Zero-dequant raw Q8_0 memcpy into 16B-aligned unified pinned packet (+ populate 4-gram cache!)
         for (int idx = 0; idx < n; ++idx) {
-            if (ws.dead[(size_t) idx]) continue;
+            if (ws.dead[(size_t) idx] || (do_cache && ws.cached[(size_t) idx])) continue;
             const int i = i0 + idx;
             uint8_t * dst_tok = dst_pkt + (size_t) i * NC_ENG_PKT_BYTES + NC_ENG_PKT_RAW_OFF;
             const int32_t * r = ws.rids.data() + (size_t) idx * NC_ENG_N_COLS;
@@ -1189,7 +1475,88 @@ struct nc_engram_host {
                     memset(dst_col, 0, NC_ENG_ROW_BYTES);
                 }
             }
+            if (do_cache) {
+                auto & ce = pkt_cache[(size_t) ws.cslot[(size_t) idx]];
+                ce.k0 = ws.ck0[(size_t) idx];
+                ce.k1 = ws.ck1[(size_t) idx];
+                memcpy(ce.raw, dst_tok, NC_ENG_TOK_BYTES);
+            }
         }
+    }
+
+    // Idle-CPU Speculative Next-Token SATA MADV_WILLNEED (runs while all 4 GPUs execute Layers 1..39 in ~4.2 ms!):
+    // Predicts up to 2 likely next tokens from recent 2-gram / 1-gram history suffixes and pre-warms cold SATA SSD pages
+    // into Linux page cache asynchronously via AHCI NCQ (0 correctness impact on a miss, 0 SATA stall on a hit!).
+    void speculate_next_willneed(int p0) {
+        if (!enabled || !mmap_ptr || prefill_only || p0 < 1 || (int) hist.size() <= p0) return;
+        const int32_t t_cur = hist[(size_t) p0];
+        if (t_cur < 0 || (size_t) t_cur >= nano_ctrl.size() || nano_ctrl[(size_t) t_cur] != 0) return;
+        const int32_t t_prev = hist[(size_t) (p0 - 1)];
+        const int scan_lo = std::max(1, p0 - 4096);
+        int32_t cands[2] = { -1, -1 };
+        int n_cands = 0;
+        for (int j = p0 - 1; j >= scan_lo && n_cands < 2; --j) {
+            if (hist[(size_t) j] == t_cur && hist[(size_t) (j - 1)] == t_prev) {
+                const int32_t nxt = hist[(size_t) (j + 1)];
+                if (nxt >= 0 && (size_t) nxt < nano_ctrl.size() && nano_ctrl[(size_t) nxt] == 0 && nxt != cands[0]) {
+                    cands[n_cands++] = nxt;
+                }
+            }
+        }
+        if (n_cands == 0) {
+            for (int j = p0 - 1; j >= scan_lo; --j) {
+                if (hist[(size_t) j] == t_cur) {
+                    const int32_t nxt = hist[(size_t) (j + 1)];
+                    if (nxt >= 0 && (size_t) nxt < nano_ctrl.size() && nano_ctrl[(size_t) nxt] == 0) {
+                        cands[n_cands++] = nxt;
+                        break;
+                    }
+                }
+            }
+        }
+        if (n_cands == 0) return;
+
+        auto & ws = sc[0];
+        ws.ensure_init();
+        ws.pages.clear();
+        const uint8_t * base = mmap_ptr + data_offset;
+        const uintptr_t pmask = ~(uintptr_t) 4095ULL;
+        const int next_pos = p0 + 1;
+        int start = std::max(0, next_pos - (window_tokens - 1));
+        for (int k = p0; k >= start; --k) {
+            const int32_t t = hist[(size_t) k];
+            if (t < 0 || (size_t) t >= nano_ctrl.size() || nano_ctrl[(size_t) t] != 0) {
+                start = k + 1;
+                break;
+            }
+        }
+        int32_t r[NC_ENG_N_COLS];
+        for (int ci = 0; ci < n_cands; ++ci) {
+            ws.utf8.clear();
+            for (int k = start; k <= p0; ++k) ws.utf8.append(nano_pieces[(size_t) hist[(size_t) k]]);
+            ws.utf8.append(nano_pieces[(size_t) cands[ci]]);
+            ds_bpe.encode(ws.utf8, ws.ds_ids, ws.chunks, ws.syms, ws.ids, ws.tmp_ids, &ws.bpe_cache);
+            uint64_t toks[NC_ENG_N_GRAM];
+            uint64_t k0 = 0, k1 = 0;
+            uint32_t csl = 0;
+            make_4gram_key(ws.ds_ids, false, toks, k0, k1, csl);
+            if (pkt_cache.size() == PKT_CACHE_SLOTS) {
+                const auto & ce = pkt_cache[(size_t) csl];
+                if (ce.k0 == k0 && ce.k1 == k1) continue;
+            }
+            hash_from_toks(toks, r);
+            for (int c = 0; c < NC_ENG_N_COLS; ++c) {
+                const int32_t rid = r[c];
+                if (rid >= 0 && (uint64_t) rid < engram_ne1) {
+                    const uint8_t * ptr = base + (uint64_t) rid * (uint64_t) NC_ENG_ROW_BYTES;
+                    const uintptr_t pa = ((uintptr_t) ptr) & pmask;
+                    const uintptr_t pe = ((uintptr_t) (ptr + NC_ENG_ROW_BYTES - 1)) & pmask;
+                    ws.pages.push_back(pa);
+                    if (pe != pa) ws.pages.push_back(pe);
+                }
+            }
+        }
+        batch_willneed(ws.pages, ws.iov);
     }
 
     void ensure_workers(int n_thr) {
@@ -1234,7 +1601,7 @@ struct nc_engram_host {
         const int len = b1 - b0;
         if (len <= 0) return;
         if (n_thr <= 1 || len < 64) {
-            work_slice(p0, b0, b1, skip_dec, dst_pkt, sc[0]);
+            work_slice(p0, b0, b1, skip_dec, dst_pkt, sc[0], /*use_pkt_cache=*/true);
             return;
         }
         ensure_workers(n_thr);
