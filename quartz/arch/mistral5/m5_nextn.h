@@ -175,8 +175,9 @@ nextn_project(const nextn_q8 * panel, int n, activations * rows, q8_matrix w,
     }
 }
 
-// Use the authoritative local page map for both replicas. The peer is
-// write-only, and the two ranks own disjoint logical rows.
+// Use the authoritative local page map for every replica. The peer is
+// write-only, and the ranks seed disjoint logical rows. Later steps
+// send the same rows to one more peer each, with no local cache.
 __global__ void nextn_store(const activations * rows, int start, ref_kv cache, ref_kv peer,
                             const float * weight, const float * bias, float eps) {
     static_assert(HD == order::decode_rms_threads && IDX_DIM <= HD);
@@ -188,7 +189,7 @@ __global__ void nextn_store(const activations * rows, int start, ref_kv cache, r
     const float inv = 1.f/sqrtf(float(nextn_sum(double(v*v))/IDX_DIM)+eps);
     const __half key = __float2half_rn(rows[t].key[i]);
     const __half val = __float2half_rn(rows[t].value[i]);
-    if (cache.owns(pos)) {
+    if (cache.key && cache.owns(pos)) {
         cache.key[row][i] = key;
         cache.value[row][i] = val;
     }
@@ -198,23 +199,21 @@ __global__ void nextn_store(const activations * rows, int start, ref_kv cache, r
     }
     if (i < IDX_DIM) {
         const __half idx = __float2half_rn((v*inv)*weight[i]+bias[i]);
-        cache.index[at][i] = idx;
+        if (cache.key) cache.index[at][i] = idx;
         if (peer.key) peer.index[at][i] = idx;
     }
     if (peer.key) __threadfence_system();
 }
 
 inline void seed_nextn(ref_engine & e, const int * ids, int start, int n, bool stage, int mid) {
-    // Split only replicated work. Release the old generation before
-    // either writer starts and join both pushes before any consumer.
-    const bool split = QZ_NC == 2 && qz_link == QZ_LINK_P2P && n >= 32;
-    const int cut = split ? ((n/2+8)/16)*16 : n;
-    if (split) e.link.barrier(e.link.available);
+    // Split only replicated work, on whole tiles.
+    const bool split = qz_link == QZ_LINK_P2P && n >= 16*QZ_NC;
+    auto cut = [&](int c) { return c == QZ_NC ? n : (n*c/QZ_NC+8)/16*16; };
     for (int c = 0; c < QZ_NC; ++c) {
         auto & k = e.card[c];
         k.on();
-        const int first = split && c ? cut : 0;
-        const int count = first ? n-cut : cut;
+        const int first = split ? cut(c) : 0;
+        const int count = split ? cut(c+1)-first : n;
         const auto & l = k.layers[NL];
         auto * b = k.rows + first;
         auto * h = k.mtp_hidden;
@@ -222,7 +221,6 @@ inline void seed_nextn(ref_engine & e, const int * ids, int start, int n, bool s
         // The assignment plan can overlap k.packed at non-tile chunk
         // capacities. The compact scales leave space for all IDs here.
         auto * tokens = reinterpret_cast<int *>(panel + count);
-        const auto peer = split ? e.card[c^1].layers[NL].cache : ref_kv{};
         ref_check(hipMemcpyAsync(tokens, ids+first, count*sizeof(int), hipMemcpyHostToDevice), "NextN prompt IDs");
         const int tiles = (count+127)/128;
         nextn_pack<true><<<dim3(2,count),256>>>(b, panel, e.hp.rms_eps, k.nextn.enorm, k.nextn.hnorm,
@@ -230,7 +228,6 @@ inline void seed_nextn(ref_engine & e, const int * ids, int start, int n, bool s
         nextn_project<2*D><<<dim3(D/16*8,tiles),256>>>(panel, count, b, k.nextn.eh);
         nextn_pack<false><<<dim3(1,count),256>>>(b, panel, e.hp.rms_eps, l.attn.norm);
         nextn_project<D><<<dim3((2*HD+IDX_DIM)/16*8,tiles),256>>>(panel, count, b, l.k, l.v, l.index_k);
-        nextn_store<<<count,HD>>>(b, start+first, l.cache, peer, l.k_norm, l.k_bias, e.hp.ln_eps);
 
         // Snapshots describe the full trunk chunk even when this rank
         // computed only a slice of the seed. Keep P-1 live until promotion.
@@ -238,7 +235,23 @@ inline void seed_nextn(ref_engine & e, const int * ids, int start, int n, bool s
         if (stage) copy_hidden(h+2*D, k.rows[n-1].xn);
         if (n > int(stage)) copy_hidden(h, k.rows[n-1-int(stage)].xn);
     }
-    if (split) e.link.barrier(e.link.delivered);
+    // One peer per step. Each step releases the old generation on both
+    // sides before it writes, and all pushes join before any consumer.
+    const int steps = split ? QZ_NC : 2;
+    for (int step = 1; step < steps; ++step) {
+        if (split) e.link.barrier(e.link.available, step);
+        for (int c = 0; c < QZ_NC; ++c) {
+            auto & k = e.card[c];
+            k.on();
+            const auto & l = k.layers[NL];
+            const int first = split ? cut(c) : 0;
+            const int count = split ? cut(c+1)-first : n;
+            auto cache = l.cache, peer = split ? e.card[c^step].layers[NL].cache : ref_kv{};
+            if (step > 1) cache.key = nullptr;
+            nextn_store<<<count,HD>>>(k.rows+first, start+first, cache, peer, l.k_norm, l.k_bias, e.hp.ln_eps);
+        }
+    }
+    if (split) for (int step = 1; step < QZ_NC; ++step) e.link.barrier(e.link.delivered, step);
 }
 
 // Independent single-row R1. No HC mix in blk.40. The router sees the

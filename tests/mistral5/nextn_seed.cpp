@@ -1,8 +1,9 @@
-/* TP2 NextN seed regression, from the worktree root:
+/* NextN seed regression, from the worktree root:
    hipcc -O2 -std=c++17 -fno-strict-aliasing --offload-arch=gfx906 -Iquartz -Ithird_party/llama-unicode -Ithird_party \
        tests/mistral5/nextn_seed.cpp quartz/loader.cpp quartz/core/link.cpp -o build/nextn_seed
    With both MI50s idle and selected, run under the GPU lock with QZ_TP=2,
    QZ_DEVICES=0,1 and QZ_LINK=p2p or host: build/nextn_seed model.gguf
+   Four cards: build with -DQZ_NC=4, run with QZ_TP=4 (and QZ_VIRT=2 on two GPUs).
 */
 #include "arch/mistral5/m5_prelude.h"
 
@@ -132,7 +133,7 @@ int main(int argc, char ** argv) try {
     for (auto & k : e.card) k.bind_pages(pages);
     for (int i = 0; i < CHUNK; ++i) ids[i] = (i*7919+12345)%VOCAB;
     int cases = 0;
-    for (int start : {0, 37}) for (int n : {1, 7, 33, 512, 2048}) {
+    for (int start : {0, 37}) for (int n : {1, 7, 33, 63, 64, 75, 512, 2048}) {
         for (bool stage : {false, true}) for (int mid : std::set<int>{-1, 0, n/2, n-1}) {
             fprintf(stderr, "start=%d n=%d stage=%d mid=%d\n", start, n, stage, mid);
             for (auto & k : e.card) {
