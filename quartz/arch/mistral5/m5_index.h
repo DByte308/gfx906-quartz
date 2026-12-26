@@ -226,6 +226,8 @@ __device__ __forceinline__ void cycle_index_merge(float * scores, int * selected
         live = choose(count, shift, mask);
     }
     if (top > 0) {
+        // All waves must read left in choose() before we reset it for compaction.
+        __syncthreads();
         // Few keys are undecided. Give each lane one of them, in any order.
         if (!tx) left = 0;
         __syncthreads();
