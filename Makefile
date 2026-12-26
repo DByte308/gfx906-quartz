@@ -7,10 +7,17 @@ UNI       := third_party/llama-unicode
 ARCH    := --offload-arch=gfx906
 CXXFLAGS := -O2 -std=c++17 $(ARCH)
 INC     := -I quartz -I $(UNI) -I third_party
+# XGrammar (structured output) is plain C++: no device pass
+XG      := third_party/xgrammar
+XG_CXX  ?= $(firstword $(wildcard $(ROCM_PATH)/llvm/bin/clang++ $(ROCM_PATH)/lib/llvm/bin/clang++) c++)
+XG_INC  := -I $(XG)/include -I $(XG)/third_party/picojson -I $(XG)/third_party/dlpack
+XG_DEF  := -DXGRAMMAR_LOG_CUSTOMIZE=1 -DXGRAMMAR_ENABLE_CPPTRACE=0
+XG_SRC  := $(wildcard $(XG)/cpp/*.cc) $(wildcard $(XG)/cpp/*/*.cc)
 ENGINE  := quartz/loader.cpp $(wildcard quartz/core/*.cpp) $(wildcard quartz/vision/*.cpp) $(wildcard quartz/arch/*/*.cpp)
 UNICODE := $(UNI)/unicode.cpp $(UNI)/unicode-data.cpp
 SOURCES := quartz/capi.cpp quartz/tokapi.cpp $(ENGINE) $(UNICODE)
-OBJECTS := $(addprefix $(BIN)/obj/,$(SOURCES:.cpp=.o))
+XG_CPP  := quartz/core/schema.cpp
+OBJECTS := $(addprefix $(BIN)/obj/,$(SOURCES:.cpp=.o) $(XG_SRC:.cc=.o))
 DEPS    := $(OBJECTS:.o=.d)
 CONFIG  := $(BIN)/obj/build-config
 
@@ -52,9 +59,18 @@ mtmd:
 	cmake --build build/mtmd/cmake --target quartz-mtmd -j $(shell nproc)
 	cp build/mtmd/cmake/quartz-mtmd build/mtmd/quartz-mtmd
 
+# Structured output on the CPU, with a real vocabulary (tests/schema.cpp)
+SCHEMA_TEST := tests/schema.cpp quartz/core/schema.cpp quartz/tokapi.cpp $(UNICODE) $(XG_SRC)
+build/schema_test: $(SCHEMA_TEST:%=build/schema_obj/%.o)
+	$(XG_CXX) $^ -lpthread -o $@
+build/schema_obj/%.o: %
+	@mkdir -p $(@D)
+	$(XG_CXX) -O2 -std=c++17 $(XG_DEF) $(INC) $(XG_INC) -MMD -MP -c $< -o $@
+-include $(SCHEMA_TEST:%=build/schema_obj/%.d)
+
 # Rebuild cached objects if the compiler or flags change in this output directory.
 quote = '$(subst ','"'"',$(1))'
-write_config = printf '%s\n' $(foreach var,HIPCC CXXFLAGS INC SOURCES,$(call quote,$($(var))))
+write_config = printf '%s\n' $(foreach var,HIPCC CXXFLAGS INC SOURCES XG_CXX XG_SRC,$(call quote,$($(var))))
 
 ifeq ($(shell $(write_config) | cmp -s - "$(CONFIG)" && echo match),)
 $(CONFIG): FORCE
@@ -69,6 +85,13 @@ $(CONFIG):
 # (deterministic, layout dependent: QZ_Q4_MSCHK T3 differed from T2).
 $(BIN)/obj/quartz/arch/qwen4/%.o: override CXXFLAGS += -fno-strict-aliasing
 $(BIN)/obj/quartz/arch/mistral5/%.o: override CXXFLAGS += -fno-strict-aliasing
+
+XG_BUILD = @mkdir -p $(@D) && $(XG_CXX) -O2 -std=c++17 -fPIC $(XG_DEF) -I quartz $(XG_INC) \
+	-MMD -MP -MF $(@:.o=.d) -MT $@ -c $< -o $@
+$(XG_CPP:%.cpp=$(BIN)/obj/%.o): $(BIN)/obj/%.o: %.cpp $(CONFIG) Makefile
+	$(XG_BUILD)
+$(BIN)/obj/$(XG)/%.o: $(XG)/%.cc $(CONFIG) Makefile
+	$(XG_BUILD)
 
 $(BIN)/obj/%.o: %.cpp $(CONFIG) Makefile
 	@mkdir -p $(@D)

@@ -102,6 +102,25 @@ int      qz_generate_mm(qz_ctx * c, const int32_t * prompt, int n_prompt, const 
                         int max_new, const int32_t * stop, int n_stop, qz_emit_cb cb, void * user, qz_stats * out,
                         const qz_sampling_c * smp);
 
+// structured output: the answer is held to a JSON schema, token by token.
+// qz_schema_open takes the tokenizer (qz_tok_open) with the end-of-answer ids and the ids
+// that open and close the thinking and open a tool call (-1: none), and is kept as long
+// as the model. qz_schema_compile takes a schema and returns null with the reason in err
+// when any part of it could not be enforced. A request that carries the result keeps its
+// own reference, so qz_schema_free may follow qz_submit. Any thread.
+typedef struct qz_schema qz_schema;
+void *   qz_schema_open(void * tok, int n_vocab, const int32_t * stop, int n_stop,
+                        int think_open, int think_close, int tool_call);
+void     qz_schema_close(void * set);
+qz_schema * qz_schema_compile(void * set, const char * json_schema, char * err, int err_len);
+void     qz_schema_free(qz_schema * s);
+int      qz_schema_supported(const qz_ctx * c);   // 1: this model's engine applies schemas
+enum {
+    QZ_SCHEMA_THINK = 1,       // the model may open its thinking: free text, the schema follows
+    QZ_SCHEMA_IN_THINK = 2,    // the prompt left the thinking open
+    QZ_SCHEMA_TOOLS = 4        // a tool call may take the answer's place
+};
+
 // queued generate (docs/concurrent-serving.md). The engine keeps one thread per
 // ctx and runs the requests one at a time, to completion; the blocking calls above are
 // submit + wait on this. The emit callback runs on the engine thread, so it must not
@@ -114,9 +133,11 @@ typedef struct qz_req_c {
     const qz_sampling_c * smp;          // null: greedy
     const char * owner;                 // as qz_set_owner: null / empty derives it from the prompt
     qz_emit_cb cb; void * user;
+    const qz_schema * schema;           // null: free text. An arch without support refuses it
+    int schema_flags;                   // QZ_SCHEMA_*
 } qz_req_c;
 // everything is copied at submit: the caller's arrays can go away. Returns the request
-// id (> 0), or -1 when the ctx is being destroyed. The argument checks of qz_generate
+// id (> 0), or -1 when the ctx is being destroyed or cannot apply the request's schema. The argument checks of qz_generate
 // run inside the generate on the engine thread; qz_wait reports their failure exactly
 // as the direct call would have.
 int      qz_submit(qz_ctx * c, const qz_req_c * r);
