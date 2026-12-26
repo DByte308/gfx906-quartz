@@ -98,6 +98,10 @@ from the fastest check:
   the baseline: `--update` accepts every new number.
 - `tests/mistral5/workspace.cpp` checks the memory layout on the host. The build command is
   at the top of the file.
+- `tests/mistral5/prefill_overlap.cpp` compares the two prefill schedules on the same
+  MTP model, byte for byte, including logits, recurrent state, history, KV, index keys
+  and the NextN hidden row. Run it for TP2 with both links and for TP4 with P2P.
+  Build and run commands are at the top of the file.
 - `python3 tests/mistral5/images.py MODEL` checks the image path without a projector: a
   stand-in encoder returns token embeddings, so an image prompt must give the tokens of the
   same text prompt. It also covers cache reuse and an encoder that dies.

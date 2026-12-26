@@ -1,6 +1,6 @@
 // Write-only TP transport. Included by m5_engine.h inside namespace m5.
-// Prefill and R1 use the producers' default streams. Each inbox
-// belongs to the reader. Only persistent grids poll between virtual ranks.
+// Transfers stay on the default streams. Large prefill projections can run
+// ahead on a separate stream. Each inbox belongs to the reader.
 #pragma once
 
 constexpr int SMALL_SUM = 5*D;
@@ -26,6 +26,7 @@ __host__ __device__ constexpr int peer_k(int me, int hop) {
 struct incoming {
     float * data;
     int stride;
+    int local_stride = sizeof(exchange_row)/sizeof(float);
 
     __device__ float sum(int rank, int t, int j, float local) const {
         static_assert(order::cpu<order::cross_card>);
@@ -61,6 +62,22 @@ __global__ void pair_small(const exchange_row * src, int width, int n, unsigned 
     }
 }
 
+__device__ inline float4 pair_sum(float4 a, float4 b, int rank) {
+    static_assert(order::cpu<order::cross_card>);
+    return rank & 1 ? float4{b.x+a.x, b.y+a.y, b.z+a.z, b.w+a.w}
+                    : float4{a.x+b.x, a.y+b.y, a.z+b.z, a.w+b.w};
+}
+
+#if QZ_NC == 4
+// Form the contiguous source for the second copy in the same order as pair_push.
+__global__ void sum_panel(float4 * part, const float4 * peer, int rank) {
+    for (int j = threadIdx.x; j < D/4; j += blockDim.x) {
+        const int at = blockIdx.x*(D/4)+j;
+        part[at] = pair_sum(part[at], peer[at], rank);
+    }
+}
+#endif
+
 // The producers write strided rows, so copy only the live columns.
 // Each thread reads locally and issues aligned stores to the other inbox.
 // The second hop first adds the pair in rank order, and keeps that sum in
@@ -74,7 +91,7 @@ __global__ void pair_push(exchange_row * src, float * dst, int stride, int width
         if constexpr (Hop == 2) {
             float4 o;
             __builtin_memcpy(&o, src[t].update+j, sizeof(o));
-            v = rank & 1 ? float4{o.x+v.x, o.y+v.y, o.z+v.z, o.w+v.w} : float4{v.x+o.x, v.y+o.y, v.z+o.z, v.w+o.w};
+            v = pair_sum(v, o, rank);
             __builtin_memcpy(src[t].part+j, &v, sizeof(v));
         }
         QZ_XCK(qz_xck_store(rank, peer_k(rank, Hop), Hop == 1 ? XS_PUSH : XS_HOP2));
@@ -102,6 +119,8 @@ struct pair_exchange {
     engine_card * cards = nullptr;
     pair_inbox * inbox[QZ_NC]{};
     hipEvent_t available[QZ_NC]{}, delivered[QZ_NC]{};
+    hipStream_t compute[QZ_NC]{};
+    float * host[QZ_NC]{}; // host address of the mapped TP2 landing area
     unsigned ticket = 0;
 
     void init(engine_card * pair, int capacity) {
@@ -113,6 +132,10 @@ struct pair_exchange {
         for (int c = 0; c < QZ_NC; ++c) {
             cards[c].on();
             M5_HIP(qz_xalloc((void **)&inbox[c], inbox_bytes+extra, c, "tp-inbox"));
+            if (capacity >= SMALL_CHUNK) {
+                M5_HIP(hipStreamCreateWithFlags(&compute[c], hipStreamNonBlocking));
+                if (extra) host[c] = (float *)((char *)qz_mem_host_of(inbox[c]) + inbox_bytes);
+            }
             M5_HIP(hipEventCreateWithFlags(&available[c], hipEventDisableTiming));
             M5_HIP(hipEventCreateWithFlags(&delivered[c], hipEventDisableTiming));
         }
@@ -122,6 +145,7 @@ struct pair_exchange {
     ~pair_exchange() {
         if (!cards) return;
         for (int c = 0; c < QZ_NC; ++c) if (hipSetDevice(cards[c].dev) == hipSuccess) {
+            if (compute[c]) (void)hipStreamDestroy(compute[c]);
             if (available[c]) (void)hipEventDestroy(available[c]);
             if (delivered[c]) (void)hipEventDestroy(delivered[c]);
             (void)qz_xfree(inbox[c]);
@@ -143,6 +167,67 @@ struct pair_exchange {
         for (int c = 0; c < QZ_NC; ++c) {
             cards[c].on();
             M5_HIP(hipStreamWaitEvent(nullptr, events[c^hop], 0));
+        }
+    }
+
+    // View the same exchange allocation as contiguous [local, hop 1, hop 2]
+    // planes for DMA. Only the live rows are written, even on a partial tile.
+    template<class Project>
+    void pipeline(int m, incoming (&in)[QZ_NC], Project project) {
+        static_assert(sizeof(exchange_row) == (1+QZ_NC/2)*D*sizeof(float));
+        auto plane = [&](int c, int hop) {
+            return reinterpret_cast<float *>(cards[c].exchange) + hop*m*D;
+        };
+        // Each producer needs its packed input. Each sender must also wait
+        // for the receiver to release the previous use of the workspace.
+        for (int c = 0; c < QZ_NC; ++c) {
+            cards[c].on();
+            M5_HIP(hipEventRecord(available[c], nullptr));
+        }
+        for (int c = 0; c < QZ_NC; ++c) {
+            cards[c].on();
+            M5_HIP(hipStreamWaitEvent(compute[c], available[c], 0));
+            for (int hop = 1; hop < QZ_NC; hop *= 2)
+                M5_HIP(hipStreamWaitEvent(nullptr, available[c^hop], 0));
+            in[c] = {host[c] ? landing(c).data : plane(c, QZ_NC/2), D, D};
+        }
+
+        // Aim for 1024 rows per transfer. Balance the groups in whole GEMM
+        // tiles so a ragged chunk does not end with a separate tiny copy.
+        const int groups = (m+512)/1024;
+        int first = 0;
+        for (int g = 1; g <= groups; ++g) {
+            const int end = g == groups ? m : (g*m/groups)/GEMM_TILE*GEMM_TILE;
+            const int count = end-first;
+            for (int c = 0; c < QZ_NC; ++c) {
+                cards[c].on();
+                project(c, compute[c], first, count, plane(c, 0) + first*D);
+                // One-way dependency. The next GEMM can run while this
+                // slice travels. All outgoing copies use the same queue.
+                M5_HIP(hipEventRecord(available[c], compute[c]));
+                M5_HIP(hipStreamWaitEvent(nullptr, available[c], 0));
+            }
+            for (int hop = 1; hop < QZ_NC; hop *= 2) {
+                for (int c = 0; c < QZ_NC; ++c) {
+                    cards[c].on();
+                    auto * src = plane(c, 0) + first*D;
+#if QZ_NC == 4
+                    if (hop == 2)
+                        sum_panel<<<count,256>>>((float4 *)src, (const float4 *)(src + m*D), c);
+#endif
+                    const size_t bytes = size_t(count)*D*sizeof(float);
+                    if (host[c^hop]) {
+                        // TP2 can copy straight to the peer's mapped inbox.
+                        M5_HIP(hipMemcpyAsync(host[c^hop] + first*D, src, bytes, hipMemcpyDeviceToHost, nullptr));
+                    } else {
+                        M5_HIP(qz_xcopy(plane(c^hop, hop) + first*D, c^hop, nullptr, src, c, nullptr, bytes));
+                    }
+                }
+                // Hop 2 consumes each pair immediately. The final plane
+                // is read only once all slices have arrived.
+                if (hop < QZ_NC/2 || end == m) barrier(delivered, hop);
+            }
+            first = end;
         }
     }
 

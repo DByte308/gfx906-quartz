@@ -73,7 +73,7 @@ finish_sum_3072(activations * __restrict__ rows, exchange_row * x, incoming in, 
     // Keep tail waves participating in every barrier. Their descriptors
     // have zero range, so they neither read nor write the first row.
     const int row = valid ? t : 0, bytes = valid ? D * 4 : 0;
-    const auto part = m5_buf_rsrc(Shortcut ? nullptr : x[row].part, bytes);
+    const auto part = m5_buf_rsrc(Shortcut ? nullptr : (const float *)x + size_t(row)*in.local_stride, bytes);
     const auto peer = m5_buf_rsrc(Shortcut ? nullptr : in.data + size_t(row) * in.stride, bytes);
     const auto streams = m5_buf_rsrc(rows[row].streams, HC * bytes);
     const auto out = m5_buf_rsrc(Shortcut ? rows[row].routed : rows[row].xn, bytes);
@@ -283,6 +283,8 @@ struct prefill_chunk {
     int moe_layers = 0;
     double core_ms = 0;
     const prefill_mode dsa = mode_of("QZ_M5_DSA_MODE");
+    const bool overlap = m >= SMALL_CHUNK && fused && !stages && e.tap_dir.empty()
+                      && qz_env_int("QZ_M5_PREFILL_OVERLAP", 1);
     bool packed_xn = false, packed_latent = false, packed_gdp = false;
     double dense_ms = 0, gdp_ms = 0, dsa_ms = 0;
     struct cancelled {};
@@ -328,6 +330,14 @@ struct prefill_chunk {
             e.sync();
             send_ms += std::chrono::duration<double, std::milli>(clock::now()-begin).count();
         }
+        finish(i, ffn, width, in);
+        if (stages) {
+            e.sync();
+            exchange_ms += std::chrono::duration<double, std::milli>(clock::now()-begin).count();
+        }
+    }
+
+    void finish(int i, bool ffn, int width, const incoming (&in)[QZ_NC]) {
         const bool do_pack = fused && !panels[0].check;
         const bool pack_lat = do_pack && width == LATENT;
         const auto & h = e.hp.layers[i];
@@ -368,14 +378,40 @@ struct prefill_chunk {
         }
         packed_latent = pack_lat;
         packed_xn = pack_xn;
-        if (stages) {
-            e.sync();
-            exchange_ms += std::chrono::duration<double, std::milli>(clock::now()-begin).count();
-        }
     }
 
-    void write(int i, bool ffn, bool already_pushed = false) {
-        reduce(i, ffn, D, already_pushed);
+    // Both mixer out and FFN down produce a D-wide partial. Only the
+    // latter adds a routed branch, before either card sends its rows.
+    void output(int i, bool ffn) {
+        const bool moe = ffn && e.hp.layers[i].n_ff_exp;
+        auto matrix = [&](int c) {
+            const auto & l = e.card[c].layers[i];
+            return ffn ? l.down : l.out;
+        };
+        const bool tiled = m > 64 && matrix(0).cols % 128 == 0 && !panels[0].check;
+        if (overlap && tiled) {
+            incoming in[QZ_NC];
+            e.link.pipeline(m, in, [&](int c, hipStream_t stream, int first, int count, float * dst) {
+                auto & p = panels[c];
+                if (moe) p.project_tiles<true>(matrix(c), dst, D, first, count, stream, p.k.rows[first].latent_part);
+                else p.project_tiles<false>(matrix(c), dst, D, first, count, stream);
+            });
+            finish(i, ffn, D, in);
+            return;
+        }
+        const bool push = tiled && can_peer_push(D);
+        if (push) e.link.barrier(e.link.available);
+        dense([&](dense_panel & p, int c) {
+            float * peer = push ? e.link.landing(c^1).data : nullptr;
+            if (moe && tiled)
+                p.project_tiles<true>(matrix(c), p.k.exchange->part, XLD, 0, m, nullptr, p.k.rows->latent_part, peer);
+            else {
+                p.project(i, ffn ? "ffn_down" : "out", matrix(c), p.k.exchange->part, XLD, 0, peer);
+                if (moe) moe_join<<<m, 256>>>(p.k.rows, p.k.exchange);
+            }
+        });
+        if (tap && !ffn && e.hp.layers[i].recurrent()) e.mixer_taps(0, i, start + m-1);
+        reduce(i, ffn, D, push);
         if (!fused) for (auto & k : e.card) {
             k.on();
             const auto & hc = ffn ? k.layers[i].ffn : k.layers[i].attn;
@@ -661,21 +697,13 @@ struct prefill_chunk {
         }
         const bool have_out_pack = gdp && packed_gdp;
         packed_gdp = false;
-        const bool push_out = can_peer_push(D);
         if (!have_out_pack) {
             dense([&](dense_panel & p, int) {
                 const auto & l = p.k.layers[i];
                 p.pack(gdp ? p.k.rows->output : p.k.rows->heads, l.out.cols);
             });
         }
-        if (push_out) e.link.barrier(e.link.available);
-        dense([&](dense_panel & p, int c) {
-            const auto & l = p.k.layers[i];
-            float * peer_dst = push_out ? e.link.landing(c^1).data : nullptr;
-            p.project(i, "out", l.out, p.k.exchange->part, XLD, 0, peer_dst);
-        });
-        if (tap && gdp) e.mixer_taps(0, i, start + m-1);
-        write(i, false, push_out);
+        output(i, false);
     }
 
     // The exchange still belongs to reduce(). Only local producers and
@@ -799,24 +827,12 @@ struct prefill_chunk {
             p.project(i, "ffn_up", l.up, b->ff);
             if (p.check) ref_dense_activation<<<dim3(1,m), 256>>>(b->ff, l.up.rows, LD);
         });
-        const bool push_dn = can_peer_push(D) && (e.card[0].layers[i].down.cols % 128 == 0);
         dense([&](dense_panel & p, int) {
             const auto & l = p.k.layers[i];
             if (!p.check) p.pack_act(p.k.rows->ff, l.down.cols);
             else p.pack(p.k.rows->ff, l.down.cols);
         });
-        if (push_dn) e.link.barrier(e.link.available);
-        dense([&](dense_panel & p, int c) {
-            const auto & l = p.k.layers[i];
-            float * peer_dst = push_dn ? e.link.landing(c^1).data : nullptr;
-            if (moe && !p.check && m > 64 && l.down.cols % 128 == 0) {
-                p.project_add(l.down, p.k.exchange->part, XLD, p.k.rows->latent_part, LD, peer_dst);
-            } else {
-                p.project(i, "ffn_down", l.down, p.k.exchange->part, XLD, 0, peer_dst);
-                if (moe) moe_join<<<m, 256>>>(p.k.rows, p.k.exchange);
-            }
-        });
-        write(i, true, push_dn);
+        output(i, true);
         if (moe) moe_compare(moe_stage::output, !fast);
     }
 

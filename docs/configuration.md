@@ -100,6 +100,7 @@ requests by continuous batching ([concurrent serving](concurrent-serving.md)).
 | `QZ_INK_SLOTS` | `8` | Inkling: batch slots allocated at start (2048-row SWA rings, 160 MB per slot and card), the most requests one batch takes; the start-up memory check counts them. `0` or `1`: no batching, and that memory left to the context |
 | `QZ_M5_MTP` | on (when the GGUF has `blk.40`) | NemoChonk: the MTP block drafts one token per round and the target verifies it in one 2-row pass; greedy output is bit-identical to `0`, sampled output keeps the sampler's distribution. `0` turns it off, which frees the MTP weights and cache: default context 1,048,576 instead of 805,888 |
 | `QZ_M5_CHUNK` | `auto` | NemoChonk: prompt rows per prefill step. `4096` prefills 3-5% faster on prompts over 2,048 tokens and takes 0.5 GB more VRAM per card, about 80,000 tokens of context. `auto` uses it only when the requested (or default) context still fits, otherwise `2048`; the choice and both context limits are printed at startup. Any size from 1 to `4096` works, for the chunk-invariance tests; the output is the same |
+| `QZ_M5_PREFILL_OVERLAP` | `1` | On NemoChonk, overlap FP32 transfers with the next group of mixer and FFN output rows on TP2 and TP4. Chunks below 2,048 rows, tensor taps, GEMM and MoE checks, and stage profiling keep the original schedule. Set to `0` to compare the two schedules |
 | `QZ_M5_PREFIX` | `1` | NemoChonk: prefix checkpoints and the sequence store. `0` off |
 
 ### Testing and logs
