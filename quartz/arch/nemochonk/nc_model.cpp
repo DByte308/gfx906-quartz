@@ -328,24 +328,74 @@ struct nc_ctx final : qz_ctx {
         const int cfg_mtp_k = get_cfg_mtp_k();
         const bool sync_mtp = ((cfg_mtp_k < 0 || cfg_mtp_k > 0) && engine.has_mtp());
         static const bool cfg_batch_spec = (!getenv("QZ_NC_BATCH_SPEC") || atoi(getenv("QZ_NC_BATCH_SPEC")) != 0);
+        static const bool cfg_batch4_spec = (getenv("QZ_NC_BATCH4_SPEC") && atoi(getenv("QZ_NC_BATCH4_SPEC")) != 0);
         const bool batch_spec_avail = (cfg_batch_spec && sync_mtp && engine.has_eagle3);
         float batch_acc_ema = 0.65f;
         int batch_dyn_t2 = 3;
         int batch_dyn_t3 = 2;
+        int batch_dyn_t4 = 2;
         int batch_plain_probe = 0;
         int oop_before = 0;
+        bool enter_oop = false;
+        const bool do_prof = qz_batch_log();
+        struct prof_bucket {
+            int rounds = 0;
+            double draft_ms = 0.0, eng_ms = 0.0, ver_ms = 0.0, com_ms = 0.0;
+        };
+        prof_bucket prof_tot{};
+        prof_bucket prof_bt[nc::nc_card::NC_MAX_BATCH + 1][5]{};
+        auto prof_now = []() { return std::chrono::steady_clock::now(); };
+        auto prof_ms = [](std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b) {
+            return std::chrono::duration<double, std::milli>(b - a).count();
+        };
         std::vector<qz_bstream> B;
         qz_batch_ops<qz_bstream> ops{};
         ops.min_round = 2;
-        ops.no_pages = [&]() { return seq.out_of_pages > oop_before; };
+        ops.no_pages = [&]() { return enter_oop || seq.out_of_pages > oop_before; };
         ops.enter = [&](qz_bstream & b, int j) -> bool {
+            enter_oop = false;
             oop_before = seq.out_of_pages;
+            if (seq.npg > 0 && j > 0) {
+                seq.release_live(0);
+                std::vector<uint8_t> pin(seq.npg, 0);
+                int pinned = 0;
+                for (int s = 0; s < j; ++s) {
+                    for (int ph : bslots[s].tab) {
+                        if (ph >= 0 && ph < seq.npg && !pin[ph]) { pin[ph] = 1; ++pinned; }
+                    }
+                }
+                int shared_pinned = 0;
+                const int plen = std::min<int>(b.r->n_prompt, (int) b.r->prompt.size());
+                for (const auto & e : seq.entries) {
+                    if (e.vpg.empty()) continue;
+                    const int lim = std::min<int>(plen, (int) e.keys.size());
+                    int lcp = 0;
+                    while (lcp < lim && e.keys[lcp] == (uint64_t) (uint32_t) b.r->prompt[lcp]) ++lcp;
+                    const int n_sh_pg = std::min<int>(lcp >> 6, (int) e.vpg.size());
+                    int cnt = 0;
+                    for (int lp = 0; lp < n_sh_pg; ++lp) {
+                        const int ph = e.vpg[lp];
+                        if (ph >= 0 && ph < seq.npg && pin[ph]) ++cnt;
+                    }
+                    if (cnt > shared_pinned) shared_pinned = cnt;
+                }
+                const int need_pages = (std::min(b.r->n_prompt + std::min(b.r->max_new, 1024) + 16, engine.capacity) + 63) >> 6;
+                const int net_need = std::max(0, need_pages - shared_pinned);
+                const int avail_pages = seq.npg - pinned - 8 * j;
+                if (net_need > avail_pages) {
+                    enter_oop = true;
+                    fprintf(stderr, "nemochonk: deferring req %d (need %d net pages, shared %d, avail %d / %d, active %d)\n",
+                            b.r->id, net_need, shared_pinned, avail_pages, seq.npg, j);
+                    return false;
+                }
+            }
             cap_slot = j;
             cap_ok = false;
             qz_stats st{};
             const int rc = qz_batch_generate(this, *b.r, st);
             cap_slot = -1;
             if (!cap_ok) {
+                if (seq.npg > 0) seq.release_live(0);
                 batch_slot_clear(j);
                 b.r->st = st;
                 b.r->rc = rc;
@@ -393,9 +443,10 @@ struct nc_ctx final : qz_ctx {
                 slots[s] = L[s]->slot;
             }
             int T = 1;
-            if (batch_spec_avail && nb >= 2 && nb <= 3) {
+            const bool allow_spec_nb = (nb == 2 || nb == 3 || (nb == 4 && cfg_batch4_spec));
+            if (batch_spec_avail && allow_spec_nb) {
                 if (cfg_mtp_k < 0) {
-                    const int cur_t = (nb == 2) ? batch_dyn_t2 : batch_dyn_t3;
+                    const int cur_t = (nb == 2) ? batch_dyn_t2 : ((nb == 3) ? batch_dyn_t3 : batch_dyn_t4);
                     if (cur_t == 1) {
                         if (++batch_plain_probe >= 16) { batch_plain_probe = 0; T = 2; }
                         else T = 1;
@@ -403,7 +454,9 @@ struct nc_ctx final : qz_ctx {
                         T = cur_t;
                     }
                 } else {
-                    T = (nb == 2) ? ((cfg_mtp_k == 1) ? 2 : 3) : 2;
+                    if (nb == 2)      T = std::min(4, cfg_mtp_k + 1);
+                    else if (nb == 3) T = (cfg_mtp_k >= 3) ? 4 : 2;
+                    else              T = std::min(3, cfg_mtp_k + 1);
                 }
                 for (int s = 0; s < nb && T > 1; ++s) {
                     const int rem = L[s]->r->max_new - (int) L[s]->gen.size();
@@ -413,6 +466,7 @@ struct nc_ctx final : qz_ctx {
                         T = std::max(1, engine.capacity - pos[s] - 1);
                     }
                 }
+                if (nb == 3 && T == 3) T = 2; // 3x3=9 not instantiated; 3x2=6 and 3x4=12 are
                 if (T > 1) {
                     for (int s = 0; s < nb && T > 1; ++s) {
                         for (int p = pos[s] + 1; p <= pos[s] + T - 1; ++p) {
@@ -428,23 +482,46 @@ struct nc_ctx final : qz_ctx {
                 int32_t toks[nc::nc_card::NC_MAX_BATCH];
                 int32_t pred[nc::nc_card::NC_MAX_BATCH];
                 for (int s = 0; s < nb; ++s) toks[s] = L[s]->anchor;
+                const auto te0 = do_prof ? prof_now() : std::chrono::steady_clock::time_point{};
+                const bool use_mbox = engine.has_mbox_eng();
+                std::function<void(uint8_t *)> on_eng_mbox;
+                std::function<void()> on_eng_spec;
                 if (engine.engram.enabled) {
                     engine.cancel_engram_prefetch();
-                    std::vector<int32_t> saved_hist;
-                    saved_hist.swap(engine.engram.hist);
-                    for (int s = 0; s < nb; ++s) {
-                        const int sl = slots[s];
-                        engine.engram.hist.swap(bslots[sl].eng_hist);
-                        engine.engram.prepare_tokens(
-                            &toks[s], pos[s], 1,
-                            engine.eng_pkt_slot(0) + (size_t) s * nc::NC_ENG_PKT_BYTES);
-                        engine.engram.hist.swap(bslots[sl].eng_hist);
+                    if (use_mbox) {
+                        on_eng_mbox = [&](uint8_t * dst_base) {
+                            nc::nc_engram_host::batch_eng_item items[nc::nc_card::NC_MAX_BATCH];
+                            for (int s = 0; s < nb; ++s) {
+                                items[s] = { &bslots[slots[s]].eng_hist, &toks[s], pos[s], 1,
+                                             dst_base + (size_t) s * nc::NC_ENG_PKT_BYTES };
+                            }
+                            engine.engram.prepare_batch(items, nb);
+                        };
+                        on_eng_spec = [&]() {
+                            const std::vector<int32_t> * hists[nc::nc_card::NC_MAX_BATCH];
+                            for (int s = 0; s < nb; ++s) hists[s] = &bslots[slots[s]].eng_hist;
+                            engine.engram.speculate_next_willneed_batch(hists, pos, nb);
+                        };
+                    } else {
+                        nc::nc_engram_host::batch_eng_item items[nc::nc_card::NC_MAX_BATCH];
+                        for (int s = 0; s < nb; ++s) {
+                            items[s] = { &bslots[slots[s]].eng_hist, &toks[s], pos[s], 1,
+                                         engine.eng_pkt_slot(0) + (size_t) s * nc::NC_ENG_PKT_BYTES };
+                        }
+                        engine.engram.prepare_batch(items, nb);
+                        engine.upload_engram_h2d(nb, 0);
+                        (void) hipSetDevice(qz_dev_of(0));
                     }
-                    engine.engram.hist.swap(saved_hist);
-                    engine.upload_engram_h2d(nb, 0);
-                    (void) hipSetDevice(qz_dev_of(0));
                 }
-                engine.run_batch_graph(toks, pos, slots, nb, pred, sync_mtp);
+                const auto tv0 = do_prof ? prof_now() : std::chrono::steady_clock::time_point{};
+                engine.run_batch_graph(toks, pos, slots, nb, pred, sync_mtp, on_eng_mbox, on_eng_spec);
+                if (do_prof) {
+                    const auto tv1 = prof_now();
+                    const double em = prof_ms(te0, tv0), vm = prof_ms(tv0, tv1);
+                    prof_tot.rounds++; prof_tot.eng_ms += em; prof_tot.ver_ms += vm;
+                    auto & pb = prof_bt[nb][1];
+                    pb.rounds++; pb.eng_ms += em; pb.ver_ms += vm;
+                }
                 for (int s = 0; s < nb; ++s) {
                     L[s]->tpos = L[s]->pos;
                     L[s]->tn = 1;
@@ -460,24 +537,59 @@ struct nc_ctx final : qz_ctx {
             int32_t pred[nc::nc_card::NC_BATCH_MAX_N];
             int32_t k_last[nc::nc_card::NC_MAX_BATCH];
             for (int s = 0; s < nb; ++s) draft[s * T + 0] = L[s]->anchor;
-            engine.run_batch_eagle3_draft(slots, pos, draft, nb, T);
+            const bool chained_toks = !engine.engram.enabled;
+            const bool use_mbox = engine.has_mbox_eng();
+            const auto td0 = do_prof ? prof_now() : std::chrono::steady_clock::time_point{};
+            // Launch EAGLE-3 drafting asynchronously on GPU FIRST!
+            engine.run_batch_eagle3_draft(slots, pos, draft, nb, T, /*sync_host=*/false);
             if (engine.engram.enabled) {
                 engine.cancel_engram_prefetch();
-                std::vector<int32_t> saved_hist;
-                saved_hist.swap(engine.engram.hist);
+                // Overlap CPU Engram prep of the B known anchor tokens with GPU EAGLE-3 drafting!
+                uint8_t * dst_base = use_mbox ? engine.eng_mbox_pkt_base() : engine.eng_pkt_slot(0);
+                nc::nc_engram_host::batch_eng_item anchor_items[nc::nc_card::NC_MAX_BATCH];
                 for (int s = 0; s < nb; ++s) {
-                    const int sl = slots[s];
-                    engine.engram.hist.swap(bslots[sl].eng_hist);
-                    engine.engram.prepare_tokens(
-                        &draft[s * T], pos[s], T,
-                        engine.eng_pkt_slot(0) + (size_t) (s * T) * nc::NC_ENG_PKT_BYTES);
-                    engine.engram.hist.swap(bslots[sl].eng_hist);
+                    anchor_items[s] = { &bslots[slots[s]].eng_hist, &draft[s * T + 0], pos[s], 1,
+                                        dst_base + (size_t) (s * T) * nc::NC_ENG_PKT_BYTES };
                 }
-                engine.engram.hist.swap(saved_hist);
-                engine.upload_engram_h2d(nb * T, 0);
-                (void) hipSetDevice(qz_dev_of(0));
+                engine.engram.prepare_batch(anchor_items, nb);
+                engine.sync_batch_eagle3_draft(draft, nb, T);
             }
-            engine.run_batch_verify_graph(draft, pos, slots, nb, T, pred);
+            const auto te0 = do_prof ? prof_now() : std::chrono::steady_clock::time_point{};
+            std::function<void(uint8_t *)> on_eng_mbox;
+            std::function<void()> on_eng_spec;
+            if (engine.engram.enabled) {
+                if (use_mbox) {
+                    on_eng_mbox = [&](uint8_t * dst_base) {
+                        nc::nc_engram_host::batch_eng_item draft_items[nc::nc_card::NC_MAX_BATCH];
+                        for (int s = 0; s < nb; ++s) {
+                            draft_items[s] = { &bslots[slots[s]].eng_hist, &draft[s * T + 1], pos[s] + 1, T - 1,
+                                               dst_base + (size_t) (s * T + 1) * nc::NC_ENG_PKT_BYTES };
+                        }
+                        engine.engram.prepare_batch(draft_items, nb);
+                    };
+                    on_eng_spec = [&]() {
+                        const std::vector<int32_t> * hists[nc::nc_card::NC_MAX_BATCH];
+                        int32_t spec_pos[nc::nc_card::NC_MAX_BATCH];
+                        for (int s = 0; s < nb; ++s) {
+                            hists[s] = &bslots[slots[s]].eng_hist;
+                            spec_pos[s] = pos[s] + T - 1;
+                        }
+                        engine.engram.speculate_next_willneed_batch(hists, spec_pos, nb);
+                    };
+                } else {
+                    nc::nc_engram_host::batch_eng_item draft_items[nc::nc_card::NC_MAX_BATCH];
+                    for (int s = 0; s < nb; ++s) {
+                        draft_items[s] = { &bslots[slots[s]].eng_hist, &draft[s * T + 1], pos[s] + 1, T - 1,
+                                           engine.eng_pkt_slot(0) + (size_t) (s * T + 1) * nc::NC_ENG_PKT_BYTES };
+                    }
+                    engine.engram.prepare_batch(draft_items, nb);
+                    engine.upload_engram_h2d(nb * T, 0);
+                    (void) hipSetDevice(qz_dev_of(0));
+                }
+            }
+            const auto tv0 = do_prof ? prof_now() : std::chrono::steady_clock::time_point{};
+            engine.run_batch_verify_graph(draft, pos, slots, nb, T, pred, chained_toks, on_eng_mbox, on_eng_spec);
+            const auto tc0 = do_prof ? prof_now() : std::chrono::steady_clock::time_point{};
             int tot_acc_drafts = 0;
             for (int s = 0; s < nb; ++s) {
                 const qz_req & r = *L[s]->r;
@@ -495,6 +607,15 @@ struct nc_ctx final : qz_ctx {
                 tot_acc_drafts += kl;
             }
             engine.batch_mtp_commit(slots, pos, draft, k_last, nb, T);
+            if (do_prof) {
+                const auto tc1 = prof_now();
+                const double dm = prof_ms(td0, te0), em = prof_ms(te0, tv0), vm = prof_ms(tv0, tc0), cm = prof_ms(tc0, tc1);
+                prof_tot.rounds++; prof_tot.draft_ms += dm; prof_tot.eng_ms += em; prof_tot.ver_ms += vm; prof_tot.com_ms += cm;
+                if (T >= 1 && T <= 4) {
+                    auto & pb = prof_bt[nb][T];
+                    pb.rounds++; pb.draft_ms += dm; pb.eng_ms += em; pb.ver_ms += vm; pb.com_ms += cm;
+                }
+            }
             if (engine.engram.enabled) {
                 for (int s = 0; s < nb; ++s) {
                     const size_t keep = (size_t) (pos[s] + k_last[s] + 1);
@@ -517,10 +638,18 @@ struct nc_ctx final : qz_ctx {
                 batch_acc_ema = 0.25f * round_acc_rate + 0.75f * batch_acc_ema;
                 if (batch_acc_ema < 0.18f) { batch_dyn_t2 = 1; batch_plain_probe = 0; }
                 else if (batch_dyn_t2 == 1) { batch_dyn_t2 = 2; }
+                else if (batch_dyn_t2 == 4 && batch_acc_ema < 0.52f) { batch_dyn_t2 = 3; }
+                else if (batch_dyn_t2 == 3 && batch_acc_ema > 0.70f) { batch_dyn_t2 = 4; }
                 else if (batch_dyn_t2 == 3 && batch_acc_ema < 0.42f) { batch_dyn_t2 = 2; }
                 else if (batch_dyn_t2 == 2 && batch_acc_ema > 0.58f) { batch_dyn_t2 = 3; }
+
                 if (batch_acc_ema < 0.25f) { batch_dyn_t3 = 1; batch_plain_probe = 0; }
-                else { batch_dyn_t3 = 2; }
+                else if (batch_dyn_t3 == 1) { batch_dyn_t3 = 2; }
+
+                if (batch_acc_ema < 0.25f) { batch_dyn_t4 = 1; batch_plain_probe = 0; }
+                else if (batch_dyn_t4 == 1) { batch_dyn_t4 = 2; }
+                else if (batch_dyn_t4 == 3 && batch_acc_ema < 0.55f) { batch_dyn_t4 = 2; }
+                else if (batch_dyn_t4 == 2 && batch_acc_ema > 0.72f) { batch_dyn_t4 = 3; }
             }
         };
         ops.leave = [&](qz_bstream & b) {
@@ -541,6 +670,25 @@ struct nc_ctx final : qz_ctx {
         ops.tag = [&]() {
             if (batch_spec_avail) return std::string("batched+e3_spec");
             return std::string(sync_mtp ? "batched+mtp_sync" : "batched");
+        };
+        ops.prof = [&]() -> std::string {
+            if (!do_prof || prof_tot.rounds <= 0) return {};
+            const double nr = (double) prof_tot.rounds;
+            char buf[256];
+            snprintf(buf, sizeof(buf), "; draft %.2f / eng %.2f / ver %.2f / com %.2f ms",
+                     prof_tot.draft_ms / nr, prof_tot.eng_ms / nr, prof_tot.ver_ms / nr, prof_tot.com_ms / nr);
+            std::string out(buf);
+            for (int bb = 2; bb <= nc::nc_card::NC_MAX_BATCH; ++bb) {
+                for (int tt = 1; tt <= 4; ++tt) {
+                    const auto & pb = prof_bt[bb][tt];
+                    if (pb.rounds <= 0) continue;
+                    const double r = (double) pb.rounds;
+                    snprintf(buf, sizeof(buf), " [B%dT%d(%d): %.2f/%.2f/%.2f/%.2f]",
+                             bb, tt, pb.rounds, pb.draft_ms / r, pb.eng_ms / r, pb.ver_ms / r, pb.com_ms / r);
+                    out += buf;
+                }
+            }
+            return out;
         };
         qz_batch_run(this, rs, n, B, ops, [this]() { return aborted.load() != 0; });
     }

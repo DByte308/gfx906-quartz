@@ -561,7 +561,25 @@ struct nc_card {
 
     // Continuous multi-stream batched decode state (allocated lazily on first batch)
     static constexpr int NC_MAX_BATCH = 4;
-    static constexpr int NC_BATCH_MAX_N = 6;
+    static constexpr int NC_BATCH_MAX_N = NC_VER_MAX_N;
+    struct nc_batch_commit_meta {
+        int32_t   toks[NC_VER_MAX_N];
+        int32_t   pos[NC_VER_MAX_N];
+        int32_t   snap_slot[NC_MAX_BATCH];
+        int32_t   k_last[NC_MAX_BATCH];
+        float   * recr_ptrs[NC_MAX_BATCH];
+        float   * mtph_ptrs[NC_VER_MAX_N];
+        float   * dst_mtph_ptrs[NC_MAX_BATCH];
+        int32_t * ptab_ptrs[NC_VER_MAX_N];
+    };
+    struct nc_batch_draft_meta {
+        int32_t   in_toks[NC_MAX_BATCH];
+        int32_t   draft_toks[NC_VER_MAX_N];
+        int32_t   pos[NC_MAX_BATCH];
+        int32_t   meta[6];
+        float   * mtph_ptrs[NC_MAX_BATCH];
+        int32_t * ptab_ptrs[NC_MAX_BATCH];
+    };
     float   * b_recr_slab[NC_MAX_BATCH] = {};
     float   * b_mtp_h[NC_MAX_BATCH] = {};
     int32_t * b_ptab_d[NC_MAX_BATCH] = {};
@@ -577,9 +595,15 @@ struct nc_card {
     float  ** b_recr_ptrs_h = nullptr;
     float  ** b_mtph_ptrs_h = nullptr;
     int32_t ** b_ptab_ptrs_h = nullptr;
-    hipGraphExec_t batch_exec[NC_MAX_BATCH + 1][4] = {};
-    hipGraphExec_t batch_exec_sparse[NC_MAX_BATCH + 1][4] = {};
+    nc_batch_commit_meta * b_commit_d = nullptr;
+    nc_batch_commit_meta * b_commit_h = nullptr;
+    nc_batch_draft_meta  * b_draft_h  = nullptr;
+    int32_t * b_draft_toks_d = nullptr;
+    int32_t * b_draft_toks_h = nullptr;
+    hipGraphExec_t batch_exec[NC_MAX_BATCH + 1][5] = {};
+    hipGraphExec_t batch_exec_sparse[NC_MAX_BATCH + 1][5] = {};
     hipGraphExec_t batch_mtp_exec[NC_MAX_BATCH + 1][2] = {};
+    hipGraphExec_t batch_fill_exec[9] = {};
 
     // 2-hop P2P All-Reduce buffers (double-buffered by seq & 1)
     uint16_t * ar_in[2][2] = {};
@@ -840,7 +864,7 @@ struct nc_engine {
                 }
             }
             for (int b = 0; b <= nc_card::NC_MAX_BATCH; ++b) {
-                for (int t = 0; t < 4; ++t) {
+                for (int t = 0; t < 5; ++t) {
                     if (K.batch_exec[b][t]) (void) hipGraphExecDestroy(K.batch_exec[b][t]);
                     if (K.batch_exec_sparse[b][t]) (void) hipGraphExecDestroy(K.batch_exec_sparse[b][t]);
                 }
@@ -848,23 +872,31 @@ struct nc_engine {
                     if (K.batch_mtp_exec[b][d]) (void) hipGraphExecDestroy(K.batch_mtp_exec[b][d]);
                 }
             }
+            for (int m = 0; m < 9; ++m) {
+                if (K.batch_fill_exec[m]) (void) hipGraphExecDestroy(K.batch_fill_exec[m]);
+            }
             for (int s = 0; s < nc_card::NC_MAX_BATCH; ++s) {
                 if (K.b_recr_slab[s]) (void) qz_dfree(K.b_recr_slab[s]);
                 if (K.b_mtp_h[s])     (void) qz_dfree(K.b_mtp_h[s]);
                 if (K.b_ptab_d[s])    (void) qz_dfree(K.b_ptab_d[s]);
             }
-            if (K.b_pos_d)       (void) qz_dfree(K.b_pos_d);
-            if (K.b_pos_h)       (void) hipHostFree(K.b_pos_h);
-            if (K.b_snap_slot_d) (void) qz_dfree(K.b_snap_slot_d);
-            if (K.b_snap_slot_h) (void) hipHostFree(K.b_snap_slot_h);
-            if (K.b_k_last_d)    (void) qz_dfree(K.b_k_last_d);
-            if (K.b_k_last_h)    (void) hipHostFree(K.b_k_last_h);
-            if (K.b_recr_ptrs_d) (void) qz_dfree(K.b_recr_ptrs_d);
-            if (K.b_mtph_ptrs_d) (void) qz_dfree(K.b_mtph_ptrs_d);
-            if (K.b_ptab_ptrs_d) (void) qz_dfree(K.b_ptab_ptrs_d);
-            if (K.b_recr_ptrs_h) (void) hipHostFree(K.b_recr_ptrs_h);
-            if (K.b_mtph_ptrs_h) (void) hipHostFree(K.b_mtph_ptrs_h);
-            if (K.b_ptab_ptrs_h) (void) hipHostFree(K.b_ptab_ptrs_h);
+            if (K.b_pos_d)        (void) qz_dfree(K.b_pos_d);
+            if (K.b_pos_h)        (void) hipHostFree(K.b_pos_h);
+            if (K.b_snap_slot_d)  (void) qz_dfree(K.b_snap_slot_d);
+            if (K.b_snap_slot_h)  (void) hipHostFree(K.b_snap_slot_h);
+            if (K.b_k_last_d)     (void) qz_dfree(K.b_k_last_d);
+            if (K.b_k_last_h)     (void) hipHostFree(K.b_k_last_h);
+            if (K.b_recr_ptrs_d)  (void) qz_dfree(K.b_recr_ptrs_d);
+            if (K.b_mtph_ptrs_d)  (void) qz_dfree(K.b_mtph_ptrs_d);
+            if (K.b_ptab_ptrs_d)  (void) qz_dfree(K.b_ptab_ptrs_d);
+            if (K.b_recr_ptrs_h)  (void) hipHostFree(K.b_recr_ptrs_h);
+            if (K.b_mtph_ptrs_h)  (void) hipHostFree(K.b_mtph_ptrs_h);
+            if (K.b_ptab_ptrs_h)  (void) hipHostFree(K.b_ptab_ptrs_h);
+            if (K.b_commit_d)     (void) qz_dfree(K.b_commit_d);
+            if (K.b_commit_h)     (void) hipHostFree(K.b_commit_h);
+            if (K.b_draft_h)      (void) hipHostFree(K.b_draft_h);
+            if (K.b_draft_toks_d) (void) qz_dfree(K.b_draft_toks_d);
+            if (K.b_draft_toks_h) (void) hipHostFree(K.b_draft_toks_h);
             for (void * p : K.lora_allocs) if (p) (void) qz_dfree(p);
             if (K.lora_h) (void) qz_dfree(K.lora_h);
             if (K.toks_h)    (void) hipHostFree(K.toks_h);
@@ -1305,8 +1337,8 @@ struct nc_engine {
                     K.conv_hist[il] = K.ssm_st[il] + st_elems;
                     ++recr_i;
                     if (il < hp.n_layer) {
-                        NC_CHECK(qz_dmalloc(&K.snap_ch[il], (size_t) (NC_MTP_MAX_T - 1) * 3 * conv_c * sizeof(float), "nc snap"));
-                        NC_CHECK(qz_dmalloc(&K.snap_st[il], (size_t) (NC_MTP_MAX_T - 1) * h_ssm_loc * 128 * 64 * sizeof(float), "nc snap"));
+                        NC_CHECK(qz_dmalloc(&K.snap_ch[il], (size_t) NC_SNAP_MAX * 3 * conv_c * sizeof(float), "nc snap"));
+                        NC_CHECK(qz_dmalloc(&K.snap_st[il], (size_t) NC_SNAP_MAX * h_ssm_loc * 128 * 64 * sizeof(float), "nc snap"));
                     }
                 } else {
                     l.idx_q_norm   = get_f(K.L, p + "indexer.q_norm.weight", !l.is_mtp);
@@ -1396,14 +1428,14 @@ struct nc_engine {
             const size_t sp_pf_min = kv_sharded ? ((size_t) M_MAX * 16 * (128 + 258)) : 0ULL;
             const size_t dsa_lim = (TP == 2) ? 33554432ULL : 134217728ULL;
             const size_t dsa_cap = std::max<size_t>(sp_pf_min,
-                                    std::max<size_t>((size_t) NC_MTP_MAX_T * kv_cap,
+                                    std::max<size_t>((size_t) NC_VER_MAX_N * kv_cap,
                                                      std::min<size_t>((size_t) 768 * kv_cap, dsa_lim)));
             K.dsa_cap = dsa_cap;
             NC_CHECK(qz_dmalloc(&K.dsa_scores, dsa_cap * sizeof(float), "nc scratch"));
             NC_CHECK(qz_dmalloc(&K.dsa_sel,   (size_t) M_MAX * hp.idx_top_k * sizeof(int32_t), "nc scratch"));
             if (kv_sharded) {
-                NC_CHECK(qz_dmalloc_uncached(&K.sp_q_dec,   (size_t) NC_MTP_MAX_T * 16 * 256 * sizeof(float), "nc sp dec"));
-                NC_CHECK(qz_dmalloc_uncached(&K.sp_oml_dec, (size_t) 4 * NC_MTP_MAX_T * 4 * 258 * sizeof(float), "nc sp dec"));
+                NC_CHECK(qz_dmalloc_uncached(&K.sp_q_dec,   (size_t) NC_VER_MAX_N * 16 * 256 * sizeof(float), "nc sp dec"));
+                NC_CHECK(qz_dmalloc_uncached(&K.sp_oml_dec, (size_t) 4 * NC_VER_MAX_N * 4 * 258 * sizeof(float), "nc sp dec"));
                 NC_CHECK(qz_dmalloc_uncached(&K.sp_q_pf,    (size_t) 2048 * 16 * 68 * sizeof(float), "nc sp pf"));
                 NC_CHECK(qz_dmalloc_uncached(&K.sp_oml_pf,  (size_t) 4 * 2048 * 4 * 68 * sizeof(float), "nc sp pf"));
             }
@@ -1429,17 +1461,17 @@ struct nc_engine {
             const size_t max_q_elems = lat_q_elems + mid_q_elems;
             NC_CHECK(qz_dmalloc(&K.aq,        max_q_elems * sizeof(int8_t), "nc scratch"));
             NC_CHECK(qz_dmalloc(&K.as,        (max_q_elems / 32) * sizeof(float), "nc scratch"));
-            NC_CHECK(qz_dmalloc(&K.aq_cur,    (size_t) NC_MTP_MAX_T * D * sizeof(int8_t), "nc scratch"));
-            NC_CHECK(qz_dmalloc(&K.as_cur,    (size_t) NC_MTP_MAX_T * (D / 32) * sizeof(float), "nc scratch"));
-            NC_CHECK(qz_dmalloc(&K.aq_sh,     (size_t) NC_MTP_MAX_T * D * sizeof(int8_t), "nc scratch"));
-            NC_CHECK(qz_dmalloc(&K.as_sh,     (size_t) NC_MTP_MAX_T * (D / 32) * sizeof(float), "nc scratch"));
+            NC_CHECK(qz_dmalloc(&K.aq_cur,    (size_t) NC_VER_MAX_N * D * sizeof(int8_t), "nc scratch"));
+            NC_CHECK(qz_dmalloc(&K.as_cur,    (size_t) NC_VER_MAX_N * (D / 32) * sizeof(float), "nc scratch"));
+            NC_CHECK(qz_dmalloc(&K.aq_sh,     (size_t) NC_VER_MAX_N * D * sizeof(int8_t), "nc scratch"));
+            NC_CHECK(qz_dmalloc(&K.as_sh,     (size_t) NC_VER_MAX_N * (D / 32) * sizeof(float), "nc scratch"));
             const int max_sh_mid = std::max(max_ff_loc, std::max(h_ssm_loc * 64, h_att_loc * hp.head_dim));
-            NC_CHECK(qz_dmalloc(&K.aq_sh_mid, (size_t) NC_MTP_MAX_T * max_sh_mid * sizeof(int8_t), "nc scratch"));
-            NC_CHECK(qz_dmalloc(&K.as_sh_mid, (size_t) NC_MTP_MAX_T * (max_sh_mid / 32) * sizeof(float), "nc scratch"));
-            NC_CHECK(qz_dmalloc(&K.aq_eh,     (size_t) NC_MTP_MAX_T * 2 * D * sizeof(int8_t), "nc mtp"));
-            NC_CHECK(qz_dmalloc(&K.as_eh,     (size_t) NC_MTP_MAX_T * (2 * D / 32) * sizeof(float), "nc mtp"));
-            NC_CHECK(qz_dmalloc(&K.mtp_h,       (size_t) NC_MTP_MAX_T * D * sizeof(float), "nc mtp"));
-            NC_CHECK(qz_dmalloc(&K.mtp_x,       (size_t) NC_MTP_MAX_T * D * sizeof(float), "nc mtp"));
+            NC_CHECK(qz_dmalloc(&K.aq_sh_mid, (size_t) NC_VER_MAX_N * max_sh_mid * sizeof(int8_t), "nc scratch"));
+            NC_CHECK(qz_dmalloc(&K.as_sh_mid, (size_t) NC_VER_MAX_N * (max_sh_mid / 32) * sizeof(float), "nc scratch"));
+            NC_CHECK(qz_dmalloc(&K.aq_eh,     (size_t) NC_VER_MAX_N * 2 * D * sizeof(int8_t), "nc mtp"));
+            NC_CHECK(qz_dmalloc(&K.as_eh,     (size_t) NC_VER_MAX_N * (2 * D / 32) * sizeof(float), "nc mtp"));
+            NC_CHECK(qz_dmalloc(&K.mtp_h,       (size_t) NC_VER_MAX_N * D * sizeof(float), "nc mtp"));
+            NC_CHECK(qz_dmalloc(&K.mtp_x,       (size_t) NC_VER_MAX_N * D * sizeof(float), "nc mtp"));
             NC_CHECK(qz_dmalloc(&K.tick_mtph_d, (size_t) D * sizeof(float), "nc mtp"));
             {
                 std::vector<float *> h_st, h_sst, h_ch, h_sch;
@@ -1460,16 +1492,16 @@ struct nc_engine {
                     NC_CHECK(hipMemcpy(K.snap_ch_ptrs_d, h_sch.data(), pb, hipMemcpyHostToDevice));
                 }
             }
-            NC_CHECK(qz_dmalloc(&K.logits,    (size_t) std::max(nvl, NC_MTP_MAX_T * 2048) * sizeof(float), "nc scratch"));
-            NC_CHECK(qz_dmalloc(&K.argmax_v,  (size_t) NC_MTP_MAX_T * sizeof(float), "nc scratch"));
-            NC_CHECK(qz_dmalloc(&K.argmax_i,  (size_t) NC_MTP_MAX_T * sizeof(int32_t), "nc scratch"));
+            NC_CHECK(qz_dmalloc(&K.logits,    (size_t) std::max(nvl, NC_VER_MAX_N * 2048) * sizeof(float), "nc scratch"));
+            NC_CHECK(qz_dmalloc(&K.argmax_v,  (size_t) NC_VER_MAX_N * sizeof(float), "nc scratch"));
+            NC_CHECK(qz_dmalloc(&K.argmax_i,  (size_t) NC_VER_MAX_N * sizeof(int32_t), "nc scratch"));
             NC_CHECK(qz_dmalloc(&K.meta_d,    6 * sizeof(int32_t), "nc scratch"));
             NC_CHECK(hipHostMalloc(&K.toks_h,    (size_t) M_MAX * sizeof(int32_t), hipHostMallocDefault));
             NC_CHECK(hipHostMalloc(&K.irow_h,    (size_t) M_MAX * sizeof(int32_t), hipHostMallocDefault));
             NC_CHECK(hipHostMalloc(&K.meta_h,    6 * sizeof(int32_t), hipHostMallocDefault));
             memset(K.meta_h, 0, 6 * sizeof(int32_t));
-            NC_CHECK(hipHostMalloc(&K.argmax_vh, (size_t) NC_MTP_MAX_T * sizeof(float), hipHostMallocDefault));
-            NC_CHECK(hipHostMalloc(&K.argmax_ih, (size_t) NC_MTP_MAX_T * sizeof(int32_t), hipHostMallocDefault));
+            NC_CHECK(hipHostMalloc(&K.argmax_vh, (size_t) NC_VER_MAX_N * sizeof(float), hipHostMallocDefault));
+            NC_CHECK(hipHostMalloc(&K.argmax_ih, (size_t) NC_VER_MAX_N * sizeof(int32_t), hipHostMallocDefault));
             if (c == 0) {
                 const unsigned int coh_flags = hipHostMallocCoherent | hipHostMallocPortable | hipHostMallocMapped;
                 if (hipHostMalloc((void **) &K.dec_out_h, 64, coh_flags) == hipSuccess) {
@@ -1485,9 +1517,9 @@ struct nc_engine {
             NC_CHECK(qz_dmalloc(&K.sdma_out, sdma_bytes, "nc sdma"));
             for (int h = 0; h < 2; ++h) {
                 for (int s = 0; s < 2; ++s) {
-                    NC_CHECK(qz_dmalloc_uncached(&K.ar_in[h][s], (size_t) NC_MTP_MAX_T * D * sizeof(uint16_t), "nc p2p"));
-                    NC_CHECK(qz_dmalloc_uncached(&K.ar_flag[h][s], (size_t) NC_MTP_MAX_T * 8 * sizeof(uint32_t), "nc p2p"));
-                    NC_CHECK(hipMemset(K.ar_flag[h][s], 0, (size_t) NC_MTP_MAX_T * 8 * sizeof(uint32_t)));
+                    NC_CHECK(qz_dmalloc_uncached(&K.ar_in[h][s], (size_t) NC_VER_MAX_N * D * sizeof(uint16_t), "nc p2p"));
+                    NC_CHECK(qz_dmalloc_uncached(&K.ar_flag[h][s], (size_t) NC_VER_MAX_N * 8 * sizeof(uint32_t), "nc p2p"));
+                    NC_CHECK(hipMemset(K.ar_flag[h][s], 0, (size_t) NC_VER_MAX_N * 8 * sizeof(uint32_t)));
                 }
                 NC_CHECK(qz_dmalloc_uncached(&K.am_in[h], 32 * sizeof(uint2), "nc p2p am"));
                 NC_CHECK(qz_dmalloc_uncached(&K.am_flag[h], 32 * sizeof(uint32_t), "nc p2p am"));
@@ -1540,8 +1572,8 @@ struct nc_engine {
                         if (ok && st.has("mtp_fc_3tap.weight")) {
                             NC_CHECK(qz_dmalloc(&K.e3_fc_f16, (size_t) D * 3 * D * sizeof(__half), "nc e3 fc"));
                             NC_CHECK(qz_dmalloc(&K.e3_taps,   (size_t) M_MAX * 2 * D * sizeof(__half), "nc e3 taps"));
-                            NC_CHECK(qz_dmalloc(&K.e3_aq,     (size_t) NC_MTP_MAX_T * 3 * D * sizeof(int8_t), "nc e3 aq"));
-                            NC_CHECK(qz_dmalloc(&K.e3_as,     (size_t) NC_MTP_MAX_T * ((3 * D) / 32) * sizeof(float), "nc e3 as"));
+                            NC_CHECK(qz_dmalloc(&K.e3_aq,     (size_t) NC_VER_MAX_N * 3 * D * sizeof(int8_t), "nc e3 aq"));
+                            NC_CHECK(qz_dmalloc(&K.e3_as,     (size_t) NC_VER_MAX_N * ((3 * D) / 32) * sizeof(float), "nc e3 as"));
                             ok = st.load_bf16_slice_gpu("mtp_fc_3tap.weight", K.e3_fc_f16, D, 3 * D, 0, D, 0, 3 * D);
                             if (ok) {
                                 const size_t n_fc = (size_t) D * 3 * D;
@@ -1834,7 +1866,7 @@ struct nc_engine {
             const int eng_chunk   = 2048;
             {
                 on(0);
-                const size_t mbox_bytes = ((size_t) 64 + (size_t) NC_MTP_MAX_T * NC_ENG_PKT_BYTES + 4095ULL) & ~4095ULL;
+                const size_t mbox_bytes = ((size_t) 64 + (size_t) NC_VER_MAX_N * NC_ENG_PKT_BYTES + 4095ULL) & ~4095ULL;
                 const unsigned int coh_flags = hipHostMallocCoherent | hipHostMallocPortable | hipHostMallocMapped;
                 if (hipHostMalloc((void **) &eng_dec_mbox_h, mbox_bytes, coh_flags) == hipSuccess) {
                     memset(eng_dec_mbox_h, 0, mbox_bytes);
@@ -1860,7 +1892,7 @@ struct nc_engine {
                 NC_CHECK(qz_dmalloc(&K.eng_kv_out, (size_t) eng_chunk * eng_kv_rows * sizeof(float), "nc engram"));
                 if constexpr (TP == 4) {
                     if (qz_link == QZ_LINK_P2P) {
-                        NC_CHECK(qz_dmalloc_uncached(&K.eng_kv_ag, (size_t) NC_MTP_MAX_T * eng_kv_rows * sizeof(float), "nc engram ag"));
+                        NC_CHECK(qz_dmalloc_uncached(&K.eng_kv_ag, (size_t) NC_VER_MAX_N * eng_kv_rows * sizeof(float), "nc engram ag"));
                     }
                 }
                 NC_CHECK(qz_dmalloc(&K.eng_gate,   (size_t) NC_ENG_N_STREAM * hp.n_embd * sizeof(float), "nc engram"));
@@ -2050,6 +2082,11 @@ struct nc_engine {
             NC_CHECK(hipHostMalloc(&K.b_recr_ptrs_h, nc_card::NC_MAX_BATCH * sizeof(float *), hipHostMallocDefault));
             NC_CHECK(hipHostMalloc(&K.b_mtph_ptrs_h, (nc_card::NC_BATCH_MAX_N + nc_card::NC_MAX_BATCH) * sizeof(float *), hipHostMallocDefault));
             NC_CHECK(hipHostMalloc(&K.b_ptab_ptrs_h, nc_card::NC_BATCH_MAX_N * sizeof(int32_t *), hipHostMallocDefault));
+            NC_CHECK(qz_dmalloc(&K.b_commit_d, sizeof(nc_card::nc_batch_commit_meta), "nc batch commit"));
+            NC_CHECK(hipHostMalloc(&K.b_commit_h, sizeof(nc_card::nc_batch_commit_meta), hipHostMallocDefault));
+            NC_CHECK(hipHostMalloc(&K.b_draft_h, sizeof(nc_card::nc_batch_draft_meta), hipHostMallocDefault));
+            NC_CHECK(qz_dmalloc(&K.b_draft_toks_d, nc_card::NC_BATCH_MAX_N * sizeof(int32_t), "nc batch draft"));
+            NC_CHECK(hipHostMalloc(&K.b_draft_toks_h, nc_card::NC_BATCH_MAX_N * sizeof(int32_t), hipHostMallocDefault));
         }
         batch_sync_ptr_tables();
         batch_ready = true;
@@ -2170,16 +2207,26 @@ struct nc_engine {
         k_nc_ver_dsa_topk_p3<<<dim3(60, 1), 256, 0, K.st>>>(K.dsa_scores, K.dsa_sel, g_buf, K.meta_d + 1, kv_cap, top_k_loc, 1, c, TP);
     }
 
+    bool has_mbox_eng() const {
+        static const bool cfg_mbox_eng = (!getenv("QZ_NC_MBOX_ENG") || atoi(getenv("QZ_NC_MBOX_ENG")) != 0);
+        return cfg_mbox_eng && engram.enabled && hp.n_layer > 1 &&
+               TP == 4 && qz_link == QZ_LINK_P2P &&
+               eng_dec_mbox_h != nullptr && C[0].eng_dec_mbox_d != nullptr;
+    }
+
+    uint8_t * eng_mbox_pkt_base() const { return eng_dec_mbox_h ? (eng_dec_mbox_h + 64) : nullptr; }
+
     // Unified N-token HIP-graphed TP=4 forward pass:
     //   BATCHED=false: T-token speculative verify (shared sequence, GDP rollback snapshots, chained_toks)
     //   BATCHED=true : B-stream continuous batched decode (SEQ_T=1) or batched speculative verify (SEQ_T=2..3, N=B*SEQ_T)
     template <int N, bool SPARSE = false, bool BATCHED = false, int SEQ_T = 1>
     void run_multi_tok_graph_t(const int32_t * toks, int p0, const int32_t * pos, const int * slots,
                                int32_t * pred_out, bool chained_toks = false, bool sync_mtp = false,
-                               const int32_t * last_eng_tok = nullptr, int last_eng_pos = 0) {
+                               const int32_t * last_eng_tok = nullptr, int last_eng_pos = 0,
+                               const std::function<void(uint8_t *)> & on_eng_mbox = {},
+                               const std::function<void()> & on_eng_spec = {}) {
         static_assert(!BATCHED || (N % SEQ_T == 0));
         constexpr int B = BATCHED ? (N / SEQ_T) : 1;
-        static const bool cfg_mbox_eng = (!getenv("QZ_NC_MBOX_ENG") || atoi(getenv("QZ_NC_MBOX_ENG")) != 0);
         const bool cfg_ver_fuse = cfg_ver_fuse_on();
         const int vf_key = cfg_ver_fuse ? 1 : 0;
         if constexpr (!BATCHED) {
@@ -2196,9 +2243,7 @@ struct nc_engine {
                 ver_fuse_cached = vf_key;
             }
         }
-        const bool use_mbox_eng = (!BATCHED && cfg_mbox_eng && engram.enabled && hp.n_layer > 1 &&
-                                   TP == 4 && qz_link == QZ_LINK_P2P &&
-                                   eng_dec_mbox_h != nullptr && C[0].eng_dec_mbox_d != nullptr);
+        const bool use_mbox_eng = has_mbox_eng();
         auto & exec0 = [&]() -> hipGraphExec_t & {
             if constexpr (BATCHED) return SPARSE ? C[0].batch_exec_sparse[B][SEQ_T] : C[0].batch_exec[B][SEQ_T];
             else                   return SPARSE ? C[0].ver_exec_sparse[N]          : C[0].ver_exec[N];
@@ -2555,13 +2600,17 @@ struct nc_engine {
                     if constexpr (SEQ_T == 1) K.b_mtph_ptrs_h[s] = K.b_mtp_h[sl];
                     for (int ti = 0; ti < SEQ_T; ++ti) {
                         const int r = s * SEQ_T + ti;
-                        K.toks_h[r] = toks[r];
+                        if (!chained_toks) K.toks_h[r] = toks[r];
                         K.b_pos_h[r] = pos[s] + ti;
                         K.b_ptab_ptrs_h[r] = K.b_ptab_d[sl];
                     }
                 }
-                K.meta_h[0] = toks[0]; K.meta_h[1] = pos[0]; K.meta_h[2] = (int32_t) base;
-                NC_CHECK(hipMemcpyAsync(K.toks_d, K.toks_h, (size_t) N * sizeof(int32_t), hipMemcpyHostToDevice, K.st));
+                K.meta_h[0] = chained_toks ? 0 : toks[0]; K.meta_h[1] = pos[0]; K.meta_h[2] = (int32_t) base;
+                if (chained_toks) {
+                    NC_CHECK(hipMemcpyAsync(K.toks_d, K.b_draft_toks_d, (size_t) N * sizeof(int32_t), hipMemcpyDeviceToDevice, K.st));
+                } else {
+                    NC_CHECK(hipMemcpyAsync(K.toks_d, K.toks_h, (size_t) N * sizeof(int32_t), hipMemcpyHostToDevice, K.st));
+                }
                 NC_CHECK(hipMemcpyAsync(K.b_pos_d, K.b_pos_h, (size_t) N * sizeof(int32_t), hipMemcpyHostToDevice, K.st));
                 NC_CHECK(hipMemcpyAsync(K.b_recr_ptrs_d, K.b_recr_ptrs_h, (size_t) B * sizeof(float *), hipMemcpyHostToDevice, K.st));
                 if constexpr (SEQ_T == 1) {
@@ -2590,13 +2639,19 @@ struct nc_engine {
         }
         if constexpr (!BATCHED) meta_p0_cur = p0;
         if (use_mbox_eng) {
-            if (last_eng_tok != nullptr) {
-                engram.prepare_tokens(last_eng_tok, last_eng_pos, 1, eng_dec_mbox_h + 64 + (size_t) (N - 1) * NC_ENG_PKT_BYTES);
-            } else if (toks != nullptr) {
-                engram.prepare_tokens(toks, p0, N, eng_dec_mbox_h + 64);
+            if (on_eng_mbox) {
+                on_eng_mbox(eng_dec_mbox_h + 64);
+                __atomic_store_n((uint32_t *) eng_dec_mbox_h, mbox_seq, __ATOMIC_RELEASE);
+                if (on_eng_spec) on_eng_spec();
+            } else {
+                if (last_eng_tok != nullptr) {
+                    engram.prepare_tokens(last_eng_tok, last_eng_pos, 1, eng_dec_mbox_h + 64 + (size_t) (N - 1) * NC_ENG_PKT_BYTES);
+                } else if (toks != nullptr) {
+                    engram.prepare_tokens(toks, p0, N, eng_dec_mbox_h + 64);
+                }
+                __atomic_store_n((uint32_t *) eng_dec_mbox_h, mbox_seq, __ATOMIC_RELEASE);
+                engram.speculate_next_willneed(last_eng_tok ? last_eng_pos : (p0 + N - 1));
             }
-            __atomic_store_n((uint32_t *) eng_dec_mbox_h, mbox_seq, __ATOMIC_RELEASE);
-            engram.speculate_next_willneed(last_eng_tok ? last_eng_pos : (p0 + N - 1));
         } else if (split_ver_l0) {
             // Overlap final draft token (or full unchained batch) Engram prep + single-copy H2D with GPU Verify Layer 0!
             if (last_eng_tok != nullptr) {
@@ -2615,77 +2670,111 @@ struct nc_engine {
         for (int s = 0; s < N; ++s) pred_out[s] = reduce_tp_argmax(s);
     }
 
-    void run_batch_graph(const int32_t * toks, const int32_t * pos, const int * slots, int B, int32_t * pred_out, bool sync_mtp) {
+    void run_batch_graph(const int32_t * toks, const int32_t * pos, const int * slots, int B, int32_t * pred_out, bool sync_mtp,
+                         const std::function<void(uint8_t *)> & on_eng_mbox = {},
+                         const std::function<void()> & on_eng_spec = {}) {
         if constexpr (TP == 4) {
             bool sparse = false;
             for (int s = 0; s < B; ++s) if (pos[s] >= hp.idx_top_k) sparse = true;
             if (sparse) {
-                if (B == 2)      run_multi_tok_graph_t<2, true, true, 1>(toks, 0, pos, slots, pred_out, false, sync_mtp);
-                else if (B == 3) run_multi_tok_graph_t<3, true, true, 1>(toks, 0, pos, slots, pred_out, false, sync_mtp);
-                else             run_multi_tok_graph_t<4, true, true, 1>(toks, 0, pos, slots, pred_out, false, sync_mtp);
+                if (B == 2)      run_multi_tok_graph_t<2, true, true, 1>(toks, 0, pos, slots, pred_out, false, sync_mtp, nullptr, 0, on_eng_mbox, on_eng_spec);
+                else if (B == 3) run_multi_tok_graph_t<3, true, true, 1>(toks, 0, pos, slots, pred_out, false, sync_mtp, nullptr, 0, on_eng_mbox, on_eng_spec);
+                else             run_multi_tok_graph_t<4, true, true, 1>(toks, 0, pos, slots, pred_out, false, sync_mtp, nullptr, 0, on_eng_mbox, on_eng_spec);
             } else {
-                if (B == 2)      run_multi_tok_graph_t<2, false, true, 1>(toks, 0, pos, slots, pred_out, false, sync_mtp);
-                else if (B == 3) run_multi_tok_graph_t<3, false, true, 1>(toks, 0, pos, slots, pred_out, false, sync_mtp);
-                else             run_multi_tok_graph_t<4, false, true, 1>(toks, 0, pos, slots, pred_out, false, sync_mtp);
+                if (B == 2)      run_multi_tok_graph_t<2, false, true, 1>(toks, 0, pos, slots, pred_out, false, sync_mtp, nullptr, 0, on_eng_mbox, on_eng_spec);
+                else if (B == 3) run_multi_tok_graph_t<3, false, true, 1>(toks, 0, pos, slots, pred_out, false, sync_mtp, nullptr, 0, on_eng_mbox, on_eng_spec);
+                else             run_multi_tok_graph_t<4, false, true, 1>(toks, 0, pos, slots, pred_out, false, sync_mtp, nullptr, 0, on_eng_mbox, on_eng_spec);
             }
         } else {
-            (void) toks; (void) pos; (void) slots; (void) B; (void) pred_out; (void) sync_mtp;
+            (void) toks; (void) pos; (void) slots; (void) B; (void) pred_out; (void) sync_mtp; (void) on_eng_mbox; (void) on_eng_spec;
         }
     }
 
     template <int B, bool PTR_ARR>
-    void run_batch_eagle3_draft_step_t(const int * slots, const int32_t * pos, const int32_t * in_toks,
-                                       int32_t * out_toks, int d) {
+    void ensure_batch_eagle3_graph() {
         constexpr int step_slot = PTR_ARR ? 0 : 1;
-        if (!C[0].batch_mtp_exec[B][step_slot]) {
-            const int D = hp.n_embd, il = hp.n_layer;
-            const int fl = hp.n_ff_exp[il] / TP, dl = hp.moe_latent / TP;
-            const size_t lat_q_off = (size_t) M_MAX * hp.moe_latent;
-            const size_t lat_s_off = lat_q_off >> 5;
-            const int top_k_loc = hp.idx_top_k / TP;
-            const int d_vocab = mtp_draft_vocab();
-            for (int c = 0; c < TP; ++c) {
-                on(c); auto & K = C[c]; const auto & l = K.ly[il];
-                NC_CHECK(hipStreamBeginCapture(K.st, hipStreamCaptureModeRelaxed));
-                k_nc_mtp_eh_norm_q8<PTR_ARR><<<B, 384, 0, K.st>>>(
-                    (const uint16_t *) K.tok_embd.v, K.toks_d,
-                    PTR_ARR ? (const void *) K.b_mtph_ptrs_d : (const void *) K.mtp_h,
-                    l.nextn_enorm, l.nextn_hnorm, K.aq_eh, K.as_eh, D, hp.rms_eps);
-                k_nc_ver_gemv_q8_rpb4<B, false, false><<<(D + 3) / 4, 256, 0, K.st>>>(
-                    K.aq_eh, K.as_eh, l.eh_proj_qv, l.eh_proj_qs, K.mtp_x, 2 * D, D);
-                k_nc_mtp_norm2_q8<<<B, 384, 0, K.st>>>(
-                    K.mtp_x, l.attn_norm, K.aq_cur, K.as_cur, l.ffn_pre_exp_norm, K.aq_sh, K.as_sh, D, hp.rms_eps);
-                const int n_att = l.wq.N + l.wk.N + l.wv.N;
-                k_nc_ver_att_qkv_q8_rpb4<B><<<(n_att + 3) / 4, 256, 0, K.st>>>(
-                    K.aq_cur, K.as_cur, D,
-                    l.wq_qv, l.wq_qs, K.q_buf, l.wq.N,
-                    l.wk_qv, l.wk_qs, K.k_buf, l.wk.N,
-                    l.wv_qv, l.wv_qs, K.v_buf, l.wv.N,
-                    nullptr, nullptr, nullptr, 0);
-                k_nc_sp_q_ag_dec<<<1, 256, 0, K.st>>>(
-                    K.q_buf, C[0].sp_q_dec, C[1].sp_q_dec, C[2].sp_q_dec, C[3].sp_q_dec,
-                    K.ar_flag[0][1], K.ar_flag[1][1], C[c ^ 1].ar_flag[0][1], C[c ^ 3].ar_flag[1][1],
-                    (const uint32_t *) (K.meta_d + 2), 1u, c, B);
-                k_nc_batch_kv_store<<<B, 256, 0, K.st>>>(
-                    K.k_buf, K.v_buf, nullptr, nullptr,
-                    K.ikc_q8[il], K.ikc_qs[il], K.kc_q8[il], K.kc_qs[il], K.vc_q8[il], K.vc_qs[il],
-                    K.b_pos_d, K.b_ptab_ptrs_d, 0, c, TP);
-                k_nc_ver_mqa_splitk_part<<<dim3(16, NC_MQA_SPLITK, B), 256, 0, K.st>>>(
-                    K.sp_q_dec, K.kc_q8[il], K.kc_qs[il], K.vc_q8[il], K.vc_qs[il], nullptr,
-                    K.attn_out, K.meta_d + 1, 16, top_k_loc, c, TP, nullptr, K.b_pos_d, K.b_ptab_ptrs_d);
-                k_nc_sp_splitk_red_oml_dec<<<dim3(16, B), 256, 0, K.st>>>(
-                    K.attn_out, C[0].sp_oml_dec, C[1].sp_oml_dec, C[2].sp_oml_dec, C[3].sp_oml_dec, c, B);
-                k_nc_sp_mqa_merge_q8_dec<<<1, 256, 0, K.st>>>(
-                    K.sp_oml_dec, K.aq_sh_mid, K.as_sh_mid,
-                    K.ar_flag[0][0], K.ar_flag[1][0], C[c ^ 1].ar_flag[0][0], C[c ^ 3].ar_flag[1][0],
-                    (const uint32_t *) (K.meta_d + 2), 2u, B);
-                k_nc_ver_gemv_q8_rpb4<B, false, false><<<(D + 3) / 4, 256, 0, K.st>>>(
-                    K.aq_sh_mid, K.as_sh_mid, l.wo_qv, l.wo_qs, K.upd, l.wo.K, D);
-                k_nc_mtp_p2p_ar_add_norm_q8<false><<<B, 384, 0, K.st>>>(
-                    K.upd, K.mtp_x, K.mtp_x, l.ffn_norm, K.aq_cur, K.as_cur,
-                    K.ar_in[0][1], K.ar_in[1][1], K.ar_flag[0][1], K.ar_flag[1][1],
-                    C[c ^ 1].ar_in[0][1], C[c ^ 1].ar_flag[0][1], C[c ^ 3].ar_in[1][1], C[c ^ 3].ar_flag[1][1],
-                    D, (const uint32_t *) (K.meta_d + 2), 3u, hp.rms_eps);
+        if (C[0].batch_mtp_exec[B][step_slot]) return;
+        const int D = hp.n_embd, il = hp.n_layer;
+        const int fl = hp.n_ff_exp[il] / TP, dl = hp.moe_latent / TP;
+        const size_t lat_q_off = (size_t) M_MAX * hp.moe_latent;
+        const size_t lat_s_off = lat_q_off >> 5;
+        const int top_k_loc = hp.idx_top_k / TP;
+        const int d_vocab = mtp_draft_vocab();
+        const bool fuse_moe = (D <= 3072 && (fl % 32) == 0 && hp.n_expert <= 512 && hp.n_expert_used <= 16);
+        for (int c = 0; c < TP; ++c) {
+            on(c); auto & K = C[c]; const auto & l = K.ly[il];
+            NC_CHECK(hipStreamBeginCapture(K.st, hipStreamCaptureModeRelaxed));
+            k_nc_mtp_eh_norm_q8<PTR_ARR><<<B, 384, 0, K.st>>>(
+                (const uint16_t *) K.tok_embd.v, K.toks_d,
+                PTR_ARR ? (const void *) K.b_mtph_ptrs_d : (const void *) K.mtp_h,
+                l.nextn_enorm, l.nextn_hnorm, K.aq_eh, K.as_eh, D, hp.rms_eps);
+            k_nc_ver_gemv_q8_rpb4<B, false, false><<<(D + 3) / 4, 256, 0, K.st>>>(
+                K.aq_eh, K.as_eh, l.eh_proj_qv, l.eh_proj_qs, K.mtp_x, 2 * D, D);
+            k_nc_mtp_norm2_q8<<<B, 384, 0, K.st>>>(
+                K.mtp_x, l.attn_norm, K.aq_cur, K.as_cur, l.ffn_pre_exp_norm, K.aq_sh, K.as_sh, D, hp.rms_eps);
+            const int n_att = l.wq.N + l.wk.N + l.wv.N;
+            k_nc_ver_att_qkv_q8_rpb4<B><<<(n_att + 3) / 4, 256, 0, K.st>>>(
+                K.aq_cur, K.as_cur, D,
+                l.wq_qv, l.wq_qs, K.q_buf, l.wq.N,
+                l.wk_qv, l.wk_qs, K.k_buf, l.wk.N,
+                l.wv_qv, l.wv_qs, K.v_buf, l.wv.N,
+                nullptr, nullptr, nullptr, 0);
+            k_nc_sp_q_ag_dec<<<1, 256, 0, K.st>>>(
+                K.q_buf, C[0].sp_q_dec, C[1].sp_q_dec, C[2].sp_q_dec, C[3].sp_q_dec,
+                K.ar_flag[0][1], K.ar_flag[1][1], C[c ^ 1].ar_flag[0][1], C[c ^ 3].ar_flag[1][1],
+                (const uint32_t *) (K.meta_d + 2), 1u, c, B);
+            k_nc_batch_kv_store<<<B, 256, 0, K.st>>>(
+                K.k_buf, K.v_buf, nullptr, nullptr,
+                K.ikc_q8[il], K.ikc_qs[il], K.kc_q8[il], K.kc_qs[il], K.vc_q8[il], K.vc_qs[il],
+                K.b_pos_d, K.b_ptab_ptrs_d, 0, c, TP);
+            k_nc_ver_mqa_splitk_part<<<dim3(16, NC_MQA_SPLITK, B), 256, 0, K.st>>>(
+                K.sp_q_dec, K.kc_q8[il], K.kc_qs[il], K.vc_q8[il], K.vc_qs[il], nullptr,
+                K.attn_out, K.meta_d + 1, 16, top_k_loc, c, TP, nullptr, K.b_pos_d, K.b_ptab_ptrs_d);
+            k_nc_sp_splitk_red_oml_dec<<<dim3(16, B), 256, 0, K.st>>>(
+                K.attn_out, C[0].sp_oml_dec, C[1].sp_oml_dec, C[2].sp_oml_dec, C[3].sp_oml_dec, c, B);
+            k_nc_sp_mqa_merge_q8_dec<<<1, 256, 0, K.st>>>(
+                K.sp_oml_dec, K.aq_sh_mid, K.as_sh_mid,
+                K.ar_flag[0][0], K.ar_flag[1][0], C[c ^ 1].ar_flag[0][0], C[c ^ 3].ar_flag[1][0],
+                (const uint32_t *) (K.meta_d + 2), 2u, B);
+            k_nc_ver_gemv_q8_rpb4<B, false, false><<<(D + 3) / 4, 256, 0, K.st>>>(
+                K.aq_sh_mid, K.as_sh_mid, l.wo_qv, l.wo_qs, K.upd, l.wo.K, D);
+            k_nc_mtp_p2p_ar_add_norm_q8<false><<<B, 384, 0, K.st>>>(
+                K.upd, K.mtp_x, K.mtp_x, l.ffn_norm, K.aq_cur, K.as_cur,
+                K.ar_in[0][1], K.ar_in[1][1], K.ar_flag[0][1], K.ar_flag[1][1],
+                C[c ^ 1].ar_in[0][1], C[c ^ 1].ar_flag[0][1], C[c ^ 3].ar_in[1][1], C[c ^ 3].ar_flag[1][1],
+                D, (const uint32_t *) (K.meta_d + 2), 3u, hp.rms_eps);
+            if (fuse_moe) {
+                k_nc_ver_moe_p1_q8_rpb4<B><<<(hp.n_expert + hp.moe_latent + 3) / 4, 256, 0, K.st>>>(
+                    K.aq_sh, K.as_sh, K.aq_cur, K.as_cur,
+                    l.rtr_qv, l.rtr_qs, l.lat_dn_qv, l.lat_dn_qs, l.sh_up_qv, l.sh_up_qs,
+                    K.router_lg, K.latent, K.ffn_mid, D, hp.n_expert, hp.moe_latent, 0);
+                k_nc_ver_shup_rtr_q8<B, false><<<B + (fl / 32), 256, 0, K.st>>>(
+                    K.router_lg, l.ffn_exp_probs_b, K.latent, K.exp_ids, K.exp_wts, K.aq, K.as, K.routed,
+                    hp.n_expert, hp.n_expert_used, hp.moe_latent, hp.expert_scale,
+                    hp.expert_norm ? 1 : 0, hp.router_bias_on_logits ? 1 : 0,
+                    K.aq_cur, K.as_cur, l.sh_up_qv, l.sh_up_qs, K.aq_sh_mid, K.as_sh_mid, D, fl);
+                k_nc_ver_moe_up_mxfp4<<<dim3((fl / 32) * hp.n_expert_used, B), 256, 0, K.st>>>(
+                    K.aq, K.as, (const uint8_t *) l.ffn_up_exps.v, (const uint8_t *) l.ffn_up_exps.s,
+                    K.exp_ids, K.aq + lat_q_off, K.as + lat_s_off, hp.moe_latent, fl, hp.n_expert_used);
+                k_nc_ver_moe_dn_mxfp4<true><<<dim3((hp.moe_latent / 8) * 5, B), 256, 0, K.st>>>(
+                    K.aq + lat_q_off, K.as + lat_s_off, (const uint8_t *) l.ffn_down_exps.v, (const uint8_t *) l.ffn_down_exps.s,
+                    K.exp_ids, K.exp_wts, K.routed, fl, hp.moe_latent, hp.n_expert_used);
+                if (l.sh_dn_q4v) {
+                    k_nc_ver_ar_r_shexp_dn<B, true, 5><<<B + (D + 7) / 8, 256, 0, K.st>>>(
+                        K.routed, l.ffn_routed_norm,
+                        K.ar_in[0][0], K.ar_in[1][0], K.ar_flag[0][0], K.ar_flag[1][0],
+                        C[c ^ 1].ar_in[0][0], C[c ^ 1].ar_flag[0][0], C[c ^ 3].ar_in[1][0], C[c ^ 3].ar_flag[1][0],
+                        hp.moe_latent, hp.rms_eps, (const uint32_t *) (K.meta_d + 2), 4u, K.aq, K.as,
+                        K.aq_sh_mid, K.as_sh_mid, l.sh_dn_q4v, l.sh_dn_q4s, K.upd, fl, D);
+                } else {
+                    k_nc_ver_ar_r_shexp_dn<B, false, 5><<<B + D / 4, 256, 0, K.st>>>(
+                        K.routed, l.ffn_routed_norm,
+                        K.ar_in[0][0], K.ar_in[1][0], K.ar_flag[0][0], K.ar_flag[1][0],
+                        C[c ^ 1].ar_in[0][0], C[c ^ 1].ar_flag[0][0], C[c ^ 3].ar_in[1][0], C[c ^ 3].ar_flag[1][0],
+                        hp.moe_latent, hp.rms_eps, (const uint32_t *) (K.meta_d + 2), 4u, K.aq, K.as,
+                        K.aq_sh_mid, K.as_sh_mid, l.sh_dn_qv, l.sh_dn_qs, K.upd, fl, D);
+                }
+            } else {
                 k_nc_ver_moe_p1_q8_rpb4<B><<<(hp.n_expert + hp.moe_latent + fl + 3) / 4, 256, 0, K.st>>>(
                     K.aq_sh, K.as_sh, K.aq_cur, K.as_cur,
                     l.rtr_qv, l.rtr_qs, l.lat_dn_qv, l.lat_dn_qs, l.sh_up_qv, l.sh_up_qs,
@@ -2716,96 +2805,175 @@ struct nc_engine {
                         hp.moe_latent, hp.rms_eps, (const uint32_t *) (K.meta_d + 2), 4u, K.aq, K.as,
                         K.aq_sh_mid, K.as_sh_mid, l.sh_dn_qv, l.sh_dn_qs, K.upd, fl, D);
                 }
-                k_nc_ver_gemv_q8_k32_rpb8<B, true><<<(D + 7) / 8, 256, 0, K.st>>>(
-                    K.aq, K.as, l.lat_up_qv, l.lat_up_qs, K.upd, dl, D, hp.moe_latent, c * dl);
-                k_nc_mtp_p2p_ar_add_norm_q8<true><<<B, 384, 0, K.st>>>(
-                    K.upd, K.mtp_x, K.mtp_h, l.nextn_shared_head_norm, K.aq_cur, K.as_cur,
-                    K.ar_in[0][1], K.ar_in[1][1], K.ar_flag[0][1], K.ar_flag[1][1],
-                    C[c ^ 1].ar_in[0][1], C[c ^ 1].ar_flag[0][1], C[c ^ 3].ar_in[1][1], C[c ^ 3].ar_flag[1][1],
-                    D, (const uint32_t *) (K.meta_d + 2), 5u, hp.rms_eps);
-                const int valid = std::min(nvl, std::max(0, d_vocab - c * nvl));
-                const int n_blk = (valid + 31) / 32;
-                if (n_blk > 0) {
-                    k_nc_ver_lm_head_q8_preq_argmax<B><<<n_blk, 256, 0, K.st>>>(
-                        K.aq_cur, K.as_cur, K.out_qv, K.out_qs, K.logits, (int32_t *) (K.logits + B * n_blk), D, valid, c * nvl, n_blk);
-                }
-                k_nc_ver_argmax_reduce<B><<<B, 256, 0, K.st>>>(
-                    K.logits, (const int32_t *) (K.logits + B * n_blk), n_blk, K.argmax_v, K.argmax_i);
-                NC_CHECK(hipMemcpyAsync(K.argmax_vh, K.argmax_v, (size_t) B * sizeof(float), hipMemcpyDeviceToHost, K.st));
-                NC_CHECK(hipMemcpyAsync(K.argmax_ih, K.argmax_i, (size_t) B * sizeof(int32_t), hipMemcpyDeviceToHost, K.st));
-                hipGraph_t g = nullptr;
-                NC_CHECK(hipStreamEndCapture(K.st, &g));
-                NC_CHECK(hipGraphInstantiate(&K.batch_mtp_exec[B][step_slot], g, nullptr, nullptr, 0));
-                NC_CHECK(hipGraphDestroy(g));
             }
+            k_nc_ver_gemv_q8_k32_rpb8<B, true><<<(D + 7) / 8, 256, 0, K.st>>>(
+                K.aq, K.as, l.lat_up_qv, l.lat_up_qs, K.upd, dl, D, hp.moe_latent, c * dl);
+            k_nc_mtp_p2p_ar_add_norm_q8<true><<<B, 384, 0, K.st>>>(
+                K.upd, K.mtp_x, K.mtp_h, l.nextn_shared_head_norm, K.aq_cur, K.as_cur,
+                K.ar_in[0][1], K.ar_in[1][1], K.ar_flag[0][1], K.ar_flag[1][1],
+                C[c ^ 1].ar_in[0][1], C[c ^ 1].ar_flag[0][1], C[c ^ 3].ar_in[1][1], C[c ^ 3].ar_flag[1][1],
+                D, (const uint32_t *) (K.meta_d + 2), 5u, hp.rms_eps);
+            const int valid = std::min(nvl, std::max(0, d_vocab - c * nvl));
+            const int n_blk = (valid + 31) / 32;
+            if (n_blk > 0) {
+                k_nc_ver_lm_head_q8_preq_argmax<B><<<n_blk, 256, 0, K.st>>>(
+                    K.aq_cur, K.as_cur, K.out_qv, K.out_qs, K.logits, (int32_t *) (K.logits + B * n_blk), D, valid, c * nvl, n_blk);
+            }
+            k_nc_ver_argmax_reduce<B><<<B, 256, 0, K.st>>>(
+                K.logits, (const int32_t *) (K.logits + B * n_blk), n_blk, K.argmax_v, K.argmax_i);
+            k_nc_batch_p2p_argmax<B><<<1, 64, 0, K.st>>>(
+                K.argmax_v, K.argmax_i,
+                K.am_in[0], K.am_in[1], K.am_flag[0], K.am_flag[1],
+                C[c ^ 1].am_in[0], C[c ^ 1].am_flag[0],
+                C[c ^ 3].am_in[1], C[c ^ 3].am_flag[1],
+                K.meta_d, K.toks_d, K.b_draft_toks_d, K.b_pos_d);
+            hipGraph_t g = nullptr;
+            NC_CHECK(hipStreamEndCapture(K.st, &g));
+            NC_CHECK(hipGraphInstantiate(&K.batch_mtp_exec[B][step_slot], g, nullptr, nullptr, 0));
+            NC_CHECK(hipGraphDestroy(g));
         }
-        invalidate_dec_meta();
-        const uint32_t base = ar_seq; ar_seq = base + 8u;
-        for (int c = 0; c < TP; ++c) {
-            on(c); auto & K = C[c];
-            for (int s = 0; s < B; ++s) {
-                const int sl = slots[s];
-                K.toks_h[s] = in_toks[s];
-                K.b_pos_h[s] = pos[s] - 1 + d;
-                K.b_ptab_ptrs_h[s] = K.b_ptab_d[sl];
-                if constexpr (PTR_ARR) K.b_mtph_ptrs_h[s] = K.b_mtp_h[sl];
-            }
-            K.meta_h[0] = in_toks[0]; K.meta_h[1] = pos[0] - 1 + d; K.meta_h[2] = (int32_t) base;
-            K.meta_h[3] = 0; K.meta_h[4] = 0; K.meta_h[5] = 0;
-            NC_CHECK(hipMemcpyAsync(K.toks_d, K.toks_h, (size_t) B * sizeof(int32_t), hipMemcpyHostToDevice, K.st));
-            NC_CHECK(hipMemcpyAsync(K.b_pos_d, K.b_pos_h, (size_t) B * sizeof(int32_t), hipMemcpyHostToDevice, K.st));
-            NC_CHECK(hipMemcpyAsync(K.b_ptab_ptrs_d, K.b_ptab_ptrs_h, (size_t) B * sizeof(int32_t *), hipMemcpyHostToDevice, K.st));
-            if constexpr (PTR_ARR) {
-                NC_CHECK(hipMemcpyAsync(K.b_mtph_ptrs_d, K.b_mtph_ptrs_h, (size_t) B * sizeof(float *), hipMemcpyHostToDevice, K.st));
-            }
-            NC_CHECK(hipMemcpyAsync(K.meta_d, K.meta_h, 6 * sizeof(int32_t), hipMemcpyHostToDevice, K.st));
-            NC_CHECK(hipGraphLaunch(K.batch_mtp_exec[B][step_slot], K.st));
-        }
-        for (int c = 0; c < TP; ++c) { on(c); NC_CHECK(hipStreamSynchronize(C[c].st)); }
-        for (int s = 0; s < B; ++s) out_toks[s] = reduce_tp_argmax(s);
     }
 
-    void run_batch_eagle3_draft(const int * slots, const int32_t * pos, int32_t * draft, int B, int T) {
+    void run_batch_eagle3_draft(const int * slots, const int32_t * pos, int32_t * draft, int B, int T, bool sync_host = true) {
         if constexpr (TP == 4) {
-            int32_t in_toks[nc_card::NC_MAX_BATCH], out_toks[nc_card::NC_MAX_BATCH];
-            for (int d = 0; d < T - 1; ++d) {
-                for (int s = 0; s < B; ++s) in_toks[s] = draft[s * T + d];
-                if (d == 0) {
-                    if (B == 2) run_batch_eagle3_draft_step_t<2, true>(slots, pos, in_toks, out_toks, 0);
-                    else        run_batch_eagle3_draft_step_t<3, true>(slots, pos, in_toks, out_toks, 0);
-                } else {
-                    if (B == 2) run_batch_eagle3_draft_step_t<2, false>(slots, pos, in_toks, out_toks, d);
-                    else        run_batch_eagle3_draft_step_t<3, false>(slots, pos, in_toks, out_toks, d);
+            if (T <= 1) return;
+            if (B == 2)      { ensure_batch_eagle3_graph<2, true>(); if (T > 2) ensure_batch_eagle3_graph<2, false>(); }
+            else if (B == 3) { ensure_batch_eagle3_graph<3, true>(); if (T > 2) ensure_batch_eagle3_graph<3, false>(); }
+            else             { ensure_batch_eagle3_graph<4, true>(); if (T > 2) ensure_batch_eagle3_graph<4, false>(); }
+            invalidate_dec_meta();
+            const uint32_t base = ar_seq; ar_seq = base + (uint32_t) (T - 1) * 8u;
+            const uint32_t aseq = am_seq + 1u; am_seq += (uint32_t) (T - 1);
+            const int N = B * T;
+            for (int c = 0; c < TP; ++c) {
+                on(c); auto & K = C[c]; auto * dh = K.b_draft_h;
+                for (int s = 0; s < B; ++s) {
+                    const int sl = slots[s];
+                    dh->in_toks[s] = draft[s * T + 0];
+                    dh->draft_toks[s * T + 0] = draft[s * T + 0];
+                    dh->pos[s] = pos[s] - 1;
+                    dh->ptab_ptrs[s] = K.b_ptab_d[sl];
+                    dh->mtph_ptrs[s] = K.b_mtp_h[sl];
                 }
-                for (int s = 0; s < B; ++s) draft[s * T + d + 1] = out_toks[s];
+                dh->meta[0] = draft[0];
+                dh->meta[1] = pos[0] - 1;
+                dh->meta[2] = (int32_t) base;
+                dh->meta[3] = 1; // d_out = 1
+                dh->meta[4] = (int32_t) aseq;
+                dh->meta[5] = T;
+                NC_CHECK(hipMemcpyAsync(K.toks_d, dh->in_toks, (size_t) B * sizeof(int32_t), hipMemcpyHostToDevice, K.st));
+                NC_CHECK(hipMemcpyAsync(K.b_draft_toks_d, dh->draft_toks, (size_t) N * sizeof(int32_t), hipMemcpyHostToDevice, K.st));
+                NC_CHECK(hipMemcpyAsync(K.b_pos_d, dh->pos, (size_t) B * sizeof(int32_t), hipMemcpyHostToDevice, K.st));
+                NC_CHECK(hipMemcpyAsync(K.b_ptab_ptrs_d, dh->ptab_ptrs, (size_t) B * sizeof(int32_t *), hipMemcpyHostToDevice, K.st));
+                NC_CHECK(hipMemcpyAsync(K.b_mtph_ptrs_d, dh->mtph_ptrs, (size_t) B * sizeof(float *), hipMemcpyHostToDevice, K.st));
+                NC_CHECK(hipMemcpyAsync(K.meta_d, dh->meta, 6 * sizeof(int32_t), hipMemcpyHostToDevice, K.st));
+                NC_CHECK(hipGraphLaunch(K.batch_mtp_exec[B][0], K.st));
+                for (int d = 1; d < T - 1; ++d) {
+                    NC_CHECK(hipGraphLaunch(K.batch_mtp_exec[B][1], K.st));
+                }
+                if (c == 0) {
+                    NC_CHECK(hipMemcpyAsync(K.b_draft_toks_h, K.b_draft_toks_d, (size_t) N * sizeof(int32_t), hipMemcpyDeviceToHost, K.st));
+                }
+            }
+            if (sync_host) {
+                on(0);
+                NC_CHECK(hipStreamSynchronize(C[0].st));
+                memcpy(draft, C[0].b_draft_toks_h, (size_t) N * sizeof(int32_t));
             }
         } else {
-            (void) slots; (void) pos; (void) draft; (void) B; (void) T;
+            (void) slots; (void) pos; (void) draft; (void) B; (void) T; (void) sync_host;
         }
     }
 
-    void run_batch_verify_graph(const int32_t * toks, const int32_t * pos, const int * slots, int B, int T, int32_t * pred_out) {
+    void sync_batch_eagle3_draft(int32_t * draft, int B, int T) {
+        if constexpr (TP == 4) {
+            if (T <= 1) return;
+            on(0);
+            NC_CHECK(hipStreamSynchronize(C[0].st));
+            memcpy(draft, C[0].b_draft_toks_h, (size_t) (B * T) * sizeof(int32_t));
+        } else {
+            (void) draft; (void) B; (void) T;
+        }
+    }
+
+    void run_batch_verify_graph(int32_t * toks, const int32_t * pos, const int * slots, int B, int T, int32_t * pred_out, bool chained_toks = false,
+                                const std::function<void(uint8_t *)> & on_eng_mbox = {},
+                                const std::function<void()> & on_eng_spec = {}) {
         if constexpr (TP == 4) {
             bool sparse = false;
             for (int s = 0; s < B; ++s) if (pos[s] + T > hp.idx_top_k) sparse = true;
             if (sparse) {
-                if (B == 2 && T == 2)      run_multi_tok_graph_t<4, true, true, 2>(toks, 0, pos, slots, pred_out, false, true);
-                else if (B == 2 && T == 3) run_multi_tok_graph_t<6, true, true, 3>(toks, 0, pos, slots, pred_out, false, true);
-                else                       run_multi_tok_graph_t<6, true, true, 2>(toks, 0, pos, slots, pred_out, false, true);
+                if (B == 2 && T == 2)      run_multi_tok_graph_t<4,  true, true, 2>(toks, 0, pos, slots, pred_out, chained_toks, true, nullptr, 0, on_eng_mbox, on_eng_spec);
+                else if (B == 2 && T == 3) run_multi_tok_graph_t<6,  true, true, 3>(toks, 0, pos, slots, pred_out, chained_toks, true, nullptr, 0, on_eng_mbox, on_eng_spec);
+                else if (B == 3 && T == 2) run_multi_tok_graph_t<6,  true, true, 2>(toks, 0, pos, slots, pred_out, chained_toks, true, nullptr, 0, on_eng_mbox, on_eng_spec);
+                else if (B == 4 && T == 2) run_multi_tok_graph_t<8,  true, true, 2>(toks, 0, pos, slots, pred_out, chained_toks, true, nullptr, 0, on_eng_mbox, on_eng_spec);
+                else if (B == 2 && T == 4) run_multi_tok_graph_t<8,  true, true, 4>(toks, 0, pos, slots, pred_out, chained_toks, true, nullptr, 0, on_eng_mbox, on_eng_spec);
+                else if (B == 4 && T == 3) run_multi_tok_graph_t<12, true, true, 3>(toks, 0, pos, slots, pred_out, chained_toks, true, nullptr, 0, on_eng_mbox, on_eng_spec);
+                else                       run_multi_tok_graph_t<12, true, true, 4>(toks, 0, pos, slots, pred_out, chained_toks, true, nullptr, 0, on_eng_mbox, on_eng_spec);
             } else {
-                if (B == 2 && T == 2)      run_multi_tok_graph_t<4, false, true, 2>(toks, 0, pos, slots, pred_out, false, true);
-                else if (B == 2 && T == 3) run_multi_tok_graph_t<6, false, true, 3>(toks, 0, pos, slots, pred_out, false, true);
-                else                       run_multi_tok_graph_t<6, false, true, 2>(toks, 0, pos, slots, pred_out, false, true);
+                if (B == 2 && T == 2)      run_multi_tok_graph_t<4,  false, true, 2>(toks, 0, pos, slots, pred_out, chained_toks, true, nullptr, 0, on_eng_mbox, on_eng_spec);
+                else if (B == 2 && T == 3) run_multi_tok_graph_t<6,  false, true, 3>(toks, 0, pos, slots, pred_out, chained_toks, true, nullptr, 0, on_eng_mbox, on_eng_spec);
+                else if (B == 3 && T == 2) run_multi_tok_graph_t<6,  false, true, 2>(toks, 0, pos, slots, pred_out, chained_toks, true, nullptr, 0, on_eng_mbox, on_eng_spec);
+                else if (B == 4 && T == 2) run_multi_tok_graph_t<8,  false, true, 2>(toks, 0, pos, slots, pred_out, chained_toks, true, nullptr, 0, on_eng_mbox, on_eng_spec);
+                else if (B == 2 && T == 4) run_multi_tok_graph_t<8,  false, true, 4>(toks, 0, pos, slots, pred_out, chained_toks, true, nullptr, 0, on_eng_mbox, on_eng_spec);
+                else if (B == 4 && T == 3) run_multi_tok_graph_t<12, false, true, 3>(toks, 0, pos, slots, pred_out, chained_toks, true, nullptr, 0, on_eng_mbox, on_eng_spec);
+                else                       run_multi_tok_graph_t<12, false, true, 4>(toks, 0, pos, slots, pred_out, chained_toks, true, nullptr, 0, on_eng_mbox, on_eng_spec);
+            }
+            if (chained_toks) {
+                memcpy(toks, C[0].b_draft_toks_h, (size_t) (B * T) * sizeof(int32_t));
             }
         } else {
-            (void) toks; (void) pos; (void) slots; (void) B; (void) T; (void) pred_out;
+            (void) toks; (void) pos; (void) slots; (void) B; (void) T; (void) pred_out; (void) chained_toks; (void) on_eng_mbox; (void) on_eng_spec;
+        }
+    }
+
+    template <int MF>
+    void enqueue_batch_commit_fill_t(int c, int off) {
+        auto & K = C[c];
+        const int D = hp.n_embd, ml_idx = hp.n_layer;
+        const auto & ml = K.ly[ml_idx];
+        const bool need_ik = (!has_eagle3 && ml.ik_qv != nullptr && K.ikc[ml_idx] != nullptr);
+        const int n_kv = ml.wk.N + ml.wv.N + (need_ik ? ml.idx_k.N : 0);
+        auto * cm = K.b_commit_d;
+        k_nc_mtp_eh_norm_q8<true><<<MF, 384, 0, K.st>>>(
+            (const uint16_t *) K.tok_embd.v, cm->toks + off, cm->mtph_ptrs + off,
+            ml.nextn_enorm, ml.nextn_hnorm, K.aq_eh, K.as_eh, D, hp.rms_eps);
+        k_nc_ver_gemv_q8_rpb4<MF, false, false><<<(D + 3) / 4, 256, 0, K.st>>>(
+            K.aq_eh, K.as_eh, ml.eh_proj_qv, ml.eh_proj_qs, K.cur, 2 * D, D);
+        k_nc_mtp_norm1_q8_batch<<<MF, 384, 0, K.st>>>(
+            K.cur, ml.attn_norm, K.aq_cur, K.as_cur, D, hp.rms_eps);
+        k_nc_ver_att_qkv_q8_rpb4<MF><<<(n_kv + 3) / 4, 256, 0, K.st>>>(
+            K.aq_cur, K.as_cur, D,
+            nullptr, nullptr, nullptr, 0,
+            ml.wk_qv, ml.wk_qs, K.k_buf, ml.wk.N,
+            ml.wv_qv, ml.wv_qs, K.v_buf, ml.wv.N,
+            need_ik ? ml.ik_qv : nullptr, need_ik ? ml.ik_qs : nullptr, K.idx_k, need_ik ? ml.idx_k.N : 0);
+        if (need_ik)
+            k_nc_layernorm<<<MF, 256, 0, K.st>>>(K.idx_k, ml.idx_k_norm, ml.idx_k_norm_b, K.idx_k, hp.idx_head_dim, hp.ln_eps, MF);
+        k_nc_batch_kv_store<<<MF, 256, 0, K.st>>>(
+            K.k_buf, K.v_buf, need_ik ? K.idx_k : nullptr,
+            need_ik ? K.ikc[ml_idx] : nullptr,
+            K.ikc_q8[ml_idx], K.ikc_qs[ml_idx], K.kc_q8[ml_idx], K.kc_qs[ml_idx], K.vc_q8[ml_idx], K.vc_qs[ml_idx],
+            cm->pos + off, cm->ptab_ptrs + off, 0, c, TP);
+    }
+
+    template <int MF>
+    void ensure_batch_fill_graph() {
+        if (C[0].batch_fill_exec[MF]) return;
+        for (int c = 0; c < TP; ++c) {
+            on(c); auto & K = C[c];
+            NC_CHECK(hipStreamBeginCapture(K.st, hipStreamCaptureModeRelaxed));
+            enqueue_batch_commit_fill_t<MF>(c, 0);
+            hipGraph_t g = nullptr;
+            NC_CHECK(hipStreamEndCapture(K.st, &g));
+            NC_CHECK(hipGraphInstantiate(&K.batch_fill_exec[MF], g, nullptr, nullptr, 0));
+            NC_CHECK(hipGraphDestroy(g));
         }
     }
 
     void batch_mtp_commit(const int * slots, const int32_t * pos, const int32_t * draft,
                           const int32_t * k_last, int B, int T) {
         if constexpr (TP == 4) {
-            const int D = hp.n_embd, ml_idx = hp.n_layer;
+            const int D = hp.n_embd;
             const int conv_c = h_ssm_loc * (128 + 3 * 128 + 3 * 64);
             const int st_f4 = (h_ssm_loc * 128 * 64) >> 2;
             const int ch_f4 = (3 * conv_c) >> 2;
@@ -2815,76 +2983,60 @@ struct nc_engine {
                 if (k_last[s] + 1 < T) need_restore = true;
                 M_fill += k_last[s];
             }
+            if (M_fill > 0) {
+                const int m0 = std::min(8, M_fill);
+                if (m0 == 1)      ensure_batch_fill_graph<1>();
+                else if (m0 == 2) ensure_batch_fill_graph<2>();
+                else if (m0 == 3) ensure_batch_fill_graph<3>();
+                else if (m0 == 4) ensure_batch_fill_graph<4>();
+                else if (m0 == 5) ensure_batch_fill_graph<5>();
+                else if (m0 == 6) ensure_batch_fill_graph<6>();
+                else if (m0 == 7) ensure_batch_fill_graph<7>();
+                else              ensure_batch_fill_graph<8>();
+            }
             for (int c = 0; c < TP; ++c) {
                 on(c); auto & K = C[c];
-                if (need_restore && K.n_recr_layers > 0) {
-                    for (int s = 0; s < B; ++s) {
-                        K.b_recr_ptrs_h[s] = K.b_recr_slab[slots[s]];
-                        K.b_snap_slot_h[s] = (k_last[s] + 1 < T) ? (s * (T - 1) + k_last[s]) : -1;
-                    }
-                    NC_CHECK(hipMemcpyAsync(K.b_recr_ptrs_d, K.b_recr_ptrs_h, (size_t) B * sizeof(float *), hipMemcpyHostToDevice, K.st));
-                    NC_CHECK(hipMemcpyAsync(K.b_snap_slot_d, K.b_snap_slot_h, (size_t) B * sizeof(int32_t), hipMemcpyHostToDevice, K.st));
-                    k_nc_batch_gdp_restore_snap<<<dim3(K.n_recr_layers * 8, B), 256, 0, K.st>>>(
-                        K.b_recr_ptrs_d, K.snap_st_ptrs_d, K.snap_ch_ptrs_d, K.b_snap_slot_d,
-                        K.n_recr_layers, st_f4, ch_f4);
+                auto * ch = K.b_commit_h;
+                auto * cd = K.b_commit_d;
+                for (int s = 0; s < B; ++s) {
+                    const int sl = slots[s];
+                    ch->recr_ptrs[s]     = K.b_recr_slab[sl];
+                    ch->snap_slot[s]     = (k_last[s] + 1 < T) ? (s * (T - 1) + k_last[s]) : -1;
+                    ch->dst_mtph_ptrs[s] = K.b_mtp_h[sl];
+                    ch->k_last[s]        = k_last[s];
                 }
                 int idx = 0;
                 if (M_fill > 0) {
                     for (int s = 0; s < B; ++s) {
                         for (int j = 0; j < k_last[s]; ++j) {
-                            K.toks_h[idx] = draft[s * T + j + 1];
-                            K.b_mtph_ptrs_h[idx] = K.mtp_h + (size_t) (s * T + j) * D;
-                            K.b_pos_h[idx] = pos[s] + j;
-                            K.b_ptab_ptrs_h[idx] = K.b_ptab_d[slots[s]];
+                            ch->toks[idx]      = draft[s * T + j + 1];
+                            ch->mtph_ptrs[idx] = K.mtp_h + (size_t) (s * T + j) * D;
+                            ch->pos[idx]       = pos[s] + j;
+                            ch->ptab_ptrs[idx] = K.b_ptab_d[slots[s]];
                             ++idx;
                         }
                     }
                 }
-                for (int s = 0; s < B; ++s) {
-                    K.b_mtph_ptrs_h[M_fill + s] = K.b_mtp_h[slots[s]];
-                    K.b_k_last_h[s] = k_last[s];
+                NC_CHECK(hipMemcpyAsync(cd, ch, sizeof(nc_card::nc_batch_commit_meta), hipMemcpyHostToDevice, K.st));
+                if (need_restore && K.n_recr_layers > 0) {
+                    k_nc_batch_gdp_restore_snap<<<dim3(K.n_recr_layers * 8, B), 256, 0, K.st>>>(
+                        cd->recr_ptrs, K.snap_st_ptrs_d, K.snap_ch_ptrs_d, cd->snap_slot,
+                        K.n_recr_layers, st_f4, ch_f4);
                 }
-                NC_CHECK(hipMemcpyAsync(K.b_mtph_ptrs_d, K.b_mtph_ptrs_h, (size_t) (M_fill + B) * sizeof(float *), hipMemcpyHostToDevice, K.st));
-                NC_CHECK(hipMemcpyAsync(K.b_k_last_d, K.b_k_last_h, (size_t) B * sizeof(int32_t), hipMemcpyHostToDevice, K.st));
                 if (M_fill > 0) {
-                    NC_CHECK(hipMemcpyAsync(K.toks_d, K.toks_h, (size_t) M_fill * sizeof(int32_t), hipMemcpyHostToDevice, K.st));
-                    NC_CHECK(hipMemcpyAsync(K.b_pos_d, K.b_pos_h, (size_t) M_fill * sizeof(int32_t), hipMemcpyHostToDevice, K.st));
-                    NC_CHECK(hipMemcpyAsync(K.b_ptab_ptrs_d, K.b_ptab_ptrs_h, (size_t) M_fill * sizeof(int32_t *), hipMemcpyHostToDevice, K.st));
-                    const auto & ml = K.ly[ml_idx];
-                    const bool need_ik = (!has_eagle3 && ml.ik_qv != nullptr && K.ikc[ml_idx] != nullptr);
-                    const int n_kv = ml.wk.N + ml.wv.N + (need_ik ? ml.idx_k.N : 0);
-                    auto run_fill = [&](auto tag_m) {
-                        constexpr int MF = decltype(tag_m)::value;
-                        k_nc_mtp_eh_norm_q8<true><<<MF, 384, 0, K.st>>>(
-                            (const uint16_t *) K.tok_embd.v, K.toks_d, K.b_mtph_ptrs_d,
-                            ml.nextn_enorm, ml.nextn_hnorm, K.aq_eh, K.as_eh, D, hp.rms_eps);
-                        k_nc_ver_gemv_q8_rpb4<MF, false, false><<<(D + 3) / 4, 256, 0, K.st>>>(
-                            K.aq_eh, K.as_eh, ml.eh_proj_qv, ml.eh_proj_qs, K.cur, 2 * D, D);
-                        k_nc_mtp_norm1_q8_batch<<<MF, 384, 0, K.st>>>(
-                            K.cur, ml.attn_norm, K.aq_cur, K.as_cur, D, hp.rms_eps);
-                        k_nc_ver_att_qkv_q8_rpb4<MF><<<(n_kv + 3) / 4, 256, 0, K.st>>>(
-                            K.aq_cur, K.as_cur, D,
-                            nullptr, nullptr, nullptr, 0,
-                            ml.wk_qv, ml.wk_qs, K.k_buf, ml.wk.N,
-                            ml.wv_qv, ml.wv_qs, K.v_buf, ml.wv.N,
-                            need_ik ? ml.ik_qv : nullptr, need_ik ? ml.ik_qs : nullptr, K.idx_k, need_ik ? ml.idx_k.N : 0);
-                        if (need_ik)
-                            k_nc_layernorm<<<MF, 256, 0, K.st>>>(K.idx_k, ml.idx_k_norm, ml.idx_k_norm_b, K.idx_k, hp.idx_head_dim, hp.ln_eps, MF);
-                        k_nc_batch_kv_store<<<MF, 256, 0, K.st>>>(
-                            K.k_buf, K.v_buf, need_ik ? K.idx_k : nullptr,
-                            need_ik ? K.ikc[ml_idx] : nullptr,
-                            K.ikc_q8[ml_idx], K.ikc_qs[ml_idx], K.kc_q8[ml_idx], K.kc_qs[ml_idx], K.vc_q8[ml_idx], K.vc_qs[ml_idx],
-                            K.b_pos_d, K.b_ptab_ptrs_d, 0, c, TP);
-                    };
-                    if (M_fill == 1)      run_fill(std::integral_constant<int, 1>{});
-                    else if (M_fill == 2) run_fill(std::integral_constant<int, 2>{});
-                    else if (M_fill == 3) run_fill(std::integral_constant<int, 3>{});
-                    else                  run_fill(std::integral_constant<int, 4>{});
+                    const int m0 = std::min(8, M_fill);
+                    NC_CHECK(hipGraphLaunch(K.batch_fill_exec[m0], K.st));
+                    for (int off = 8; off < M_fill; off += 4) {
+                        const int ch_m = std::min(4, M_fill - off);
+                        if (ch_m == 1)      enqueue_batch_commit_fill_t<1>(c, off);
+                        else if (ch_m == 2) enqueue_batch_commit_fill_t<2>(c, off);
+                        else if (ch_m == 3) enqueue_batch_commit_fill_t<3>(c, off);
+                        else                enqueue_batch_commit_fill_t<4>(c, off);
+                    }
                 }
                 k_nc_batch_commit_mtp_h<<<B, 256, 0, K.st>>>(
-                    K.mtp_h, K.b_mtph_ptrs_d + M_fill, K.b_k_last_d, T, D);
+                    K.mtp_h, cd->dst_mtph_ptrs, cd->k_last, T, D);
             }
-            for (int c = 0; c < TP; ++c) { on(c); NC_CHECK(hipStreamSynchronize(C[c].st)); }
         } else {
             (void) slots; (void) pos; (void) draft; (void) k_last; (void) B; (void) T;
         }
@@ -2933,7 +3085,7 @@ struct nc_engine {
         const int D = hp.n_embd;
         const bool sm2 = engram.smask2_only();
         const int kv_rows = sm2 ? (2 * D) : NC_ENG_KV_ROWS;
-        const bool do_sharded = (TP == 4 && qz_link == QZ_LINK_P2P && len <= 6 && (kv_rows % 16) == 0 && C[0].eng_kv_ag != nullptr);
+        const bool do_sharded = (TP == 4 && qz_link == QZ_LINK_P2P && len <= NC_VER_MAX_N && (kv_rows % 16) == 0 && C[0].eng_kv_ag != nullptr);
         const uint32_t seq_off = do_sharded ? (uint32_t) (++ar_idx) : 0u;
         const int sl = (int) (seq_off & 1u);
         const int rows_loc = do_sharded ? (kv_rows / 4) : kv_rows;
@@ -2989,7 +3141,9 @@ struct nc_engine {
             else if (len == 3) launch_nt(std::integral_constant<int, 3>{});
             else if (len == 4) launch_nt(std::integral_constant<int, 4>{});
             else if (len == 5) launch_nt(std::integral_constant<int, 5>{});
-            else               launch_nt(std::integral_constant<int, 6>{});
+            else if (len == 6) launch_nt(std::integral_constant<int, 6>{});
+            else if (len == 8) launch_nt(std::integral_constant<int, 8>{});
+            else               launch_nt(std::integral_constant<int, 12>{});
 
             k_nc_engram_gate_hc_q8<<<len, 256, 0, K.st>>>(
                 K.streams, kv_buf, K.eng_gate, K.eng_pkt_d,

@@ -144,7 +144,7 @@ __global__ void __launch_bounds__(256) k_nc_engram_wait_unpack_q8(
 // Batched 0-LDS Zero-Spill Q8_0 GEMV for Engram W_kv when n = 1..6 (supports TP4 row-sharding + dead-token skip!).
 // Grid: <<<(N_loc + 3) / 4, 256>>>
 template <int NT>
-__global__ __launch_bounds__(256, 4) void k_nc_engram_gemv_q8_rpb4_batch(
+__global__ __launch_bounds__(256, NT <= 8 ? 4 : 3) void k_nc_engram_gemv_q8_rpb4_batch(
         const uint8_t * __restrict__ pkt,
         const int8_t * __restrict__ aq,
         const float * __restrict__ as,
@@ -1660,6 +1660,210 @@ struct nc_engram_host {
             if (m > 1 || (cnt++ % 32 == 0))
                 fprintf(stderr, "nc_engram_prof: m=%d p0=%d thr=%d cpu=%.2f ms (%.3f ms/tok)\n", m, p0, n_thr, ms, ms / m);
         }
+    }
+
+    struct batch_eng_item {
+        std::vector<int32_t> * hist;
+        const int32_t * toks;
+        int p0;
+        int m;
+        uint8_t * dst_pkt;
+    };
+
+    // Coalesced multi-stream Engram preparation: hashes ALL tokens across ALL streams first,
+    // issues ONE coalesced batch_willneed (maximizing AHCI NCQ depth), then copies all packets.
+    void prepare_batch(const batch_eng_item * items, int n_items) {
+        if (!enabled || !mmap_ptr || n_items <= 0) return;
+        int tot = 0;
+        for (int k = 0; k < n_items; ++k) {
+            if (items[k].m <= 0 || !items[k].hist) continue;
+            auto & h = *items[k].hist;
+            if (items[k].p0 == 0) h.clear();
+            if ((int) h.size() < items[k].p0 + items[k].m) h.resize((size_t) (items[k].p0 + items[k].m), -1);
+            for (int i = 0; i < items[k].m; ++i) h[(size_t) (items[k].p0 + i)] = items[k].toks[i];
+            tot += items[k].m;
+        }
+        if (tot <= 0) return;
+
+        auto & ws = sc[0];
+        ws.ensure_init();
+        if ((int) ws.rids.size() < tot * NC_ENG_N_COLS) ws.rids.resize((size_t) tot * NC_ENG_N_COLS);
+        if ((int) ws.dead.size() < tot) ws.dead.resize((size_t) tot);
+        const bool do_cache = (pkt_cache.size() == PKT_CACHE_SLOTS);
+        if (do_cache) {
+            if ((int) ws.cached.size() < tot) ws.cached.resize((size_t) tot);
+            if ((int) ws.ck0.size() < tot)    ws.ck0.resize((size_t) tot);
+            if ((int) ws.ck1.size() < tot)    ws.ck1.resize((size_t) tot);
+            if ((int) ws.cslot.size() < tot)  ws.cslot.resize((size_t) tot);
+        }
+        ws.pages.clear();
+
+        const bool skip_dec = prefill_only;
+        const uint8_t * base = mmap_ptr + data_offset;
+        const uintptr_t pmask = ~(uintptr_t) 4095ULL;
+
+        // Phase 1: Hash all tokens across all streams & collect all 4KB page addresses
+        int idx = 0;
+        for (int k = 0; k < n_items; ++k) {
+            if (items[k].m <= 0 || !items[k].hist) continue;
+            const auto & h = *items[k].hist;
+            for (int i = 0; i < items[k].m; ++i, ++idx) {
+                const int pos = items[k].p0 + i;
+                const int32_t tk = h[(size_t) pos];
+                const bool dead = skip_dec || tk < 0 || (size_t) tk >= nano_ctrl.size() || nano_ctrl[(size_t) tk] != 0;
+                ws.dead[(size_t) idx] = dead ? 1 : 0;
+                if (do_cache) ws.cached[(size_t) idx] = 0;
+                *(float *)(items[k].dst_pkt + (size_t) i * NC_ENG_PKT_BYTES) = dead ? 0.0f : 1.0f;
+                if (dead) continue;
+
+                int start = std::max(0, pos - (window_tokens - 1));
+                for (int j = pos; j >= start; --j) {
+                    const int32_t t = h[(size_t) j];
+                    if (t < 0 || (size_t) t >= nano_ctrl.size() || nano_ctrl[(size_t) t] != 0) {
+                        start = j + 1;
+                        break;
+                    }
+                }
+                ws.utf8.clear();
+                for (int j = start; j <= pos; ++j) ws.utf8.append(nano_pieces[(size_t) h[(size_t) j]]);
+                ds_bpe.encode(ws.utf8, ws.ds_ids, ws.chunks, ws.syms, ws.ids, ws.tmp_ids, &ws.bpe_cache);
+
+                uint64_t toks[NC_ENG_N_GRAM];
+                uint64_t k0 = 0, k1 = 0;
+                uint32_t csl = 0;
+                make_4gram_key(ws.ds_ids, false, toks, k0, k1, csl);
+                if (do_cache) {
+                    const auto & ce = pkt_cache[(size_t) csl];
+                    if (ce.k0 == k0 && ce.k1 == k1) {
+                        memcpy(items[k].dst_pkt + (size_t) i * NC_ENG_PKT_BYTES + NC_ENG_PKT_RAW_OFF, ce.raw, NC_ENG_TOK_BYTES);
+                        ws.cached[(size_t) idx] = 1;
+                        continue;
+                    }
+                    ws.ck0[(size_t) idx] = k0;
+                    ws.ck1[(size_t) idx] = k1;
+                    ws.cslot[(size_t) idx] = csl;
+                }
+                int32_t * r = ws.rids.data() + (size_t) idx * NC_ENG_N_COLS;
+                hash_from_toks(toks, r);
+                for (int c = 0; c < NC_ENG_N_COLS; ++c) {
+                    const int32_t rid = r[c];
+                    if (rid >= 0 && (uint64_t) rid < engram_ne1) {
+                        const uint8_t * ptr = base + (uint64_t) rid * (uint64_t) NC_ENG_ROW_BYTES;
+                        const uintptr_t pa = ((uintptr_t) ptr) & pmask;
+                        const uintptr_t pe = ((uintptr_t) (ptr + NC_ENG_ROW_BYTES - 1)) & pmask;
+                        ws.pages.push_back(pa);
+                        if (pe != pa) ws.pages.push_back(pe);
+                    }
+                }
+            }
+        }
+
+        // Phase 2: ONE coalesced MADV_WILLNEED across all streams & tokens
+        batch_willneed(ws.pages, ws.iov);
+
+        // Phase 3: Copy all missed raw Q8_0 packets + populate 4-gram cache
+        idx = 0;
+        for (int k = 0; k < n_items; ++k) {
+            if (items[k].m <= 0 || !items[k].hist) continue;
+            for (int i = 0; i < items[k].m; ++i, ++idx) {
+                if (ws.dead[(size_t) idx] || (do_cache && ws.cached[(size_t) idx])) continue;
+                uint8_t * dst_tok = items[k].dst_pkt + (size_t) i * NC_ENG_PKT_BYTES + NC_ENG_PKT_RAW_OFF;
+                const int32_t * r = ws.rids.data() + (size_t) idx * NC_ENG_N_COLS;
+                for (int c = 0; c < NC_ENG_N_COLS; ++c) {
+                    const int32_t rid = r[c];
+                    uint8_t * dst_col = dst_tok + (size_t) c * NC_ENG_ROW_BYTES;
+                    if (rid >= 0 && (uint64_t) rid < engram_ne1) {
+                        memcpy(dst_col, base + (uint64_t) rid * (uint64_t) NC_ENG_ROW_BYTES, NC_ENG_ROW_BYTES);
+                    } else {
+                        memset(dst_col, 0, NC_ENG_ROW_BYTES);
+                    }
+                }
+                if (do_cache) {
+                    auto & ce = pkt_cache[(size_t) ws.cslot[(size_t) idx]];
+                    ce.k0 = ws.ck0[(size_t) idx];
+                    ce.k1 = ws.ck1[(size_t) idx];
+                    memcpy(ce.raw, dst_tok, NC_ENG_TOK_BYTES);
+                }
+            }
+        }
+    }
+
+    // Coalesced speculative next-token SATA MADV_WILLNEED across all active batch streams
+    void speculate_next_willneed_batch(const std::vector<int32_t> * const * hists, const int32_t * p0s, int n_streams) {
+        if (!enabled || !mmap_ptr || prefill_only || n_streams <= 0) return;
+        auto & ws = sc[0];
+        ws.ensure_init();
+        ws.pages.clear();
+        const uint8_t * base = mmap_ptr + data_offset;
+        const uintptr_t pmask = ~(uintptr_t) 4095ULL;
+        int32_t r[NC_ENG_N_COLS];
+        for (int s = 0; s < n_streams; ++s) {
+            if (!hists[s]) continue;
+            const auto & h = *hists[s];
+            const int p0 = p0s[s];
+            if (p0 < 1 || (int) h.size() <= p0) continue;
+            const int32_t t_cur = h[(size_t) p0];
+            if (t_cur < 0 || (size_t) t_cur >= nano_ctrl.size() || nano_ctrl[(size_t) t_cur] != 0) continue;
+            const int32_t t_prev = h[(size_t) (p0 - 1)];
+            const int scan_lo = std::max(1, p0 - 4096);
+            int32_t cands[2] = { -1, -1 };
+            int n_cands = 0;
+            for (int j = p0 - 1; j >= scan_lo && n_cands < 2; --j) {
+                if (h[(size_t) j] == t_cur && h[(size_t) (j - 1)] == t_prev) {
+                    const int32_t nxt = h[(size_t) (j + 1)];
+                    if (nxt >= 0 && (size_t) nxt < nano_ctrl.size() && nano_ctrl[(size_t) nxt] == 0 && nxt != cands[0]) {
+                        cands[n_cands++] = nxt;
+                    }
+                }
+            }
+            if (n_cands == 0) {
+                for (int j = p0 - 1; j >= scan_lo; --j) {
+                    if (h[(size_t) j] == t_cur) {
+                        const int32_t nxt = h[(size_t) (j + 1)];
+                        if (nxt >= 0 && (size_t) nxt < nano_ctrl.size() && nano_ctrl[(size_t) nxt] == 0) {
+                            cands[n_cands++] = nxt;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (n_cands == 0) continue;
+            const int next_pos = p0 + 1;
+            int start = std::max(0, next_pos - (window_tokens - 1));
+            for (int k = p0; k >= start; --k) {
+                const int32_t t = h[(size_t) k];
+                if (t < 0 || (size_t) t >= nano_ctrl.size() || nano_ctrl[(size_t) t] != 0) {
+                    start = k + 1;
+                    break;
+                }
+            }
+            for (int ci = 0; ci < n_cands; ++ci) {
+                ws.utf8.clear();
+                for (int k = start; k <= p0; ++k) ws.utf8.append(nano_pieces[(size_t) h[(size_t) k]]);
+                ws.utf8.append(nano_pieces[(size_t) cands[ci]]);
+                ds_bpe.encode(ws.utf8, ws.ds_ids, ws.chunks, ws.syms, ws.ids, ws.tmp_ids, &ws.bpe_cache);
+                uint64_t toks[NC_ENG_N_GRAM];
+                uint64_t k0 = 0, k1 = 0;
+                uint32_t csl = 0;
+                make_4gram_key(ws.ds_ids, false, toks, k0, k1, csl);
+                if (pkt_cache.size() == PKT_CACHE_SLOTS) {
+                    const auto & ce = pkt_cache[(size_t) csl];
+                    if (ce.k0 == k0 && ce.k1 == k1) continue;
+                }
+                hash_from_toks(toks, r);
+                for (int c = 0; c < NC_ENG_N_COLS; ++c) {
+                    const int32_t rid = r[c];
+                    if (rid >= 0 && (uint64_t) rid < engram_ne1) {
+                        const uint8_t * ptr = base + (uint64_t) rid * (uint64_t) NC_ENG_ROW_BYTES;
+                        const uintptr_t pa = ((uintptr_t) ptr) & pmask;
+                        const uintptr_t pe = ((uintptr_t) (ptr + NC_ENG_ROW_BYTES - 1)) & pmask;
+                        ws.pages.push_back(pa);
+                        if (pe != pa) ws.pages.push_back(pe);
+                    }
+                }
+            }
+        }
+        batch_willneed(ws.pages, ws.iov);
     }
 };
 
