@@ -175,25 +175,43 @@ __device__ __forceinline__ void cycle_latent_up(const cycle_input (&sm)[T], q8_m
     static_assert(K == 12*width);
     const int lane = tx%width, at = min(lane, K/16-1);
     constexpr int groups = CYCLE_THREADS/width;
-    for (int row = bx*groups + tx/width; row < D; row += blocks*groups) {
+    const int step = blocks*groups;
+    int row = bx*groups + tx/width;
+    auto finish = [&](const qz_v4u & v, uint16_t wh, const uint4 & a, float sd, int t, int r) {
+        int d = 0;
+        DOT4(d, v.x, a.x);
+        DOT4(d, v.y, a.y);
+        DOT4(d, v.z, a.z);
+        DOT4(d, v.w, a.w);
+        d += __builtin_amdgcn_update_dpp(0, d, 0xB1, 0xF, 0xF, true);
+        float x = lane < K/16 ? 0.f + float(d)*__half2float(__ushort_as_half(wh))*sd : 0.f;
+        if constexpr (width == 32)
+            x += __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(x), 0x401F));
+        x += qz_dpp<0x128>(x);
+        x += qz_dpp<0x124>(x);
+        x += qz_dpp<0x4E>(x);
+        if (!lane) qz_gp(cycle_at(dst, t))[r] = x;
+    };
+    for (; row + step < D; row += 2*step) {
+        const auto v0 = ((qz_gu4 *)w.values)[row*(K/16)+at];
+        const auto wh0 = ((qz_gh *)w.scales)[row*(K/32)+at/2];
+        const auto v1 = ((qz_gu4 *)w.values)[(row+step)*(K/16)+at];
+        const auto wh1 = ((qz_gh *)w.scales)[(row+step)*(K/32)+at/2];
+        #pragma unroll
+        for (int t = 0; t < T; ++t) {
+            const auto a = ((const uint4 *)sm[t].q)[at];
+            const float sd = sm[t].d[at/2];
+            finish(v0, wh0, a, sd, t, row);
+            finish(v1, wh1, a, sd, t, row + step);
+        }
+    }
+    if (row < D) {
         const auto v = ((qz_gu4 *)w.values)[row*(K/16)+at];
         const auto wh = ((qz_gh *)w.scales)[row*(K/32)+at/2];
         #pragma unroll
         for (int t = 0; t < T; ++t) {
             const auto a = ((const uint4 *)sm[t].q)[at];
-            int d = 0;
-            DOT4(d, v.x, a.x);
-            DOT4(d, v.y, a.y);
-            DOT4(d, v.z, a.z);
-            DOT4(d, v.w, a.w);
-            d += __builtin_amdgcn_update_dpp(0, d, 0xB1, 0xF, 0xF, true);
-            float x = lane < K/16 ? 0.f + float(d)*__half2float(__ushort_as_half(wh))*sm[t].d[at/2] : 0.f;
-            if constexpr (width == 32)
-                x += __int_as_float(__builtin_amdgcn_ds_swizzle(__float_as_int(x), 0x401F));
-            x += qz_dpp<0x128>(x);
-            x += qz_dpp<0x124>(x);
-            x += qz_dpp<0x4E>(x);
-            if (!lane) cycle_at(dst, t)[row] = x;
+            finish(v, wh, a, sm[t].d[at/2], t, row);
         }
     }
 }

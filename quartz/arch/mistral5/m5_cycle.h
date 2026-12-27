@@ -264,7 +264,7 @@ struct cycle_grid {
             float sum = 0.f;
             #pragma unroll
             for (int r = 0; r < USED; ++r)
-                sum = fmaf(x.exp_down[r*LATENT+lj], x.scaled_weight[r], sum);
+                sum = fmaf(qz_gp(x.exp_down)[r*LATENT+lj], qz_gp(x.scaled_weight)[r], sum);
             return sum;
         };
         if (bx < T) {
@@ -304,31 +304,47 @@ struct cycle_grid {
             const int t = idx % T;
             const int sl = idx / T;
             const int j = sl*CYCLE_THREADS + tx;
-            if (!tx) wait_flag<Hop>(t);
-            __syncthreads();
-            const float * src = path.mine->slot[s].data + offset + t*total_n;
+            // Pre-load local operands and compute HC mix / routed_sum BEFORE waiting on the peer flag,
+            // hiding local HBM reads and FMAs behind PCIe P2P flight time.
+            float x_loc = 0.f;
+            float hc_v[HC];
             if (j < n) {
-                const float x = (Hop == 1 && add_latent) ? (p.x[t].part[j] + p.b[t].latent_part[j]) : p.x[t].part[j];
-                const float z = __builtin_nontemporal_load(src+j);
-                const float y = (a.rank & Hop) ? __fadd_rn(z,x) : __fadd_rn(x,z);
-                if constexpr (Hop*2 < QZ_NC) p.x[t].part[j] = y;
-                else if (!hc) p.b[t].streams[j] += y;
-                else {
-                    float old[HC];
-                    for (int k = 0; k < HC; ++k) old[k] = p.b[t].streams[k*D+j];
-                    for (int k = 0; k < HC; ++k) {
-                        float v = 0;
-                        for (int h = 0; h < HC; ++h) v = fmaf(hc->mix[k*HC+h], old[h], v);
-                        p.b[t].streams[k*D+j] = v + hc->write[k]*y;
+                x_loc = (Hop == 1 && add_latent) ? (qz_gp(p.x[t].part)[j] + qz_gp(p.b[t].latent_part)[j]) : qz_gp(p.x[t].part)[j];
+                if constexpr (Hop*2 >= QZ_NC) {
+                    if (hc) {
+                        float old[HC];
+                        #pragma unroll
+                        for (int k = 0; k < HC; ++k) old[k] = qz_gp(p.b[t].streams)[k*D+j];
+                        #pragma unroll
+                        for (int k = 0; k < HC; ++k) {
+                            float v = 0.f;
+                            #pragma unroll
+                            for (int h = 0; h < HC; ++h) v = fmaf(hc->mix[k*HC+h], old[h], v);
+                            hc_v[k] = v;
+                        }
                     }
                 }
             } else {
                 const int lj = j - n;
-                const float x = (Hop == 1) ? routed_sum(t, lj) : p.b[t].latent_part[lj];
-                const float z = __builtin_nontemporal_load(src+j);
-                const float y = (a.rank & Hop) ? __fadd_rn(z,x) : __fadd_rn(x,z);
-                if constexpr (Hop*2 < QZ_NC) p.b[t].latent_part[lj] = y;
-                else p.b[t].latent[lj] = y;
+                x_loc = (Hop == 1) ? routed_sum(t, lj) : qz_gp(p.b[t].latent_part)[lj];
+            }
+            if (!tx) wait_flag<Hop>(t);
+            __syncthreads();
+            const float * src = path.mine->slot[s].data + offset + t*total_n;
+            const float z = __builtin_nontemporal_load(src+j);
+            const float y = (a.rank & Hop) ? __fadd_rn(z,x_loc) : __fadd_rn(x_loc,z);
+            if (j < n) {
+                if constexpr (Hop*2 < QZ_NC) qz_gp(p.x[t].part)[j] = y;
+                else if (!hc) qz_gp(p.b[t].streams)[j] += y;
+                else {
+                    #pragma unroll
+                    for (int k = 0; k < HC; ++k)
+                        qz_gp(p.b[t].streams)[k*D+j] = hc_v[k] + hc->write[k]*y;
+                }
+            } else {
+                const int lj = j - n;
+                if constexpr (Hop*2 < QZ_NC) qz_gp(p.b[t].latent_part)[lj] = y;
+                else qz_gp(p.b[t].latent)[lj] = y;
             }
         }
         // Finish all slices before switching peers or reusing the source.
@@ -411,13 +427,13 @@ struct cycle_grid {
         for (int i = 0; i < 4; ++i) {
             const int j = (4*stripe+i)*CYCLE_THREADS+tx;
             const float v = (tmp[j]*inv)*((global_float *)gain)[j];
-            out[j] = v;
-            if (hidden_dst) hidden_dst[j] = v;
+            qz_gp(out)[j] = v;
+            if (hidden_dst) qz_gp(hidden_dst)[j] = v;
             if (pack_input) {
                 const float hi = qz_amax32(fabsf(v));
                 auto & q = shortcut ? p.b[t].exp_input[0] : p.b[t].input;
-                if (!(j%32)) q.scales[j/32] = __half2float(__float2half_rn(hi/127.f));
-                q.values[j] = int8_t(nearbyintf(v*(hi ? 127.f/hi : 0.f)));
+                if (!(j%32)) qz_gp(q.scales)[j/32] = __half2float(__float2half_rn(mx_by127(hi)));
+                qz_gp(q.values)[j] = int8_t(nearbyintf(v*mx_inv127(hi)));
             }
         }
     }
@@ -439,14 +455,17 @@ struct cycle_grid {
         for (int idx = tid(); idx < T*span; idx += size()) {
             const int t = idx/span, i = idx%span, j = i%n;
             auto & dst = count == 1 ? p.b[t].input : p.b[t].exp_input[i/n];
-            float v = cycle_at(x,t)[i];
+            float v = qz_gp(cycle_at(x,t))[i];
             if (activate) {
-                const float y = 16.f*ref_relu_tanh(v/16.f);
-                v = y*y;
+                if (v <= 0.f) v = 0.f;
+                else if (__builtin_expect(v >= 16.f, 0)) {
+                    const float r = v >= 352.f ? 16.f : 16.f * (1.f - 2.f / (mx_expm1_pos(v * .125f) + 2.f));
+                    v = r * r;
+                } else v = mx_act_lt1(v);
             }
             const float hi = qz_amax32(fabsf(v));
-            if (!(j%32)) dst.scales[j/32] = __half2float(__float2half_rn(hi/127.f));
-            dst.values[j] = int8_t(nearbyintf(v*(hi ? 127.f/hi : 0.f)));
+            if (!(j%32)) qz_gp(dst.scales)[j/32] = __half2float(__float2half_rn(mx_by127(hi)));
+            qz_gp(dst.values)[j] = int8_t(nearbyintf(v*mx_inv127(hi)));
         }
         bar(kind, uint64_t(T) * uint64_t(span) * 5ull);
     }
@@ -1086,11 +1105,11 @@ struct cycle_grid {
                 const int kp = tx >> 3, kc = tx & 7;
                 const int ki = min(tl * FLASH_TP + kp, count - 1);
                 const int phys = place(ki);
-                const __half * src = &l.cache.key[phys][kc * 8];
-                r0 = *(const uint4 *)(src);
-                r1 = *(const uint4 *)(src + 64);
-                r2 = *(const uint4 *)(src + 128);
-                r3 = *(const uint4 *)(src + 192);
+                const auto * src = (const qz_gu4 *)&l.cache.key[phys][kc * 8];
+                r0 = __builtin_bit_cast(uint4, src[0]);
+                r1 = __builtin_bit_cast(uint4, src[8]);
+                r2 = __builtin_bit_cast(uint4, src[16]);
+                r3 = __builtin_bit_cast(uint4, src[24]);
             };
             auto store_k = [&]() {
                 const int kp = tx >> 3, kc = tx & 7;
@@ -1106,15 +1125,15 @@ struct cycle_grid {
                 const int p0 = tl * FLASH_TP + 2 * vk;
                 {
                     const int ki0 = min(p0, count - 1);
-                    const __half * s0 = &l.cache.value[place(ki0)][vc * 8];
-                    r0 = *(const uint4 *)(s0);
-                    r2 = *(const uint4 *)(s0 + 128);
+                    const auto * s0 = (const qz_gu4 *)&l.cache.value[place(ki0)][vc * 8];
+                    r0 = __builtin_bit_cast(uint4, s0[0]);
+                    r2 = __builtin_bit_cast(uint4, s0[16]);
                 }
                 {
                     const int ki1 = min(p0 + 1, count - 1);
-                    const __half * s1 = &l.cache.value[place(ki1)][vc * 8];
-                    r1 = *(const uint4 *)(s1);
-                    r3 = *(const uint4 *)(s1 + 128);
+                    const auto * s1 = (const qz_gu4 *)&l.cache.value[place(ki1)][vc * 8];
+                    r1 = __builtin_bit_cast(uint4, s1[0]);
+                    r3 = __builtin_bit_cast(uint4, s1[16]);
                 }
             };
             auto store_v = [&](int tl) {
@@ -1163,9 +1182,7 @@ struct cycle_grid {
                 // Online softmax with hardware exp2 and FP16 probabilities.
                 const int ki = tl * FLASH_TP + lane;
                 const float s = (ki < count) ? (s0 + s1) * SC : FBIG;
-                float mt = s;
-                #pragma unroll
-                for (int d = 16; d; d >>= 1) mt = fmaxf(mt, __shfl_xor(mt, d, 32));
+                const float mt = qz_amax32(s);
                 const float mn = fmaxf(m_run, mt);
                 if (mn > FBIG) {
                     float al = m5_exp2_f32(m_run - mn);
@@ -1502,10 +1519,10 @@ struct cycle_grid {
                 auto & row = p.b[tid()/LATENT];
                 const int j = tid()%LATENT;
                 auto & x = row.exp_input[0];
-                const float v = row.latent[j];
+                const float v = qz_gp(row.latent)[j];
                 const float hi = qz_amax32(fabsf(v));
-                if (!(j%32)) x.scales[j/32] = __half2float(__float2half_rn(hi/127.f));
-                x.values[j] = int8_t(nearbyintf(v*(hi ? 127.f/hi : 0.f)));
+                if (!(j%32)) qz_gp(x.scales)[j/32] = __half2float(__float2half_rn(mx_by127(hi)));
+                qz_gp(x.values)[j] = int8_t(nearbyintf(v*mx_inv127(hi)));
             } else if (bx != route_blk) {
                 auto project_rows = [&](auto cols) {
                     constexpr int K = decltype(cols)::value;
@@ -1548,13 +1565,13 @@ struct cycle_grid {
         __syncthreads();
         const int base = a.rank * LOCAL_LATENT;
         for (int j = tx; j < LOCAL_LATENT; j += CYCLE_THREADS) {
-            const float gain = l.routed_norm[base + j];
+            const float gain = qz_gp(l.routed_norm)[base + j];
             #pragma unroll
             for (int t = 0; t < T; ++t) {
-                const float v = (p.b[t].latent[base + j]*inv[t])*gain;
+                const float v = (qz_gp(p.b[t].latent)[base + j]*inv[t])*gain;
                 const float hi = qz_amax32(fabsf(v));
-                if (!(j%32)) sh.sm[t].d[j/32] = __half2float(__float2half_rn(hi/127.f));
-                sh.sm[t].q[j] = (unsigned char)int8_t(nearbyintf(v*(hi ? 127.f/hi : 0.f)));
+                if (!(j%32)) sh.sm[t].d[j/32] = __half2float(__float2half_rn(mx_by127(hi)));
+                sh.sm[t].q[j] = (unsigned char)int8_t(nearbyintf(v*mx_inv127(hi)));
             }
         }
         if (tx >= LOCAL_LATENT/32 && tx < (LOCAL_LATENT+1023)/1024*32)
