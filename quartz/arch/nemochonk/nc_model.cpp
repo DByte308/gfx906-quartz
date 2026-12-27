@@ -328,7 +328,7 @@ struct nc_ctx final : qz_ctx {
         const int cfg_mtp_k = get_cfg_mtp_k();
         const bool sync_mtp = ((cfg_mtp_k < 0 || cfg_mtp_k > 0) && engine.has_mtp());
         static const bool cfg_batch_spec = (!getenv("QZ_NC_BATCH_SPEC") || atoi(getenv("QZ_NC_BATCH_SPEC")) != 0);
-        static const bool cfg_batch4_spec = (getenv("QZ_NC_BATCH4_SPEC") && atoi(getenv("QZ_NC_BATCH4_SPEC")) != 0);
+        static const bool cfg_batch4_spec = (!getenv("QZ_NC_BATCH4_SPEC") || atoi(getenv("QZ_NC_BATCH4_SPEC")) != 0);
         const bool batch_spec_avail = (cfg_batch_spec && sync_mtp && engine.has_eagle3);
         float batch_acc_ema = 0.65f;
         int batch_dyn_t2 = 3;
