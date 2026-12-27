@@ -129,16 +129,16 @@ __global__ __launch_bounds__(384, 2) void k_nc_mtp_eh_norm_q8(
 }
 
 // A2. Dual RMSNorm(x, nw0) -> aq0/as0 AND RMSNorm(x, nw1) -> aq1/as1 in 1 register pass!
-//     Grid: <<<1, 384>>>
+//     Grid: <<<B, 384>>>
 __global__ __launch_bounds__(384, 2) void k_nc_mtp_norm2_q8(
         const float * __restrict__ x,
         const float * __restrict__ nw0, int8_t * __restrict__ aq0, float * __restrict__ as0,
         const float * __restrict__ nw1, int8_t * __restrict__ aq1, float * __restrict__ as1,
         int D, float rms_eps) {
     __shared__ float sm[6];
-    const int tid = threadIdx.x, wave = tid >> 6, lane = tid & 63;
-    const int n8 = D >> 3;
-    const float4 * x4 = (const float4 *) x;
+    const int t = blockIdx.x, tid = threadIdx.x, wave = tid >> 6, lane = tid & 63;
+    const int n8 = D >> 3, nblk = D >> 5;
+    const float4 * x4 = (const float4 *) (x + (size_t) t * D);
     float4 xa = make_float4(0,0,0,0), xb = make_float4(0,0,0,0);
     float ss = 0.0f;
     if (tid < n8) {
@@ -158,8 +158,8 @@ __global__ __launch_bounds__(384, 2) void k_nc_mtp_norm2_q8(
                           fmaxf(fmaxf(fabsf(v0b.x), fabsf(v0b.y)), fmaxf(fabsf(v0b.z), fabsf(v0b.w))));
         am0 = fmaxf(am0, __shfl_xor(am0, 1, 64)); am0 = fmaxf(am0, __shfl_xor(am0, 2, 64));
         const float d0 = am0 / 127.0f, id0 = am0 > 0.0f ? (127.0f / am0) : 0.0f;
-        ((uint2 *) aq0)[tid] = make_uint2((uint32_t) nc_q8_pack4(v0a, id0), (uint32_t) nc_q8_pack4(v0b, id0));
-        if ((tid & 3) == 0) as0[tid >> 2] = d0;
+        ((uint2 *) (aq0 + (size_t) t * D))[tid] = make_uint2((uint32_t) nc_q8_pack4(v0a, id0), (uint32_t) nc_q8_pack4(v0b, id0));
+        if ((tid & 3) == 0) as0[(size_t) t * nblk + (tid >> 2)] = d0;
         if (nw1 && aq1) {
             const float4 * w1p = (const float4 *) nw1;
             const float4 wb0 = w1p[tid * 2 + 0], wb1 = w1p[tid * 2 + 1];
@@ -169,15 +169,15 @@ __global__ __launch_bounds__(384, 2) void k_nc_mtp_norm2_q8(
                               fmaxf(fmaxf(fabsf(v1b.x), fabsf(v1b.y)), fmaxf(fabsf(v1b.z), fabsf(v1b.w))));
             am1 = fmaxf(am1, __shfl_xor(am1, 1, 64)); am1 = fmaxf(am1, __shfl_xor(am1, 2, 64));
             const float d1 = am1 / 127.0f, id1 = am1 > 0.0f ? (127.0f / am1) : 0.0f;
-            ((uint2 *) aq1)[tid] = make_uint2((uint32_t) nc_q8_pack4(v1a, id1), (uint32_t) nc_q8_pack4(v1b, id1));
-            if ((tid & 3) == 0) as1[tid >> 2] = d1;
+            ((uint2 *) (aq1 + (size_t) t * D))[tid] = make_uint2((uint32_t) nc_q8_pack4(v1a, id1), (uint32_t) nc_q8_pack4(v1b, id1));
+            if ((tid & 3) == 0) as1[(size_t) t * nblk + (tid >> 2)] = d1;
         }
     }
 }
 
 // A3. Fused 2-hop BF16 P2P All-Reduce(upd) + residual add (x_out = x + upd) + RMSNorm(x_out, norm_w) -> aq_out/as_out!
 //     When WRITE_NORMED=true (EAGLE-3), writes RMSNorm(x+upd, norm_w) to x_out instead of unnormalized x+upd.
-//     Grid: <<<1, 384>>>
+//     Grid: <<<B, 384>>>
 template <bool WRITE_NORMED = false>
 __global__ __launch_bounds__(384, 2) void k_nc_mtp_p2p_ar_add_norm_q8(
         const float * __restrict__ upd,
@@ -192,9 +192,12 @@ __global__ __launch_bounds__(384, 2) void k_nc_mtp_p2p_ar_add_norm_q8(
         uint16_t * __restrict__ p2_in1, uint32_t * __restrict__ p2_f1,
         int D, const uint32_t * __restrict__ base_d, uint32_t seq_off, float rms_eps) {
     __shared__ float sm[6];
+    const int t = blockIdx.x;
     const int tid = threadIdx.x, wave = tid >> 6, lane = tid & 63;
     const uint32_t seq = (base_d ? *base_d : 0u) + seq_off;
-    const int n8 = D >> 3;
+    const int foff = t * 8;
+    const int n8 = D >> 3, nblk = D >> 5;
+    const int o = t * n8 + tid;
     const float4 * b4 = (const float4 *) upd;
     const uint4 * mi0 = (const uint4 *) my_in0;
     const uint4 * mi1 = (const uint4 *) my_in1;
@@ -202,32 +205,32 @@ __global__ __launch_bounds__(384, 2) void k_nc_mtp_p2p_ar_add_norm_q8(
     uint4 * p2 = (uint4 *) p2_in1;
 
     float4 a0 = make_float4(0,0,0,0), a1 = make_float4(0,0,0,0);
-    if (tid < n8) { a0 = b4[tid*2+0]; a1 = b4[tid*2+1]; p1[tid] = nc_pack8_bf16(a0, a1); }
+    if (tid < n8) { a0 = b4[o*2+0]; a1 = b4[o*2+1]; p1[o] = nc_pack8_bf16(a0, a1); }
     __threadfence_system();
     __syncthreads();
     if (tid == 0) {
-        __hip_atomic_store(p1_f0, seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
-        while (__hip_atomic_load(my_f0, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < seq) __builtin_amdgcn_s_sleep(0);
+        __hip_atomic_store(p1_f0 + foff, seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        while (__hip_atomic_load(my_f0 + foff, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < seq) __builtin_amdgcn_s_sleep(0);
     }
     __syncthreads();
     __builtin_amdgcn_buffer_wbinvl1();
 
-    if (tid < n8) { nc_add8_bf16(a0, a1, mi0[tid]); p2[tid] = nc_pack8_bf16(a0, a1); }
+    if (tid < n8) { nc_add8_bf16(a0, a1, mi0[o]); p2[o] = nc_pack8_bf16(a0, a1); }
     __threadfence_system();
     __syncthreads();
     if (tid == 0) {
-        __hip_atomic_store(p2_f1, seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
-        while (__hip_atomic_load(my_f1, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < seq) __builtin_amdgcn_s_sleep(0);
+        __hip_atomic_store(p2_f1 + foff, seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        while (__hip_atomic_load(my_f1 + foff, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < seq) __builtin_amdgcn_s_sleep(0);
     }
     __syncthreads();
     __builtin_amdgcn_buffer_wbinvl1();
 
-    const float4 * xi4 = (const float4 *) x_in;
-    float4 * xo4 = (float4 *) x_out;
+    const float4 * xi4 = (const float4 *) (x_in + (size_t) t * D);
+    float4 * xo4 = (float4 *) (x_out + (size_t) t * D);
     float4 xa = make_float4(0,0,0,0), xb = make_float4(0,0,0,0);
     float ss = 0.0f;
     if (tid < n8) {
-        nc_add8_bf16(a0, a1, mi1[tid]);
+        nc_add8_bf16(a0, a1, mi1[o]);
         const float4 o0 = xi4[tid * 2 + 0], o1 = xi4[tid * 2 + 1];
         xa = make_float4(o0.x + a0.x, o0.y + a0.y, o0.z + a0.z, o0.w + a0.w);
         xb = make_float4(o1.x + a1.x, o1.y + a1.y, o1.z + a1.z, o1.w + a1.w);
@@ -248,8 +251,8 @@ __global__ __launch_bounds__(384, 2) void k_nc_mtp_p2p_ar_add_norm_q8(
                          fmaxf(fmaxf(fabsf(xb.x), fabsf(xb.y)), fmaxf(fabsf(xb.z), fabsf(xb.w))));
         am = fmaxf(am, __shfl_xor(am, 1, 64)); am = fmaxf(am, __shfl_xor(am, 2, 64));
         const float d = am / 127.0f, id = am > 0.0f ? (127.0f / am) : 0.0f;
-        ((uint2 *) aq_out)[tid] = make_uint2((uint32_t) nc_q8_pack4(xa, id), (uint32_t) nc_q8_pack4(xb, id));
-        if ((tid & 3) == 0) as_out[tid >> 2] = d;
+        ((uint2 *) (aq_out + (size_t) t * D))[tid] = make_uint2((uint32_t) nc_q8_pack4(xa, id), (uint32_t) nc_q8_pack4(xb, id));
+        if ((tid & 3) == 0) as_out[(size_t) t * nblk + (tid >> 2)] = d;
     }
 }
 
@@ -810,7 +813,7 @@ __global__ __launch_bounds__(256, (T <= 4 ? 4 : 2)) void k_nc_ver_gdp_in_q8_rpb4
 
 // B3. Unified GDP conv1d + L2-norm + r=3 state scan + RMSNorm*silu(g)*ssm_norm + Q8 quant
 //     BATCH_PTRS=false: T sequential tokens on shared conv_hist/ssm_st (T=1 decode or T=2..6 verify w/ snapshots)
-//     BATCH_PTRS=true : B independent streams via recr_ptrs[blockIdx.y] (T=1, Grid <<<dim3(h_ssm_loc, B), 512>>>)
+//     BATCH_PTRS=true : B independent streams via recr_ptrs[blockIdx.y] (T=1..3, Grid <<<dim3(h_ssm_loc, B), 512>>>)
 template <int T, bool BATCH_PTRS = false>
 __global__ __launch_bounds__(512, 2) void k_nc_ver_gdp_conv_scan6(
         const float * __restrict__ q_buf, const float * __restrict__ k_buf,
@@ -820,8 +823,8 @@ __global__ __launch_bounds__(512, 2) void k_nc_ver_gdp_conv_scan6(
         const float * __restrict__ ssm_norm,
         const float * __restrict__ ssm_g_in, const float * __restrict__ ssm_b_in,
         float * __restrict__ ssm_st_in,
-        float * __restrict__ snap_ch, // [(T-1) * 3 * conv_c]
-        float * __restrict__ snap_st, // [(T-1) * h_loc * 128 * 64]
+        float * __restrict__ snap_ch, // [(B * (T-1)) * 3 * conv_c]
+        float * __restrict__ snap_st, // [(B * (T-1)) * h_loc * 128 * 64]
         int8_t * __restrict__ aq_att, float * __restrict__ as_att,
         int h_loc, float ssm_decay_min, float rms_eps,
         float * const * __restrict__ recr_ptrs = nullptr,
@@ -832,11 +835,12 @@ __global__ __launch_bounds__(512, 2) void k_nc_ver_gdp_conv_scan6(
     const int d_q = h_loc * 128, d_k = 3 * h_loc * 128, d_v = 3 * h_loc * 64;
     const int conv_c = d_q + d_k + d_v;
     const int ng = h_loc * 64;
+    const int s = BATCH_PTRS ? (int) blockIdx.y : 0;
 
     float * S;
     float * conv_hist;
     if constexpr (BATCH_PTRS) {
-        float * slab = recr_ptrs[blockIdx.y] + recr_off;
+        float * slab = recr_ptrs[s] + recr_off;
         S = slab + (size_t) h * 128 * 64;
         conv_hist = slab + st_elems;
     } else {
@@ -849,7 +853,8 @@ __global__ __launch_bounds__(512, 2) void k_nc_ver_gdp_conv_scan6(
     for (int j = 0; j < 16; ++j) sr[j] = S[(r_base + j) * 64 + lane];
 
     for (int ti = 0; ti < T; ++ti) {
-        const int t = BATCH_PTRS ? (int) blockIdx.y : ti;
+        const int t = BATCH_PTRS ? (s * T + ti) : ti;
+        const int snap_slot = s * (T - 1) + ti;
         auto conv_ch = [&](int ch, float x) -> float {
             const float w0 = ssm_conv1d[ch * 4 + 0], w1 = ssm_conv1d[ch * 4 + 1];
             const float w2 = ssm_conv1d[ch * 4 + 2], w3 = ssm_conv1d[ch * 4 + 3];
@@ -859,9 +864,9 @@ __global__ __launch_bounds__(512, 2) void k_nc_ver_gdp_conv_scan6(
             conv_hist[0 * conv_c + ch] = h1;
             conv_hist[1 * conv_c + ch] = h2;
             conv_hist[2 * conv_c + ch] = x;
-            if constexpr (!BATCH_PTRS && T > 1) {
+            if constexpr (T > 1) {
                 if (ti + 1 < T && snap_ch) {
-                    float * sc = snap_ch + (size_t) ti * 3 * conv_c;
+                    float * sc = snap_ch + (size_t) snap_slot * 3 * conv_c;
                     sc[0 * conv_c + ch] = h1; sc[1 * conv_c + ch] = h2; sc[2 * conv_c + ch] = x;
                 }
             }
@@ -921,9 +926,9 @@ __global__ __launch_bounds__(512, 2) void k_nc_ver_gdp_conv_scan6(
         float opart = 0.0f;
         #pragma unroll
         for (int j = 0; j < 16; ++j) {
-            if constexpr (!BATCH_PTRS && T > 1) {
+            if constexpr (T > 1) {
                 if (ti + 1 < T && snap_st) {
-                    snap_st[((size_t) ti * h_loc + h) * 128 * 64 + (r_base + j) * 64 + lane] = sr[j];
+                    snap_st[((size_t) snap_slot * h_loc + h) * 128 * 64 + (r_base + j) * 64 + lane] = sr[j];
                 }
             }
             opart = __builtin_fmaf(sr[j], sq[r_base + j], opart);
@@ -2822,6 +2827,46 @@ __global__ __launch_bounds__(256) void k_nc_batch_scatter_mtp_h(
     const int t = blockIdx.x, D4 = D >> 2;
     const float4 * s4 = (const float4 *) (src + (size_t) t * D);
     float4 * d4 = (float4 *) dst_ptrs[t];
+    for (int i = threadIdx.x; i < D4; i += 256) d4[i] = s4[i];
+}
+
+// C5. Batched GDP state + conv_hist snapshot rollback for B streams (skips streams with snap_slot < 0)
+//     Grid: <<<dim3(n_recr * 8, B), 256>>>
+__global__ __launch_bounds__(256) void k_nc_batch_gdp_restore_snap(
+        float * const * __restrict__ recr_ptrs,
+        float * const * __restrict__ snap_st_ptrs,
+        float * const * __restrict__ snap_ch_ptrs,
+        const int32_t * __restrict__ snap_slots,
+        int n_recr, int st_f4, int ch_f4) {
+    const int s = blockIdx.y;
+    const int slot = snap_slots[s];
+    if (slot < 0) return;
+    const int il = blockIdx.x >> 3;
+    const int sub = blockIdx.x & 7;
+    if (il >= n_recr) return;
+    const int tid = threadIdx.x;
+    const size_t st_elems = (size_t) st_f4 * 4;
+    const size_t ch_elems = (size_t) ch_f4 * 4;
+    float * slab = recr_ptrs[s] + (size_t) il * (st_elems + ch_elems);
+    float4 * dst_s = (float4 *) slab;
+    const float4 * src_s = (const float4 *) (snap_st_ptrs[il] + (size_t) slot * st_elems);
+    for (int i = sub * 256 + tid; i < st_f4; i += 8 * 256) dst_s[i] = src_s[i];
+    if (sub == 0) {
+        float4 * dst_c = (float4 *) (slab + st_elems);
+        const float4 * src_c = (const float4 *) (snap_ch_ptrs[il] + (size_t) slot * ch_elems);
+        for (int i = tid; i < ch_f4; i += 256) dst_c[i] = src_c[i];
+    }
+}
+
+// C6. Commit accepted K.mtp_h[(s * T + k_last[s]) * D] into per-slot b_mtp_h[slots[s]]
+//     Grid: <<<B, 256>>>
+__global__ __launch_bounds__(256) void k_nc_batch_commit_mtp_h(
+        const float * __restrict__ src, float * const * __restrict__ dst_ptrs,
+        const int32_t * __restrict__ k_last_arr, int T, int D) {
+    const int s = blockIdx.x, D4 = D >> 2;
+    const int row = s * T + k_last_arr[s];
+    const float4 * s4 = (const float4 *) (src + (size_t) row * D);
+    float4 * d4 = (float4 *) dst_ptrs[s];
     for (int i = threadIdx.x; i < D4; i += 256) d4[i] = s4[i];
 }
 

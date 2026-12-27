@@ -3293,4 +3293,79 @@ __global__ void __launch_bounds__(256) k_nc_argmax(
     }
 }
 
+// ---- Contiguous GPU-packed KV page copy & fast page dup (for qz_seq_store) ----
+
+struct nc_kv_phys_arg {
+    int32_t p[256];
+};
+
+__device__ __forceinline__ void nc_kv_copy_block(uint8_t * __restrict__ dst, const uint8_t * __restrict__ src, uint32_t sz) {
+    if ((((uintptr_t) dst | (uintptr_t) src | (uintptr_t) sz) & 15u) == 0u) {
+        const uint32_t n16 = sz >> 4;
+        uint4 * d = (uint4 *) dst;
+        const uint4 * s = (const uint4 *) src;
+        for (uint32_t i = threadIdx.x; i < n16; i += blockDim.x) d[i] = s[i];
+    } else if ((((uintptr_t) dst | (uintptr_t) src | (uintptr_t) sz) & 3u) == 0u) {
+        const uint32_t n4 = sz >> 2;
+        uint32_t * d = (uint32_t *) dst;
+        const uint32_t * s = (const uint32_t *) src;
+        for (uint32_t i = threadIdx.x; i < n4; i += blockDim.x) d[i] = s[i];
+    } else {
+        for (uint32_t i = threadIdx.x; i < sz; i += blockDim.x) dst[i] = src[i];
+    }
+}
+
+// D2H gather: packs 7*n_kv_layers arrays for `chunk` physical pages into contiguous [chunk, page_bytes] staging buffer.
+__global__ void __launch_bounds__(256) k_nc_kv_pack_pages(
+        uint8_t * const * __restrict__ arr_ptrs,
+        const uint32_t * __restrict__ arr_bytes,
+        const uint32_t * __restrict__ arr_off,
+        uint8_t * __restrict__ stage,
+        nc_kv_phys_arg phys,
+        int n_arr,
+        uint32_t page_bytes,
+        int chunk) {
+    const int a = blockIdx.x;
+    const int j = blockIdx.y;
+    if (a >= n_arr || j >= chunk) return;
+    const uint32_t sz = arr_bytes[a];
+    const uint8_t * src = arr_ptrs[a] + (size_t) phys.p[j] * sz;
+    uint8_t * dst = stage + (size_t) j * page_bytes + arr_off[a];
+    nc_kv_copy_block(dst, src, sz);
+}
+
+// H2D scatter: unpacks contiguous [chunk, page_bytes] staging buffer back into 7*n_kv_layers arrays at phys[j].
+__global__ void __launch_bounds__(256) k_nc_kv_unpack_pages(
+        uint8_t * const * __restrict__ arr_ptrs,
+        const uint32_t * __restrict__ arr_bytes,
+        const uint32_t * __restrict__ arr_off,
+        const uint8_t * __restrict__ stage,
+        nc_kv_phys_arg phys,
+        int n_arr,
+        uint32_t page_bytes,
+        int chunk) {
+    const int a = blockIdx.x;
+    const int j = blockIdx.y;
+    if (a >= n_arr || j >= chunk) return;
+    const uint32_t sz = arr_bytes[a];
+    const uint8_t * src = stage + (size_t) j * page_bytes + arr_off[a];
+    uint8_t * dst = arr_ptrs[a] + (size_t) phys.p[j] * sz;
+    nc_kv_copy_block(dst, src, sz);
+}
+
+// Single-launch GPU D2D copy of one physical KV page across all 7*n_kv_layers arrays.
+__global__ void __launch_bounds__(256) k_nc_kv_dup_page(
+        uint8_t * const * __restrict__ arr_ptrs,
+        const uint32_t * __restrict__ arr_bytes,
+        int n_arr,
+        int src_pg,
+        int dst_pg) {
+    const int a = blockIdx.x;
+    if (a >= n_arr) return;
+    const uint32_t sz = arr_bytes[a];
+    const uint8_t * src = arr_ptrs[a] + (size_t) src_pg * sz;
+    uint8_t * dst = arr_ptrs[a] + (size_t) dst_pg * sz;
+    nc_kv_copy_block(dst, src, sz);
+}
+
 } // namespace nc
