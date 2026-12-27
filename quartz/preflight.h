@@ -6,7 +6,12 @@
 // check lives in arch/<arch>/*_preflight.h.
 #pragma once
 #include <hip/hip_runtime.h>
+#include <unistd.h>
 
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
 #include <cstdio>
 #include <cstdlib>
 #include <algorithm>
@@ -110,11 +115,56 @@ int qz_link_rt_p2p(int a, int b, double timeout_s, double * rt_us);
 // mailbox through the same pointer, so the test's kernels live there
 int qz_link_check_host(double timeout_s, double * gbs, double * rt_us);
 
+// A card opened within a few seconds of a heavy load can keep its PCIe link at the idle
+// speed (Gen1, 3.3 GB/s on x16) until the process exits; pauses and traffic rarely raise it.
+inline void qz_link_warn_slow(double gbs) {
+    if (gbs >= 5.0) return;
+    fprintf(stderr, "quartz: WARNING: the peer link is slow (%.1f GB/s), prefill will be slower. If it is normally faster, "
+                    "the PCIe link is stuck at its idle speed: stop, leave the GPUs idle for 5 s and start again\n", gbs);
+}
+
+// Ends the process when the scope it guards takes longer than the limit. For HIP calls that
+// never return: the GPU is stuck, so neither an error return nor a normal exit is possible.
+struct qz_open_guard {
+    std::mutex m;
+    std::condition_variable cv;
+    bool done = false;
+    std::thread t;
+    explicit qz_open_guard(double limit_s) : t([this, limit_s] {
+        std::unique_lock<std::mutex> l(m);
+        if (cv.wait_for(l, std::chrono::duration<double>(limit_s), [this] { return done; })) return;
+        fprintf(stderr, "quartz: a GPU did not respond within %.0f s of being opened (the kernel log may show a page fault). "
+                        "Leave the GPUs idle for 5 s and start again\n", limit_s);
+        _exit(1);
+    }) {}
+    ~qz_open_guard() {
+        { std::lock_guard<std::mutex> l(m); done = true; }
+        cv.notify_one();
+        t.join();
+    }
+};
+
+// The first use of every GPU. Right after another process has left the GPUs, the driver can
+// fault on the runtime's own pages here, and the first synchronize then never returns.
+inline int qz_open_gpus(double limit_s) {
+    qz_open_guard guard(limit_s);
+    for (int g = 0; g < qz_nphys; g++) {
+        void * p = nullptr;
+        if (hipSetDevice(qz_dev_of(g)) != hipSuccess || hipMalloc(&p, 4096) != hipSuccess ||
+            hipMemset(p, 0, 4096) != hipSuccess || hipDeviceSynchronize() != hipSuccess || hipFree(p) != hipSuccess) {
+            fprintf(stderr, "quartz: cannot use HIP %d\n", qz_dev_of(g));
+            return 1;
+        }
+    }
+    return 0;
+}
+
 // 0 when the link carries the exchange, 1 on refusal with the reason printed. Takes the
 // mode from devices.h: with peer access (p2p) as it always did, else through host memory.
 inline int qz_link_check() {
     const double timeout_s = 10.0;
     double gbs[16] = {};
+    if (qz_open_gpus(timeout_s)) return 1;
     if (qz_link == QZ_LINK_P2P) {
         const int rc = qz_link_check_p2p(timeout_s, gbs);
         // auto: a peer link that fails its check (not a hang: that kernel may still be
@@ -131,6 +181,7 @@ inline int qz_link_check() {
         (void) hipSetDevice(qz_dev_of(0));
         fprintf(stderr, "quartz: peer link ok: HIP %d -> %d %.1f GB/s, HIP %d -> %d %.1f GB/s\n",
                 qz_dev_of(0), qz_dev_of(1), gbs[1], qz_dev_of(1), qz_dev_of(0), gbs[4]);
+        qz_link_warn_slow(std::min(gbs[1], gbs[4]));
         return 0;
     }
     if (qz_link == QZ_LINK_P2P) {   // more GPUs: the matrix, then a flag round trip per pair
@@ -147,6 +198,7 @@ inline int qz_link_check() {
             for (int b = 0; b < ng; b++) if (a != b) lo = std::min(lo, gbs[a * 4 + b]);
         (void) hipSetDevice(qz_dev_of(0));
         fprintf(stderr, "quartz: peer link ok: %d GPUs, every pair, slowest %.1f GB/s, flag round trip up to %.2f us\n", ng, lo, hi_rt);
+        qz_link_warn_slow(lo);
         fprintf(stderr, "quartz: peer writes GB/s (row writes into column) | flag round trip us\n        ");
         for (int b = 0; b < ng; b++) fprintf(stderr, " HIP %-3d", qz_link_gpu(b));
         fprintf(stderr, " |");
