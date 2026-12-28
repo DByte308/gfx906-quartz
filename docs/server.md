@@ -77,7 +77,7 @@ rather than a guess.
 | Field | Notes |
 |:---|:---|
 | `messages`, `prompt` | Chat messages, or text / token ids for `/v1/completions` |
-| `max_tokens`, `max_completion_tokens` | Default 4096 for chat, 16 for completions, also when null; `max_completion_tokens` wins when both are given; 0 or less is a 400. Capped by the context |
+| `max_tokens`, `max_completion_tokens` | Default `--default-max-tokens` (`4096`) for chat, 16 for completions, also when null; `max_completion_tokens` wins when both are given; 0 or less is a 400. Capped by the context |
 | `temperature`, `top_k`, `top_p`, `min_p`, `seed` | Sampling. `temperature 0` or `top_k 1` is greedy; otherwise `top_k` must be 1..64 |
 | `stop` | String or list of strings |
 | `stream` | Server-sent events, OpenAI format |

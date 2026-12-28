@@ -1835,7 +1835,7 @@ class Handler(BaseHTTPRequestHandler):
         if max_new is None:
             max_new = req_int(req, "max_tokens")
         if max_new is None:
-            max_new = 4096 if chat else 16
+            max_new = getattr(self.args, "default_max_tokens", 4096) if chat else 16
         room = self.eng.max_ctx - len(prompt)
         if room < 1:
             return self._err(400, "prompt of %d tokens exceeds the engine context %d" % (len(prompt), self.eng.max_ctx))
@@ -2234,9 +2234,13 @@ def main():
     ap.add_argument("--reasoning-effort", default="medium", choices=["max", "xhigh", "high", "medium", "low", "none", "template"],
                     help="default chat-template reasoning_effort when omitted (none means low for Mistral, "
                          "thinking off otherwise, template uses the model default)")
+    ap.add_argument("--default-max-tokens", type=int, default=4096,
+                    help="default chat max_tokens when omitted or null (default: 4096)")
     args = ap.parse_args()
     if args.max_ctx is not None and args.max_ctx < 1024:
         ap.error("--max-ctx must be at least 1024")
+    if args.default_max_tokens < 1:
+        ap.error("--default-max-tokens must be at least 1")
     Handler.key = api_key()                  # read before the model load: a key file that is unreadable fails here, not minutes later
     if Handler.key is None and args.host not in ("127.0.0.1", "localhost", "::1"):
         log("warning: bound to %s with no key set (QZ_API_KEY_FILE / QZ_API_KEY): everyone who can "
