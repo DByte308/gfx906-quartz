@@ -123,6 +123,10 @@ int qz_submit(qz_ctx * c, const qz_req_c * r) {
     return c && r ? c->sched.submit(*r) : -1;
 }
 
+int qz_submit_with_cut(qz_ctx * c, const qz_req_c * r, const int * keep) {
+    return c && r ? c->sched.submit(*r, keep) : -1;
+}
+
 int qz_wait(qz_ctx * c, int id, qz_stats * out) {
     return c ? c->sched.wait(id, out) : -1;
 }

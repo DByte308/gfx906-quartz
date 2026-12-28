@@ -120,6 +120,11 @@ typedef struct qz_req_c {
 // run inside the generate on the engine thread; qz_wait reports their failure exactly
 // as the direct call would have.
 int      qz_submit(qz_ctx * c, const qz_req_c * r);
+// Optional clean cut inside a callback round. Keep a zero-initialized int alive
+// through qz_wait. Just before returning false, the callback can set it to the
+// number of tokens it kept from THIS round (1..n). Supporting engines can then
+// save a continuation at that boundary. Zero retains the usual callback stop.
+int      qz_submit_with_cut(qz_ctx * c, const qz_req_c * r, const int * keep);
 // blocks until the request is done: the generate's rc, *out as generate filled it. Each
 // id is waited once; an unknown or already-waited one returns -1 with stop -1.
 int      qz_wait(qz_ctx * c, int id, qz_stats * out);

@@ -95,6 +95,21 @@ class FakeLib:
         return 0
 
 
+class CutLib(FakeLib):
+    """Capture the per-round keep count while the request still owns it."""
+    def qz_submit_with_cut(self, ctx, req_ptr, keep):
+        rid = self.qz_submit(ctx, req_ptr)
+        self.calls[-1]["keep"] = keep
+        return rid
+
+    def qz_wait(self, ctx, rid, st_ptr):
+        rc = super().qz_wait(ctx, rid, st_ptr)
+        call = self.calls[-1]
+        if "keep" in call:
+            call["keep"] = call["keep"]._obj.value
+        return rc
+
+
 def make_engine(q, dialect, vocab, control, rounds_script, think_open_render="PROMPT"):
     eng = q.Engine.__new__(q.Engine)
     eng.arch = "nemochonk" if dialect.__class__.__name__ == "Mistral" else "qwen4exp"
@@ -295,6 +310,34 @@ def main():
               and d["usage"]["total_tokens"] == 4 and d["timings"]["predicted_n"] == 2,
               "response=%r" % d)
 
+        # The callback requests a checkpoint only on a forced close. The count is
+        # within the final round, excluding any overshoot, even for wide rounds.
+        for model, e, opening, close in (("qwen", qeng, [], 13), ("mistral", eng, [10], 11)):
+            q.Handler.eng = e
+            e.L = CutLib(vocab, [[opening + [20], [21, 22, 23, 30]], [[30, 31]]])
+            req = {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 20,
+                   "thinking_budget_tokens": 3, "return_tokens": True}
+            st, raw = post_raw(port, "/v1/chat/completions", req)
+            ids = opening + [20, 21, 22, close]
+            check(model + " checkpoints exactly the kept prefix of a wide round",
+                  st == 200 and json.loads(raw)["tokens"] == ids + [30, 31]
+                  and e.L.calls == [{"prompt": [1, 2], "max_new": 20, "keep": 2},
+                                    {"prompt": [1, 2] + ids, "max_new": 20 - len(ids)}],
+                  "calls=%r" % (e.L.calls,))
+
+            # The close arrives one token below budget. The answer then runs
+            # past the nominal limit, still in the original generate call.
+            e.L = CutLib(vocab, [[opening + [20], [21, close, 30], [31]]])
+            st, raw = post_raw(port, "/v1/chat/completions", req)
+            d = json.loads(raw)
+            check(model + " natural close keeps the full answer in a single pass",
+                  st == 200 and d["tokens"] == opening + [20, 21, close, 30, 31]
+                  and d["choices"][0]["message"]["content"] == "ANS!"
+                  and d["choices"][0]["finish_reason"] == "stop"
+                  and e.L.calls == [{"prompt": [1, 2], "max_new": 20, "keep": 0}],
+                  "calls=%r" % (e.L.calls,))
+
+        q.Handler.eng = qeng
         # 10. Qwen quoted `</think>` inside reasoning stays in thinking until budget hits
         qeng.L = FakeLib(vocab, [
             [[24, 13], [25, 20], [21]],
@@ -348,6 +391,12 @@ def main():
               st == 200 and len(eng.L.calls) == 1 and d["choices"][0]["finish_reason"] == "stop"
               and d["choices"][0]["message"]["reasoning_content"] == "a ",
               "calls=%r ch=%r" % (eng.L.calls, d["choices"][0]))
+
+        eng.L = CutLib(vocab, [[[10, 20, 21]]])
+        _, _, _, fin = eng.answer([1, 2], 20, lambda _s: False, think_budget=1,
+                                  special=eng.dialect.output_specials(False, None))
+        check("disconnect at the cap skips both checkpoint and continuation",
+              fin == "stop" and len(eng.L.calls) == 1 and eng.L.calls[0].get("keep") == 0)
 
         # 13. Client disconnect during pass 1 (on_text returns False) skips pass 2
         eng.L = FakeLib(vocab, [

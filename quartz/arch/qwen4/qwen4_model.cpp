@@ -695,10 +695,14 @@ public:
             int32_t pend[Q4_TMAX + 1];
             int npend = 0;
             bool per_round = false;
+            int cut = -1;  // total kept in this slice when the callback cuts a round
             const auto flush = [&]() {
                 const int n = npend;
                 npend = 0;
-                return n && cb && !cb(user, pend, n) ? 3 : 0;
+                if (!n || !cb || cb(user, pend, n)) return 0;
+                if (const int keep = qz_sched::callback_cut(cb, user))
+                    cut = st.n_gen - n + keep;
+                return 3;
             };
             // the emitted tokens (the decode-end snapshot's keys) and the stop id that cut
             // the emit (the next turn's template echoes it)
@@ -1588,6 +1592,15 @@ public:
                     if (yield_flag.load()) { why = 5; break; }
                 }
             }
+            // A clean callback cut takes precedence over an EOS later in the same
+            // round. The MTP tail below commits just the lazy rows before the last
+            // kept token. DFlash2 may already have committed beyond that boundary.
+            if (cut > 0 && (why == 3 || why == 1)) {
+                gen.resize(cut);
+                st.n_gen = cut;
+                stop_tok = 0;
+                why = 3;
+            }
             if (why == 5) res.yielded = true;   // the swap-out parks the sequence for the resume
             // The decode-end snapshot, behind the yield opt-in, at the last row the request
             // can speak for, keys extended by the emitted tokens (+ the stop id). A greedy
@@ -1598,7 +1611,8 @@ public:
             // the persistent state first and the resume recomputes the last row. The plain
             // path with the MTP layer on (max_new <= 1) takes none: its decoded rows have no
             // MTP entries for the prefill tail, so the swap-out saves the prefill's snapshots.
-            if (!prefix.slots.empty() && (why == 0 || why == 1 || why == 5) &&
+            const bool save_cut = why == 3 && cut > 0 && !df_ran;
+            if (!prefix.slots.empty() && (why == 0 || why == 1 || why == 5 || save_cut) &&
                 (!gen.empty() || stop_tok) && (mtp_ran || !engine.use_mtp)) {
                 const auto commit_tail = [&]() -> bool {
                     const int f = n_prompt + (int) gen.size() - (stop_tok ? 0 : 1);

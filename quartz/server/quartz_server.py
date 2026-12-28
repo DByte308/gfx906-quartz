@@ -281,6 +281,9 @@ class Engine:
         L.qz_create.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_int, ctypes.c_int]
         L.qz_submit.restype = ctypes.c_int
         L.qz_submit.argtypes = [ctypes.c_void_p, ctypes.POINTER(QzReqC)]
+        if hasattr(L, "qz_submit_with_cut"):
+            L.qz_submit_with_cut.restype = ctypes.c_int
+            L.qz_submit_with_cut.argtypes = L.qz_submit.argtypes + [ctypes.POINTER(ctypes.c_int)]
         L.qz_wait.restype = ctypes.c_int
         L.qz_wait.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(QzStats)]
         L.qz_abort_id.argtypes = [ctypes.c_void_p, ctypes.c_int]
@@ -534,7 +537,8 @@ class Engine:
         dec = codecs.getincrementaldecoder("utf-8")(errors="replace")
         hold = max((len(s) for s in stop_strings), default=1) - 1
         m = self.dialect.mark
-        in_think = bool(self.dialect.left_thinking("", think_open, complete=False)) if (think_budget is not None and think_budget >= 0) else False
+        budgeted = think_budget is not None and think_budget >= 0
+        in_think = budgeted and bool(self.dialect.left_thinking("", think_open, complete=False))
         state = {"text": "", "sent": 0, "ids": [], "stopped": None, "gone": False,
                  "in_think": in_think, "think_toks": 0}
         # --progress N: every N s, the token count so far, the last window's tok/s and
@@ -551,6 +555,10 @@ class Engine:
                 if on_text(text[state["sent"]:end]) is False:
                     state["gone"] = True
                 state["sent"] = end
+
+        # Leave max_new intact so a natural close can run straight into a long
+        # answer. Only a forced close asks the engine to save a partial round.
+        keep = ctypes.c_int() if budgeted and hasattr(self.L, "qz_submit_with_cut") else None
 
         def cb(_user, toks, n):
             if every > 0:
@@ -571,19 +579,17 @@ class Engine:
                         state["stopped"] = "stop"
                         flush(True)
                         return False
-                if think_budget is not None and think_budget >= 0:
+                if budgeted:
                     if piece_s.startswith(m):
                         state["in_think"] = bool(self.dialect.left_thinking(state["text"], think_open, complete=False))
-                        if state["in_think"] and think_budget == 0:
-                            state["stopped"] = "think_budget"
-                            flush(True)
-                            return False
                     elif state["in_think"]:
                         state["think_toks"] += 1
-                        if state["think_toks"] >= think_budget:
-                            state["stopped"] = "think_budget"
-                            flush(True)
-                            return False
+                    if state["in_think"] and state["think_toks"] >= think_budget:
+                        state["stopped"] = "think_budget"
+                        flush(True)
+                        if keep is not None and not state["gone"]:
+                            keep.value = i + 1
+                        return False
             flush(False)
             return not state["gone"]
 
@@ -608,7 +614,10 @@ class Engine:
             req.owner = session.encode("utf-8", "replace") if session else None
             req.cb = EMIT_CB(cb)   # held by req until qz_wait returns: the engine calls it
             req.user = None
-            reqid = self.L.qz_submit(self.ctx, ctypes.byref(req))
+            if keep is None:
+                reqid = self.L.qz_submit(self.ctx, ctypes.byref(req))
+            else:
+                reqid = self.L.qz_submit_with_cut(self.ctx, ctypes.byref(req), ctypes.byref(keep))
             rid.append(reqid)
             if reqid > 0:
                 if w.gone:            # the client left before the id existed
@@ -637,8 +646,8 @@ class Engine:
     def answer(self, prompt, max_new, on_text, *args, think_open=False, want_ids=False, special=False, record=None,
                think_budget=None, **kw):
         """generate for a chat turn. Closes thinking and continues once if the model ends
-        inside its thinking or reaches think_budget. The prefix cache holds everything up to
-        there. Counts and times cover both parts."""
+        inside its thinking or reaches think_budget. Reuse the cached prefix when
+        available. Counts and times cover both parts."""
         if think_budget == 0:
             close = self.dialect.left_thinking("", think_open, complete=False)
             if close:
@@ -664,7 +673,7 @@ class Engine:
         text, ids, st, finish = self.generate(prompt, max_new, on_text, *args, want_ids=True, special=special,
                                               record=record, think_budget=think_budget, think_open=think_open, **kw)
         if finish == "think_budget":
-            # MTP counts the full round before the callback can cut it short.
+            # Older libraries may count the entire last MTP round.
             st.n_gen = len(ids)
         watch = kw.get("watch")
         if watch is not None and watch.gone:

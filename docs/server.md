@@ -83,10 +83,20 @@ rather than a guess.
 | `stream` | Server-sent events, OpenAI format |
 | `tools` | Rendered by the chat template; calls come back as `tool_calls`, without `tools` the call text stays in `content` |
 | `reasoning_effort` | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, in any case, on every model. Qwen3.8: `minimal`/`low` → `low`, `high`/`xhigh`/`max` → `xhigh`; Qwen4: `minimal`/`low` → `low`, `medium`/`high` → `high`, `xhigh`/`max` → `xhigh` (and `off`); NemoChonk: `none`/`minimal`/`low` → `low`, `medium`/`high` → `high`, `xhigh`/`max` → `max` (and `off` → `low`); Inkling takes the same names and also a number 0..0.99. `none` turns thinking off: the answer opens directly (NemoChonk has no off switch and thinks at `low`). Anything else is a 400 listing what the model takes. Default from `--reasoning-effort` |
-| `thinking_budget_tokens`, `reasoning_budget` | Max thinking tokens before closing the thinking tag and continuing the answer once from the prefix cache (`-1` disables; default from `--thinking-budget`). Also accepted inside `chat_template_kwargs` (top-level wins). Applies to dialects that implement `left_thinking` (Qwen, Qwen4, NemoChonk) |
+| `thinking_budget_tokens`, `reasoning_budget` | Chat thinking limit for Qwen, Qwen4 and NemoChonk. Defaults to `--thinking-budget`. Use `-1` to disable or `0` to close immediately. Top-level fields override those in `chat_template_kwargs` |
 | `chat_template_kwargs` | Passed to the template, e.g. `{"enable_thinking": false}` (thinking off; on NemoChonk, `low` effort); a `reasoning_effort` here wins, and is checked like the field above |
 | `ignore_eos` | Keep generating past the end-of-answer token |
 | `return_tokens` | Add the generated token ids to the response as `tokens` |
+
+The thinking limit counts tokens inside the reasoning block. If the model
+closes the block early, the answer continues in the same generation. At the
+limit the server inserts the closing tag and continues once if there is room.
+The overall output limit includes reasoning, the inserted tag and the answer.
+
+With prefix caching enabled, Qwen4 MTP and NemoChonk can resume from the
+last kept token even when a speculative round crosses the limit. Rebuild
+`libquartz.so` for this optimization. Older libraries can still enforce the
+budget but may need to prefill the reasoning again.
 
 The `x-session-id` header names the conversation a request belongs to. It tags the
 prefix cache's snapshots and the stored sequences, so concurrent sessions (an agent

@@ -17,6 +17,7 @@ nothing beyond the standard library.
 
     python3 tests/python/smoke_stats.py     # GET /stats: the card and host readers, on a fake sysfs and a fake /proc
 
+    python3 tests/python/smoke_thinking_budget.py  # forced and natural thinking stops, token accounting, streaming
     python3 tests/python/smoke_cpu.py       # the cpu block: a delta over two /proc/stat reads
 
     node    tests/node/sse_node_test.mjs      # the page's stream parser, on byte streams cut at hostile boundaries
@@ -26,3 +27,13 @@ Node 18+ is the only extra requirement. `tests/recorded/` carries real answers �
 `/stats` from a 2× MI50 gfx906 box and two recorded SSE streams — so the readers
 and parsers are judged on bytes a real engine produced and not only on shapes we
 invented. The recordings carry no credential; the gates assert that.
+
+## Callback boundaries
+
+The scheduler test checks partial speculative rounds, ordinary callback stops
+and invalid keep counts. It uses the HIP headers and runs on the CPU without
+a model.
+
+    mkdir -p build
+    hipcc -O2 -std=c++17 --offload-arch=gfx906 -Iquartz tests/callback_cut.cpp -o build/callback_cut
+    build/callback_cut
