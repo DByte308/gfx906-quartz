@@ -126,6 +126,9 @@ struct q35_ctx : qz_ctx {
                   qz_stats * out, const qz_sampling_c * smp) override;
     void abort() override { eng.abort_flag = 1; }
     void clear_abort() override { eng.abort_flag = 0; }
+#ifdef QZ_XGRAMMAR
+    bool supports_schema() const override { return true; }
+#endif
     // a request stops on the yield flag (the decode loops and the batched prefill's chunk
     // boundaries), image requests too: the continuation rebuilds the image rows
     bool supports_yield() const override { return true; }
@@ -991,13 +994,31 @@ int q35_ctx::generate(const int32_t * prompt, int n_prompt, const int * images, 
         for (int i = 0; i < QZ_NC; i++) mm.rows[i] = c->img_dev[i];
     }
 
+#ifdef QZ_XGRAMMAR
+    std::unique_ptr<qz_schema_rows> schema;
+    if (req_schema) {
+        schema = std::make_unique<qz_schema_rows>(req_schema, req_schema_flags, prompt + n_prompt,
+                                                  req_emitted, QZ_NC);
+        eng.sam.schema = schema.get();
+    }
+#endif
+    // A dead end in the grammar can leave qz_run by exception. Detach
+    // the request before the sampler and its device masks are destroyed.
+    struct detach {
+        q35_ctx * ctx;
+        ~detach() {
+#ifdef QZ_XGRAMMAR
+            ctx->eng.sam.schema = nullptr;
+#endif
+            ctx->eng.set_sampling(nullptr);
+            ctx->eng.set_rope_shift(0);
+            if (ctx->ds.on) ctx->ds.set_rope_shift(0);
+        }
+    } guard{c};
     c->eng.set_sampling(smp ? &ms : nullptr);
     qz_gen_stats st;
     st.n_prompt = n_prompt;
     const int rc = qz_run(c, p, max_new, s, cb, user, &st, mm.n_pos ? &mm : nullptr, mm.n_pos ? &row_hash : nullptr);
-    c->eng.set_sampling(nullptr);
-    c->eng.set_rope_shift(0);
-    if (c->ds.on) c->ds.set_rope_shift(0);
     qz_stats_out(c, st, out);
     QZ_XCK(qz_xck_poll(QZ_NC));
     return rc;

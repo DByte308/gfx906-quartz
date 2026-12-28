@@ -309,6 +309,9 @@ public:
     void abort() override { aborted = true; }
     bool enter_aborted() const { return enter_abort && enter_abort->load(); }   // a batch joiner's own abort
     void clear_abort() override { aborted = false; }
+#ifdef QZ_XGRAMMAR
+    bool supports_schema() const override { return true; }
+#endif
     // a stop for a joiner: the decode loops and the batched prefill's chunk boundaries
     // end the generate with stop 5, a decode-end snapshot taken
     bool supports_yield() const override { return true; }
@@ -650,6 +653,20 @@ public:
             qz_sampler sampler;
             sampler.set(smp ? &sampling : nullptr);
             sampler.keyed = q4_keyed();
+#ifdef QZ_XGRAMMAR
+            std::unique_ptr<qz_schema_rows> schema;
+            if (req_schema) {
+                schema = std::make_unique<qz_schema_rows>(req_schema, req_schema_flags, prompt + n_prompt,
+                                                          req_emitted, Q4_TP);
+                schema->row = [&](int lc, int r) {
+                    const int c = Q4_HEAD0 + lc;
+                    const float * logits = r == 0 ? engine.C[c].logits : engine.Y[c].rows[r].logits;
+                    return qz_schema_row{c, engine.P[c].st, logits, engine.nvl, lc * engine.nvl, topk[lc]};
+                };
+                sampler.schema = schema.get();
+                sampler.ncard = Q4_TP;
+            }
+#endif
             const auto start = clock::now();
             // a fresh request has no slice snapshot to supersede; the keys are the tokens,
             // or for an image row the image's content hash mixed with the row (the image
@@ -813,7 +830,7 @@ public:
             // without d. Returns the accepted count; *target is the round's next token.
             const auto pl_accept_sampled = [&](int T_run, const int * vtoks, int pos, int * target) -> int {
                 read_topk_rows(sampler, T_run);
-                if (sampler.keyed) {   // each row's keyed pick against its draft
+                if (sampler.keyed || sampler.constrained()) {   // each row's keyed pick against its draft
                     sampler.key0 = pos + 1;
                     for (int r = 0; r < T_run - 1; ++r) {
                         const int t = sampler.sample_row(r);
@@ -1141,7 +1158,7 @@ public:
                         int target = 0;
                         if (smp) {
                             read_topk_rows(sampler, T);
-                            if (sampler.keyed) {   // each row's keyed pick against its draft
+                            if (sampler.keyed || sampler.constrained()) {   // each row's keyed pick against its draft
                                 sampler.key0 = pos + 1;
                                 for (; m < n_draft; ++m) {
                                     const int t = sampler.sample_row(m);
@@ -1371,7 +1388,7 @@ public:
                     int target = 0;
                     if (smp) {
                         read_topk_rows(sampler, T);
-                        if (sampler.keyed) {   // each row's keyed pick against its draft
+                        if (sampler.keyed || sampler.constrained()) {   // each row's keyed pick against its draft
                             sampler.key0 = pos + 1;
                             for (; m < n_draft; ++m) {
                                 const int t = sampler.sample_row(m);
@@ -2233,8 +2250,8 @@ private:
 
     // idx: the draft's sequence index (row 0's token)
     qz_spec_out accept(qz_sampler & sampler, qz_sampler & proposal, int draft, int64_t idx) {
-        read_topk(sampler, 0);
-        if (sampler.keyed) {
+        if (!sampler.constrained()) read_topk(sampler, 0);
+        if (sampler.keyed || sampler.constrained()) {
             sampler.key0 = idx;
             const int t = sampler.sample_row(0);
             return { t, t == draft };
@@ -2263,6 +2280,7 @@ private:
     }
 
     void read_topk_rows(qz_sampler & sampler, int nrows) {
+        if (sampler.constrained()) return;   // sample_row reads the current masked row
         for (int lc = 0; lc < Q4_TP; ++lc) {
             const int c = Q4_HEAD0 + lc;
             engine.on(c);
@@ -2343,6 +2361,12 @@ private:
 
     // idx: the sequence index of the sampled token (the keyed sampler's key)
     int sample(qz_sampler & sampler, int64_t idx, int row = 0) {
+        // The ordinary read copies row into slot zero. The masked sampler
+        // reads lazily, so it needs the actual verify row (1 after a hit).
+        if (sampler.constrained()) {
+            sampler.key0 = idx - row;
+            return sampler.sample_row(row);
+        }
         read_topk(sampler, row);
         sampler.key0 = idx;
         return sampler.sample_row(0);

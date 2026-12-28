@@ -7,10 +7,40 @@ UNI       := third_party/llama-unicode
 ARCH    := --offload-arch=gfx906
 CXXFLAGS := -O2 -std=c++17 $(ARCH)
 INC     := -I quartz -I $(UNI) -I third_party
+# Optional structured output. Only an enabled build can fetch dependencies.
+# Remake the included marker before expanding the source globs on a clean tree.
+.DEFAULT_GOAL := all
+XGRAMMAR ?= 0
+XG_REV := 8f9a1279fdbed47739bd75b4099d1d059a1ce3e0
+XG := build/xgrammar-$(XG_REV)
+ifeq ($(XGRAMMAR),1)
+INC += -DQZ_XGRAMMAR
+ifneq ($(MAKECMDGOALS),clean)
+$(XG)/ready.mk:
+	@mkdir -p build
+	@set -eu; dir=$$(mktemp -d build/xgrammar.XXXXXXXX); \
+	trap 'rm -rf "$$dir"' EXIT; \
+	git init -q "$$dir"; \
+	git -C "$$dir" fetch --depth=1 https://github.com/mlc-ai/xgrammar.git $(XG_REV); \
+	git -C "$$dir" checkout -q --detach $(XG_REV); \
+	git -C "$$dir" submodule update --init --depth=1 3rdparty/dlpack; \
+	touch "$$dir/ready.mk"; mv -T "$$dir" "$(XG)" || test -f "$@"
+include $(XG)/ready.mk
+endif
+# XGrammar is plain C++, without a device pass or TVM bindings.
+XG_CXX  ?= $(firstword $(wildcard $(ROCM_PATH)/llvm/bin/clang++ $(ROCM_PATH)/lib/llvm/bin/clang++) c++)
+XG_INC  := -I $(XG)/include -I $(XG)/3rdparty/picojson -I $(XG)/3rdparty/dlpack/include
+XG_DEF  := -DXGRAMMAR_LOG_CUSTOMIZE=1 -DXGRAMMAR_ENABLE_CPPTRACE=0
+XG_SRC  := $(wildcard $(XG)/cpp/*.cc) $(wildcard $(XG)/cpp/support/*.cc) $(wildcard $(XG)/cpp/converter_ext/*.cc)
+endif
 ENGINE  := quartz/loader.cpp $(wildcard quartz/core/*.cpp) $(wildcard quartz/vision/*.cpp) $(wildcard quartz/arch/*/*.cpp)
 UNICODE := $(UNI)/unicode.cpp $(UNI)/unicode-data.cpp
 SOURCES := quartz/capi.cpp quartz/tokapi.cpp $(ENGINE) $(UNICODE)
-OBJECTS := $(addprefix $(BIN)/obj/,$(SOURCES:.cpp=.o))
+ifneq ($(XGRAMMAR),1)
+SOURCES := $(filter-out quartz/core/schema.cpp,$(SOURCES))
+endif
+XG_CPP  := quartz/core/schema.cpp
+OBJECTS := $(addprefix $(BIN)/obj/,$(SOURCES:.cpp=.o) $(XG_SRC:.cc=.o))
 DEPS    := $(OBJECTS:.o=.d)
 CONFIG  := $(BIN)/obj/build-config
 
@@ -52,9 +82,24 @@ mtmd:
 	cmake --build build/mtmd/cmake --target quartz-mtmd -j $(shell nproc)
 	cp build/mtmd/cmake/quartz-mtmd build/mtmd/quartz-mtmd
 
+# Structured output on the CPU, with a real vocabulary (tests/schema.cpp)
+ifeq ($(XGRAMMAR),1)
+SCHEMA_TEST := tests/schema.cpp quartz/core/schema.cpp quartz/tokapi.cpp $(UNICODE) $(XG_SRC)
+build/schema_test: $(SCHEMA_TEST:%=build/schema_obj/%.o)
+	$(XG_CXX) $^ -lpthread -o $@
+build/schema_obj/%.o: %
+	@mkdir -p $(@D)
+	$(XG_CXX) -O2 -std=c++17 $(XG_DEF) $(INC) $(XG_INC) -MMD -MP -c $< -o $@
+-include $(SCHEMA_TEST:%=build/schema_obj/%.d)
+else
+.PHONY: build/schema_test
+build/schema_test:
+	$(MAKE) XGRAMMAR=1 $@
+endif
+
 # Rebuild cached objects if the compiler or flags change in this output directory.
 quote = '$(subst ','"'"',$(1))'
-write_config = printf '%s\n' $(foreach var,HIPCC CXXFLAGS INC SOURCES,$(call quote,$($(var))))
+write_config = printf '%s\n' $(foreach var,HIPCC CXXFLAGS INC SOURCES XG_CXX XG_SRC,$(call quote,$($(var))))
 
 ifeq ($(shell $(write_config) | cmp -s - "$(CONFIG)" && echo match),)
 $(CONFIG): FORCE
@@ -69,6 +114,13 @@ $(CONFIG):
 # (deterministic, layout dependent: QZ_Q4_MSCHK T3 differed from T2).
 $(BIN)/obj/quartz/arch/qwen4/%.o: override CXXFLAGS += -fno-strict-aliasing
 $(BIN)/obj/quartz/arch/mistral5/%.o: override CXXFLAGS += -fno-strict-aliasing
+
+XG_BUILD = @mkdir -p $(@D) && $(XG_CXX) -O2 -std=c++17 -fPIC $(XG_DEF) $(INC) $(XG_INC) \
+	-MMD -MP -MF $(@:.o=.d) -MT $@ -c $< -o $@
+$(XG_CPP:%.cpp=$(BIN)/obj/%.o): $(BIN)/obj/%.o: %.cpp $(CONFIG) Makefile
+	$(XG_BUILD)
+$(BIN)/obj/$(XG)/%.o: $(XG)/%.cc $(CONFIG) Makefile
+	$(XG_BUILD)
 
 $(BIN)/obj/%.o: %.cpp $(CONFIG) Makefile
 	@mkdir -p $(@D)

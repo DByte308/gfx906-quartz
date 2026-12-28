@@ -33,6 +33,9 @@ struct context final : qz_ctx {
     int prompt_rows(const int32_t * prompt, const std::vector<uint64_t> & keys, int n, int max_new,
                     qz_stats & st, sampling * draws);
     bool keyed_sampling() const override { return true; }
+#ifdef QZ_XGRAMMAR
+    bool supports_schema() const override { return true; }
+#endif
     bool supports_yield() const override { return seq.on; }
     void kv_stats(int & resident, int & total) const override {
         resident = seq.resident_rows();
@@ -116,7 +119,19 @@ struct context final : qz_ctx {
             if (seq.npg && page_count(n_prompt + max_new) > seq.npg)
                 return fail("prompt and output exceed the KV pool");
             std::unique_ptr<sampling> draws;
+#ifdef QZ_XGRAMMAR
+            std::unique_ptr<qz_schema_run> schema;
+            if (req_schema) {
+                schema = std::make_unique<qz_schema_run>(req_schema, req_schema_flags);
+                // A resumed request: its earlier slices' tokens end the prompt.
+                for (int i = n_prompt-req_emitted; i < n_prompt; ++i) schema->accept(prompt[i]);
+                schema->mask();   // a state without a next token shows before any work
+            }
+            if (smp || schema) draws = std::make_unique<sampling>(spec);
+            if (schema) draws->schema = schema.get();
+#else
             if (smp) draws = std::make_unique<sampling>(spec);
+#endif
             std::vector<int32_t> ids(prompt, prompt+n_prompt);
             std::vector<uint64_t> keys(prompt, prompt+n_prompt);
             if (n_images && !pictures.place(ids, keys, images, n_images)) return finish(-1);
@@ -197,7 +212,7 @@ struct context final : qz_ctx {
             const bool taps = e.mtp && qz_env_str("QZ_M5_MTP_TAP");
             int tap_count = 0;
             const bool check = taps || qz_env_on("QZ_M5_MSCHK");
-            const int force = smp ? 0 : qz_env_int("QZ_M5_TEST_DRAFT", 0);
+            const int force = draws ? 0 : qz_env_int("QZ_M5_TEST_DRAFT", 0);
             if (e.mtp) st.dspine = 1;
             int why = 0, pending = -1;
             std::vector<int32_t> tail;
@@ -249,6 +264,9 @@ struct context final : qz_ctx {
                 else res.live_ok = commit_tail();
             }
             return finish(why);
+        } catch (const qz_schema_error & ex) {
+            // Thrown between rounds, after every exchange has finished.
+            return fail(ex.what());
         } catch (const std::exception & ex) {
             failed = true;  // never reuse a partial after a failed exchange
             return fail(ex.what());

@@ -41,6 +41,10 @@ struct qz_ctx {
     int req_slice = 0;         // the running request's slice count (engine thread only)
     int req_id = 0;             // the running request's id (engine thread only)
     int req_emitted = 0;        // tokens its earlier slices emitted (the continuation's tail; engine thread only)
+    // the running request's schema (null: free text), for an arch with supports_schema
+    // (engine thread only)
+    std::shared_ptr<const qz_schema_impl> req_schema;
+    int req_schema_flags = 0;
     // the engine's request queue (docs/concurrent-serving.md): one engine thread
     // per ctx, one request at a time, to completion. qz_destroy joins the thread.
     qz_sched sched;
@@ -53,10 +57,32 @@ struct qz_ctx {
             req_slice = r.slice;
             req_id = r.id;
             req_emitted = (int) r.emitted.size();
-            return generate(r.prompt.empty() ? nullptr : r.prompt.data(), r.n_prompt,
+            req_schema = r.schema;
+            req_schema_flags = r.schema_flags;
+            const qz_sampling_c * sampling = r.greedy ? nullptr : &r.smp;
+#ifdef QZ_XGRAMMAR
+            // A masked greedy request also needs logits, even on engines
+            // that normally take a fused device argmax.
+            qz_sampling_c greedy{};
+            if (r.schema && !sampling) {
+                greedy.temp = greedy.top_p = 1.f;
+                greedy.top_k = greedy.n_order = 1;
+                greedy.order[0] = 2;
+                sampling = &greedy;
+            }
+#endif
+            int rc;
+            try {
+                rc = generate(r.prompt.empty() ? nullptr : r.prompt.data(), r.n_prompt,
                             r.images.empty() ? nullptr : r.images.data(), r.n_images,
                             r.max_new, r.stop.empty() ? nullptr : r.stop.data(), r.n_stop,
-                            r.cb, r.user, &r.st, r.greedy ? nullptr : &r.smp);
+                            r.cb, r.user, &r.st, sampling);
+            } catch (const qz_schema_error & ex) {
+                fprintf(stderr, "quartz: schema: %s\n", ex.what());
+                r.st.stop = rc = -1;
+            }
+            req_schema.reset();
+            return rc;
         };
         sched.abort_ctx = [this] { abort(); };
         sched.clear_abort = [this] { clear_abort(); };
@@ -86,6 +112,8 @@ struct qz_ctx {
     // whether a sampled token depends only on the seed and its position (core/sampler.h's
     // keyed sampling): a resumed request then keeps its seed (else each slice gets a new one)
     virtual bool keyed_sampling() const { return false; }
+    // whether generate holds the answer to req_schema (core/schema.h)
+    virtual bool supports_schema() const { return false; }
     // batched decode: how many requests decode together, and which requests may be in a
     // batch. max_batch() > 1 is what enables batching at all; batchable() is the whole
     // rule. decode_batch runs one batch (core/batch.h, a step loop) of n in

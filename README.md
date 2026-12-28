@@ -211,7 +211,9 @@ Memory per model and context is in the [requirements guide](docs/requirements.md
 make
 ```
 
-This produces `build/bin/libquartz.so`.
+This produces `build/bin/libquartz.so`. To enforce JSON schemas on any of the
+four models, build with `make -j24 XGRAMMAR=1`. The first enabled build fetches
+the pinned dependency into `build/`. See [structured output](docs/server.md#structured-output).
 
 ### 2. Run
 

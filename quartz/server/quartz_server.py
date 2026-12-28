@@ -189,6 +189,9 @@ class QzReqC(ctypes.Structure):
                 ("smp", ctypes.POINTER(QzSampling)), ("owner", ctypes.c_char_p),
                 ("cb", EMIT_CB), ("user", ctypes.c_void_p)]
 
+# capi.h's QZ_SCHEMA_* flags
+SCHEMA_THINK, SCHEMA_IN_THINK, SCHEMA_TOOLS = 1, 2, 4
+
 # A blocked send or recv on a request connection gives up after this: a client that stops
 # reading makes wfile.write raise, and the emit callback ends the request. It is a per-call
 # timeout, so a long prefill that writes nothing is not affected.
@@ -336,6 +339,7 @@ class Engine:
                         if len(ids := self.tokenize(t, special=True)) == 1}
         if len(self.control) != len(self.dialect.control):
             raise RuntimeError("the tokenizer lacks a control token of the %s chat format" % self.arch)
+        self._open_schemas()
         self.img_pad = self.info.img_pad
         self.img_cache = self.info.img_cache or IMAGE_CACHE   # QZ_IMG_CACHE, default 128
         # Requests run one at a time on the engine's queue, so text-only generates need
@@ -344,6 +348,44 @@ class Engine:
         # images from the LRU cache.
         self.img_lock = threading.RLock()
         self.template = self._load_template()
+
+    def _open_schemas(self):
+        """The engine's side of structured output, for a model whose engine applies it."""
+        L = self.L
+        self.schemas = None
+        if not hasattr(L, "qz_submit_schema"):
+            return
+        L.qz_schema_supported.argtypes = [ctypes.c_void_p]
+        if not L.qz_schema_supported(self.ctx):
+            return
+        L.qz_submit_schema.restype = ctypes.c_int
+        L.qz_submit_schema.argtypes = L.qz_submit.argtypes + [ctypes.c_void_p, ctypes.c_int,
+                                                             ctypes.POINTER(ctypes.c_int)]
+        L.qz_schema_open.restype = ctypes.c_void_p
+        L.qz_schema_open.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_int32), ctypes.c_int,
+                                     ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+        L.qz_schema_compile.restype = ctypes.c_void_p
+        L.qz_schema_compile.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int]
+        L.qz_schema_free.restype = None
+        L.qz_schema_free.argtypes = [ctypes.c_void_p]
+        ids = {tag.decode(): i for i, tag in self.control.items()}
+        eog = (ctypes.c_int32 * len(self.eog))(*self.eog)
+        self.schemas = L.qz_schema_open(self.tok, self.info.n_vocab, eog, len(eog),
+                                        *(ids.get(t, -1) for t in self.dialect.schema_tags + self.dialect.schema_message))
+        if not self.schemas:
+            raise RuntimeError("the structured output tables could not be built")
+
+    def compile_schema(self, schema):
+        """The compiled schema, for generate and then free_schema. ValueError: the reason
+        why it cannot be enforced."""
+        err = ctypes.create_string_buffer(1024)
+        s = self.L.qz_schema_compile(self.schemas, json.dumps(schema).encode(), err, len(err))
+        if not s:
+            raise ValueError(err.value.decode("utf-8", "replace"))
+        return s
+
+    def free_schema(self, s):
+        self.L.qz_schema_free(s)
 
     def drafter_name(self, drafted):
         """Name of the decode mode for the log line."""
@@ -526,13 +568,14 @@ class Engine:
         return b"".join(self.piece(t, special) for t in ids).decode("utf-8", "replace").replace(self.dialect.mark, "")
 
     def generate(self, prompt, max_new, on_text, stop_strings=(), want_ids=False, ignore_eos=False, sampling=None,
-                 images=(), special=False, watch=None, session=None, record=None,
+                 images=(), special=False, watch=None, session=None, record=None, schema=None,
                  think_budget=None, think_open=False):
         """Blocking: the request joins the engine's queue and this waits for it. on_text(str)
         gets text deltas and stops on False; special keeps control tokens as text. Returns
         (text, ids, stats, finish_reason). session is the request's x-session-id, if any: it
         tags the prefix cache's snapshots so concurrent sessions do not evict each other.
         record: the chat prompt's rendered text, kept with its tokens for reuse_put.
+        schema: (compile_schema's result, SCHEMA_* flags) holds the answer to that schema.
         watch, when given, is bound to this request's id: it aborts only that one."""
         dec = codecs.getincrementaldecoder("utf-8")(errors="replace")
         hold = max((len(s) for s in stop_strings), default=1) - 1
@@ -571,6 +614,10 @@ class Engine:
                 if want_ids or record is not None:
                     state["ids"].append(t)
                 piece_s = dec.decode(self.piece(t, special))
+                # In a constrained Qwen turn the grammar switches to JSON at
+                # the first real close, even if reasoning ends in a backtick.
+                if schema and think_open and piece_s == m + "</think>":
+                    piece_s = self.dialect.budget_mark + "</think>"
                 state["text"] += piece_s
                 if stop_strings:
                     cut = min((state["text"].find(s) for s in stop_strings if s in state["text"]), default=-1)
@@ -581,7 +628,10 @@ class Engine:
                         return False
                 if budgeted:
                     if piece_s.startswith(m):
-                        state["in_think"] = bool(self.dialect.left_thinking(state["text"], think_open, complete=False))
+                        if schema and self.dialect.schema_message[0]:
+                            state["in_think"] = piece_s == m + self.dialect.schema_tags[0]
+                        else:
+                            state["in_think"] = bool(self.dialect.left_thinking(state["text"], think_open, complete=False))
                     elif state["in_think"]:
                         state["think_toks"] += 1
                     if state["in_think"] and state["think_toks"] >= think_budget:
@@ -614,7 +664,10 @@ class Engine:
             req.owner = session.encode("utf-8", "replace") if session else None
             req.cb = EMIT_CB(cb)   # held by req until qz_wait returns: the engine calls it
             req.user = None
-            if keep is None:
+            if schema is not None:
+                reqid = self.L.qz_submit_schema(self.ctx, ctypes.byref(req), *schema,
+                                                 ctypes.byref(keep) if keep is not None else None)
+            elif keep is None:
                 reqid = self.L.qz_submit(self.ctx, ctypes.byref(req))
             else:
                 reqid = self.L.qz_submit_with_cut(self.ctx, ctypes.byref(req), ctypes.byref(keep))
@@ -636,7 +689,7 @@ class Engine:
         elif state["stopped"] == "think_budget":
             finish = "think_budget"
         elif state["stopped"]:
-            finish = "stop"
+            finish = "stop_string" if schema else "stop"
         elif st.stop in (1, 3):
             finish = "stop"
         else:
@@ -648,6 +701,12 @@ class Engine:
         """generate for a chat turn. Closes thinking and continues once if the model ends
         inside its thinking or reaches think_budget. Reuse the cached prefix when
         available. Counts and times cover both parts."""
+        def answer_options():
+            schema = kw.get("schema")
+            if not schema:
+                return kw
+            compiled, flags = schema
+            return dict(kw, schema=(compiled, flags & ~(SCHEMA_THINK | SCHEMA_IN_THINK)))
         if think_budget == 0:
             close = self.dialect.left_thinking("", think_open, complete=False)
             if close:
@@ -663,7 +722,7 @@ class Engine:
                     st.n_prompt, st.stop = len(prompt), 2
                     return "", [], st, "stop"
                 more, ids2, st2, finish = self.generate(list(prompt) + close_ids, left, on_text, *args, want_ids=True,
-                                                        special=special, think_budget=None, think_open=False, **kw)
+                                                        special=special, think_budget=None, think_open=False, **answer_options())
                 st2.n_prompt = len(prompt)
                 st2.n_cached = min(st2.n_cached, len(prompt))
                 st2.n_gen = len(close_ids) + st2.n_gen
@@ -683,6 +742,10 @@ class Engine:
         hit_budget = finish == "think_budget"
         close = (self.dialect.left_thinking(text, think_open, complete=not hit_budget)
                  if (hit_budget or (st.stop == 1 and finish == "stop")) else None)
+        # Inkling closes the reasoning message and starts a fresh text block.
+        header, kind = self.dialect.schema_message
+        if hit_budget and kw.get("schema") and header:
+            close = self.dialect.schema_tags[1] + header + kind
         close_ids = self.tokenize(close, special=True) if close else []
         left = max_new - len(ids) - len(close_ids)
         if not close or left < 1:
@@ -695,6 +758,8 @@ class Engine:
         else:
             log("#%d ended inside its thinking after %d tokens: closed it to get the answer" % (st.req_id, len(ids)))
         tag = (self.dialect.budget_mark if hit_budget else self.dialect.mark) + close
+        if hit_budget and kw.get("schema") and header:
+            tag = "".join(self.dialect.mark + t for t in (self.dialect.schema_tags[1], header, kind))
         if on_text(tag) is False:
             if hit_budget:
                 st.stop = 2
@@ -702,7 +767,7 @@ class Engine:
             return text, ids, st, finish
         ids = ids + close_ids
         more, ids2, st2, finish = self.generate(list(prompt) + ids, left, on_text, *args, want_ids=True,
-                                                special=special, think_budget=None, think_open=False, **kw)
+                                                special=special, think_budget=None, think_open=False, **answer_options())
         for f in ("prefill_ms", "decode_ms", "prefill_cycles", "decode_cycles", "decode_tok", "wide_cycles"):
             setattr(st2, f, getattr(st, f) + getattr(st2, f))
         st2.n_prompt, st2.n_cached, st2.n_gen = st.n_prompt, st.n_cached, len(ids) + st2.n_gen
@@ -1697,7 +1762,7 @@ class Handler(BaseHTTPRequestHandler):
             v = req.get(key)
             if v is not None and v != neutral:
                 notes.append("%s not applied" % key)
-        for key in ("logit_bias", "grammar", "json_schema", "response_format"):
+        for key in ("logit_bias", "grammar"):
             if req.get(key):
                 notes.append("%s not applied" % key)
         if temp <= 0 or top_k == 1:
@@ -1851,11 +1916,64 @@ class Handler(BaseHTTPRequestHandler):
             kw["reasoning_effort"] = "none"
         return kw, off
 
+    @staticmethod
+    def _schema(req):
+        """The JSON schema the answer must follow, or None for free text. response_format is
+        OpenAI's (llama-server also takes a schema inside json_object); json_schema on its own
+        is llama-server's field."""
+        rf = req.get("response_format")
+        schema, name = None, "response_format"
+        if rf is not None:
+            if not isinstance(rf, dict):
+                raise BadRequest("response_format must be an object, not %s" % json_type(rf))
+            kind = rf.get("type")
+            if kind == "json_schema":
+                name = "response_format.json_schema"
+                spec = rf.get("json_schema")
+                if not isinstance(spec, dict):
+                    raise BadRequest("%s must be an object, not %s" % (name, json_type(spec)))
+                name, schema = name + ".schema", spec.get("schema")
+                if schema is None:
+                    raise BadRequest("%s is required" % name)
+            elif kind == "json_object":
+                name, schema = "response_format.schema", rf.get("schema")
+                if schema is None:
+                    schema = {"type": "object"}
+            elif kind != "text":
+                raise BadRequest("response_format.type must be text, json_object or json_schema")
+        if schema is None and req.get("json_schema") is not None:
+            name, schema = "json_schema", req["json_schema"]
+        if schema is not None and not isinstance(schema, (dict, bool)):
+            raise BadRequest("%s must be a JSON schema, not %s" % (name, json_type(schema)))
+        return schema
+
     def _complete(self, req, chat):
         self._validate(req, chat)
         sampling, err, notes = self._sampling(req)
         if err:
             return self._err(400, err)
+        self.schema = None
+        schema = self._schema(req)
+        if schema is None:
+            return self._prompt(req, chat, sampling, notes)
+        if not self.eng.schemas:
+            # Report even an empty or boolean schema and forced greedy mode.
+            field = "response_format" if (req.get("response_format") or {}).get("type") in (
+                "json_object", "json_schema") else "json_schema"
+            notes.append("%s not applied" % field)
+            return self._prompt(req, chat, sampling, notes)
+        try:
+            compiled = self.eng.compile_schema(schema)
+        except ValueError as e:
+            return self._err(400, "the JSON schema cannot be enforced: %s" % e)
+        try:
+            self.schema = (compiled, 0)
+            return self._prompt(req, chat, sampling, notes)
+        finally:
+            self.schema = None
+            self.eng.free_schema(compiled)
+
+    def _prompt(self, req, chat, sampling, notes):
         try:
             think_open = False
             text = None
@@ -1876,6 +1994,17 @@ class Handler(BaseHTTPRequestHandler):
                 if no_think:
                     text = self.eng.dialect.answer_open(text)
                 think_open = self.eng.dialect.think_open(text)
+                if self.schema:
+                    dialect = self.eng.dialect
+                    flags = SCHEMA_IN_THINK if think_open else 0
+                    if dialect.schema_may_think and not no_think:
+                        flags = SCHEMA_THINK
+                        header = dialect.schema_message[0]
+                        if header and not text.endswith(header):
+                            text += header
+                    if req.get("tools") and req.get("tool_choice") != "none":
+                        flags |= SCHEMA_TOOLS
+                    self.schema = (self.schema[0], flags)
                 if blobs:
                     prompt = self.eng.tokenize_chat(text)
                 else:
@@ -1955,7 +2084,7 @@ class Handler(BaseHTTPRequestHandler):
             text, ids, st, finish = (functools.partial(self.eng.answer, think_open=think_open, think_budget=think_budget) if chat else self.eng.generate)(
                 prompt, max_new, lambda s: True, stop, want_ids=want_ids or tr is not None, ignore_eos=ign,
                 sampling=sampling, images=imgs, watch=watch, session=self.headers.get("x-session-id"), record=self.reuse_text,
-                special=chat and self.eng.dialect.output_specials(think_open, req.get("tools")))
+                schema=self.schema, special=chat and self.eng.dialect.output_specials(think_open, req.get("tools")))
         gone = watch.gone or st.stop == 2
         usage = self._usage(prompt, st)
         complete = st.stop == 1                  # the model ended on its own: not cut at max_new or a stop string
@@ -2106,7 +2235,7 @@ class Handler(BaseHTTPRequestHandler):
             text, ids, st, finish = (functools.partial(self.eng.answer, think_open=think_open, think_budget=think_budget) if chat else self.eng.generate)(
                 prompt, max_new, on_text, stop, want_ids=want_ids or tr is not None, ignore_eos=ign,
                 sampling=sampling, images=imgs, watch=watch, session=self.headers.get("x-session-id"), record=self.reuse_text,
-                special=chat and self.eng.dialect.output_specials(think_open, tools))
+                schema=self.schema, special=chat and self.eng.dialect.output_specials(think_open, tools))
         gone = gone or watch.gone or st.stop == 2
         complete = st.stop == 1                  # the model ended on its own: not cut at max_new or a stop string
         if chat:

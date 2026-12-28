@@ -80,6 +80,8 @@ rather than a guess.
 | `max_tokens`, `max_completion_tokens` | Default `--default-max-tokens` (`4096`) for chat, 16 for completions, also when null; `max_completion_tokens` wins when both are given; 0 or less is a 400. Capped by the context |
 | `temperature`, `top_k`, `top_p`, `min_p`, `seed` | Sampling. `temperature 0` or `top_k 1` is greedy; otherwise `top_k` must be 1..64 |
 | `stop` | String or list of strings |
+| `response_format` | `json_schema` or `json_object` holds the answer to a JSON schema, see [Structured output](#structured-output); `text` changes nothing |
+| `json_schema` | The schema on its own, as llama-server takes it |
 | `stream` | Server-sent events, OpenAI format |
 | `tools` | Rendered by the chat template; calls come back as `tool_calls`, without `tools` the call text stays in `content` |
 | `reasoning_effort` | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, in any case, on every model. Qwen3.8: `minimal`/`low` → `low`, `high`/`xhigh`/`max` → `xhigh`; Qwen4: `minimal`/`low` → `low`, `medium`/`high` → `high`, `xhigh`/`max` → `xhigh` (and `off`); NemoChonk: `none`/`minimal`/`low` → `low`, `medium`/`high` → `high`, `xhigh`/`max` → `max` (and `off` → `low`); Inkling takes the same names and also a number 0..0.99. `none` turns thinking off: the answer opens directly (NemoChonk has no off switch and thinks at `low`). Anything else is a 400 listing what the model takes. Default from `--reasoning-effort` |
@@ -105,8 +107,65 @@ the start of the prompt.
 
 Accepted but not applied: `presence_penalty`, `frequency_penalty`,
 `repeat_penalty`, `typical_p`, `dry_multiplier`, `xtc_probability`,
-`logit_bias`, `grammar`, `json_schema`, `response_format`. A non-neutral value
-adds a `quartz_note` to the response, the last chunk when streaming.
+`logit_bias` and `grammar`. Without XGrammar this also applies to `json_schema`
+and structured `response_format` requests. A non-neutral value adds a
+`quartz_note` to the response or the last chunk when streaming.
+
+## Structured output
+
+Build with **`make -j24 XGRAMMAR=1`** to enforce schemas on Qwen3.8, Qwen4,
+Inkling-2 and NemoChonk. The first enabled build fetches XGrammar v0.2.9
+and its pinned DLPack headers into `build/`. The default `make` stays offline.
+When using the default library or an older library, check `quartz_note`
+before relying on an answer's shape.
+
+For a JSON object with any keys, send `"response_format": {"type": "json_object"}`.
+For a specific shape, add a field like this to a chat or completion request.
+
+```json
+{
+  "response_format": {
+    "type": "json_schema",
+    "json_schema": {
+      "name": "result",
+      "schema": {
+        "type": "object",
+        "properties": {"count": {"type": "integer"}},
+        "required": ["count"],
+        "additionalProperties": false
+      }
+    }
+  }
+}
+```
+
+The engine masks invalid tokens on the GPUs before greedy selection or sampling.
+A speculative draft can only be accepted if it agrees with the masked target
+pick. Requests with schemas run one at a time. Other requests can still batch
+with each other.
+
+- Thinking stays free text. The schema starts after the natural close or the
+  thinking budget. With `tools` the model may call a tool instead, unless
+  `tool_choice` is `none`.
+- Check `finish_reason` before parsing the answer. `length` signals a token
+  limit and `stop_string` signals a user-supplied stop string. Either can
+  truncate the JSON. An answer that finishes naturally reports `stop`.
+- Declared properties appear in schema order. With named properties,
+  omit `additionalProperties` or set it to `false`. The server rejects
+  free names alongside declared properties because an escaped key such
+  as `"\u0061"` can alias `"a"` and bypass its type constraint.
+- Every schema uses strict mode. An unsupported constraint gets HTTP 400
+  with a reason. Unsupported combinations include a constraint beside
+  `$ref`, `anyOf`, `oneOf`, `allOf`, `enum` or `const`, several members in
+  `allOf`, overlapping branches in `oneOf`, `multipleOf` on a number,
+  `pattern` or `format` together with a length or each other,
+  `patternProperties` or `propertyNames` beside `properties` or each
+  other, multiple patterns in `patternProperties` and `minProperties`
+  above 1 on an object with free names. The engine also refuses `not`,
+  `if`/`then`/`else`, `dependent*`, `contains`, `uniqueItems: true` and
+  references outside the schema.
+- An unknown `format` is ignored. A `pattern` must match the whole
+  string, as if written `^...$`.
 
 ## Validation
 
@@ -122,6 +181,7 @@ field, before anything is rendered or sent to the engine.
 | `messages` | A non-empty list of objects, each with a string `role` |
 | `tools`, `chat_template_kwargs` | A list, an object |
 | `stop` | A string or a list of strings |
+| `response_format` | An object whose `type` is `text`, `json_object` or `json_schema`, the last with `json_schema.schema` |
 | `prompt` | Text, a list of strings (the first one is used, noted in `quartz_note`), or token ids that are integers in `[0, vocab)` |
 | Template | A template that refuses the request (an unsupported content part, a system message that is not first, an effort it does not know) is a 400 carrying the template's message |
 

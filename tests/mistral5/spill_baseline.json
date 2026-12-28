@@ -395,9 +395,18 @@
     "spills": 0,
     "vgpr": 15
   },
-  "_ZN2m512m5_topk_rowsEPKfiP15HIP_vector_typeIfLj2EE": {
+  "_ZN2m57m5_topkILb0EEEvPKfiP15HIP_vector_typeIfLj2EEPKi": {
     "lds": 4184,
-    "name": "m5::m5_topk_rows(float const*, int, HIP_vector_type<float, 2u>*)",
+    "name": "void m5::m5_topk<false>(float const*, int, HIP_vector_type<float, 2u>*, int const*)",
+    "reloads": 0,
+    "scratch": 0,
+    "sgpr": 61,
+    "spills": 0,
+    "vgpr": 56
+  },
+  "_ZN2m57m5_topkILb1EEEvPKfiP15HIP_vector_typeIfLj2EEPKi": {
+    "lds": 4184,
+    "name": "void m5::m5_topk<true>(float const*, int, HIP_vector_type<float, 2u>*, int const*)",
     "reloads": 0,
     "scratch": 0,
     "sgpr": 61,

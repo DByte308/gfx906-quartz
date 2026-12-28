@@ -19,6 +19,7 @@
 #include "capi.h"
 #include "core/devices.h"
 #include "core/env.h"
+#include "core/schema.h"
 #include "mem.h"                   // qz_stamp: the engine's lines carry the server's timestamp
 
 #include <atomic>
@@ -49,6 +50,8 @@ struct qz_req {
     int n_stop = 0;
     qz_sampling_c smp{};
     bool greedy = true;              // a null sampling pointer at submit
+    std::shared_ptr<const qz_schema_impl> schema;   // null: free text
+    int schema_flags = 0;
     std::string owner;              // the prefix-cache owner tag (qz_set_owner's value)
     const int * cb_keep = nullptr; // qz_submit_with_cut, read on the engine thread inside the emit wrapper
     int cut = 0;                   // tokens the callback kept on a clean stop, relative to its final round
@@ -111,7 +114,8 @@ struct qz_sched {
     // generate on the engine thread, and qz_wait reports their failure exactly as the
     // direct call would have. Returns the request id (> 0), or -1 when the ctx is being
     // destroyed.
-    int submit(const qz_req_c & r, const int * keep = nullptr) {
+    int submit(const qz_req_c & r, const int * keep = nullptr,
+               const qz_schema * schema = nullptr, int schema_flags = 0) {
         auto req = std::make_shared<qz_req>();
         req->n_prompt = r.n_prompt;
         if (r.prompt && r.n_prompt > 0) req->prompt.assign(r.prompt, r.prompt + r.n_prompt);
@@ -120,6 +124,7 @@ struct qz_sched {
         req->max_new = r.max_new;
         req->n_stop = r.n_stop;
         if (r.stop && r.n_stop > 0) req->stop.assign(r.stop, r.stop + r.n_stop);
+        if (schema) { req->schema = schema->impl; req->schema_flags = schema_flags; }
         if (r.smp) { req->smp = *r.smp; req->greedy = false; req->seed0 = r.smp->seed; }
         req->owner = r.owner ? r.owner : "";
         req->cb_keep = keep;
@@ -419,7 +424,9 @@ private:
     // whether the request may be in a batch: the arch's batchable(). nb: the arch
     // refused the batch once.
     bool batchable_req(const qz_req & r) const {
-        return batch_on && !r.nb && batchable_ctx && batchable_ctx(r);
+        // The wide kernels merge several requests before their individual masks
+        // are available. Keep structured requests on their solo verifier.
+        return batch_on && !r.nb && !r.schema && batchable_ctx && batchable_ctx(r);
     }
 
 public:
