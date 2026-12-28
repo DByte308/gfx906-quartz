@@ -27,6 +27,11 @@ static qz_ctx * create_model(const char * model, const int * max_ctx, int slot_t
         qz_gguf g;
         if (!g.open(model)) { fprintf(stderr, "quartz: cannot open %s\n", model); return nullptr; }
         arch = g.str("general.architecture");
+        // Only Pixtral can split four ways. Reject other encoders before loading the weights.
+        if (qz_env_str("QZ_MMPROJ") && qz_env_int("QZ_TP", 2) == 4 && arch != "nemochonk") {
+            fprintf(stderr, "quartz: --mmproj with --tp 4 is supported only for NemoChonk (got %s)\n", arch.c_str());
+            return nullptr;
+        }
         const char * drafter = qz_env_str("QZ_DRAFTER");
         if (arch == "qwen4exp" && drafter && !qz_env_on("QZ_PLAIN") && qz_env_int("QZ_QWEN4_DFLASH2", 1) != 0) {
             if (!qz_qwen4_check_drafter(g, drafter)) return nullptr;

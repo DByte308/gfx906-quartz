@@ -1,7 +1,7 @@
 # NemoChonk: splitting the KV cache across tensor-parallel cards
 
-Status: **steps 1 to 3 done** in quartz's own engine (`quartz/arch/mistral5/`), TP2 only. TP4 still
-replicates the cache. Step 4 (index keys) is open. These notes began as a review of PR #48
+Status: **steps 1 to 3 done** in quartz's own engine (`quartz/arch/mistral5/`), on two and four
+cards (four checked on virtual cards only). Step 4 (index keys) is open. These notes began as a review of PR #48
 (`refs/pr/48`, `576d6fd`); its line references are history, since quartz did not adopt its engine.
 
 ## The model's attention, in brief
@@ -19,10 +19,11 @@ replicates the cache. Step 4 (index keys) is open. These notes began as a review
 
 ## Where quartz stands
 
-- **K/V are split, index keys are not.** Position p's K/V row is on card `p % 2`; index keys are on
-  both. Everything lives in core's page pool (64-row pages, identical page tables on both cards).
+- **K/V are split, index keys are not.** Position p's K/V row is on card `p % TP`; index keys are on
+  every card. Everything lives in core's page pool (64-row pages, identical page tables on all cards).
 - **Capacity:** 867,328 positions with MTP (default 805,888; before the split 536,576), and the full
-  1,048,576 without (before: 695,296). A position costs 6,912 bytes per card with MTP, 6,144 without.
+  1,048,576 without (before: 695,296). A position costs 6,912 bytes per card with MTP, 6,144 without; on four cards
+  4,608 and 4,096.
 - **Score scratch is tiled** (step 1): 16 MiB per card (step 04d).
 - **Top-k is deterministic** (step 2): full-key radix select, ties go to the lower position
   (step 04d). Decode merges the two cards' candidates with a grid-wide radix merge (ISA round 5).
@@ -61,8 +62,11 @@ selects on the full key, and the lower position wins ties.
   one more exchange ticket per MQA layer.
 - **Prefill:** `dsa_own_rows` compacts the selection, the attention kernels write the peer's heads
   straight into its inbox, and `dsa_join` merges once per chunk (about 17 MB per layer per direction).
-- **R1** follows the same split and merge. The two-pass diagnostic tap needs all keys on one card and
-  is only written on TP4.
+- **R1** follows the same split and merge. The two-pass diagnostic tap needs all keys on one card, so
+  it is not written.
+- **Four cards** use the same functions. A page has 16 K/V rows on each card. The join takes two hops
+  with one peer each: hop 1 (`rank^1`) carries the partial heads of two cards, hop 2 (`rank^2`) the
+  pair's merged heads, still not normalized. The order is always (0, 1), then (2, 3), then the two pairs.
 
 **Cost at 16K, 110 W, MTP on:**
 

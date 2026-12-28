@@ -255,8 +255,9 @@ against `qwen4_hparams.h` and prints what the file carries when they differ.
 layers, 8 sparse attention layers and an MTP block, with Q8_0 dense weights and MXFP4
 experts. Like Qwen4 it decodes with one persistent kernel per card, drafts one token per
 round with MTP and keeps conversations in the sequence store. It does not batch requests.
-With `--mmproj`, images are encoded on both cards (`m5_vision.h`): half the heads and half the
-feed-forward columns each, partial sums swapped twice per layer. The projector stays in pinned
+With `--mmproj`, the encoder (`m5_vision.h`) splits attention heads and feed-forward columns
+evenly across two or four cards. It combines partial sums after attention and again after the
+feed-forward step, sending to one peer at a time. The projector stays in pinned
 host memory and passes layer by layer through the prompt workspace, which holds nothing between
 two prefill chunks or decode steps but a small region that is saved around the encode. So an
 image pauses the running request and leaves its tokens unchanged. A CPU process (`helpers/mtmd`,

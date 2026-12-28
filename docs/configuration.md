@@ -28,12 +28,13 @@ stay bit-equal to each other. A build rather than a switch so the f16 build's ke
 | `--check-drafter` | off | Validate the Qwen4 target and DFlash2 draft GGUF from `--model` and `--drafter`, then exit before GPU setup. Exit code 0 means the files passed preflight. |
 | `--mmproj` | unset | Vision projector (`qwen3vl_merger` for Qwen, `inkling2v` for Inkling, `pixtral` for NemoChonk); enables image input |
 | `--lib` | `build/bin/libquartz.so` | Engine library; with `--tp 4`, `build/tp4/libquartz.so` |
-| `--tp` | `2` (or `QZ_TP`) | Cards in tensor parallel: `2`, or `4` (experimental; needs `make tp4` and P2P on every pair, no `--mmproj`). Qwen4 runs 4 cards as two TP2 pairs in a pipeline (cards 0,1 layers 0-19, cards 2,3 layers 20-39 + head + MTP), plain or MTP only (no `--drafter`); not yet validated on four physical GPUs |
+| `--tp` | `2` (or `QZ_TP`) | Cards in tensor parallel: `2`, or `4` (experimental; needs `make tp4` and P2P on every pair). Only NemoChonk supports `--mmproj` on four cards. Qwen4 runs 4 cards as two TP2 pairs in a pipeline (cards 0,1 layers 0-19, cards 2,3 layers 20-39 + head + MTP), plain or MTP only (no `--drafter`); not yet validated on four physical GPUs |
 | `--host`, `--port` | `127.0.0.1`, `8090` | Bind address; with a key set (`QZ_API_KEY_FILE` below) every endpoint but `/health` asks for it |
 | `--max-ctx` | `262144` (NemoChonk: `805888`, or `1048576` without MTP, less if it does not fit) | Context length, at least 1024. Memory per context is in [requirements](requirements.md#memory) |
 | `--temp` | `1.0` (Inkling: `0.6`) | Default temperature; 0 is greedy |
 | `--top-k`, `--top-p`, `--min-p` | `20`, `0.95` (Inkling: `1.0`), `0` | Default sampling; top-k 1..64 |
 | `--reasoning-effort` | `medium` | Default reasoning effort: `max`, `xhigh`, `high`, `medium`, `low`, `none` (thinking off: the answer opens directly; NemoChonk: `low`), or `template` for the template's own default |
+| `--default-max-tokens` | `4096` | Default chat output token cap when a request omits `max_tokens` and `max_completion_tokens` (or sets them to `null`), at least 1 |
 | `--thinking-budget`, `--reasoning-budget` | `-1` | Default max thinking tokens before closing thinking and continuing the answer (`-1` disables; overridable per request with `thinking_budget_tokens` or `reasoning_budget`) |
 | `--progress` | `0` | Log decode progress every N seconds |
 
@@ -101,6 +102,7 @@ requests by continuous batching ([concurrent serving](concurrent-serving.md)).
 | `QZ_INK_SLOTS` | `8` | Inkling: batch slots allocated at start (2048-row SWA rings, 160 MB per slot and card), the most requests one batch takes; the start-up memory check counts them. `0` or `1`: no batching, and that memory left to the context |
 | `QZ_M5_MTP` | on (when the GGUF has `blk.40`) | NemoChonk: the MTP block drafts one token per round and the target verifies it in one 2-row pass; greedy output is bit-identical to `0`, sampled output keeps the sampler's distribution. `0` turns it off, which frees the MTP weights and cache: default context 1,048,576 instead of 805,888 |
 | `QZ_M5_CHUNK` | `auto` | NemoChonk: prompt rows per prefill step. `4096` prefills 3-5% faster on prompts over 2,048 tokens and takes 0.5 GB more VRAM per card, about 80,000 tokens of context. `auto` uses it only when the requested (or default) context still fits, otherwise `2048`; the choice and both context limits are printed at startup. Any size from 1 to `4096` works, for the chunk-invariance tests; the output is the same |
+| `QZ_M5_PREFILL_OVERLAP` | `1` | On NemoChonk, overlap FP32 transfers with the next group of mixer and FFN output rows on TP2 and TP4. Chunks below 2,048 rows, tensor taps, GEMM and MoE checks, and stage profiling keep the original schedule. Set to `0` to compare the two schedules |
 | `QZ_M5_PREFIX` | `1` | NemoChonk: prefix checkpoints and the sequence store. `0` off |
 
 ### Testing and logs

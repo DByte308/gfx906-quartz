@@ -426,11 +426,12 @@ __global__ void ref_dense_activation(float * x, int n, int stride = 0) {
     }
 }
 
-// One FP32 addition per component: shared + latent-up locally, then
-// rank 0 + rank 1 on both cards for every TP reduction.
+// One FP32 addition per component, one row per block. The destination may alias either input.
 template<order::kind O = order::cross_card>
 __global__ void ref_sum(const float * a, const float * b, float * y, int n) {
     static_assert(order::cpu<O>);
+    const int at = blockIdx.x*n;
+    a += at; b += at; y += at;
     for (int i = threadIdx.x; i < n; i += blockDim.x) y[i] = a[i] + b[i];
 }
 
@@ -438,7 +439,17 @@ constexpr int PAGE = 64;
 inline int page_count(int n) { return (n + PAGE-1)/PAGE; }
 
 constexpr int KV_PAGE = PAGE / KV_NC;
-static_assert(PAGE % (32 * KV_NC) == 0);
+static_assert(PAGE % (16 * KV_NC) == 0);
+
+// Where a card leaves the partial heads of row t. The parts whose group of
+// LOCAL_Q heads has this rank's parity stay here, the others go to rank^1.
+struct kv_out {
+    float * part, * peer;
+    static constexpr int groups = KV_NC/2, stride = groups*PART; // per row and side
+    __device__ __forceinline__ float * at(int rank, int t, int group) const {
+        return ((group^rank)&1 ? peer : part) + (size_t(t)*groups + (group>>1))*PART;
+    }
+};
 
 // Scores, masks and radix ties always refer to logical time. Only the
 // final address of a half row uses the local physical page. Index keys
@@ -855,23 +866,27 @@ __global__ void ref_flash_split(ref_kv cache, const float * q, const int32_t * s
 // operand, whichever card computes it. A card with no visible row has
 // the floor as its maximum and gets weight zero.
 struct kv_weights {
-    float a, b, inv;
+    float a, b, m, sum, inv; // the joined maximum and sum, and 1/sum
     template<class Exp>
     __device__ __forceinline__ kv_weights(float ma, float la, float mb, float lb, float floor, Exp exp) {
-        const float m = fmaxf(ma, mb);
+        m = fmaxf(ma, mb);
         a = ma == m ? 1.f : ma > floor ? exp(ma - m) : 0.f;
         b = mb == m ? 1.f : mb > floor ? exp(mb - m) : 0.f;
-        const float sum = a * la + b * lb;
+        sum = a * la + b * lb;
         inv = sum > 0.f ? 1.f / sum : 0.f;
     }
-    __device__ __forceinline__ float operator()(float x, float y) const { return (a * x + b * y) * inv; }
+    __device__ __forceinline__ float operator()(float x, float y) const { return a * x + b * y; }
 };
 
-// Values of the eight heads, then [maximum, sum] of each. No normalization.
-__global__ void ref_heads_merge(const float * zero, const float * one, float * out) {
+// Values of LOCAL_Q heads, then [maximum, sum] of each. Only the last merge
+// normalizes. An earlier one keeps the layout and may write over zero.
+__global__ void ref_heads_merge(const float * zero, const float * one, float * out, bool last) {
     const int h = blockIdx.x, j = h * HD + threadIdx.x, m = LOCAL_Q * HD + 2 * h;
     const kv_weights w(zero[m], zero[m+1], one[m], one[m+1], -1e30f, m5_exp2_f32);
-    out[j] = w(zero[j], one[j]);
+    const float x = w(zero[j], one[j]);
+    __syncthreads();
+    out[j] = last ? x * w.inv : x;
+    if (!last && threadIdx.x < 2) out[m + threadIdx.x] = threadIdx.x ? w.sum : w.m;
 }
 
 // With a split cache, leave the sums unnormalized. Heads of rank c fill

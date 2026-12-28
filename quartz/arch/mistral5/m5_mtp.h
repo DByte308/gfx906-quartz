@@ -152,8 +152,8 @@ inline mtp_round launch_mtp(ref_engine & e, int id, int pos, bool trace, int tes
         e.resident_boundary(true);
         proposed = draws->pick(e, pos+1, true);
     }
-    const unsigned draft_sends = DRAFT_SENDS + ((QZ_NC == 2 && pos + 1 >= 2 * INDEX_K) ? 1u : 0u);
-    const unsigned target_sends = TARGET_SENDS + ((QZ_NC == 2 && pos + 1 >= 2 * INDEX_K) ? unsigned(MQA_LAYERS) : 0u);
+    const unsigned draft_sends = DRAFT_SENDS + (index_split(pos) ? 1u : 0u);
+    const unsigned target_sends = TARGET_SENDS + (index_split(pos) ? unsigned(MQA_LAYERS) : 0u);
     for (int c = 0; c < QZ_NC; ++c) {
         auto & k = e.card[c];
         if (draws) k.on();

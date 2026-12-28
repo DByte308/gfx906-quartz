@@ -31,7 +31,7 @@ int main() {
             if (!strcmp(role, "kv-pages")) entries = count;
             if (strstr(role, "-f16")) planes += count*sizeof(*p);
         });
-        if (entries != (n+63u)/64 || planes != entries*64*(KV_NC == 2 ? (draft ? 6912 : 6144) : draft ? 11520 : 10240)) return 1;
+        if (entries != (n+63u)/64 || planes != entries*64*(MQA_LAYERS+draft)*2*(2*HD/KV_NC+IDX_DIM)) return 1;
     }
     engine_card k;
     k.table = {3,4,0,2};
@@ -91,12 +91,12 @@ int main() {
                                                   > end(b.dsa_own, 0) ||
                                               end(b.dsa_own, size_t(n)*INDEX_K) > end(b.dsa_count, 0) ||
                                               end(b.dsa_count, n) > end(b.kv_part, 0))) ||
-                               end(b.kv_part, size_t(n)*PART) > end(b.kv_inbox, 0) ||
+                               end(b.kv_part, size_t(n)*kv_out::stride) > end(b.kv_inbox, 0) ||
                                // A scan may use everything up to the parts, or up to the inbox.
                                (b.dsa_scores && (end(b.dsa_scores, b.dsa_floats_part) > end(b.kv_part, 0) ||
                                                  end(b.dsa_scores, b.dsa_floats_inbox) > end(b.kv_inbox, 0) ||
                                                  b.dsa_floats_part < b.dsa_floats)) ||
-                               end(b.kv_inbox, size_t(n)*PART) > end(b.final_state, 0))) ||
+                               end(b.kv_inbox, size_t(n)*(KV_NC-1)*PART) > end(b.final_state, 0))) ||
                 bool(b.rollback) != mtp ||
                 (mtp && (end(b.mtp_hidden, 4*D) > end(b.exchange, 0) ||
                          end(b.draft_hidden, D) > end(b.draft_logits, 0) ||

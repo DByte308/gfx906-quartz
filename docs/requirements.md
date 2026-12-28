@@ -28,8 +28,9 @@ commands are in the [README](../README.md), flags and environment variables in
   have peer access: the host-memory link is two cards only, and a pair without P2P
   refuses the start. The start checks each pair and prints a matrix of write
   bandwidth and flag round trip; the exchange is only as fast as the slowest
-  pair. Images (`--mmproj`) and Qwen4 are two cards only. NemoChonk's four-card path is checked on `QZ_VIRT=2` only so far. It has run on a 4x MI50 machine
-  with PCIe P2P on every pair, and emulated on two cards (`QZ_VIRT=2`,
+  pair. Quartz has run on four physical MI50s with P2P on every pair. Only NemoChonk
+  supports images (`--mmproj`) on four cards. Testing for NemoChonk, including its
+  image encoder, has used two GPUs emulating four cards (`QZ_VIRT=2`,
   [configuration](configuration.md#environment)).
 - **P2P is recommended, not required.** With peer access the cards write into
   each other's VRAM. Without it they exchange through pinned host memory, with the
@@ -85,7 +86,8 @@ MTP block's), and one
 workspace that the prefill stages and decode share: 0.54 GB with 2,048-row prefill
 chunks, 1.07 GB with 4,096 (`QZ_M5_CHUNK`). The two cards hold the same
 amounts. K/V rows alternate between the two cards by position and the indexer keys
-are on both: 6,144 bytes per position per card without MTP, 6,912 with it, so
+are on both: 6,144 bytes per position per card without MTP, 6,912 with it (4,096 and 4,608 on
+four cards), so
 5.6 GB at the default 805,888 positions (6.4 GB at 1,048,576 without MTP). The
 token embedding (0.86 GB, Q8_0) is one copy in pinned host RAM for both cards, and the prefix checkpoints take about 0.14 GB per card more. The
 start computes the largest context that fits (the full 1,048,576 positions
@@ -106,7 +108,7 @@ with `--mmproj` on Qwen.
   4-card library into `build/tp4`. A library runs one card count only. rocBLAS serves the
   vision encoders and Qwen4's prefill indexer. These builds use no cmake, no submodule and no llama.cpp tree.
 - `make mtmd` builds `build/mtmd/quartz-mtmd`, an optional CPU image encoder for NemoChonk. It
-  serves when the encoder on the cards cannot take the projector, on four cards, and with
+  serves when the encoder on the cards cannot take the projector or when you set
   `QZ_IMG_CPU=1`. The build fetches one pinned llama.cpp commit into `build/llama.cpp` (or takes
   a checkout of it: `make mtmd LLAMA_CPP=<dir>`) and needs cmake and a C++ compiler, no ROCm.
 - Use `make -j"$(nproc)"` or `make -j"$(nproc)" tp4` to compile source files in
@@ -141,15 +143,15 @@ each tensor's shape and type. Qwen3.8's loader rejects tensors it cannot slice.
   embeddings and features, so it must match the target.
 - Inkling: images keep their size, padded to a multiple of 40 px, and are
   scaled down only above 4096 tokens.
-- NemoChonk: images are encoded on the two cards. The projector (`mmproj-F16.gguf`) stays in 3.3 GB of pinned
+- NemoChonk encodes images on two or four cards. The projector (`mmproj-F16.gguf`) stays in 3.3 GB of pinned
   host RAM and its layers pass one by one through the memory that prompts use, so it takes no
-  VRAM of its own. Measured: 0.5 s for 431 tokens, 1.0 s for 747, 1.4 s for 987, 2.3 s for 1,484, 6.9 s for 3,079; a running answer
-  pauses for that time. With `QZ_IMG_CPU=1` (after `make mtmd`) a CPU process encodes instead:
-  7 s and 14 s for the first two on a 12-core Threadripper 5945WX, without the pause. On the
-  cards an image is scaled down only above 1540 pixels on its longest side, the projector's limit,
-  or when the prompt workspace is too small; on the CPU, above 1,000 tokens. `QZ_IMG_MAX_TOKENS`
-  sets another limit. The chat template takes
-  them in user messages only.
+  VRAM of its own. On two cards, encoding takes 0.5 s for 431 tokens, 1.0 s for 747, 1.4 s for 987,
+  2.3 s for 1,484 and 6.9 s for 3,079. A running answer pauses for that time. With `QZ_IMG_CPU=1`
+  (after `make mtmd`) a CPU process encodes the first two sizes in 7 s and 14 s on a 12-core
+  Threadripper 5945WX without pausing the running answer. On the cards, images keep their size
+  up to 1540 pixels on the longest side when the prompt workspace permits. The CPU default
+  is 1,000 tokens. Use `QZ_IMG_MAX_TOKENS` to set a different limit. The chat template accepts
+  images in user messages only.
 
 ## Licensing
 

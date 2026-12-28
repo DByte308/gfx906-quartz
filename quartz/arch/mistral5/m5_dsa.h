@@ -866,23 +866,45 @@ __global__ void dsa_own_rows(ref_kv cache, const int32_t * ids, int32_t * own, i
     if (!tx) count[t] = total;
 }
 
-// Join both cards' partial heads, always in rank order.
-__global__ void dsa_join(activations * rows, const float * part, const float * inbox, int rank, bool online) {
+// Join the partial heads with those of rank^Hop, always in rank order. Before
+// the last hop a card holds its own group and that of rank^2, and passes the
+// second one on to next, unnormalized. inbox and next hold one part per group.
+template<int Hop>
+__global__ void dsa_join(activations * rows, float * part, const float * inbox, float * next, int rank, bool online) {
+    constexpr bool last = 2*Hop == KV_NC;
+    constexpr int groups = KV_NC/(2*Hop);
     const int t = blockIdx.x, j = threadIdx.x;
-    const float * zero = (rank ? inbox : part) + size_t(t)*PART;
-    const float * one  = (rank ? part : inbox) + size_t(t)*PART;
-    float * out = online ? rows[t].online : rows[t].heads;
-    #pragma unroll 1
-    for (int h = 0; h < LOCAL_Q; ++h) {
-        const int m = LOCAL_Q*HD + 2*h;
-        const kv_weights w(zero[m], zero[m+1], one[m], one[m+1], -INFINITY, ref_vec_exp);
-        out[h*HD+j] = w(zero[h*HD+j], one[h*HD+j]);
+    #pragma unroll
+    for (int q = 0; q < groups; ++q) {
+        const int g = rank^(2*q);
+        float * mine = part + (size_t(t)*kv_out::groups + (g>>1))*PART;
+        const float * in = inbox + (size_t(t)*groups + (last && Hop > 1 ? 0 : g>>1))*PART;
+        const float * zero = rank & Hop ? in : mine, * one = rank & Hop ? mine : in;
+        float * out = last ? (online ? rows[t].online : rows[t].heads) : q ? next + size_t(t)*PART : mine;
+        float top[LOCAL_Q], sum[LOCAL_Q];
+        #pragma unroll 1
+        for (int h = 0; h < LOCAL_Q; ++h) {
+            const int m = LOCAL_Q*HD + 2*h;
+            const kv_weights w(zero[m], zero[m+1], one[m], one[m+1], -INFINITY, ref_vec_exp);
+            const float x = w(zero[h*HD+j], one[h*HD+j]);
+            if constexpr (!last) if (q) QZ_XCK(qz_xck_store(rank, peer_k(rank, 2*Hop), XS_HOP2));
+            out[h*HD+j] = last ? x*w.inv : x;
+            if constexpr (!last) { top[h] = w.m; sum[h] = w.sum; }
+        }
+        if constexpr (!last) {
+            // The maxima and sums are replaced only after every thread has read them.
+            __syncthreads();
+            if (!j) for (int h = 0; h < LOCAL_Q; ++h) {
+                out[LOCAL_Q*HD+2*h] = top[h];
+                out[LOCAL_Q*HD+2*h+1] = sum[h];
+            }
+        }
+    }
+    if constexpr (!last) {
+        __threadfence_system();
+        QZ_XCK(qz_xck_end(rank));
     }
 }
-
-// Where one card leaves its partial heads: its own half here, the other
-// half in the peer's inbox. Offsets are rows of the chunk.
-struct kv_out { float * part, * peer; };
 
 // Sparse MQA attention over a selection, 256 threads, H heads x BK keys per tile.
 // 3 groups per CU with a split cache (at most 84 VGPRs and 21 KB of LDS), otherwise 2.
@@ -1074,7 +1096,7 @@ dsa_attn_sparse(ref_kv cache, activations * __restrict__ rows, const int32_t * _
         #pragma unroll
         for (int mh = 0; mh < WH; ++mh) {
             const int h = pv_h0 + mh, g = h % LOCAL_Q;
-            float * to = (h / LOCAL_Q == cache.rank ? dst.part : dst.peer) + size_t(t)*PART;
+            float * to = dst.at(cache.rank, t, h / LOCAL_Q);
             *(float4 *)(to + g * HD + pv_d0) = make_float4(out[mh][0], out[mh][1], out[mh][2], out[mh][3]);
             if ((tid & 63) == mh * BK) *(float2 *)(to + LOCAL_Q*HD + g*2) = make_float2(hi, v_sum);
         }
@@ -1150,12 +1172,12 @@ __device__ __forceinline__ void dsa_qk_2x1_exact(
 // Phase 3: 4x4 register-tiled PV with wave-uniform sScale/sP and shared unioned sKV (55.3 KB LDS).
 __global__ void __launch_bounds__(512, 1)
 dsa_attn_dense(ref_kv cache, activations * __restrict__ rows, int start, int m, int kv_cap, kv_out dst) {
-    // Keys count this card's own rows. A tile of 32 stays in one page.
+    // Keys count this card's own rows. Each half of a tile stays in one page.
     static_assert(HD == 256 && WAVE == 64 && (LOCAL_Q == 8 || LOCAL_Q == 4));
     static_assert(order::mqa_prefill == order::kind::online_f32 && order::online_keys == 4);
     using u32x4 = unsigned int __attribute__((ext_vector_type(4)));
     constexpr int BM = 32, BK = 32, QSTR = HD + 4, KSTR = HD + 4;
-    static_assert(KV_PAGE % BK == 0);
+    static_assert(KV_PAGE % (BK/2) == 0);
     __shared__ float sQ[BM][QSTR];            // 33280 B
     __shared__ __half sKV[BK][KSTR];          // 16640 B (unioned K then V, 2-bank stride -> 0 conflicts)
     __shared__ float sP[BM][BK + 1];          //  4224 B
@@ -1183,18 +1205,23 @@ dsa_attn_dense(ref_kv cache, activations * __restrict__ rows, int start, int m, 
     const auto rK = m5_buf_rsrc((const void *)cache.key,   uint32_t(size_t(kv_cap) * HD * 2));
     const auto rV = m5_buf_rsrc((const void *)cache.value, uint32_t(size_t(kv_cap) * HD * 2));
 
+    // Byte offset of row 16 of the tile, less 16 rows.
+    auto upper = [&](int base, unsigned pb) {
+        if constexpr (KV_PAGE % BK == 0) return pb;
+        else return base+16 < n_max ? unsigned(cache.row(cache.nth(base+16)) - 16) * 512u : pb;
+    };
     u32x4 pk0, pk1, pv0, pv1;
     auto prefetch_k = [&](int base) {
-        const unsigned pb = unsigned(cache.row(cache.nth(base))) * 512u;
+        const unsigned pb = unsigned(cache.row(cache.nth(base))) * 512u, pb1 = upper(base, pb);
         const unsigned off0 = (base + kv_k0 < n_max)      ? (pb + unsigned(kv_k0 * 512 + kv_c8 * 16)) : 0xffffffffu;
-        const unsigned off1 = (base + kv_k0 + 16 < n_max) ? (pb + unsigned((kv_k0 + 16) * 512 + kv_c8 * 16)) : 0xffffffffu;
+        const unsigned off1 = (base + kv_k0 + 16 < n_max) ? (pb1 + unsigned((kv_k0 + 16) * 512 + kv_c8 * 16)) : 0xffffffffu;
         pk0 = __builtin_amdgcn_raw_buffer_load_b128(rK, off0, 0u, 0);
         pk1 = __builtin_amdgcn_raw_buffer_load_b128(rK, off1, 0u, 0);
     };
     auto prefetch_v = [&](int base) {
-        const unsigned pb = unsigned(cache.row(cache.nth(base))) * 512u;
+        const unsigned pb = unsigned(cache.row(cache.nth(base))) * 512u, pb1 = upper(base, pb);
         const unsigned off0 = (base + kv_k0 < n_max)      ? (pb + unsigned(kv_k0 * 512 + kv_c8 * 16)) : 0xffffffffu;
-        const unsigned off1 = (base + kv_k0 + 16 < n_max) ? (pb + unsigned((kv_k0 + 16) * 512 + kv_c8 * 16)) : 0xffffffffu;
+        const unsigned off1 = (base + kv_k0 + 16 < n_max) ? (pb1 + unsigned((kv_k0 + 16) * 512 + kv_c8 * 16)) : 0xffffffffu;
         pv0 = __builtin_amdgcn_raw_buffer_load_b128(rV, off0, 0u, 0);
         pv1 = __builtin_amdgcn_raw_buffer_load_b128(rV, off1, 0u, 0);
     };
@@ -1289,13 +1316,13 @@ dsa_attn_dense(ref_kv cache, activations * __restrict__ rows, int start, int m, 
     }
 
     if constexpr (KV_NC > 1) {
-        float * to = (h/LOCAL_Q == cache.rank ? dst.part : dst.peer) + size_t(t0)*PART;
+        float * to = dst.at(cache.rank, t0, h/LOCAL_Q);
         const int g = h%LOCAL_Q, qr = tid >> 2;
         if (tid < BM * 4 && (tid & 3) == 0 && t0 + qr < m)
-            *(float2 *)(to + qr*PART + LOCAL_Q*HD + 2*g) = make_float2(hi, sum);
+            *(float2 *)(to + qr*kv_out::stride + LOCAL_Q*HD + 2*g) = make_float2(hi, sum);
         #pragma unroll
         for (int mq = 0; mq < 4; ++mq) if (t0 + pv_m0 + mq < m)
-            *(float4 *)(to + (pv_m0 + mq)*PART + g*HD + pv_d0) = make_float4(out[mq][0], out[mq][1], out[mq][2], out[mq][3]);
+            *(float4 *)(to + (pv_m0 + mq)*kv_out::stride + g*HD + pv_d0) = make_float4(out[mq][0], out[mq][1], out[mq][2], out[mq][3]);
         __threadfence_system();
         return;
     }
@@ -1361,20 +1388,23 @@ static void dsa_cache(engine_card & k, const ref_layer & l, int start, int m, fl
     }
 }
 
-// P2P swap of selected top-2048 key IDs for TP2-split prefill indexing.
-__global__ void dsa_push_ids(const int32_t * __restrict__ src, int32_t * __restrict__ dst, int rows) {
+// P2P push of selected top-2048 key IDs for split prefill indexing.
+__global__ void dsa_push_ids(const int32_t * __restrict__ src, int32_t * __restrict__ dst, int rows,
+                             [[maybe_unused]] int rank, [[maybe_unused]] int hop) {
     const int t = blockIdx.x;
     if (t >= rows) return;
     static_assert(INDEX_K % 4 == 0);
     for (int j = 4*threadIdx.x; j < INDEX_K; j += 4*blockDim.x) {
         int4 v;
         __builtin_memcpy(&v, src + size_t(t)*INDEX_K + j, sizeof(v));
+        QZ_XCK(qz_xck_store(rank, peer_k(rank, hop), hop == 1 ? XS_PUSH : XS_HOP2));
         __builtin_memcpy(dst + size_t(t)*INDEX_K + j, &v, sizeof(v));
     }
     __threadfence_system();
+    QZ_XCK(qz_xck_end(rank));
 }
 
-// Minimum prefix length where TP2-splitting prefill indexing beats the P2P ID swap.
+// Minimum prefix length where splitting prefill indexing between the cards beats the P2P ID swap.
 constexpr int P1_SPLIT_MIN = 8192;
 
 // Each tile ends at its own visible prefix. No score for padding or a
@@ -1427,7 +1457,7 @@ static void dsa_attend(engine_card & k, ref_kv cache, int first, int start, int 
     auto * b = k.rows + first;
     // A physical row can be well above the visible logical prefix.
     const int capacity = int(k.table.size()) * KV_PAGE;
-    const kv_out dst{k.kv_part + size_t(first)*PART, peer + size_t(first)*PART};
+    const kv_out dst{k.kv_part + size_t(first)*kv_out::stride, peer + size_t(first)*kv_out::stride};
     if (start < INDEX_K) {
         dsa_attn_dense<<<dim3((m + 31) / 32, MQ), 512>>>(cache, b, start, m, capacity, dst);
         return;
@@ -1466,5 +1496,5 @@ static void dsa_reference(engine_card & k, ref_kv cache, int first, int start, i
         }
     }
     ref_online<<<dim3(MQ, m), 128>>>(cache, b, sparse ? k.dsa_ids : nullptr, start, check ? b->online : b->heads,
-                                    k.kv_part + size_t(first)*PART, peer + size_t(first)*PART);
+                                    kv_out{k.kv_part + size_t(first)*kv_out::stride, peer + size_t(first)*kv_out::stride});
 }

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""The image encoder of the two cards against an independent FP32 forward in numpy.
+"""The image encoder against an independent FP32 forward in numpy.
 
     vision.py PROJECTOR IMAGE... [--tool build/m5_vision]
+    QZ_TP=4 QZ_VIRT=2 vision.py PROJECTOR IMAGE... --tool build/m5_vision4
 
 Build the tool first (command in vision.cpp). Images are resized here to sides that are
 multiples of 28, so that the encoder has nothing left to resize. Rounding the activations to

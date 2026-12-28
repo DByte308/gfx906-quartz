@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""The image encoder borrows the prompt workspace of both cards. Text that an encode
+"""The image encoder borrows each card's prompt workspace. Text that an encode
 interrupts, in a prompt or in an answer, and text continued from the cache after one must
 come out token for token as without it.
 
     flock /tmp/quartz-gpu.lock python3 tests/mistral5/image_pause.py MODEL --save FILE [--lib LIB]
     flock /tmp/quartz-gpu.lock python3 tests/mistral5/image_pause.py MODEL --against FILE --mmproj MMPROJ IMAGE...
 
-The first run has no images, and any earlier library will do. Both MI50s must be idle.
+Use the same card count for both runs. The first run has no images. All GPUs must be idle.
 Each takes under a minute with the load.
 """
 import argparse

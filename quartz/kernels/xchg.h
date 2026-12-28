@@ -73,15 +73,20 @@ template <class XA> __device__ __forceinline__ float * qz_xhop1_px(const XA & A)
     if constexpr (XA::NC == 2) return A.xin_px[0];
     else return (A.tp_card & 1) ? A.xin_px[2] : A.xin_px[0];
 }
+// Publish one peer flag after the caller has issued its system fence.
+__device__ __forceinline__ void qz_xflag_release(int card, int k, unsigned int * f, unsigned int tok, int b) {
+    QZ_XCK(qz_xck_end(card));
+    QZ_XCK(qz_xck_store(card, k, XS_FLAGK));
+    __hip_atomic_store(f + b, tok, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    QZ_XCK(qz_xck_end(card));
+}
+
 // flag b in peer k only
 template <class XA> __device__ __forceinline__ void qz_xflag_k(const XA & A, unsigned int tok, int k, int b) {
     static_assert(XA::NC == 4, "one-peer flags are for the two-hop exchange");
     __threadfence_system();
     unsigned int * f = k == 1 ? A.xflag_px[0] : k == 2 ? A.xflag_px[1] : A.xflag_px[2];
-    QZ_XCK(qz_xck_end(qz_xcard(A)));
-    QZ_XCK(qz_xck_store(qz_xcard(A), k, XS_FLAGK));
-    __hip_atomic_store(f + b, tok, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
-    QZ_XCK(qz_xck_end(qz_xcard(A)));
+    qz_xflag_release(qz_xcard(A), k, f, tok, b);
 }
 
 // block 0's flag, the whole-card exchange: set it, or wait in one thread for the

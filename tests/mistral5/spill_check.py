@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Compile Mistral5 device kernels to gfx906 assembly and check VGPR/scratch/spill limits.
 
-CPU-only (no GPU required). Compares the kernel set and every listed kernel against
+CPU-only (no GPU required). Checks selected TP4 kernels for scratch use and compares TP2 against
 tests/mistral5/spill_baseline.json and exits non-zero if the set differs or any kernel exceeds
 its recorded VGPR, scratch bytes, spill store, or spill reload baseline.
 
@@ -31,7 +31,7 @@ def demangle(sym: str) -> str:
         return sym
 
 
-def compile_asm(asm_path: str) -> None:
+def compile_asm(asm_path: str, cards: int) -> None:
     cmd = [
         "hipcc",
         "-O2",
@@ -39,6 +39,7 @@ def compile_asm(asm_path: str) -> None:
         "--cuda-device-only",
         "-std=c++17",
         "--offload-arch=gfx906",
+        f"-DQZ_NC={cards}",
         "-fno-strict-aliasing",
         "-I", os.path.join(ROOT, "quartz"),
         "-I", os.path.join(ROOT, "third_party", "llama-unicode"),
@@ -108,6 +109,21 @@ def print_table(kernels: dict) -> None:
         )
 
 
+def check_tp4(kernels: dict) -> list:
+    # The TP2 baseline cannot see the K=192 projection or TP4 register pressure.
+    failures = []
+    for name in ("m5::latent_up_192", "m5::m5_cycle", "m5::m5_draft", "void m5::m5_verify<2>"):
+        matches = [k for k in kernels.values() if k["name"].split("(")[0] == name]
+        if len(matches) != 1:
+            failures.append(f"TP4: expected one {name}, found {len(matches)}")
+            continue
+        k = matches[0]
+        print(f"TP4 {name}: vgpr={k['vgpr']} scratch={k['scratch']} spills={k['spills']} reloads={k['reloads']}")
+        if k["scratch"] or k["spills"] or k["reloads"]:
+            failures.append(f"TP4: {name} must remain scratch-free")
+    return failures
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--update", action="store_true", help="Write current counts to spill_baseline.json")
@@ -116,13 +132,15 @@ def main() -> int:
 
     with tempfile.TemporaryDirectory(prefix="m5_spill_") as tmp:
         asm_path = os.path.join(tmp, "m5_model.s")
-        compile_asm(asm_path)
+        compile_asm(asm_path, 2)
         kernels = parse_asm(asm_path)
-        warm = check_warm_code(asm_path)
+        errors = check_warm_code(asm_path)
+        compile_asm(asm_path, 4)
+        errors.extend(check_tp4(parse_asm(asm_path)))
 
     print_table(kernels)
-    if warm:
-        print("\nFAIL:\n" + "\n".join(warm), file=sys.stderr)
+    if errors:
+        print("\nFAIL:\n" + "\n".join(errors), file=sys.stderr)
         return 1
 
     if args.update:
@@ -167,7 +185,7 @@ def main() -> int:
             print(line, file=sys.stderr)
         return 1
 
-    print(f"\nPASS: all {len(kernels)} kernels within VGPR/scratch/spill limits.")
+    print(f"\nPASS: all {len(kernels)} TP2 kernels within VGPR/scratch/spill limits.")
     return 0
 
 

@@ -118,7 +118,7 @@ static int context_fit(const card_plan * plans, int limit) {
 // Leave room for other uses by default. An explicit context can
 // still use the full fit of the more constrained card.
 static int default_context(const card_plan & p, int fit) {
-    return std::min(KV_NC > 1 ? (p.mtp ? 805888 : 1048576) : p.mtp ? 499712 : 640000, fit);
+    return std::min(QZ_NC == 2 && p.mtp ? 805888 : 1048576, fit);
 }
 
 // The larger chunk prefills faster but takes VRAM from the context, so

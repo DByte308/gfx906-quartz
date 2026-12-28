@@ -1907,7 +1907,7 @@ class Handler(BaseHTTPRequestHandler):
         if max_new is None:
             max_new = req_int(req, "max_tokens")
         if max_new is None:
-            max_new = 4096 if chat else 16
+            max_new = getattr(self.args, "default_max_tokens", 4096) if chat else 16
         room = self.eng.max_ctx - len(prompt)
         if room < 1:
             return self._err(400, "prompt of %d tokens exceeds the engine context %d" % (len(prompt), self.eng.max_ctx))
@@ -2307,7 +2307,7 @@ def main():
     ap.add_argument("--top-p", type=float, default=None,
                     help="default top-p; Inkling: 1.0, anything else: 0.95")
     ap.add_argument("--min-p", type=float, default=0.0, help="default min-p")
-    ap.add_argument("--mmproj", default=None, help="vision projector GGUF (Qwen: qwen3vl_merger, Inkling: inkling2v, NemoChonk: pixtral): image input in chat")
+    ap.add_argument("--mmproj", default=None, help="vision projector GGUF (Qwen: qwen3vl_merger, Inkling: inkling2v, NemoChonk: pixtral). Only NemoChonk supports images with --tp 4")
     ap.add_argument("--drafter", default=None, help="draft GGUF (Qwen3.8: DSpine, Inkling: DSpark, Qwen4: experimental DFlash2)")
     ap.add_argument("--check-drafter", action="store_true", help="validate the Qwen4 DFlash2 GGUF and exit before GPU setup")
     ap.add_argument("--dspine", dest="drafter", help=argparse.SUPPRESS)   # the old name, kept for scripts
@@ -2316,11 +2316,15 @@ def main():
     ap.add_argument("--reasoning-effort", default="medium", choices=["max", "xhigh", "high", "medium", "low", "none", "template"],
                     help="default chat-template reasoning_effort when omitted (none means low for Mistral, "
                          "thinking off otherwise, template uses the model default)")
+    ap.add_argument("--default-max-tokens", type=int, default=4096,
+                    help="default chat max_tokens when omitted or null (default: 4096)")
     ap.add_argument("--thinking-budget", "--reasoning-budget", dest="thinking_budget", type=int, default=-1,
                     help="default max thinking tokens before forced close (-1: unlimited)")
     args = ap.parse_args()
     if args.max_ctx is not None and args.max_ctx < 1024:
         ap.error("--max-ctx must be at least 1024")
+    if args.default_max_tokens < 1:
+        ap.error("--default-max-tokens must be at least 1")
     if args.thinking_budget < -1:
         ap.error("--thinking-budget must be -1 or more")
     Handler.key = api_key()                  # read before the model load: a key file that is unreadable fails here, not minutes later
@@ -2339,8 +2343,6 @@ def main():
         check.argtypes = [ctypes.c_char_p, ctypes.c_char_p]
         check.restype = ctypes.c_int
         sys.exit(0 if check(os.fsencode(args.model), os.fsencode(args.drafter)) == 0 else 1)
-    if args.tp != 2 and args.mmproj:
-        ap.error("--mmproj is two cards only (the vision encoders split in two)")
     os.environ["QZ_TP"] = str(args.tp)           # read by the engine's device selection
     if args.reasoning_effort == "template":
         args.reasoning_effort = None

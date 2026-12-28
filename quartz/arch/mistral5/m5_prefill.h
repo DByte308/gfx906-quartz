@@ -73,7 +73,7 @@ finish_sum_3072(activations * __restrict__ rows, exchange_row * x, incoming in, 
     // Keep tail waves participating in every barrier. Their descriptors
     // have zero range, so they neither read nor write the first row.
     const int row = valid ? t : 0, bytes = valid ? D * 4 : 0;
-    const auto part = m5_buf_rsrc(Shortcut ? nullptr : x[row].part, bytes);
+    const auto part = m5_buf_rsrc(Shortcut ? nullptr : (const float *)x + size_t(row)*in.local_stride, bytes);
     const auto peer = m5_buf_rsrc(Shortcut ? nullptr : in.data + size_t(row) * in.stride, bytes);
     const auto streams = m5_buf_rsrc(rows[row].streams, HC * bytes);
     const auto out = m5_buf_rsrc(Shortcut ? rows[row].routed : rows[row].xn, bytes);
@@ -283,6 +283,8 @@ struct prefill_chunk {
     int moe_layers = 0;
     double core_ms = 0;
     const prefill_mode dsa = mode_of("QZ_M5_DSA_MODE");
+    const bool overlap = m >= SMALL_CHUNK && fused && !stages && e.tap_dir.empty()
+                      && qz_env_int("QZ_M5_PREFILL_OVERLAP", 1);
     bool packed_xn = false, packed_latent = false, packed_gdp = false;
     double dense_ms = 0, gdp_ms = 0, dsa_ms = 0;
     struct cancelled {};
@@ -315,7 +317,7 @@ struct prefill_chunk {
     }
 
     bool can_peer_push(int width) const {
-        return QZ_NC == 2 && qz_link != QZ_LINK_HOST && m > 64 && m * width > SMALL_SUM
+        return qz_link != QZ_LINK_HOST && m > 64 && m * width > SMALL_SUM
             && fused && !panels[0].check && !trace_moe;
     }
 
@@ -323,16 +325,19 @@ struct prefill_chunk {
         if (stages) e.sync();
         const auto begin = stages ? clock::now() : clock::time_point{};
         incoming in[QZ_NC];
-        if (already_pushed) {
-            for (int c = 0; c < QZ_NC; ++c) in[c] = {e.card[c].exchange->update, XLD};
-            e.link.barrier(e.link.delivered);
-        } else {
-            e.link.send(m, width, in);
-        }
+        e.link.send(m, width, in, 0, already_pushed);
         if (stages) {
             e.sync();
             send_ms += std::chrono::duration<double, std::milli>(clock::now()-begin).count();
         }
+        finish(i, ffn, width, in);
+        if (stages) {
+            e.sync();
+            exchange_ms += std::chrono::duration<double, std::milli>(clock::now()-begin).count();
+        }
+    }
+
+    void finish(int i, bool ffn, int width, const incoming (&in)[QZ_NC]) {
         const bool do_pack = fused && !panels[0].check;
         const bool pack_lat = do_pack && width == LATENT;
         const auto & h = e.hp.layers[i];
@@ -373,14 +378,40 @@ struct prefill_chunk {
         }
         packed_latent = pack_lat;
         packed_xn = pack_xn;
-        if (stages) {
-            e.sync();
-            exchange_ms += std::chrono::duration<double, std::milli>(clock::now()-begin).count();
-        }
     }
 
-    void write(int i, bool ffn, bool already_pushed = false) {
-        reduce(i, ffn, D, already_pushed);
+    // Both mixer out and FFN down produce a D-wide partial. Only the
+    // latter adds a routed branch, before either card sends its rows.
+    void output(int i, bool ffn) {
+        const bool moe = ffn && e.hp.layers[i].n_ff_exp;
+        auto matrix = [&](int c) {
+            const auto & l = e.card[c].layers[i];
+            return ffn ? l.down : l.out;
+        };
+        const bool tiled = m > 64 && matrix(0).cols % 128 == 0 && !panels[0].check;
+        if (overlap && tiled) {
+            incoming in[QZ_NC];
+            e.link.pipeline(m, in, [&](int c, hipStream_t stream, int first, int count, float * dst) {
+                auto & p = panels[c];
+                if (moe) p.project_tiles<true>(matrix(c), dst, D, first, count, stream, p.k.rows[first].latent_part);
+                else p.project_tiles<false>(matrix(c), dst, D, first, count, stream);
+            });
+            finish(i, ffn, D, in);
+            return;
+        }
+        const bool push = tiled && can_peer_push(D);
+        if (push) e.link.barrier(e.link.available);
+        dense([&](dense_panel & p, int c) {
+            float * peer = push ? e.link.landing(c^1).data : nullptr;
+            if (moe && tiled)
+                p.project_tiles<true>(matrix(c), p.k.exchange->part, XLD, 0, m, nullptr, p.k.rows->latent_part, peer);
+            else {
+                p.project(i, ffn ? "ffn_down" : "out", matrix(c), p.k.exchange->part, XLD, 0, peer);
+                if (moe) moe_join<<<m, 256>>>(p.k.rows, p.k.exchange);
+            }
+        });
+        if (tap && !ffn && e.hp.layers[i].recurrent()) e.mixer_taps(0, i, start + m-1);
+        reduce(i, ffn, D, push);
         if (!fused) for (auto & k : e.card) {
             k.on();
             const auto & hc = ffn ? k.layers[i].ffn : k.layers[i].attn;
@@ -486,7 +517,7 @@ struct prefill_chunk {
             dsa_cache(k, k.layers[i], start, m, e.hp.ln_eps, dsa);
         }
         const bool batch_sparse = (dsa == prefill_mode::fast && !dsa_tap && !tap);
-        const bool split_sparse = (QZ_NC == 2 && batch_sparse && qz_link != QZ_LINK_HOST);
+        const bool split_sparse = batch_sparse && qz_link != QZ_LINK_HOST;
         // The inbox overlays other stages of the peer. Hold the first push
         // until it is idle, and join after both cards have delivered.
         // The fast path swaps once per chunk, diagnostics once per tile.
@@ -500,38 +531,55 @@ struct prefill_chunk {
         auto join = [&](int first, int n, bool online = false) {
             if (KV_NC == 1) return;
             e.link.barrier(e.link.delivered);
+            // The second hop lands behind the chunk's first one.
+            const size_t row = size_t(first)*kv_out::stride, second = size_t(m)*kv_out::stride + size_t(first)*PART;
+            if (KV_NC == 4) e.link.barrier(e.link.available, 2);
             for (auto & k : e.card) {
                 k.on();
                 const float * in = qz_link == QZ_LINK_HOST ? (const float *)(e.link.inbox[k.rank]+1) : k.kv_inbox;
-                dsa_join<<<n, HD>>>(k.rows+first, k.kv_part + size_t(first)*PART, in + size_t(first)*PART, k.rank, online);
+                float * next = KV_NC == 4 ? e.card[k.rank^2].kv_inbox + second : nullptr;
+                dsa_join<1><<<n, HD>>>(k.rows+first, k.kv_part + row, in + row, next, k.rank, online);
+            }
+            if constexpr (KV_NC == 4) {
+                e.link.barrier(e.link.delivered, 2);
+                for (auto & k : e.card) {
+                    k.on();
+                    dsa_join<2><<<n, HD>>>(k.rows+first, k.kv_part + row, k.kv_inbox + second, nullptr, k.rank, online);
+                }
             }
         };
         if (whole) open();
         for (int first = 0; first < m;) {
             if (aborted) throw cancelled{};
             const int n = dsa_tile(start+first, m-first, batch_sparse, split_sparse);
-            if constexpr (QZ_NC == 2) {
-                if (split_sparse && start+first >= P1_SPLIT_MIN && n >= 2) {
-                    const int n0 = n >= 64 ? ((n/2 + 31) & ~31) : (n/2), n1 = n - n0;
-                    // Parts of earlier tiles wait for the chunk's join. The first tile has none.
-                    const size_t floats = first ? e.card[0].dsa_floats_part : e.card[0].dsa_floats_inbox;
-                    e.card[0].on();
-                    dsa_index_slice(e.card[0], e.card[0].layers[i].cache, first, start+first, 0, n0, floats, true);
-                    e.card[1].on();
-                    dsa_index_slice(e.card[1], e.card[1].layers[i].cache, first, start+first, n0, n1, floats, true);
-                    e.link.barrier(e.link.available);
-                    e.card[0].on();
-                    dsa_push_ids<<<n0, 256>>>(e.card[0].dsa_ids, e.card[1].dsa_ids, n0);
-                    e.card[1].on();
-                    dsa_push_ids<<<n1, 256>>>(e.card[1].dsa_ids + size_t(n0)*INDEX_K, e.card[0].dsa_ids + size_t(n0)*INDEX_K, n1);
-                    e.link.barrier(e.link.delivered);
-                    for (auto & k : e.card) {
-                        k.on();
-                        dsa_attend(k, k.layers[i].cache, first, start+first, n, peer(k));
-                    }
-                    first += n;
-                    continue;
+            if (split_sparse && start+first >= P1_SPLIT_MIN && n >= QZ_NC) {
+                // Each card selects for its share of the rows, then sends all it has to one peer per hop.
+                auto cut = [&](int c) {
+                    return c == QZ_NC ? n : n >= 32*QZ_NC ? (n*c/QZ_NC + 31) & ~31 : n*c/QZ_NC;
+                };
+                // Parts of earlier tiles wait for the chunk's join. The first tile has none.
+                const size_t floats = first ? e.card[0].dsa_floats_part : e.card[0].dsa_floats_inbox;
+                for (int c = 0; c < QZ_NC; ++c) {
+                    auto & k = e.card[c];
+                    k.on();
+                    dsa_index_slice(k, k.layers[i].cache, first, start+first, cut(c), cut(c+1)-cut(c), floats, true);
                 }
+                for (int hop = 1; hop < QZ_NC; hop *= 2) {
+                    e.link.barrier(e.link.available, hop);
+                    for (int c = 0; c < QZ_NC; ++c) {
+                        const int lo = c & ~(hop-1), at = cut(lo), rows = cut(lo+hop)-at;
+                        e.card[c].on();
+                        dsa_push_ids<<<rows, 256>>>(e.card[c].dsa_ids + size_t(at)*INDEX_K,
+                                                    e.card[c^hop].dsa_ids + size_t(at)*INDEX_K, rows, c, hop);
+                    }
+                    e.link.barrier(e.link.delivered, hop);
+                }
+                for (auto & k : e.card) {
+                    k.on();
+                    dsa_attend(k, k.layers[i].cache, first, start+first, n, peer(k));
+                }
+                first += n;
+                continue;
             }
             if (dsa != prefill_mode::r1) {
                 if (!whole) open();
@@ -649,21 +697,13 @@ struct prefill_chunk {
         }
         const bool have_out_pack = gdp && packed_gdp;
         packed_gdp = false;
-        const bool push_out = can_peer_push(D);
         if (!have_out_pack) {
             dense([&](dense_panel & p, int) {
                 const auto & l = p.k.layers[i];
                 p.pack(gdp ? p.k.rows->output : p.k.rows->heads, l.out.cols);
             });
         }
-        if (push_out) e.link.barrier(e.link.available);
-        dense([&](dense_panel & p, int c) {
-            const auto & l = p.k.layers[i];
-            float * peer_dst = push_out ? e.card[c ^ 1].exchange->update : nullptr;
-            p.project(i, "out", l.out, p.k.exchange->part, XLD, 0, peer_dst);
-        });
-        if (tap && gdp) e.mixer_taps(0, i, start + m-1);
-        write(i, false, push_out);
+        output(i, false);
     }
 
     // The exchange still belongs to reduce(). Only local producers and
@@ -748,7 +788,7 @@ struct prefill_chunk {
                     for (int c = 0; c < QZ_NC; ++c) {
                         auto & k = e.card[c];
                         k.on();
-                        moe_weighted<<<m, 192>>>(k.rows, k.exchange, e.card[c ^ 1].exchange->update);
+                        moe_weighted<<<m, 192>>>(k.rows, k.exchange, e.link.landing(c^1).data);
                     }
                 }
             } else {
@@ -787,24 +827,12 @@ struct prefill_chunk {
             p.project(i, "ffn_up", l.up, b->ff);
             if (p.check) ref_dense_activation<<<dim3(1,m), 256>>>(b->ff, l.up.rows, LD);
         });
-        const bool push_dn = can_peer_push(D) && (e.card[0].layers[i].down.cols % 128 == 0);
         dense([&](dense_panel & p, int) {
             const auto & l = p.k.layers[i];
             if (!p.check) p.pack_act(p.k.rows->ff, l.down.cols);
             else p.pack(p.k.rows->ff, l.down.cols);
         });
-        if (push_dn) e.link.barrier(e.link.available);
-        dense([&](dense_panel & p, int c) {
-            const auto & l = p.k.layers[i];
-            float * peer_dst = push_dn ? e.card[c ^ 1].exchange->update : nullptr;
-            if (moe && !p.check && m > 64 && l.down.cols % 128 == 0) {
-                p.project_add(l.down, p.k.exchange->part, XLD, p.k.rows->latent_part, LD, peer_dst);
-            } else {
-                p.project(i, "ffn_down", l.down, p.k.exchange->part, XLD, 0, peer_dst);
-                if (moe) moe_join<<<m, 256>>>(p.k.rows, p.k.exchange);
-            }
-        });
-        write(i, true, push_dn);
+        output(i, true);
         if (moe) moe_compare(moe_stage::output, !fast);
     }
 

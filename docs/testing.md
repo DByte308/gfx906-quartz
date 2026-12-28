@@ -94,16 +94,25 @@ from the fastest check:
 
 - `python3 tests/mistral5/spill_check.py` compiles the kernels (no GPU) and fails when one
   uses more registers or spills more than `spill_baseline.json` records, or when a kernel
-  is missing or new. After an intended change run it with `--update` and read the diff of
-  the baseline: `--update` accepts every new number.
+  is missing or new in TP2. It also checks that the TP4 latent projection, decode cycle,
+  draft and verifier use no scratch.
+  After an intended change, review the baseline diff carefully. `--update` accepts all
+  current TP2 counts.
 - `tests/mistral5/workspace.cpp` checks the memory layout on the host. The build command is
   at the top of the file.
+- `tests/mistral5/prefill_overlap.cpp` compares the two prefill schedules on the same
+  MTP model, byte for byte, including logits, recurrent state, history, KV, index keys
+  and the NextN hidden row. Run it for TP2 with both links and for TP4 with P2P.
+  Build and run commands are at the top of the file.
 - `python3 tests/mistral5/images.py MODEL` checks the image path without a projector: a
   stand-in encoder returns token embeddings, so an image prompt must give the tokens of the
   same text prompt. It also covers cache reuse and an encoder that dies.
 - `python3 tests/mistral5/vision.py PROJECTOR IMAGE...` compares the encoder on the cards with
-  an FP32 forward in numpy, at 560 pixels or up to `--edge 1540`. It needs `build/m5_vision` (command at the top of `vision.cpp`), not
-  the model.
+  an FP32 forward in NumPy, at 560 pixels or up to `--edge 1540`. Build `build/m5_vision`
+  as shown in `vision.cpp`. For TP4, add `-DQZ_NC=4`, name the tool `build/m5_vision4`
+  and pass `--tool build/m5_vision4`. Set `QZ_TP=4` and, on two GPUs, `QZ_VIRT=2`.
+  The tool uses the 2,048-row prefill workspace by default. A 1540 × 1540 image should
+  produce 3,079 rows, identical to a run with `M5_VISION_MB=1050` at the same card count.
 - `python3 tests/mistral5/image_pause.py MODEL --save FILE` records a few answers without images;
   `MODEL --against FILE --mmproj PROJECTOR IMAGE...` repeats them with images encoded in the
   middle of an answer and of a long prompt. The tokens must be the same.

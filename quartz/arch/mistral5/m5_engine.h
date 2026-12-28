@@ -96,11 +96,8 @@ struct alignas(16) activations {
 static_assert(LOCAL_EXP >= LATENT && LOCAL_Q * HD * sizeof(float) >= (2 * HD + IDX_DIM) * sizeof(__half));
 
 struct exchange_row {
-    float part[D], update[D];
-#if QZ_NC == 4
-    // Large prefill/R1 pushes, indexed by relative sender as in xchg.h.
-    float inbox[QZ_NC-1][D];
-#endif
+    // Hop h of a large prefill/R1 sum lands in update+(h-1)*D. The total replaces the first.
+    float part[D], update[QZ_NC/2*D];
 };
 struct head_result { ref_choice local, merged; };
 
@@ -331,7 +328,7 @@ struct engine_card : buffers {
     void decode_project(q8_matrix w, float * y);
     void mixer(int i, int pos, const hparams & hp);
     void mqa(const ref_layer & l, int pos, float eps);
-    float * parts() const;  // R1: [rank of the heads][PART], then the peer's part
+    float * parts() const;  // R1: [group of heads][PART], then this card's group from [rank]
     void gdp(const ref_layer & l, const hparams & hp);
     void dense(const ref_layer & l, float eps);
     void experts(int i, const hparams & hp);

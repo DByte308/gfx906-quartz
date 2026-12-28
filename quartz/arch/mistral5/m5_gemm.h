@@ -1,6 +1,6 @@
 // Dense prefill panels. Included inside namespace m5 after the R1 kernels.
 // Use the shared tiles and Qwen4's coalesced FP32 epilogue unmodified.
-// All projection destinations are local. The TP exchange pushes from here.
+// Output tiles either push to the peer in the epilogue or feed a contiguous copy.
 #pragma once
 #pragma clang fp contract(off)
 #include "kernels/dev.h"
@@ -927,7 +927,8 @@ __global__ void latent_up_192(q8_matrix w, const int8_t * q, const float * scale
     const int row = blockIdx.x*blockDim.x+threadIdx.x, first = blockIdx.y*4;
     if (row >= w.rows) return;
     float sum[4] = {};
-    #pragma unroll
+    // Keep two scale groups live. Fully unrolling all six spills to scratch on gfx906.
+    #pragma unroll 2
     for (int g = 0; g < LOCAL_LATENT/32; ++g) {
         const int b = row*(LOCAL_LATENT/32)+g;
         qz_v4u weights[2];
@@ -999,6 +1000,23 @@ struct dense_panel {
         return k.gemm_checks + checks.size() - 1;
     }
 
+    // A row slice starts on a 128-row tile. Advance the first K block
+    // only: subsequent blocks retain the full packed panel's pitch mp.
+    template<bool Add>
+    void project_tiles(q8_matrix w, float * dst, int ldc, int first, int count, hipStream_t stream,
+                       const float * add = nullptr, float * peer = nullptr) {
+        const dim3 grid((w.rows+63)/64, (count+PF_MT-1)/PF_MT);
+        const auto * a = q + first*128;
+        const auto * s = scales + first*4;
+        const auto * weight = (const char *)w.values;
+        if (peer)
+            m5_gemm_128x64<4, Add, true><<<grid,256,0,stream>>>(
+                a, s, mp, weight, w.scales, w.cols, dst, ldc, count, w.rows, add, LD, peer);
+        else
+            m5_gemm_128x64<4, Add><<<grid,256,0,stream>>>(
+                a, s, mp, weight, w.scales, w.cols, dst, ldc, count, w.rows, add, LD);
+    }
+
     void project(int layer, const char * name, q8_matrix w, float * dst, int ldc = LD, int offset = 0, float * peer_dst = nullptr) {
         const int n = w.rows, cols = w.cols;
         const auto * weight = (const char *) w.values;
@@ -1009,13 +1027,7 @@ struct dense_panel {
         else
 #endif
         if (m > 64 && n >= 64 && cols % 128 == 0) {
-            if (peer_dst) {
-                m5_gemm_128x64<4, false, true><<<dim3((n + 63) / 64, nt), 256>>>(
-                    q, scales, mp, weight, w.scales, cols, dst, ldc, m, n, nullptr, 0, peer_dst);
-            } else {
-                m5_gemm_128x64<4, false, false><<<dim3((n + 63) / 64, nt), 256>>>(
-                    q, scales, mp, weight, w.scales, cols, dst, ldc, m, n);
-            }
+            project_tiles<false>(w, dst, ldc, 0, m, nullptr, nullptr, peer_dst);
         } else {
             p4_gemm_launch op{m, nullptr, q, scales, mp, weight, w.scales, cols, cols, dst, ldc, n, 0, nullptr};
             if (m <= 8 && cols % 256)
@@ -1031,19 +1043,6 @@ struct dense_panel {
         if (check)
             ref_matvec<order::dense, true><<<dim3((n + 31) / 32, m), 256>>>(
                 w, &k.rows->input, dst, sizeof(activations), ldc, record(layer, name, n, offset));
-    }
-
-    void project_add(q8_matrix w, float * dst, int ldc,
-                     const float * add_src, int add_ld, float * peer_dst = nullptr) {
-        const int n = w.rows, cols = w.cols;
-        const int nt = mp / PF_MT;
-        if (peer_dst) {
-            m5_gemm_128x64<4, true, true><<<dim3((n + 63) / 64, nt), 256>>>(
-                q, scales, mp, (const char *)w.values, w.scales, cols, dst, ldc, m, n, add_src, add_ld, peer_dst);
-        } else {
-            m5_gemm_128x64<4, true, false><<<dim3((n + 63) / 64, nt), 256>>>(
-                q, scales, mp, (const char *)w.values, w.scales, cols, dst, ldc, m, n, add_src, add_ld);
-        }
     }
 
     struct multi_spec { const char * name; q8_matrix w; float * dst; int ldc; };
