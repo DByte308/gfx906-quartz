@@ -102,6 +102,11 @@ class CutLib(FakeLib):
         self.calls[-1]["keep"] = keep
         return rid
 
+    def qz_submit_schema(self, ctx, req_ptr, schema, flags, keep):
+        rid = self.qz_submit_with_cut(ctx, req_ptr, keep) if keep else self.qz_submit(ctx, req_ptr)
+        self.calls[-1]["schema"] = (schema, flags)
+        return rid
+
     def qz_wait(self, ctx, rid, st_ptr):
         rc = super().qz_wait(ctx, rid, st_ptr)
         call = self.calls[-1]
@@ -398,6 +403,33 @@ def main():
                                   special=eng.dialect.output_specials(False, None))
         check("disconnect at the cap skips both checkpoint and continuation",
               fin == "stop" and len(eng.L.calls) == 1 and eng.L.calls[0].get("keep") == 0)
+
+        # A schema survives the continuation, but only the first submission
+        # can open reasoning. A tool call remains possible in the answer.
+        eng.L = CutLib(vocab, [[[10, 20, 21]], [[30, 31]]])
+        _, ids, _, fin = eng.answer([1, 2], 20, lambda _: True, think_budget=1, special=True,
+                                    schema=(123, q.SCHEMA_THINK | q.SCHEMA_TOOLS))
+        check("schema cut preserves the handle, tool permission and exact checkpoint",
+              fin == "stop" and ids == [10, 20, 11, 30, 31] and eng.L.calls[0]["keep"] == 2
+              and [c["schema"] for c in eng.L.calls] == [(123, q.SCHEMA_THINK | q.SCHEMA_TOOLS),
+                                                         (123, q.SCHEMA_TOOLS)], repr(eng.L.calls))
+
+        qeng.L = CutLib(vocab, [[[30, 31]]])
+        _, ids, _, fin = qeng.answer([1, 2], 20, lambda _: True, think_budget=0, think_open=True,
+                                     special=True, schema=(124, q.SCHEMA_IN_THINK))
+        check("pre-opened schema with zero budget starts directly in the answer",
+              fin == "stop" and ids == [13, 30, 31] and qeng.L.calls[0]["schema"] == (124, 0))
+
+        qeng.L = CutLib(vocab, [[[24, 13], [30, 31]]])
+        text, ids, _, fin = qeng.answer([1, 2], 20, lambda _: True, think_budget=10, think_open=True,
+                                        special=True, schema=(125, q.SCHEMA_IN_THINK))
+        check("a schema closes on the control token even after a backtick",
+              fin == "stop" and len(qeng.L.calls) == 1 and qeng.dialect.BUDGET_END in text
+              and ids == [24, 13, 30, 31])
+
+        eng.L = CutLib(vocab, [[[30, 31]]])
+        text, _, _, fin = eng.generate([1, 2], 20, lambda _: True, stop_strings=["!"], schema=(126, 0))
+        check("an interrupted schema has a distinct finish reason", fin == "stop_string" and text == "ANS")
 
         # 13. Client disconnect during pass 1 (on_text returns False) skips pass 2
         eng.L = FakeLib(vocab, [

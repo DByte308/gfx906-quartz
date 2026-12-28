@@ -39,3 +39,27 @@ a model.
     mkdir -p build
     hipcc -O2 -std=c++17 --offload-arch=gfx906 -Iquartz tests/callback_cut.cpp -o build/callback_cut
     build/callback_cut
+
+## Structured output
+
+The CPU test uses the tokenizer and control tokens from a NemoChonk GGUF.
+The first enabled build fetches the pinned XGrammar sources into `build/`.
+
+    make -j24 XGRAMMAR=1 build/schema_test
+    build/schema_test /path/to/NemoChonk.gguf
+
+The masked GPU selectors need one gfx906 card and no model. Both compare
+the selected ids with a host sort. The shared selector also covers
+unaligned vocabulary partitions and chunks with fewer than 64 legal ids.
+
+    hipcc -O2 -std=c++17 -DQZ_XGRAMMAR --offload-arch=gfx906 -Iquartz tests/schema_topk.cpp -o build/schema_topk
+    hipcc -O2 -std=c++17 --offload-arch=gfx906 -Iquartz -Ithird_party -Ithird_party/llama-unicode tests/mistral5/topk.cpp -o build/m5_topk
+    build/schema_topk
+    build/m5_topk
+
+For each model, start the server with a library built by `make -j24 XGRAMMAR=1`.
+Run this test with and without a drafter. It checks greedy and sampled
+output, streaming token identity, thinking budgets, simultaneous requests,
+stop strings, token limits and unsupported schemas.
+
+    python3 tests/python/schema_live.py http://127.0.0.1:8080

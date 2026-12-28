@@ -107,33 +107,65 @@ the start of the prompt.
 
 Accepted but not applied: `presence_penalty`, `frequency_penalty`,
 `repeat_penalty`, `typical_p`, `dry_multiplier`, `xtc_probability`,
-`logit_bias`, `grammar`, and on every model but NemoChonk `json_schema` and
-`response_format`. A non-neutral value
-adds a `quartz_note` to the response, the last chunk when streaming.
+`logit_bias` and `grammar`. Without XGrammar this also applies to `json_schema`
+and structured `response_format` requests. A non-neutral value adds a
+`quartz_note` to the response or the last chunk when streaming.
 
 ## Structured output
 
-NemoChonk's engine applies the schema while it decodes: before each token is chosen,
-every token that would break the schema is masked out, on the cards, for the drafts as
-well. An answer that ends on its own is valid. One cut by `max_tokens` or a stop string
-is not complete: check `finish_reason`.
+Build with **`make -j24 XGRAMMAR=1`** to enforce schemas on Qwen3.8, Qwen4,
+Inkling-2 and NemoChonk. The first enabled build fetches XGrammar v0.2.9
+and its pinned DLPack headers into `build/`. The default `make` stays offline.
+When using the default library or an older library, check `quartz_note`
+before relying on an answer's shape.
 
-- Thinking stays free text. The schema starts after it, and the model cannot end its turn
-  before the answer. With `tools` (unless `tool_choice` is `none`) it may call a tool instead.
-- Properties come in the schema's order. Properties the schema does not name are left out,
-  unless it sets `additionalProperties`. `json_object` allows any object.
-- A schema is enforced whole or refused with a 400 that names the part. Not supported:
-  `not`, `if`/`then`/`else`, `dependent*`, `contains`, `uniqueItems`, a constraint beside
-  `$ref`, `anyOf`, `oneOf`, `allOf`, `enum` or `const`, `allOf` with several members,
-  `oneOf` whose branches may overlap, `multipleOf` on a number, `pattern` or `format` together
-  with a length or with each other, `patternProperties` or `propertyNames` beside `properties`
-  or each other, more than one pattern in `patternProperties`, `minProperties` above 1 on an
-  object with free names, and references outside the schema. `strict` is not read: every schema is strict.
-- An unknown `format` is ignored, as JSON Schema specifies.
-- A `pattern` has to match the whole string, as if it were written `^...$`.
-- One gap: with a typed `additionalProperties` beside `properties`, a model could name a
-  declared property again through an escape (`"\u0061"` for `"a"`), and a parser that keeps the
-  last one then sees the other type.
+For a JSON object with any keys, send `"response_format": {"type": "json_object"}`.
+For a specific shape, add a field like this to a chat or completion request.
+
+```json
+{
+  "response_format": {
+    "type": "json_schema",
+    "json_schema": {
+      "name": "result",
+      "schema": {
+        "type": "object",
+        "properties": {"count": {"type": "integer"}},
+        "required": ["count"],
+        "additionalProperties": false
+      }
+    }
+  }
+}
+```
+
+The engine masks invalid tokens on the GPUs before greedy selection or sampling.
+A speculative draft can only be accepted if it agrees with the masked target
+pick. Requests with schemas run one at a time. Other requests can still batch
+with each other.
+
+- Thinking stays free text. The schema starts after the natural close or the
+  thinking budget. With `tools` the model may call a tool instead, unless
+  `tool_choice` is `none`.
+- Check `finish_reason` before parsing the answer. `length` signals a token
+  limit and `stop_string` signals a user-supplied stop string. Either can
+  truncate the JSON. An answer that finishes naturally reports `stop`.
+- Declared properties appear in schema order. With named properties,
+  omit `additionalProperties` or set it to `false`. The server rejects
+  free names alongside declared properties because an escaped key such
+  as `"\u0061"` can alias `"a"` and bypass its type constraint.
+- Every schema uses strict mode. An unsupported constraint gets HTTP 400
+  with a reason. Unsupported combinations include a constraint beside
+  `$ref`, `anyOf`, `oneOf`, `allOf`, `enum` or `const`, several members in
+  `allOf`, overlapping branches in `oneOf`, `multipleOf` on a number,
+  `pattern` or `format` together with a length or each other,
+  `patternProperties` or `propertyNames` beside `properties` or each
+  other, multiple patterns in `patternProperties` and `minProperties`
+  above 1 on an object with free names. The engine also refuses `not`,
+  `if`/`then`/`else`, `dependent*`, `contains`, `uniqueItems: true` and
+  references outside the schema.
+- An unknown `format` is ignored. A `pattern` must match the whole
+  string, as if written `^...$`.
 
 ## Validation
 

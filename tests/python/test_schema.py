@@ -13,6 +13,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from unittest.mock import patch
 from http.server import ThreadingHTTPServer
 from types import SimpleNamespace
 
@@ -131,6 +132,11 @@ def main():
     check("no support: a note", code == 200 and eng.seen is None and "response_format not applied" in text, (code, text))
     code, text = post(response_format={"type": "text"})
     check("no support: text needs no note", code == 200 and "quartz_note" not in text, (code, text))
+    with patch.dict(os.environ, {"QZ_FORCE_GREEDY": "1"}):
+        for schema in ({}, False):
+            code, text = post(json_schema=schema)
+            check("disabled library reports %r in greedy mode" % schema,
+                  code == 200 and eng.seen is None and "json_schema not applied" in text, (code, text))
     print("FAILED %d" % bad if bad else "test_schema PASS")
     return bad != 0
 

@@ -1,5 +1,5 @@
 // Build from the worktree root with -DQZ_NC=2 or -DQZ_NC=4.
-// hipcc -O2 -std=c++17 --offload-arch=gfx906 -Iquartz tests/mistral5/topk.cpp -o build/topk
+// hipcc -O2 -std=c++17 --offload-arch=gfx906 -Iquartz -Ithird_party -Ithird_party/llama-unicode tests/mistral5/topk.cpp -o build/topk
 // Uses one device and no model. Check each chunk before the host merge.
 #include <numeric>
 #include <random>
