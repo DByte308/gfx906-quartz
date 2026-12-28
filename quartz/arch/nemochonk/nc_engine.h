@@ -540,7 +540,9 @@ struct nc_card {
     // Pinned host staging + device metadata for zero-stall async H2D/D2H & HIP Graph replay
     int32_t * toks_h = nullptr;    // [M_MAX] pinned
     int32_t * irow_h = nullptr;    // [M_MAX] pinned
-    int32_t * meta_h = nullptr;    // [6] pinned: {tok, p0, ar_base, dseq_or_didx, am_seq, eng_seq}
+    int32_t * meta_h = nullptr;    // [16][6] pinned ring: {tok, p0, ar_base, dseq_or_didx, am_seq, eng_seq}
+    uint32_t  meta_h_slot = 0;
+    inline int32_t * next_meta_h() { return meta_h + ((meta_h_slot++ & 15u) * 6u); }
     int32_t * meta_d = nullptr;    // [6] device: {tok, p0, ar_base, dseq_or_didx, am_seq, eng_seq}
     float * argmax_vh = nullptr;   // [1] pinned
     int32_t * argmax_ih = nullptr; // [1] pinned
@@ -1498,8 +1500,9 @@ struct nc_engine {
             NC_CHECK(qz_dmalloc(&K.meta_d,    6 * sizeof(int32_t), "nc scratch"));
             NC_CHECK(hipHostMalloc(&K.toks_h,    (size_t) M_MAX * sizeof(int32_t), hipHostMallocDefault));
             NC_CHECK(hipHostMalloc(&K.irow_h,    (size_t) M_MAX * sizeof(int32_t), hipHostMallocDefault));
-            NC_CHECK(hipHostMalloc(&K.meta_h,    6 * sizeof(int32_t), hipHostMallocDefault));
-            memset(K.meta_h, 0, 6 * sizeof(int32_t));
+            NC_CHECK(hipHostMalloc(&K.meta_h,    16 * 6 * sizeof(int32_t), hipHostMallocDefault));
+            memset(K.meta_h, 0, 16 * 6 * sizeof(int32_t));
+            K.meta_h_slot = 0;
             NC_CHECK(hipHostMalloc(&K.argmax_vh, (size_t) NC_VER_MAX_N * sizeof(float), hipHostMallocDefault));
             NC_CHECK(hipHostMalloc(&K.argmax_ih, (size_t) NC_VER_MAX_N * sizeof(int32_t), hipHostMallocDefault));
             if (c == 0) {
@@ -1658,7 +1661,7 @@ struct nc_engine {
             const char * w8e = getenv("QZ_NC_W8A8");
             const bool use_w8a8 = (!w8e || atoi(w8e) != 0);
             const char * q4de = getenv("QZ_NC_Q4_DEC");
-            const bool use_q4_dec = (TP == 4) && (!q4de || atoi(q4de) != 0);
+            const bool use_q4_dec = (TP == 4) && (q4de && atoi(q4de) != 0);
             if constexpr (TP == 4 || TP == 2) {
                 if (use_q8_trunk || is_q8_gguf) {
                     auto alloc_owned = [&](auto *& ptr, size_t bytes, const char * tag) {
@@ -2204,7 +2207,7 @@ struct nc_engine {
         k_nc_ver_dsa_topk_p2<<<dim3(60, 1), 256, 0, K.st>>>(K.dsa_scores, K.dsa_sel, g_buf, K.meta_d + 1, kv_cap, top_k_loc, c, TP);
         k_nc_ver_dsa_find_cut<<<1, 512, 0, K.st>>>(g_buf, 1, top_k_loc);
         k_nc_ver_dsa_topk_p3<<<dim3(60, 1), 256, 0, K.st>>>(K.dsa_scores, K.dsa_sel, g_buf, K.meta_d + 1, kv_cap, top_k_loc, 0, c, TP);
-        k_nc_ver_dsa_topk_p3<<<dim3(60, 1), 256, 0, K.st>>>(K.dsa_scores, K.dsa_sel, g_buf, K.meta_d + 1, kv_cap, top_k_loc, 1, c, TP);
+        k_nc_ver_dsa_topk_p3_sort<<<dim3(1, 1), 512, 0, K.st>>>(K.dsa_scores, K.dsa_sel, g_buf, K.meta_d + 1, kv_cap, top_k_loc, c, TP);
     }
 
     bool has_mbox_eng() const {
@@ -2483,7 +2486,7 @@ struct nc_engine {
                             k_nc_ver_dsa_topk_p2<<<dim3(60, N), 256, 0, K.st>>>(K.dsa_scores, K.dsa_sel, g_buf, K.meta_d + 1, kv_cap, top_k_loc, c, TP, BATCHED ? K.b_pos_d : nullptr);
                             k_nc_ver_dsa_find_cut<<<N, 512, 0, K.st>>>(g_buf, 1, top_k_loc);
                             k_nc_ver_dsa_topk_p3<<<dim3(60, N), 256, 0, K.st>>>(K.dsa_scores, K.dsa_sel, g_buf, K.meta_d + 1, kv_cap, top_k_loc, 0, c, TP, BATCHED ? K.b_pos_d : nullptr);
-                            k_nc_ver_dsa_topk_p3<<<dim3(60, N), 256, 0, K.st>>>(K.dsa_scores, K.dsa_sel, g_buf, K.meta_d + 1, kv_cap, top_k_loc, 1, c, TP, BATCHED ? K.b_pos_d : nullptr);
+                            k_nc_ver_dsa_topk_p3_sort<<<dim3(1, N), 512, 0, K.st>>>(K.dsa_scores, K.dsa_sel, g_buf, K.meta_d + 1, kv_cap, top_k_loc, c, TP, BATCHED ? K.b_pos_d : nullptr);
                         }
                         k_nc_ver_mqa_splitk_part<<<dim3(16, NC_MQA_SPLITK, N), 256, 0, K.st>>>(
                             K.sp_q_dec, K.kc_q8[il], K.kc_qs[il], K.vc_q8[il], K.vc_qs[il], SPARSE ? K.dsa_sel : nullptr, K.attn_out, K.meta_d + 1, 16, top_k_loc, c, TP,
@@ -2721,7 +2724,8 @@ struct nc_engine {
                         K.b_ptab_ptrs_h[r] = K.b_ptab_d[sl];
                     }
                 }
-                K.meta_h[0] = chained_toks ? 0 : toks[0]; K.meta_h[1] = pos[0]; K.meta_h[2] = (int32_t) base;
+                int32_t * mh = K.next_meta_h();
+                mh[0] = chained_toks ? 0 : toks[0]; mh[1] = pos[0]; mh[2] = (int32_t) base;
                 if (chained_toks) {
                     NC_CHECK(hipMemcpyAsync(K.toks_d, K.b_draft_toks_d, (size_t) N * sizeof(int32_t), hipMemcpyDeviceToDevice, K.st));
                 } else {
@@ -2733,18 +2737,21 @@ struct nc_engine {
                     NC_CHECK(hipMemcpyAsync(K.b_mtph_ptrs_d, K.b_mtph_ptrs_h, (size_t) B * sizeof(float *), hipMemcpyHostToDevice, K.st));
                 }
                 NC_CHECK(hipMemcpyAsync(K.b_ptab_ptrs_d, K.b_ptab_ptrs_h, (size_t) N * sizeof(int32_t *), hipMemcpyHostToDevice, K.st));
+                mh[3] = 0; mh[4] = 0; mh[5] = (int32_t) mbox_seq;
+                NC_CHECK(hipMemcpyAsync(K.meta_d, mh, 6 * sizeof(int32_t), hipMemcpyHostToDevice, K.st));
             } else {
+                int32_t * mh = K.next_meta_h();
                 if (!chained_toks) {
                     for (int t = 0; t < N; ++t) K.toks_h[t] = toks[t];
-                    K.meta_h[0] = toks[0];
+                    mh[0] = toks[0];
                     NC_CHECK(hipMemcpyAsync(K.toks_d, K.toks_h, (size_t) N * sizeof(int32_t), hipMemcpyHostToDevice, K.st));
                 } else {
-                    K.meta_h[0] = 0;
+                    mh[0] = 0;
                 }
-                K.meta_h[1] = p0; K.meta_h[2] = (int32_t) base;
+                mh[1] = p0; mh[2] = (int32_t) base;
+                mh[3] = 0; mh[4] = 0; mh[5] = (int32_t) mbox_seq;
+                NC_CHECK(hipMemcpyAsync(K.meta_d, mh, 6 * sizeof(int32_t), hipMemcpyHostToDevice, K.st));
             }
-            K.meta_h[3] = 0; K.meta_h[4] = 0; K.meta_h[5] = (int32_t) mbox_seq;
-            NC_CHECK(hipMemcpyAsync(K.meta_d, K.meta_h, 6 * sizeof(int32_t), hipMemcpyHostToDevice, K.st));
             if (split_ver_l0) {
                 NC_CHECK(hipGraphLaunch(SPARSE ? K.ver_exec_sparse_l0[N] : K.ver_exec_l0[N], K.st));
             } else {
@@ -4043,9 +4050,10 @@ struct nc_engine {
             for (int c = 0; c < TP; ++c) {
                 on(c);
                 auto & K = C[c];
-                K.meta_h[0] = tok; K.meta_h[1] = p0; K.meta_h[2] = (int32_t) base;
-                K.meta_h[3] = (int32_t) dseq; K.meta_h[4] = 0; K.meta_h[5] = 0;
-                NC_CHECK(hipMemcpyAsync(K.meta_d, K.meta_h, 6 * sizeof(int32_t), hipMemcpyHostToDevice, K.st));
+                int32_t * mh = K.next_meta_h();
+                mh[0] = tok; mh[1] = p0; mh[2] = (int32_t) base;
+                mh[3] = (int32_t) dseq; mh[4] = 0; mh[5] = 0;
+                NC_CHECK(hipMemcpyAsync(K.meta_d, mh, 6 * sizeof(int32_t), hipMemcpyHostToDevice, K.st));
                 NC_CHECK(hipGraphLaunch(K.dec_exec_l0, K.st));
             }
             engram.prepare_tokens(&tok, p0, 1, eng_pkt_slot(0));
@@ -4065,9 +4073,10 @@ struct nc_engine {
                 on(c);
                 auto & K = C[c];
                 if (!skip_meta_h2d) {
-                    K.meta_h[0] = tok; K.meta_h[1] = p0; K.meta_h[2] = (int32_t) base;
-                    K.meta_h[3] = (int32_t) dseq; K.meta_h[4] = 0; K.meta_h[5] = (int32_t) mseq;
-                    NC_CHECK(hipMemcpyAsync(K.meta_d, K.meta_h, 6 * sizeof(int32_t), hipMemcpyHostToDevice, K.st));
+                    int32_t * mh = K.next_meta_h();
+                    mh[0] = tok; mh[1] = p0; mh[2] = (int32_t) base;
+                    mh[3] = (int32_t) dseq; mh[4] = 0; mh[5] = (int32_t) mseq;
+                    NC_CHECK(hipMemcpyAsync(K.meta_d, mh, 6 * sizeof(int32_t), hipMemcpyHostToDevice, K.st));
                 }
                 NC_CHECK(hipGraphLaunch(K.dec_exec, K.st));
             }
@@ -4474,9 +4483,10 @@ struct nc_engine {
         const uint32_t aseq = use_p2p_am ? (++am_seq) : 0u;
         for (int c = 0; c < TP; ++c) {
             on(c); auto & K = C[c];
-            K.meta_h[0] = tok; K.meta_h[1] = p_mtp; K.meta_h[2] = (int32_t) base;
-            K.meta_h[3] = -1; K.meta_h[4] = (int32_t) aseq; K.meta_h[5] = 0;
-            NC_CHECK(hipMemcpyAsync(K.meta_d, K.meta_h, 6 * sizeof(int32_t), hipMemcpyHostToDevice, K.st));
+            int32_t * mh = K.next_meta_h();
+            mh[0] = tok; mh[1] = p_mtp; mh[2] = (int32_t) base;
+            mh[3] = -1; mh[4] = (int32_t) aseq; mh[5] = 0;
+            NC_CHECK(hipMemcpyAsync(K.meta_d, mh, 6 * sizeof(int32_t), hipMemcpyHostToDevice, K.st));
             NC_CHECK(hipGraphLaunch(sparse ? K.mtp_exec_sparse : K.mtp_exec, K.st));
         }
         for (int c = 0; c < TP; ++c) { on(c); NC_CHECK(hipStreamSynchronize(C[c].st)); }
@@ -4557,11 +4567,12 @@ struct nc_engine {
         if (use_p2p_am) am_seq += (uint32_t) mtp_k;
         for (int c = 0; c < TP; ++c) {
             on(c); auto & K = C[c];
+            int32_t * mh = K.next_meta_h();
             K.toks_h[0] = tok0;
-            K.meta_h[0] = tok0; K.meta_h[1] = p_mtp0; K.meta_h[2] = (int32_t) base;
-            K.meta_h[3] = 0; K.meta_h[4] = (int32_t) aseq0; K.meta_h[5] = 0;
+            mh[0] = tok0; mh[1] = p_mtp0; mh[2] = (int32_t) base;
+            mh[3] = 0; mh[4] = (int32_t) aseq0; mh[5] = 0;
             NC_CHECK(hipMemcpyAsync(K.toks_d, K.toks_h, sizeof(int32_t), hipMemcpyHostToDevice, K.st));
-            NC_CHECK(hipMemcpyAsync(K.meta_d, K.meta_h, 6 * sizeof(int32_t), hipMemcpyHostToDevice, K.st));
+            NC_CHECK(hipMemcpyAsync(K.meta_d, mh, 6 * sizeof(int32_t), hipMemcpyHostToDevice, K.st));
         }
         uint8_t * eng_dst_base = use_mbox_eng ? (eng_dec_mbox_h + 64) : eng_pkt_slot(0);
         int actual_k = 0;
@@ -4749,8 +4760,9 @@ struct nc_engine {
             for (int c = 0; c < TP; ++c) {
                 on(c); auto & K = C[c];
                 if (need_p0_h2d) {
-                    K.meta_h[1] = cur_pos;
-                    NC_CHECK(hipMemcpyAsync(K.meta_d + 1, K.meta_h + 1, sizeof(int32_t), hipMemcpyHostToDevice, K.st));
+                    int32_t * mh = K.next_meta_h();
+                    mh[1] = cur_pos;
+                    NC_CHECK(hipMemcpyAsync(K.meta_d + 1, mh + 1, sizeof(int32_t), hipMemcpyHostToDevice, K.st));
                 }
                 NC_CHECK(hipGraphLaunch(K.commit_exec[k_last][r_key], K.st));
             }

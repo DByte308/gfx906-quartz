@@ -1211,6 +1211,88 @@ __global__ __launch_bounds__(256, 4) void k_nc_ver_dsa_topk_p3(
     }
 }
 
+// Deterministic tie-fill (pass 1) + in-LDS ascending bitonic sort of sel_idx[t][0..top_k-1]
+// Eliminates atomicAdd index-order nondeterminism in sparse DSA attention (< 3 us per layer).
+__global__ __launch_bounds__(512, 2) void k_nc_ver_dsa_topk_p3_sort(
+        const float * __restrict__ scores, // [T][stride]
+        int32_t * __restrict__ sel_idx,    // [T][top_k]
+        uint32_t * __restrict__ g_buf,     // [T][8196]
+        const int32_t * __restrict__ p0_d,
+        int stride, int top_k,
+        int kv_rank = 0, int kv_tp = 1,
+        const int32_t * __restrict__ pos_arr = nullptr) {
+    __shared__ int32_t s_sel[2048];
+    __shared__ uint32_t s_wcnt[8];
+    __shared__ uint32_t s_out;
+    const int t = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int gt = pos_arr ? pos_arr[t] : (*p0_d + t);
+    const int n = (kv_tp > 1) ? ((gt >= kv_rank) ? ((gt - kv_rank) / kv_tp + 1) : 0) : (gt + 1);
+    if (n <= top_k) return;
+    int32_t * sel = sel_idx + (size_t) t * top_k;
+    uint32_t * meta = g_buf + (size_t) t * 8196 + 8192;
+    if (tid == 0) s_out = meta[3];
+    __syncthreads();
+    // Deterministic ascending tie-fill if pass 0 left slots open
+    if (meta[1] != 0u && s_out < (uint32_t) top_k) {
+        const float * sc = scores + (size_t) t * stride;
+        const uint32_t cut1 = meta[0], cut2 = meta[2];
+        const int wave64 = tid >> 6, lane64 = tid & 63;
+        const uint64_t lt_mask = (1ULL << lane64) - 1ULL;
+        const int n_round = (n + 511) & ~511;
+        for (int p = tid; p < n_round; p += 512) {
+            bool cond = false;
+            if (p < n) {
+                const uint32_t u = __float_as_uint(sc[p]);
+                const uint32_t k = (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
+                cond = ((k >> 20) == cut1) && (((k >> 8) & 0xFFFu) == cut2);
+            }
+            const uint64_t m = __ballot(cond);
+            if (lane64 == 0) s_wcnt[wave64] = (uint32_t) __popcll((unsigned long long) m);
+            __syncthreads();
+            uint32_t woff = 0u;
+            for (int w = 0; w < wave64; ++w) woff += s_wcnt[w];
+            const uint32_t base = s_out;
+            if (cond) {
+                const uint32_t idx = base + woff + (uint32_t) __popcll((unsigned long long) (m & lt_mask));
+                if (idx < (uint32_t) top_k) sel[idx] = p;
+            }
+            __syncthreads();
+            if (tid == 0) {
+                uint32_t sum = 0u;
+                for (int w = 0; w < 8; ++w) sum += s_wcnt[w];
+                s_out = base + sum;
+            }
+            __syncthreads();
+            if (s_out >= (uint32_t) top_k) break;
+        }
+        if (tid == 0) meta[3] = s_out;
+        __syncthreads();
+    }
+    // In-LDS ascending bitonic sort of sel[0..top_k-1]
+    if (top_k <= 2048 && (top_k & (top_k - 1)) == 0) {
+        for (int i = tid; i < top_k; i += 512) s_sel[i] = sel[i];
+        __syncthreads();
+        for (int k = 2; k <= top_k; k <<= 1) {
+            for (int j = k >> 1; j > 0; j >>= 1) {
+                for (int i = tid; i < top_k; i += 512) {
+                    const int ixj = i ^ j;
+                    if (ixj > i) {
+                        const int32_t a = s_sel[i], b = s_sel[ixj];
+                        const bool asc = ((i & k) == 0);
+                        if ((asc && a > b) || (!asc && a < b)) {
+                            s_sel[i] = b;
+                            s_sel[ixj] = a;
+                        }
+                    }
+                }
+                __syncthreads();
+            }
+        }
+        for (int i = tid; i < top_k; i += 512) sel[i] = s_sel[i];
+    }
+}
+
 __global__ __launch_bounds__(256, 4) void k_nc_ver_mqa_splitk_part(
         const float * __restrict__ Q,       // [T][h_loc][256]
         const int8_t * __restrict__ kc_q8,  // [max_ctx][256]

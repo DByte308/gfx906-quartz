@@ -2435,49 +2435,86 @@ __global__ void __launch_bounds__(512, 2) k_nc_dsa_topk(
     const uint32_t rem1 = (uint32_t) top_k - s_cum;
 
     // Pass 2: emit b1 > cut1, build fine 12-bit histogram on bits [19:8] for b1 == cut1
+    // Deterministic 8-warp LDS prefix-sum emit (0 atomicAdd -> strict ascending p order!)
+    __shared__ uint32_t s_wcnt[8];
     for (int b = tid; b < 4096; b += 512) hist[b] = 0u;
     if (tid == 0) s_out = 0u;
     __syncthreads();
+    const int wave64 = tid >> 6;
     const int lane64 = tid & 63;
     const uint64_t lt_mask = (1ULL << lane64) - 1ULL;
-    auto emit_warp = [&](bool cond, int p) {
+    auto emit_ordered = [&](bool cond, int p) {
         const uint64_t m = __ballot(cond);
-        if (!m) return;
-        const int cnt = __popcll((unsigned long long) m);
-        const int first = __ffsll((unsigned long long) m) - 1;
-        uint32_t base = 0u;
-        if (lane64 == first) base = atomicAdd(&s_out, (uint32_t) cnt);
-        base = __shfl(base, first, 64);
+        if (lane64 == 0) s_wcnt[wave64] = (uint32_t) __popcll((unsigned long long) m);
+        __syncthreads();
+        uint32_t woff = 0u;
+        for (int w = 0; w < wave64; ++w) woff += s_wcnt[w];
+        const uint32_t total = woff + s_wcnt[wave64];
+        const uint32_t base = s_out;
         if (cond) {
-            const uint32_t idx = base + (uint32_t) __popcll((unsigned long long) (m & lt_mask));
+            const uint32_t idx = base + woff + (uint32_t) __popcll((unsigned long long) (m & lt_mask));
             if (idx < (uint32_t) top_k) dst[idx] = p;
         }
+        __syncthreads();
+        if (tid == 0) {
+            uint32_t sum = 0u;
+            for (int w = 0; w < 8; ++w) sum += s_wcnt[w];
+            s_out = base + sum;
+        }
+        __syncthreads();
+        (void) total;
     };
     const int n_round = (n + 511) & ~511;
     for (int p = tid; p < n_round; p += 512) {
         const bool valid = (p < n);
         const uint32_t k = valid ? fkey(sc[p]) : 0u;
         const uint32_t b1 = k >> 20;
-        emit_warp(valid && (b1 > cut1), p);
+        emit_ordered(valid && (b1 > cut1), p);
         if (valid && b1 == cut1) atomicAdd(&hist[(k >> 8) & 0xFFFu], 1u);
     }
     __syncthreads();
-    if (rem1 == 0u || s_out >= (uint32_t) top_k) return;
-    find_cut(rem1);
-    const uint32_t cut2 = s_cut;
+    if (rem1 > 0u && s_out < (uint32_t) top_k) {
+        find_cut(rem1);
+        const uint32_t cut2 = s_cut;
 
-    // Pass 3: emit b1 == cut1 && b2 > cut2, then fill ties
-    for (int p = tid; p < n_round; p += 512) {
-        const bool valid = (p < n);
-        const uint32_t k = valid ? fkey(sc[p]) : 0u;
-        emit_warp(valid && (k >> 20) == cut1 && ((k >> 8) & 0xFFFu) > cut2, p);
+        // Pass 3: emit b1 == cut1 && b2 > cut2, then fill ties in strict ascending p order
+        for (int p = tid; p < n_round; p += 512) {
+            const bool valid = (p < n);
+            const uint32_t k = valid ? fkey(sc[p]) : 0u;
+            emit_ordered(valid && (k >> 20) == cut1 && ((k >> 8) & 0xFFFu) > cut2, p);
+        }
+        if (s_out < (uint32_t) top_k) {
+            for (int p = tid; p < n_round; p += 512) {
+                const bool valid = (p < n);
+                const uint32_t k = valid ? fkey(sc[p]) : 0u;
+                emit_ordered(valid && (k >> 20) == cut1 && ((k >> 8) & 0xFFFu) == cut2, p);
+                if (s_out >= (uint32_t) top_k) break;
+            }
+        }
     }
-    __syncthreads();
-    if (s_out >= (uint32_t) top_k) return;
-    for (int p = tid; p < n_round; p += 512) {
-        const bool valid = (p < n);
-        const uint32_t k = valid ? fkey(sc[p]) : 0u;
-        emit_warp(valid && (k >> 20) == cut1 && ((k >> 8) & 0xFFFu) == cut2, p);
+    // Sort dst[0..top_k-1] ascending in LDS (reusing hist[4096]) for 100% deterministic attention order
+    if (top_k <= 4096 && (top_k & (top_k - 1)) == 0) {
+        int32_t * s_sel = reinterpret_cast<int32_t *>(hist);
+        __syncthreads();
+        for (int i = tid; i < top_k; i += 512) s_sel[i] = dst[i];
+        __syncthreads();
+        for (int k = 2; k <= top_k; k <<= 1) {
+            for (int j = k >> 1; j > 0; j >>= 1) {
+                for (int i = tid; i < top_k; i += 512) {
+                    const int ixj = i ^ j;
+                    if (ixj > i) {
+                        const int32_t a = s_sel[i], b = s_sel[ixj];
+                        const bool asc = ((i & k) == 0);
+                        if ((asc && a > b) || (!asc && a < b)) {
+                            s_sel[i] = b;
+                            s_sel[ixj] = a;
+                        }
+                    }
+                }
+                __syncthreads();
+            }
+        }
+        for (int i = tid; i < top_k; i += 512) dst[i] = s_sel[i];
     }
 }
 
