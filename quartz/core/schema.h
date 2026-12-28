@@ -16,7 +16,7 @@ struct qz_schema_error : std::runtime_error {
 };
 
 // what the C API hands out
-struct qz_schema { std::shared_ptr<const qz_schema_impl> impl; };
+struct qz_schema { std::shared_ptr<const qz_schema_impl> impl; int n_vocab; };
 
 class qz_schema_run {
   public:
@@ -28,6 +28,7 @@ class qz_schema_run {
     // One bit per id, id i in word i/32 at bit i%32. Null: every id is allowed. The words
     // hold until the next accept. serial names their content, for the copy on the cards.
 #ifdef QZ_XGRAMMAR
+    int mask_words() const;
     const int32_t * mask();
     uint64_t serial() const { return serial_; }
 
@@ -40,7 +41,7 @@ class qz_schema_run {
 #endif
 
   private:
-    enum class phase { start, think, answer, free };
+    enum class phase { start, think, message, kind, answer, free };
     struct state;
     std::shared_ptr<const qz_schema_impl> schema;
     std::unique_ptr<state> st;

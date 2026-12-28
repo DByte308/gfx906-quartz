@@ -211,6 +211,9 @@ struct ink2_ctx : qz_ctx {
     }
     int max_ctx() const override { return E.ctx; }
     void abort() override { abort_flag = true; }
+#ifdef QZ_XGRAMMAR
+    bool supports_schema() const override { return true; }
+#endif
     // a stop for a joiner: the generate ends on the scheduler's yield flag (stop 5) at the
     // next decode round or prefill chunk
     bool supports_yield() const override { return true; }
@@ -420,16 +423,30 @@ struct ink2_ctx : qz_ctx {
             st.stop = -1;
             return fin(-1);
         }
+#ifdef QZ_XGRAMMAR
+        std::unique_ptr<qz_schema_rows> schema;
+        bool verifying = false;
+        if (req_schema) {
+            schema = std::make_unique<qz_schema_rows>(req_schema, req_schema_flags, prompt + n_prompt,
+                                                      req_emitted, QZ_NC);
+            schema->row = [&](int c, int r) {
+                auto & k = E.C[c];
+                const float * y = verifying ? k.LOGV + size_t(r) * k.nvalid : k.LOG;
+                return qz_schema_row{c, k.st, y, k.nvalid, k.id0, verifying ? k.vtk : k.tk};
+            };
+            sam.schema = schema.get();
+        }
+#endif
         auto pick = [&]() {
             if (!sam.smp) return E.greedy();
-            for (int c = 0; c < QZ_NC; c++) sam.tk[c] = E.tkh[c];
+            if (!sam.constrained()) for (int c = 0; c < QZ_NC; c++) sam.tk[c] = E.tkh[c];
             return sam.sample_row(0);
         };
         // Speculative sampling of the drafts (core/spec_accept.h): with a sampler above
         // temperature 0 the drafter draws its drafts from q = softmax(logit / T) and each
         // verify row accepts its draft with probability min(1, p/q) or takes the residual.
         // At temperature 0 the row's pick is an argmax, so an exact match is the test.
-        const bool dspec = ds_on && sam.smp && sam.smp->temp > 0.f;
+        const bool dspec = ds_on && !sam.constrained() && sam.smp && sam.smp->temp > 0.f;
         // q's logits go through the target's final softcap, as p's do
         dsamp dsa = { 1.f / ms.temp, ms.seed, 0, nullptr, E.hp.softcap };
         if (dspec) DS.rnd = 0;
@@ -857,6 +874,16 @@ struct ink2_ctx : qz_ctx {
             int g[VR], n = 0;
             // Without a sampler, or at temperature 0, the row's pick is an argmax, so the
             // drafts match it exactly or not at all.
+#ifdef QZ_XGRAMMAR
+            if (sam.schema) {
+                verifying = true;
+                for (; n < nr; ++n) {
+                    g[n] = sam.sample_row(n);
+                    if (n == nd || g[n] != dr[n]) break;
+                }
+                verifying = false;
+            } else
+#endif
             if (!sam.smp || ms.temp <= 0.f) {
                 for (int r = 0; r < nr; r++) g[r] = E.greedy_row(r);
                 while (n < nd && dr[n] == g[n]) n++;

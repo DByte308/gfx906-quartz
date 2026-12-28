@@ -126,10 +126,6 @@ struct context final : qz_ctx {
                 // A resumed request: its earlier slices' tokens end the prompt.
                 for (int i = n_prompt-req_emitted; i < n_prompt; ++i) schema->accept(prompt[i]);
                 schema->mask();   // a state without a next token shows before any work
-                if (!smp) {       // greedy: the device's own argmax knows no mask
-                    spec.top_k = spec.n_order = 1;
-                    spec.order[0] = 2;
-                }
             }
             if (smp || schema) draws = std::make_unique<sampling>(spec);
             if (schema) draws->schema = schema.get();

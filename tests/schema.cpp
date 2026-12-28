@@ -76,6 +76,9 @@ static const sample SAMPLES[] = {
     { R"({"type":"string","pattern":"^[0-9]{4}-[0-9]{2}$"})", { R"("2026-12")" }, { R"("2026")" } },
 };
 static const char * REFUSED[] = {
+    R"({"type":"object","properties":{"i":{"type":"integer"}},"additionalProperties":true})",
+    R"({"type":"object","properties":{"i":{"type":"integer"}},"additionalProperties":{"type":"string"}})",
+    R"({"type":"object","properties":{"i":{"type":"integer"}},"unevaluatedProperties":true})",
     "{", "[]", R"({"type":"objekt"})", R"({"not":{"type":"string"}})",
     R"({"type":"object","properties":{"a":{"type":"array","items":{"type":"integer"},"uniqueItems":true}}})",
     R"({"type":"object","properties":{"a":{"$ref":"#/$defs/X","minLength":3}},"$defs":{"X":{"type":"string"}}})",
@@ -102,7 +105,7 @@ int main(int argc, char ** argv) {
     using clock = std::chrono::steady_clock;
     auto ms = [](clock::time_point a) { return std::chrono::duration<double, std::milli>(clock::now() - a).count(); };
     auto t = clock::now();
-    set = qz_schema_open(tok, VOCAB, eog.data(), (int) eog.size(), open_id, close_id, tool_id);
+    set = qz_schema_open(tok, VOCAB, eog.data(), (int) eog.size(), open_id, close_id, tool_id, -1, -1);
     if (!set) return 2;
     printf("vocabulary %.0f ms, ids %d %d %d, eog %d\n", ms(t), open_id, close_id, tool_id, eog[0]);
 

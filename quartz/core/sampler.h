@@ -15,6 +15,9 @@
 #include "capi.h"
 #include "core/devices.h"   // QZ_NC_MAX
 #include "kernels/topk.h"
+#ifdef QZ_XGRAMMAR
+#include "core/schema_rows.h"
+#endif
 
 // Sampled decode: llama.cpp's sampler chain, with order codes 2 top-k, 3 top-p, 4 min-p
 // and 7 temperature. A draft is accepted only if it equals the sample, exactly.
@@ -68,7 +71,14 @@ struct qz_sampler {
     std::vector<float2> tk[QZ_NC_MAX];           // per card [rows][QZ_TOPK_NB][QZ_TOPK] (logit, id bits)
     std::vector<std::pair<float, int>> cand;
     void set(const qz_sampling * s) { smp = s; if (s) rng.seed(s->seed); }
+#ifdef QZ_XGRAMMAR
+    qz_schema_rows * schema = nullptr;
+    bool constrained() const { return schema != nullptr; }
+#else
+    bool constrained() const { return false; }
+#endif
     int sample_row(int t);
+    int pick_row(int t);
     // Row t's chain: ids in cand, unnormalized weights in w, n candidates returned.
     int row_chain(int t, std::vector<float> & w);
 };
@@ -145,7 +155,7 @@ inline int qz_sampler::row_chain(int t, std::vector<float> & w) {
                 break;
         }
     }
-    if (n <= 1) { w.clear(); return 1; }
+    if (n <= 1) { w.clear(); return (int) n; }
     const float max_l = cand[0].first;
     p.resize(n);
     for (size_t i = 0; i < n; i++) p[i] = expf(cand[i].first - max_l);
@@ -153,9 +163,24 @@ inline int qz_sampler::row_chain(int t, std::vector<float> & w) {
 }
 
 inline int qz_sampler::sample_row(int t) {
+#ifdef QZ_XGRAMMAR
+    if (schema) {
+        schema->read(t, tk);
+        const int id = pick_row(t);
+        schema->run.accept(id);
+        return id;
+    }
+#endif
+    return pick_row(t);
+}
+
+inline int qz_sampler::pick_row(int t) {
     // Softmax in float with a double sum, one uniform draw, then a cumulative pick.
     std::vector<float> p;
     const size_t n = (size_t) row_chain(t, p);
+#ifdef QZ_XGRAMMAR
+    if (n == 0 && schema) throw qz_schema_error("no schema token in model vocabulary");
+#endif
     if (keyed) {   // the chain's weights (exp(l - max) after temperature): log w = l - max
         const int64_t idx = key0 + t;
         int best = cand[0].second;

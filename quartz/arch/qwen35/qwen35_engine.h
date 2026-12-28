@@ -832,22 +832,32 @@ inline int qz_engine::generate(const std::vector<int32_t> & prompt_in, int max_n
 }
 
 inline int qz_engine::sampled_verify(int T, bool verify, int pos) {
-    // candidates of rows 0 .. T - 1 on both cards, from y_head, in stream order
-    for (int c = 0; c < QZ_NC; c++) {
-        qz_card & K = C[c];
-        CHECK(hipSetDevice(qz_dev_of(c)));
-        hipLaunchKernelGGL(qz_topk_rows, dim3(QZ_TOPK_NB, T), dim3(256), 0, K.st, K.A.y_head, hrows, c * hrows, K.topk_d);
-        CHECK(hipGetLastError());
-    }
-    for (int c = 0; c < QZ_NC; c++) {
-        CHECK(hipSetDevice(qz_dev_of(c)));
-        CHECK(hipStreamSynchronize(C[c].st));
-        sam.tk[c].resize((size_t) QZ_TMAX * QZ_TOPK_NB * QZ_TOPK);
-        CHECK(hipMemcpy(sam.tk[c].data(), C[c].topk_d, (size_t) T * QZ_TOPK_NB * QZ_TOPK * sizeof(float2), hipMemcpyDeviceToHost));
+#ifdef QZ_XGRAMMAR
+    if (sam.schema) {
+        sam.schema->row = [this](int c, int r) {
+            auto & k = C[c];
+            return qz_schema_row{c, k.st, k.A.y_head + size_t(r) * hrows, hrows, c * hrows, k.topk_d};
+        };
+    } else
+#endif
+    {
+        // candidates of rows 0 .. T - 1 on both cards, from y_head, in stream order
+        for (int c = 0; c < QZ_NC; c++) {
+            qz_card & K = C[c];
+            CHECK(hipSetDevice(qz_dev_of(c)));
+            hipLaunchKernelGGL(qz_topk_rows, dim3(QZ_TOPK_NB, T), dim3(256), 0, K.st, K.A.y_head, hrows, c * hrows, K.topk_d);
+            CHECK(hipGetLastError());
+        }
+        for (int c = 0; c < QZ_NC; c++) {
+            CHECK(hipSetDevice(qz_dev_of(c)));
+            CHECK(hipStreamSynchronize(C[c].st));
+            sam.tk[c].resize((size_t) QZ_TMAX * QZ_TOPK_NB * QZ_TOPK);
+            CHECK(hipMemcpy(sam.tk[c].data(), C[c].topk_d, (size_t) T * QZ_TOPK_NB * QZ_TOPK * sizeof(float2), hipMemcpyDeviceToHost));
+        }
     }
     int m = 0, x = 0;
     if (verify) {
-        if (sam.smp && sam.smp->temp > 0.f) {
+        if (!sam.constrained() && sam.smp && sam.smp->temp > 0.f) {
             // Leviathan et al.: the drafts were drawn from the previous round's qz_mtp,
             // whose per-step proposal q (the head top-K's temperature softmax) is in
             // mtp_q_h. Each draft holds with p(d) / q(d), else the residual draw;

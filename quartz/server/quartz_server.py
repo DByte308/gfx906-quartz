@@ -363,7 +363,7 @@ class Engine:
                                                              ctypes.POINTER(ctypes.c_int)]
         L.qz_schema_open.restype = ctypes.c_void_p
         L.qz_schema_open.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_int32), ctypes.c_int,
-                                     ctypes.c_int, ctypes.c_int, ctypes.c_int]
+                                     ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
         L.qz_schema_compile.restype = ctypes.c_void_p
         L.qz_schema_compile.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int]
         L.qz_schema_free.restype = None
@@ -371,7 +371,7 @@ class Engine:
         ids = {tag.decode(): i for i, tag in self.control.items()}
         eog = (ctypes.c_int32 * len(self.eog))(*self.eog)
         self.schemas = L.qz_schema_open(self.tok, self.info.n_vocab, eog, len(eog),
-                                        *(ids.get(t, -1) for t in self.dialect.schema_tags))
+                                        *(ids.get(t, -1) for t in self.dialect.schema_tags + self.dialect.schema_message))
         if not self.schemas:
             raise RuntimeError("the structured output tables could not be built")
 
@@ -614,6 +614,10 @@ class Engine:
                 if want_ids or record is not None:
                     state["ids"].append(t)
                 piece_s = dec.decode(self.piece(t, special))
+                # In a constrained Qwen turn the grammar switches to JSON at
+                # the first real close, even if reasoning ends in a backtick.
+                if schema and think_open and piece_s == m + "</think>":
+                    piece_s = self.dialect.budget_mark + "</think>"
                 state["text"] += piece_s
                 if stop_strings:
                     cut = min((state["text"].find(s) for s in stop_strings if s in state["text"]), default=-1)
@@ -624,7 +628,10 @@ class Engine:
                         return False
                 if budgeted:
                     if piece_s.startswith(m):
-                        state["in_think"] = bool(self.dialect.left_thinking(state["text"], think_open, complete=False))
+                        if schema and self.dialect.schema_message[0]:
+                            state["in_think"] = piece_s == m + self.dialect.schema_tags[0]
+                        else:
+                            state["in_think"] = bool(self.dialect.left_thinking(state["text"], think_open, complete=False))
                     elif state["in_think"]:
                         state["think_toks"] += 1
                     if state["in_think"] and state["think_toks"] >= think_budget:
@@ -682,7 +689,7 @@ class Engine:
         elif state["stopped"] == "think_budget":
             finish = "think_budget"
         elif state["stopped"]:
-            finish = "stop"
+            finish = "stop_string" if schema else "stop"
         elif st.stop in (1, 3):
             finish = "stop"
         else:
@@ -735,6 +742,10 @@ class Engine:
         hit_budget = finish == "think_budget"
         close = (self.dialect.left_thinking(text, think_open, complete=not hit_budget)
                  if (hit_budget or (st.stop == 1 and finish == "stop")) else None)
+        # Inkling closes the reasoning message and starts a fresh text block.
+        header, kind = self.dialect.schema_message
+        if hit_budget and kw.get("schema") and header:
+            close = self.dialect.schema_tags[1] + header + kind
         close_ids = self.tokenize(close, special=True) if close else []
         left = max_new - len(ids) - len(close_ids)
         if not close or left < 1:
@@ -747,6 +758,8 @@ class Engine:
         else:
             log("#%d ended inside its thinking after %d tokens: closed it to get the answer" % (st.req_id, len(ids)))
         tag = (self.dialect.budget_mark if hit_budget else self.dialect.mark) + close
+        if hit_budget and kw.get("schema") and header:
+            tag = "".join(self.dialect.mark + t for t in (self.dialect.schema_tags[1], header, kind))
         if on_text(tag) is False:
             if hit_budget:
                 st.stop = 2
@@ -1749,10 +1762,7 @@ class Handler(BaseHTTPRequestHandler):
             v = req.get(key)
             if v is not None and v != neutral:
                 notes.append("%s not applied" % key)
-        keys = ["logit_bias", "grammar"]
-        if not self.eng.schemas and self._schema(req) is not None:
-            keys += ["json_schema", "response_format"]
-        for key in keys:
+        for key in ("logit_bias", "grammar"):
             if req.get(key):
                 notes.append("%s not applied" % key)
         if temp <= 0 or top_k == 1:
@@ -1943,8 +1953,14 @@ class Handler(BaseHTTPRequestHandler):
         if err:
             return self._err(400, err)
         self.schema = None
-        schema = self._schema(req) if self.eng.schemas else None
+        schema = self._schema(req)
         if schema is None:
+            return self._prompt(req, chat, sampling, notes)
+        if not self.eng.schemas:
+            # Report even an empty or boolean schema and forced greedy mode.
+            field = "response_format" if (req.get("response_format") or {}).get("type") in (
+                "json_object", "json_schema") else "json_schema"
+            notes.append("%s not applied" % field)
             return self._prompt(req, chat, sampling, notes)
         try:
             compiled = self.eng.compile_schema(schema)
@@ -1979,7 +1995,13 @@ class Handler(BaseHTTPRequestHandler):
                     text = self.eng.dialect.answer_open(text)
                 think_open = self.eng.dialect.think_open(text)
                 if self.schema:
-                    flags = SCHEMA_IN_THINK if think_open else SCHEMA_THINK
+                    dialect = self.eng.dialect
+                    flags = SCHEMA_IN_THINK if think_open else 0
+                    if dialect.schema_may_think and not no_think:
+                        flags = SCHEMA_THINK
+                        header = dialect.schema_message[0]
+                        if header and not text.endswith(header):
+                            text += header
                     if req.get("tools") and req.get("tool_choice") != "none":
                         flags |= SCHEMA_TOOLS
                     self.schema = (self.schema[0], flags)

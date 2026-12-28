@@ -92,6 +92,7 @@ build/schema_obj/%.o: %
 	$(XG_CXX) -O2 -std=c++17 $(XG_DEF) $(INC) $(XG_INC) -MMD -MP -c $< -o $@
 -include $(SCHEMA_TEST:%=build/schema_obj/%.d)
 else
+.PHONY: build/schema_test
 build/schema_test:
 	$(MAKE) XGRAMMAR=1 $@
 endif
@@ -114,7 +115,7 @@ $(CONFIG):
 $(BIN)/obj/quartz/arch/qwen4/%.o: override CXXFLAGS += -fno-strict-aliasing
 $(BIN)/obj/quartz/arch/mistral5/%.o: override CXXFLAGS += -fno-strict-aliasing
 
-XG_BUILD = @mkdir -p $(@D) && $(XG_CXX) -O2 -std=c++17 -fPIC $(XG_DEF) -I quartz $(XG_INC) \
+XG_BUILD = @mkdir -p $(@D) && $(XG_CXX) -O2 -std=c++17 -fPIC $(XG_DEF) $(INC) $(XG_INC) \
 	-MMD -MP -MF $(@:.o=.d) -MT $@ -c $< -o $@
 $(XG_CPP:%.cpp=$(BIN)/obj/%.o): $(BIN)/obj/%.o: %.cpp $(CONFIG) Makefile
 	$(XG_BUILD)

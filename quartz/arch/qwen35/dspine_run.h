@@ -243,6 +243,16 @@ struct qz_dsrun {
     // the sampled walk over the round's 8 head rows, both cards' halves. out[0 .. n-1]
     // gets the accepted drafts and then the sampled bonus; returns n
     void topk_rows(qz_engine & eng, int W) {
+#ifdef QZ_XGRAMMAR
+        if (eng.sam.schema) {
+            eng.sam.schema->row = [this, &eng, W](int c, int r) {
+                const float * y = W > 8 ? mw[c].Ah.y_head : mv[c].Ah.y_head;
+                return qz_schema_row{c, mv[c].st, y + size_t(r) * eng.hrows,
+                                     eng.hrows, c * eng.hrows, topk_d[c]};
+            };
+            return;
+        }
+#endif
         for (int c = 0; c < QZ_NC; c++) {
             DS_CHECK(hipSetDevice(qz_dev_of(c)));
             hipLaunchKernelGGL(qz_topk_rows, dim3(QZ_TOPK_NB, W), dim3(256), 0, mv[c].st, W > 8 ? mw[c].Ah.y_head : mv[c].Ah.y_head,
@@ -372,7 +382,7 @@ struct qz_dsrun {
             st.n_gen += k;
             return st.stop != 0 || st.n_gen >= max_new;
         };
-        const bool qmode = eng.sam.smp && eng.sam.smp->temp > 0.f;
+        const bool qmode = !eng.sam.constrained() && eng.sam.smp && eng.sam.smp->temp > 0.f;
 
         constexpr float qscale = 0.0025f;
         const float invT = qmode ? qscale / eng.sam.smp->temp : 0.f;

@@ -32,7 +32,8 @@ __device__ __forceinline__ unsigned qz_topk_scan(unsigned v, unsigned * totals) 
 // the cutoff than fit, the lowest ids are kept, so the set never depends on
 // thread arrival order. The order within a block's output is free: the host
 // merge sorts by logit, then id.
-__device__ __forceinline__ void qz_topk_block(const float * row, int n, int id0, float2 * out) {
+template<class Row>
+__device__ __forceinline__ void qz_topk_block(Row row, int n, int id0, float2 * out) {
     __shared__ unsigned hist[256];
     __shared__ unsigned s_prefix, s_need, s_ties;
     __shared__ int s_gt, s_eq;
@@ -106,6 +107,27 @@ __device__ __forceinline__ void qz_topk_block(const float * row, int n, int id0,
 static __global__ void qz_topk_rows(const float * y, int n, int id0, float2 * out) {
     qz_topk_block(y + (size_t) blockIdx.y * n, n, id0, out);
 }
+#ifdef QZ_XGRAMMAR
+// Read through the current mask. The unmasked instantiation still reads a
+// plain float pointer. A short set of legal ids leaves padding, never a
+// forbidden candidate, even when the cutoff is minus infinity.
+struct qz_masked_logits {
+    const float * logits;
+    const int32_t * bits;
+    int id0;
+    __device__ bool allows(int id) const { return (unsigned(bits[id / 32]) >> (id % 32)) & 1; }
+    __device__ float operator[](int i) const { return allows(id0 + i) ? logits[i] : -INFINITY; }
+};
+static __global__ void qz_topk_masked(qz_masked_logits row, int n, float2 * out) {
+    qz_topk_block(row, n, row.id0, out);
+    __syncthreads();
+    if (threadIdx.x < QZ_TOPK) {
+        float2 & p = out[blockIdx.x * QZ_TOPK + threadIdx.x];
+        const int id = __float_as_int(p.y);
+        if (id >= 0 && !row.allows(id)) p.y = __int_as_float(-1);
+    }
+}
+#endif
 // the same for rows anywhere: row t at rows.p[t]
 #define QZ_TOPK_TAB 24
 struct qz_topk_tab { const float * p[QZ_TOPK_TAB]; };

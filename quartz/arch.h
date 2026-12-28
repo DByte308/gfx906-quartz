@@ -59,10 +59,30 @@ struct qz_ctx {
             req_emitted = (int) r.emitted.size();
             req_schema = r.schema;
             req_schema_flags = r.schema_flags;
-            return generate(r.prompt.empty() ? nullptr : r.prompt.data(), r.n_prompt,
+            const qz_sampling_c * sampling = r.greedy ? nullptr : &r.smp;
+#ifdef QZ_XGRAMMAR
+            // A masked greedy request also needs logits, even on engines
+            // that normally take a fused device argmax.
+            qz_sampling_c greedy{};
+            if (r.schema && !sampling) {
+                greedy.temp = greedy.top_p = 1.f;
+                greedy.top_k = greedy.n_order = 1;
+                greedy.order[0] = 2;
+                sampling = &greedy;
+            }
+#endif
+            int rc;
+            try {
+                rc = generate(r.prompt.empty() ? nullptr : r.prompt.data(), r.n_prompt,
                             r.images.empty() ? nullptr : r.images.data(), r.n_images,
                             r.max_new, r.stop.empty() ? nullptr : r.stop.data(), r.n_stop,
-                            r.cb, r.user, &r.st, r.greedy ? nullptr : &r.smp);
+                            r.cb, r.user, &r.st, sampling);
+            } catch (const qz_schema_error & ex) {
+                fprintf(stderr, "quartz: schema: %s\n", ex.what());
+                r.st.stop = rc = -1;
+            }
+            req_schema.reset();
+            return rc;
         };
         sched.abort_ctx = [this] { abort(); };
         sched.clear_abort = [this] { clear_abort(); };

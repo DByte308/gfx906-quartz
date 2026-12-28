@@ -424,7 +424,9 @@ private:
     // whether the request may be in a batch: the arch's batchable(). nb: the arch
     // refused the batch once.
     bool batchable_req(const qz_req & r) const {
-        return batch_on && !r.nb && batchable_ctx && batchable_ctx(r);
+        // The wide kernels merge several requests before their individual masks
+        // are available. Keep structured requests on their solo verifier.
+        return batch_on && !r.nb && !r.schema && batchable_ctx && batchable_ctx(r);
     }
 
 public:

@@ -136,11 +136,13 @@ int qz_schema_supported(const qz_ctx * c) { return c && c->supports_schema(); }
 int qz_submit_schema(qz_ctx * c, const qz_req_c * r, const qz_schema * schema,
                      int flags, const int * keep) {
     if (!c || !r || !schema || !c->supports_schema()) return -1;
+    qz_model_info info{};
+    if (qz_model_info_get(c, &info) || info.n_vocab != schema->n_vocab) return -1;
     return c->sched.submit(*r, keep, schema, flags);
 }
 
 #ifndef QZ_XGRAMMAR
-void * qz_schema_open(void *, int, const int32_t *, int, int, int, int) { return nullptr; }
+void * qz_schema_open(void *, int, const int32_t *, int, int, int, int, int, int) { return nullptr; }
 void qz_schema_close(void *) {}
 void qz_schema_free(qz_schema *) {}
 qz_schema * qz_schema_compile(void *, const char *, char * err, int n) {

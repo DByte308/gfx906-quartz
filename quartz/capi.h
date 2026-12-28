@@ -104,13 +104,14 @@ int      qz_generate_mm(qz_ctx * c, const int32_t * prompt, int n_prompt, const 
 
 // structured output: the answer is held to a JSON schema, token by token.
 // qz_schema_open takes the tokenizer (qz_tok_open) with the end-of-answer ids and the ids
-// that open and close the thinking and open a tool call (-1: none), and is kept as long
+// for thinking, tool calls and optional message/text headers (-1 if absent).
+// The returned vocabulary is kept as long
 // as the model. qz_schema_compile takes a schema and returns null with the reason in err
 // when any part of it could not be enforced. A request that carries the result keeps its
 // own reference, so qz_schema_free may follow qz_submit_schema. Any thread.
 typedef struct qz_schema qz_schema;
 void *   qz_schema_open(void * tok, int n_vocab, const int32_t * stop, int n_stop,
-                        int think_open, int think_close, int tool_call);
+                        int think_open, int think_close, int tool_call, int message, int text);
 void     qz_schema_close(void * set);
 qz_schema * qz_schema_compile(void * set, const char * json_schema, char * err, int err_len);
 void     qz_schema_free(qz_schema * s);

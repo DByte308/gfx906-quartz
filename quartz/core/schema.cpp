@@ -142,8 +142,14 @@ void check(json & v, const std::string & at, int depth = 0) {
         if (has("patternProperties") && (has("properties") ||
             (s.at("patternProperties").is<object>() && s.at("patternProperties").get<object>().size() > 1)))
             throw refusal(at + ": 'patternProperties' is only supported with one pattern and without 'properties'");
+        // The converter excludes literal property names from free names, but
+        // an escaped name can still alias a declared key and get a different
+        // type. This also affects optional keys without any duplicate.
         // Free names may repeat, and a repeated one counts once.
         auto open = [&](const char * k) { return has(k) && !(s.at(k).is<bool>() && !s.at(k).get<bool>()); };
+        if (has("properties") && s.at("properties").is<object>() && !s.at("properties").get<object>().empty()
+            && (open("additionalProperties") || open("unevaluatedProperties")))
+            throw refusal(at + ": free names beside 'properties' cannot exclude escaped property names");
         if (has("minProperties") && !(s.at("minProperties").is<double>() && s.at("minProperties").get<double>() <= 1) &&
             (open("additionalProperties") || open("unevaluatedProperties") || has("patternProperties") || has("propertyNames")))
             throw refusal(at + ": 'minProperties' above 1 needs an object without free names");
@@ -183,8 +189,8 @@ void check(json & v, const std::string & at, int depth = 0) {
 }
 
 struct vocabulary {
-    int think_open, think_close, tool_call;
-    int words;
+    int think_open, think_close, tool_call, message, text;
+    int words, n_vocab;
     std::vector<int32_t> stop;
     std::vector<int32_t> thinking;   // the mask while the model thinks
     xgrammar::TokenizerInfo info;
@@ -212,6 +218,7 @@ qz_schema_run::qz_schema_run(std::shared_ptr<const qz_schema_impl> s, int f)
     st->words.resize(schema->voc->words);
 }
 qz_schema_run::~qz_schema_run() = default;
+int qz_schema_run::mask_words() const { return schema->voc->words; }
 
 const int32_t * qz_schema_run::mask() {
     if (at == phase::free) return nullptr;
@@ -219,7 +226,18 @@ const int32_t * qz_schema_run::mask() {
     if (ready) return st->words.data();
     const auto & v = *schema->voc;
     auto & w = st->words;
-    if (st->matcher.IsTerminated()) {   // only with ignore_eos: the answer stays closed
+    if (at == phase::message || at == phase::kind ||
+        (at == phase::start && (flags & QZ_SCHEMA_THINK) && v.text >= 0)) {
+        // Inkling has one message per block. Thinking may precede the text
+        // block, but cannot recur once the answer starts.
+        std::fill(w.begin(), w.end(), 0);
+        if (at == phase::message) allow(w, v.message);
+        else {
+            allow(w, v.text);
+            if (at == phase::start) allow(w, v.think_open);
+            if ((flags & QZ_SCHEMA_TOOLS) && v.tool_call >= 0) allow(w, v.tool_call);
+        }
+    } else if (st->matcher.IsTerminated()) {   // only with ignore_eos: the answer stays closed
         std::fill(w.begin(), w.end(), 0);
         for (int id : v.stop) allow(w, id);
     } else {
@@ -246,7 +264,12 @@ void qz_schema_run::accept(int32_t id) {
     if (at == phase::think && id != v.think_close) return;   // the same mask goes on
     ready = false;
     ++serial_;
-    if (at == phase::think) at = phase::answer;
+    if (at == phase::think) at = v.message >= 0 ? phase::message : phase::answer;
+    else if (at == phase::message) at = phase::kind;
+    else if ((at == phase::kind || at == phase::start) && id == v.text) {
+        at = phase::answer;
+        begun = true;
+    }
     else if (at == phase::start && (flags & QZ_SCHEMA_THINK) && id == v.think_open) at = phase::think;
     else if (!begun && (flags & QZ_SCHEMA_TOOLS) && id == v.tool_call) at = phase::free;
     else {
@@ -260,8 +283,12 @@ void qz_schema_run::accept(int32_t id) {
 extern "C" {
 
 void * qz_schema_open(void * tok, int n_vocab, const int32_t * stop, int n_stop,
-                      int think_open, int think_close, int tool_call) {
+                      int think_open, int think_close, int tool_call, int message, int text) {
     if (!tok || n_vocab < 1 || !stop || n_stop < 1) return nullptr;
+    for (int id : {think_open, think_close, tool_call, message, text})
+        if (id < -1 || id >= n_vocab) return nullptr;
+    if ((message >= 0) != (text >= 0) || (text >= 0 && think_open < 0)) return nullptr;
+    for (int i = 0; i < n_stop; ++i) if (stop[i] < 0 || stop[i] >= n_vocab) return nullptr;
     try {
         std::vector<std::string> pieces(n_vocab);
         std::string buf(256, '\0');
@@ -272,7 +299,7 @@ void * qz_schema_open(void * tok, int n_vocab, const int32_t * stop, int n_stop,
                 buf.resize(-n);
                 n = qz_tok_piece(tok, i, buf.data(), (int) buf.size(), 0);
             }
-            if (i == think_open || i == think_close || i == tool_call) continue;
+            if (i == think_open || i == think_close || i == tool_call || i == message || i == text) continue;
             pieces[i].assign(buf.data(), std::max(n, 0));
             // XGrammar admits raw control characters into a string with a length limit, where
             // JSON has none. Only line ends are ever needed, between the values.
@@ -285,11 +312,11 @@ void * qz_schema_open(void * tok, int n_vocab, const int32_t * stop, int n_stop,
         std::vector<int32_t> thinking(words, -1);
         // An answer that ended, or called a tool, inside the thinking would skip the schema.
         for (int id : ends) deny(thinking, id);
-        for (int id : {think_open, tool_call}) if (id >= 0) deny(thinking, id);
+        for (int id : {think_open, tool_call, message, text}) if (id >= 0) deny(thinking, id);
         xgrammar::TokenizerInfo info(pieces, xgrammar::VocabType::RAW, n_vocab, ends);
         xgrammar::GrammarCompiler compiler(info, 8, true, int64_t(512) << 20);
         return new std::shared_ptr<vocabulary>(new vocabulary{
-            think_open, think_close, tool_call, words, std::move(ends), std::move(thinking), info, compiler});
+            think_open, think_close, tool_call, message, text, words, n_vocab, std::move(ends), std::move(thinking), info, compiler});
     } catch (const std::exception & ex) {
         fprintf(stderr, "quartz: schema: %s\n", ex.what());
         return nullptr;
@@ -321,7 +348,7 @@ qz_schema * qz_schema_compile(void * set, const char * text, char * err, int err
             root.serialize(), true, std::nullopt, std::nullopt, true, MAX_BLANKS);
         if (!ignored.empty()) return fail(ignored[0].substr(0, ignored[0].find(';')));   // "...; ignoring X"
         return new qz_schema{std::make_shared<const qz_schema_impl>(
-            qz_schema_impl{voc, voc->compiler.CompileGrammar(grammar)})};
+            qz_schema_impl{voc, voc->compiler.CompileGrammar(grammar)}), voc->n_vocab};
     } catch (const std::exception & ex) {
         return fail(ex.what());
     }

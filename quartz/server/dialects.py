@@ -34,6 +34,8 @@ class Dialect:
     image_end = None            # the control token after an image's rows
     # what stands before a structured answer: thinking opens, thinking closes, a tool call
     schema_tags = (None, None, None)
+    schema_message = (None, None)    # message header, text kind (Inkling)
+    schema_may_think = False
 
     # The server puts this noncharacter before the text of each token in `control`. The
     # same words written out in an answer, as when the model quotes a prompt, stay text.
@@ -80,6 +82,7 @@ class Qwen(Dialect):
     Qwen quotes its own tags with the real tokens, so the mark alone does not tell a
     quoted tag from a used one: see quoted_close and _OPEN."""
     control = ("<think>", "</think>", "<tool_call>", "</tool_call>")
+    schema_tags = control[:3]
     _tags = frozenset(t.encode() for t in control)
     THINK, THINK_END, CALL, CALL_END = (MARK + t for t in control)
     # A second internal mark distinguishes a server-inserted closing tag
@@ -310,6 +313,9 @@ class Inkling(Dialect):
     _KIND = {"<|content_thinking|>": "think", "<|content_text|>": "text",
              "<|content_invoke_tool_json|>": "tool_json", "<|content_invoke_tool_text|>": "tool_text"}
     control = (*_KIND, "<|message_model|>", "<|end_message|>", "<|content_model_end_sampling|>")
+    schema_tags = ("<|content_thinking|>", "<|end_message|>", "<|content_invoke_tool_json|>")
+    schema_message = ("<|message_model|>", "<|content_text|>")
+    schema_may_think = True
     _MARKS = [MARK + t for t in control]
     _TOK = re.compile(MARK + "(" + "|".join(map(re.escape, control)) + ")")   # other <|..|> text stays text
 
@@ -427,6 +433,7 @@ class Mistral(Dialect):
     _reason_tags = frozenset((b"[THINK]", b"[/THINK]"))
     _tool_tags = frozenset((b"[TOOL_CALLS]", b"[ARGS]"))
     control = ("[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]")
+    schema_may_think = True
     schema_tags = ("[THINK]", "[/THINK]", "[TOOL_CALLS]")
     _call_prefix = re.compile(MARK + r"\[TOOL_CALLS\]\s*([^\[\]\s]+?)\s*" + MARK + r"\[ARGS\]\s*")
 
