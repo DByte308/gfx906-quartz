@@ -6,6 +6,7 @@
 // check lives in arch/<arch>/*_preflight.h.
 #pragma once
 #include <hip/hip_runtime.h>
+#include <dirent.h>
 #include <unistd.h>
 
 #include <chrono>
@@ -159,11 +160,76 @@ inline int qz_open_gpus(double limit_s) {
     return 0;
 }
 
+// Warn if another process already holds VRAM on any selected GPU. Persistent TP kernels
+// require all blocks resident at once; sharing a GPU with another compute process can
+// stall cross-card exchanges and trigger timeouts.
+inline void qz_warn_shared_gpus() {
+    unsigned kfd_id[16] = {};
+    for (int g = 0; g < qz_nphys && g < 16; g++) {
+        const int dev = qz_dev_of(g);
+        int dom = 0, bus = 0, slot = 0;
+        if (hipDeviceGetAttribute(&dom, hipDeviceAttributePciDomainID, dev) != hipSuccess ||
+            hipDeviceGetAttribute(&bus, hipDeviceAttributePciBusId, dev) != hipSuccess ||
+            hipDeviceGetAttribute(&slot, hipDeviceAttributePciDeviceId, dev) != hipSuccess) continue;
+        const unsigned want_loc = (unsigned(bus) << 8) | (unsigned(slot) << 3);
+        DIR * nd = opendir("/sys/class/kfd/kfd/topology/nodes");
+        if (!nd) return;
+        for (dirent * e; (e = readdir(nd)); ) {
+            if (e->d_name[0] < '0' || e->d_name[0] > '9') continue;
+            char p[160];
+            snprintf(p, sizeof p, "/sys/class/kfd/kfd/topology/nodes/%s/gpu_id", e->d_name);
+            FILE * f = fopen(p, "r");
+            unsigned gid = 0;
+            if (!f) continue;
+            if (fscanf(f, "%u", &gid) != 1 || gid == 0) { fclose(f); continue; }
+            fclose(f);
+            snprintf(p, sizeof p, "/sys/class/kfd/kfd/topology/nodes/%s/properties", e->d_name);
+            f = fopen(p, "r");
+            if (!f) continue;
+            char key[64];
+            unsigned long long val = 0;
+            unsigned loc = ~0u;
+            int ndom = -1;
+            while (fscanf(f, "%63s %llu", key, &val) == 2) {
+                if (strcmp(key, "location_id") == 0) loc = unsigned(val);
+                else if (strcmp(key, "domain") == 0) ndom = int(val);
+            }
+            fclose(f);
+            if (ndom == dom && loc == want_loc) { kfd_id[g] = gid; break; }
+        }
+        closedir(nd);
+    }
+    DIR * pd = opendir("/sys/class/kfd/kfd/proc");
+    if (!pd) return;
+    const long self_pid = long(getpid());
+    for (dirent * e; (e = readdir(pd)); ) {
+        if (e->d_name[0] < '0' || e->d_name[0] > '9') continue;
+        if (strtol(e->d_name, nullptr, 10) == self_pid) continue;
+        for (int g = 0; g < qz_nphys && g < 16; g++) {
+            if (!kfd_id[g]) continue;
+            char p[160];
+            snprintf(p, sizeof p, "/sys/class/kfd/kfd/proc/%s/vram_%u", e->d_name, kfd_id[g]);
+            FILE * f = fopen(p, "r");
+            unsigned long long bytes = 0;
+            if (!f) continue;
+            const bool ok = fscanf(f, "%llu", &bytes) == 1 && bytes > 0;
+            fclose(f);
+            if (ok) {
+                fprintf(stderr, "quartz: WARNING: another process (pid %s, %.0f MiB VRAM) is using HIP %d; "
+                                "sharing a GPU with persistent TP kernels can stall exchanges and cause timeouts\n",
+                        e->d_name, double(bytes) / (1024.0 * 1024.0), qz_dev_of(g));
+            }
+        }
+    }
+    closedir(pd);
+}
+
 // 0 when the link carries the exchange, 1 on refusal with the reason printed. Takes the
 // mode from devices.h: with peer access (p2p) as it always did, else through host memory.
 inline int qz_link_check() {
     const double timeout_s = 10.0;
     double gbs[16] = {};
+    qz_warn_shared_gpus();
     if (qz_open_gpus(timeout_s)) return 1;
     if (qz_link == QZ_LINK_P2P) {
         const int rc = qz_link_check_p2p(timeout_s, gbs);

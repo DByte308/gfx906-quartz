@@ -302,6 +302,9 @@ struct pair_exchange {
         if (!ticket) return;
         unsigned fault;
         M5_HIP(hipMemcpy(&fault, &inbox[c]->fault, sizeof(fault), hipMemcpyDefault));
-        if (fault) throw std::runtime_error("TP2 mailbox timeout on card " + std::to_string(c));
+        if (fault) {
+            fprintf(stderr, "mistral5: TP2 mailbox timeout on card %d\n", c);
+            exit(1);
+        }
     }
 };

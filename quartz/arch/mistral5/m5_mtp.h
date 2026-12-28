@@ -107,7 +107,8 @@ m5_verify(cycle_args a, verify_storage v, int proposed) {
     if (!threadIdx.x) row = a.row;
     __syncthreads();
     cycle_grid<T> g{a, row, sh, a.pos*BARRIER_STRIDE, a.ticket, false, v};
-    g.embed(a.id, proposed >= 0 ? proposed : a.control[VERIFY_ROWS].result.winner.id);
+    const int draft_id = proposed >= 0 ? proposed : a.control[VERIFY_ROWS].result.winner.id;
+    g.embed(a.id, unsigned(draft_id) < VOCAB ? draft_id : a.id);
     for (int i = 0; i < NL; ++i) g.block(i);
     g.head();
 #ifdef QZ_M5_CYCLE_PROFILE
@@ -175,7 +176,12 @@ inline mtp_round launch_mtp(ref_engine & e, int id, int pos, bool trace, int tes
         if (t == 0) e.link.ticket += target_sends; // one ticket per pair of partials
         for (int c = 0; c < QZ_NC; ++c) {
             const auto & r = result[c][t].result;
-            if (r.error[1] || r.ticket != e.link.ticket || r.barriers+VERIFY_ROWS >= BARRIER_STRIDE ||
+            if (r.error[1]) {
+                fprintf(stderr, "mistral5: MTP exchange timeout on card %d row %d at ticket %u (seen %u)\n",
+                        c, t, unsigned(r.error[3]), unsigned(r.error[4]));
+                exit(1);
+            }
+            if (r.ticket != e.link.ticket || r.barriers+VERIFY_ROWS >= BARRIER_STRIDE ||
                 (!draws && (unsigned(r.winner.id) >= VOCAB ||
                             memcmp(&r.winner, &result[0][t].result.winner, sizeof(ref_choice)))))
                 throw std::runtime_error("invalid MTP exchange or winner on card " + std::to_string(c) +
