@@ -36,12 +36,13 @@ class Dialect:
     # The server puts this noncharacter before the text of each token in `control`. The
     # same words written out in an answer, as when the model quotes a prompt, stay text.
     mark = MARK
+    budget_mark = MARK
 
     def output_specials(self, think_open, tools):
         """Control pieces to keep for parsing, or a bool for all or none."""
         return self.special_pieces
 
-    def left_thinking(self, text, think_open):
+    def left_thinking(self, text, think_open, complete=True):
         """The control token to add when the model ended its turn inside its thinking,
         so that an answer can still come. None when the turn is whole."""
         return None
@@ -79,6 +80,10 @@ class Qwen(Dialect):
     control = ("<think>", "</think>", "<tool_call>", "</tool_call>")
     _tags = frozenset(t.encode() for t in control)
     THINK, THINK_END, CALL, CALL_END = (MARK + t for t in control)
+    # A second internal mark distinguishes a server-inserted closing tag
+    # from a model quoting the real token after an opening backtick.
+    budget_mark = MARK + MARK
+    BUDGET_END = budget_mark + "</think>"
     _OPEN = re.compile(CALL + r"\s*(?:<function=|\{)")      # a mention is not followed by a call
     _BLOCK = re.compile(CALL + "(.*?)(" + CALL_END + r"\s*(?=" + CALL + "|$)|$)", re.S)
     _QUOTE_END = re.compile(CALL_END + r"\s*`")
@@ -107,12 +112,12 @@ class Qwen(Dialect):
             quoted, i = i, text.find(cls.THINK_END, i + 1)
         return i, quoted
 
-    def left_thinking(self, text, think_open):
+    def left_thinking(self, text, think_open, complete=True):
         if not think_open:
             return None
         close, quoted = self.find_close(text)
-        # words after a quoted tag can be the answer: _QwenStream.close sends them
-        if close >= 0 or (quoted >= 0 and text[quoted + len(self.THINK_END):].strip()):
+        # words after a quoted tag can be the answer when the turn ended on its own
+        if close >= 0 or (complete and quoted >= 0 and text[quoted + len(self.THINK_END):].strip()):
             return None
         return "</think>"
 
@@ -222,11 +227,12 @@ class _QwenStream:
         while True:
             i = self.buf.find(d.THINK_END)
             if i < 0:
-                self.ok = self._out(len(self.buf) - _held(self.buf, (d.THINK, d.THINK_END)))
+                self.ok = self._out(len(self.buf) - _held(self.buf, (d.THINK, d.THINK_END, d.BUDGET_END)))
                 return False
-            self.ok = self._out(i)
-            if not d.quoted_close(self.sent):
-                self.buf = self.buf[len(d.THINK_END):]
+            forced = i > 0 and self.buf.startswith(d.BUDGET_END, i - 1)
+            self.ok = self._out(i - 1 if forced else i)
+            if forced or not d.quoted_close(self.sent):
+                self.buf = self.buf[len(d.BUDGET_END if forced else d.THINK_END):]
                 self.think, self.sent, self.lead = False, "", True
                 return True
             self.ok = self._out(len(d.THINK_END))
@@ -424,7 +430,7 @@ class Mistral(Dialect):
     def output_specials(self, think_open, tools):
         return self._reason_tags | self._tool_tags if tools else self._reason_tags
 
-    def left_thinking(self, text, think_open):
+    def left_thinking(self, text, think_open, complete=True):
         opened, closed = (text.rfind(self.mark + tag) for tag in ("[THINK]", "[/THINK]"))
         return "[/THINK]" if opened > closed else None
 

@@ -50,6 +50,8 @@ struct qz_req {
     qz_sampling_c smp{};
     bool greedy = true;              // a null sampling pointer at submit
     std::string owner;              // the prefix-cache owner tag (qz_set_owner's value)
+    const int * cb_keep = nullptr; // qz_submit_with_cut, read on the engine thread inside the emit wrapper
+    int cut = 0;                   // tokens the callback kept on a clean stop, relative to its final round
     qz_emit_cb cb = nullptr;
     void * user = nullptr;
     qz_emit_cb cb0 = nullptr;       // the caller's callback, while the wrapper is in cb
@@ -109,7 +111,7 @@ struct qz_sched {
     // generate on the engine thread, and qz_wait reports their failure exactly as the
     // direct call would have. Returns the request id (> 0), or -1 when the ctx is being
     // destroyed.
-    int submit(const qz_req_c & r) {
+    int submit(const qz_req_c & r, const int * keep = nullptr) {
         auto req = std::make_shared<qz_req>();
         req->n_prompt = r.n_prompt;
         if (r.prompt && r.n_prompt > 0) req->prompt.assign(r.prompt, r.prompt + r.n_prompt);
@@ -120,6 +122,7 @@ struct qz_sched {
         if (r.stop && r.n_stop > 0) req->stop.assign(r.stop, r.stop + r.n_stop);
         if (r.smp) { req->smp = *r.smp; req->greedy = false; req->seed0 = r.smp->seed; }
         req->owner = r.owner ? r.owner : "";
+        req->cb_keep = keep;
         req->cb = r.cb;
         req->user = r.user;
         req->prompt0 = req->prompt;          // the continuation's base
@@ -351,7 +354,12 @@ private:
     static bool ew_cb(void * u, const int32_t * t, int n) {
         qz_req * r = (qz_req *) u;
         for (int i = 0; i < n; i++) r->emitted.push_back(t[i]);
-        return r->cb0 ? r->cb0(r->user0, t, n) : true;
+        if (!r->cb0 || r->cb0(r->user0, t, n)) return true;
+        if (r->cb_keep && *r->cb_keep > 0 && *r->cb_keep <= n) {
+            r->cut = *r->cb_keep;
+            r->emitted.resize(r->emitted.size() - (n - r->cut));
+        }
+        return false;
     }
 
     // under mu: one slice's generate (or batch slice) result into the
@@ -415,6 +423,11 @@ private:
     }
 
 public:
+    // Called only after a refused callback. Direct arch callers have no wrapper.
+    static int callback_cut(qz_emit_cb cb, void * user) {
+        return cb == &ew_cb ? static_cast<qz_req *>(user)->cut : 0;
+    }
+
     // a batch between rounds (engine thread): the queued exclusive() closures run now, as
     // they would between requests
     void run_fns() {

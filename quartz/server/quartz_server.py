@@ -281,6 +281,9 @@ class Engine:
         L.qz_create.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_int, ctypes.c_int]
         L.qz_submit.restype = ctypes.c_int
         L.qz_submit.argtypes = [ctypes.c_void_p, ctypes.POINTER(QzReqC)]
+        if hasattr(L, "qz_submit_with_cut"):
+            L.qz_submit_with_cut.restype = ctypes.c_int
+            L.qz_submit_with_cut.argtypes = L.qz_submit.argtypes + [ctypes.POINTER(ctypes.c_int)]
         L.qz_wait.restype = ctypes.c_int
         L.qz_wait.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(QzStats)]
         L.qz_abort_id.argtypes = [ctypes.c_void_p, ctypes.c_int]
@@ -523,7 +526,8 @@ class Engine:
         return b"".join(self.piece(t, special) for t in ids).decode("utf-8", "replace").replace(self.dialect.mark, "")
 
     def generate(self, prompt, max_new, on_text, stop_strings=(), want_ids=False, ignore_eos=False, sampling=None,
-                 images=(), special=False, watch=None, session=None, record=None):
+                 images=(), special=False, watch=None, session=None, record=None,
+                 think_budget=None, think_open=False):
         """Blocking: the request joins the engine's queue and this waits for it. on_text(str)
         gets text deltas and stops on False; special keeps control tokens as text. Returns
         (text, ids, stats, finish_reason). session is the request's x-session-id, if any: it
@@ -532,7 +536,11 @@ class Engine:
         watch, when given, is bound to this request's id: it aborts only that one."""
         dec = codecs.getincrementaldecoder("utf-8")(errors="replace")
         hold = max((len(s) for s in stop_strings), default=1) - 1
-        state = {"text": "", "sent": 0, "ids": [], "stopped": None, "gone": False}
+        m = self.dialect.mark
+        budgeted = think_budget is not None and think_budget >= 0
+        in_think = budgeted and bool(self.dialect.left_thinking("", think_open, complete=False))
+        state = {"text": "", "sent": 0, "ids": [], "stopped": None, "gone": False,
+                 "in_think": in_think, "think_toks": 0}
         # --progress N: every N s, the token count so far, the last window's tok/s and
         # its tokens per round (PROGRESS: one line for all streams decoding at once)
         every = getattr(Handler.args, "progress", 0) or 0
@@ -548,6 +556,10 @@ class Engine:
                     state["gone"] = True
                 state["sent"] = end
 
+        # Leave max_new intact so a natural close can run straight into a long
+        # answer. Only a forced close asks the engine to save a partial round.
+        keep = ctypes.c_int() if budgeted and hasattr(self.L, "qz_submit_with_cut") else None
+
         def cb(_user, toks, n):
             if every > 0:
                 PROGRESS.add(lg, n, every)
@@ -558,13 +570,25 @@ class Engine:
                 t = toks[i]
                 if want_ids or record is not None:
                     state["ids"].append(t)
-                state["text"] += dec.decode(self.piece(t, special))
+                piece_s = dec.decode(self.piece(t, special))
+                state["text"] += piece_s
                 if stop_strings:
                     cut = min((state["text"].find(s) for s in stop_strings if s in state["text"]), default=-1)
                     if cut >= 0:
                         state["text"] = state["text"][:cut]
                         state["stopped"] = "stop"
                         flush(True)
+                        return False
+                if budgeted:
+                    if piece_s.startswith(m):
+                        state["in_think"] = bool(self.dialect.left_thinking(state["text"], think_open, complete=False))
+                    elif state["in_think"]:
+                        state["think_toks"] += 1
+                    if state["in_think"] and state["think_toks"] >= think_budget:
+                        state["stopped"] = "think_budget"
+                        flush(True)
+                        if keep is not None and not state["gone"]:
+                            keep.value = i + 1
                         return False
             flush(False)
             return not state["gone"]
@@ -590,7 +614,10 @@ class Engine:
             req.owner = session.encode("utf-8", "replace") if session else None
             req.cb = EMIT_CB(cb)   # held by req until qz_wait returns: the engine calls it
             req.user = None
-            reqid = self.L.qz_submit(self.ctx, ctypes.byref(req))
+            if keep is None:
+                reqid = self.L.qz_submit(self.ctx, ctypes.byref(req))
+            else:
+                reqid = self.L.qz_submit_with_cut(self.ctx, ctypes.byref(req), ctypes.byref(keep))
             rid.append(reqid)
             if reqid > 0:
                 if w.gone:            # the client left before the id existed
@@ -604,6 +631,10 @@ class Engine:
             self.reuse_put(record, prompt, state["ids"])
         if rc != 0:
             finish = "error"
+        elif state["gone"]:
+            finish = "stop"
+        elif state["stopped"] == "think_budget":
+            finish = "think_budget"
         elif state["stopped"]:
             finish = "stop"
         elif st.stop in (1, 3):
@@ -612,26 +643,69 @@ class Engine:
             finish = "length"
         return state["text"], state["ids"], st, finish
 
-    def answer(self, prompt, max_new, on_text, *args, think_open=False, want_ids=False, special=False, record=None, **kw):
-        """generate for a chat turn. A model that ends its turn inside its thinking left
-        the user without an answer: close the thinking and let it go on, once. The prefix
-        cache holds everything up to there. Counts and times cover both parts."""
+    def answer(self, prompt, max_new, on_text, *args, think_open=False, want_ids=False, special=False, record=None,
+               think_budget=None, **kw):
+        """generate for a chat turn. Closes thinking and continues once if the model ends
+        inside its thinking or reaches think_budget. Reuse the cached prefix when
+        available. Counts and times cover both parts."""
+        if think_budget == 0:
+            close = self.dialect.left_thinking("", think_open, complete=False)
+            if close:
+                close_ids = self.tokenize(close, special=True)
+                left = max_new - len(close_ids)
+                if left < 1:
+                    st = QzStats()
+                    st.n_prompt = len(prompt)
+                    return "", [], st, "length"
+                tag = self.dialect.mark + close
+                if on_text(tag) is False:
+                    st = QzStats()
+                    st.n_prompt, st.stop = len(prompt), 2
+                    return "", [], st, "stop"
+                more, ids2, st2, finish = self.generate(list(prompt) + close_ids, left, on_text, *args, want_ids=True,
+                                                        special=special, think_budget=None, think_open=False, **kw)
+                st2.n_prompt = len(prompt)
+                st2.n_cached = min(st2.n_cached, len(prompt))
+                st2.n_gen = len(close_ids) + st2.n_gen
+                if record is not None and finish != "error":
+                    self.reuse_put(record, prompt, close_ids + ids2)
+                return tag + more, close_ids + ids2, st2, finish
         text, ids, st, finish = self.generate(prompt, max_new, on_text, *args, want_ids=True, special=special,
-                                              record=record, **kw)
-        close = self.dialect.left_thinking(text, think_open) if st.stop == 1 and finish == "stop" else None
-        left = max_new - len(ids) - 1
+                                              record=record, think_budget=think_budget, think_open=think_open, **kw)
+        if finish == "think_budget":
+            # Older libraries may count the entire last MTP round.
+            st.n_gen = len(ids)
+        watch = kw.get("watch")
+        if watch is not None and watch.gone:
+            if finish == "think_budget":
+                finish = "stop"
+            return text, ids, st, finish
+        hit_budget = finish == "think_budget"
+        close = (self.dialect.left_thinking(text, think_open, complete=not hit_budget)
+                 if (hit_budget or (st.stop == 1 and finish == "stop")) else None)
+        close_ids = self.tokenize(close, special=True) if close else []
+        left = max_new - len(ids) - len(close_ids)
         if not close or left < 1:
+            if hit_budget:
+                st.stop = 0
+                finish = "length"
             return text, ids, st, finish
-        log("#%d ended inside its thinking after %d tokens: closed it to get the answer" % (st.req_id, len(ids)))
-        tag = self.dialect.mark + close
+        if hit_budget:
+            log("#%d hit thinking budget after %d tokens: closed it to get the answer" % (st.req_id, len(ids)))
+        else:
+            log("#%d ended inside its thinking after %d tokens: closed it to get the answer" % (st.req_id, len(ids)))
+        tag = (self.dialect.budget_mark if hit_budget else self.dialect.mark) + close
         if on_text(tag) is False:
+            if hit_budget:
+                st.stop = 2
+                finish = "stop"
             return text, ids, st, finish
-        ids = ids + self.tokenize(close, special=True)
+        ids = ids + close_ids
         more, ids2, st2, finish = self.generate(list(prompt) + ids, left, on_text, *args, want_ids=True,
-                                                special=special, **kw)
+                                                special=special, think_budget=None, think_open=False, **kw)
         for f in ("prefill_ms", "decode_ms", "prefill_cycles", "decode_cycles", "decode_tok", "wide_cycles"):
             setattr(st2, f, getattr(st, f) + getattr(st2, f))
-        st2.n_prompt, st2.n_cached, st2.n_gen = st.n_prompt, st.n_cached, st.n_gen + 1 + st2.n_gen
+        st2.n_prompt, st2.n_cached, st2.n_gen = st.n_prompt, st.n_cached, len(ids) + st2.n_gen
         if record is not None and finish != "error":
             self.reuse_put(record, prompt, ids + ids2)
         return text + tag + more, ids + ids2, st2, finish
@@ -1700,6 +1774,14 @@ class Handler(BaseHTTPRequestHandler):
             v = req_int(req, key)
             if v is not None and v < 1:
                 raise BadRequest("%s must be at least 1" % key)
+        for key in ("thinking_budget_tokens", "reasoning_budget"):
+            v = req_int(req, key)
+            if v is not None and v < -1:
+                raise BadRequest("%s must be -1 or more" % key)
+            if isinstance(req.get("chat_template_kwargs"), dict):
+                kv = req_int(req["chat_template_kwargs"], key)
+                if kv is not None and kv < -1:
+                    raise BadRequest("chat_template_kwargs.%s must be -1 or more" % key)
         temp = req_num(req, "temperature")
         if temp is not None and temp < 0:
             raise BadRequest("temperature must be 0 or more")
@@ -1735,6 +1817,8 @@ class Handler(BaseHTTPRequestHandler):
     def _template_kwargs(self, req):
         """Translate the request's reasoning effort and thinking switch for the model's template."""
         kw = dict(req.get("chat_template_kwargs") or {})
+        kw.pop("thinking_budget_tokens", None)
+        kw.pop("reasoning_budget", None)
         if "reasoning_effort" not in kw:
             eff = self.args.reasoning_effort
             if req.get("reasoning_effort") is not None:
@@ -1853,12 +1937,22 @@ class Handler(BaseHTTPRequestHandler):
         if tr is not None:
             tr["rid"], tr["common"] = rid, common
         ign = bool(req.get("ignore_eos"))     # llama-server's option: decode past end-of-generation ids
+        tb = req_int(req, "thinking_budget_tokens")
+        if tb is None:
+            tb = req_int(req, "reasoning_budget")
+        if tb is None and isinstance(req.get("chat_template_kwargs"), dict):
+            tb = req_int(req["chat_template_kwargs"], "thinking_budget_tokens")
+            if tb is None:
+                tb = req_int(req["chat_template_kwargs"], "reasoning_budget")
+        if tb is None:
+            tb = getattr(self.args, "thinking_budget", -1)
+        think_budget = tb if (chat and tb is not None and tb >= 0) else None
         if req.get("stream"):
             return self._stream(rid, created, chat, prompt, max_new, stop, want_ids, think_open, ign, sampling,
-                                req.get("tools") if chat else None, tr, imgs, notes)
+                                req.get("tools") if chat else None, tr, imgs, notes, think_budget=think_budget)
         watch = ClientWatch(self.connection, None)   # bound to its own request id by generate
         with gen_slot():
-            text, ids, st, finish = (functools.partial(self.eng.answer, think_open=think_open) if chat else self.eng.generate)(
+            text, ids, st, finish = (functools.partial(self.eng.answer, think_open=think_open, think_budget=think_budget) if chat else self.eng.generate)(
                 prompt, max_new, lambda s: True, stop, want_ids=want_ids or tr is not None, ignore_eos=ign,
                 sampling=sampling, images=imgs, watch=watch, session=self.headers.get("x-session-id"), record=self.reuse_text,
                 special=chat and self.eng.dialect.output_specials(think_open, req.get("tools")))
@@ -1967,7 +2061,7 @@ class Handler(BaseHTTPRequestHandler):
                 "tokens_per_cycle": round(st.decode_tok / st.decode_cycles, 2) if st.decode_cycles else 0}
 
     def _stream(self, rid, created, chat, prompt, max_new, stop, want_ids, think_open=False, ign=False, sampling=None,
-                tools=None, tr=None, imgs=(), notes=()):
+                tools=None, tr=None, imgs=(), notes=(), think_budget=None):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-cache")
@@ -2009,7 +2103,7 @@ class Handler(BaseHTTPRequestHandler):
 
         watch = ClientWatch(self.connection, None)   # bound to its own request id by generate
         with gen_slot():
-            text, ids, st, finish = (functools.partial(self.eng.answer, think_open=think_open) if chat else self.eng.generate)(
+            text, ids, st, finish = (functools.partial(self.eng.answer, think_open=think_open, think_budget=think_budget) if chat else self.eng.generate)(
                 prompt, max_new, on_text, stop, want_ids=want_ids or tr is not None, ignore_eos=ign,
                 sampling=sampling, images=imgs, watch=watch, session=self.headers.get("x-session-id"), record=self.reuse_text,
                 special=chat and self.eng.dialect.output_specials(think_open, tools))
@@ -2236,11 +2330,15 @@ def main():
                          "thinking off otherwise, template uses the model default)")
     ap.add_argument("--default-max-tokens", type=int, default=4096,
                     help="default chat max_tokens when omitted or null (default: 4096)")
+    ap.add_argument("--thinking-budget", "--reasoning-budget", dest="thinking_budget", type=int, default=-1,
+                    help="default max thinking tokens before forced close (-1: unlimited)")
     args = ap.parse_args()
     if args.max_ctx is not None and args.max_ctx < 1024:
         ap.error("--max-ctx must be at least 1024")
     if args.default_max_tokens < 1:
         ap.error("--default-max-tokens must be at least 1")
+    if args.thinking_budget < -1:
+        ap.error("--thinking-budget must be -1 or more")
     Handler.key = api_key()                  # read before the model load: a key file that is unreadable fails here, not minutes later
     if Handler.key is None and args.host not in ("127.0.0.1", "localhost", "::1"):
         log("warning: bound to %s with no key set (QZ_API_KEY_FILE / QZ_API_KEY): everyone who can "

@@ -206,7 +206,12 @@ struct context final : qz_ctx {
                 tail.push_back(next); // includes the stop ID, even when it is zero
                 if (n_stop && std::find(stop, stop + n_stop, next) != stop + n_stop) { why = 1; break; }
                 ++st.n_gen;
-                if (cb && !cb(user, &next, 1)) return finish(3);
+                if (cb && !cb(user, &next, 1)) {
+                    if (!qz_sched::callback_cut(cb, user)) return finish(3);
+                    // One token per callback. Save the same tail as a length stop.
+                    why = 3;
+                    break;
+                }
                 if (st.n_gen == max_new) break;
                 if (aborted) return finish(2);
                 if (yield_flag.load()) { why = 5; break; }

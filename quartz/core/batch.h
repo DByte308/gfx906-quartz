@@ -61,7 +61,11 @@ inline void qz_bemit(qz_bstream & b, const int32_t * v, int na) {
     }
     if (k > 0) {
         b.gen.insert(b.gen.end(), v, v + k);
-        if (r.cb && !r.cb(r.user, v, k)) { b.end = true; b.stop = 3; }
+        if (r.cb && !r.cb(r.user, v, k)) {
+            if (r.cut) b.gen.resize(b.gen.size() - (k - r.cut));
+            b.end = true;
+            b.stop = 3;
+        }
     }
     if (!b.end && (int) b.gen.size() >= r.max_new) { b.end = true; b.stop = 0; }
 }
