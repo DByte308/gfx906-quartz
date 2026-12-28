@@ -38,6 +38,7 @@ def load_server(path):
 
 
 class StubEngine:
+    schemas = None
     def __init__(self, max_ctx=65536):
         self.arch = "nemochonk"
         self.max_ctx = max_ctx

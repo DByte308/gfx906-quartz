@@ -187,8 +187,7 @@ class QzReqC(ctypes.Structure):
                 ("max_new", ctypes.c_int),
                 ("stop", ctypes.POINTER(ctypes.c_int32)), ("n_stop", ctypes.c_int),
                 ("smp", ctypes.POINTER(QzSampling)), ("owner", ctypes.c_char_p),
-                ("cb", EMIT_CB), ("user", ctypes.c_void_p),
-                ("schema", ctypes.c_void_p), ("schema_flags", ctypes.c_int)]
+                ("cb", EMIT_CB), ("user", ctypes.c_void_p)]
 
 # capi.h's QZ_SCHEMA_* flags
 SCHEMA_THINK, SCHEMA_IN_THINK, SCHEMA_TOOLS = 1, 2, 4
@@ -354,11 +353,14 @@ class Engine:
         """The engine's side of structured output, for a model whose engine applies it."""
         L = self.L
         self.schemas = None
-        if not hasattr(L, "qz_schema_supported"):
+        if not hasattr(L, "qz_submit_schema"):
             return
         L.qz_schema_supported.argtypes = [ctypes.c_void_p]
         if not L.qz_schema_supported(self.ctx):
             return
+        L.qz_submit_schema.restype = ctypes.c_int
+        L.qz_submit_schema.argtypes = L.qz_submit.argtypes + [ctypes.c_void_p, ctypes.c_int,
+                                                             ctypes.POINTER(ctypes.c_int)]
         L.qz_schema_open.restype = ctypes.c_void_p
         L.qz_schema_open.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_int32), ctypes.c_int,
                                      ctypes.c_int, ctypes.c_int, ctypes.c_int]
@@ -652,11 +654,13 @@ class Engine:
             req.max_new = max_new
             req.stop, req.n_stop = stops, len(eog)
             req.smp = ctypes.pointer(sampling) if sampling is not None else None
-            req.schema, req.schema_flags = schema or (None, 0)
             req.owner = session.encode("utf-8", "replace") if session else None
             req.cb = EMIT_CB(cb)   # held by req until qz_wait returns: the engine calls it
             req.user = None
-            if keep is None:
+            if schema is not None:
+                reqid = self.L.qz_submit_schema(self.ctx, ctypes.byref(req), *schema,
+                                                 ctypes.byref(keep) if keep is not None else None)
+            elif keep is None:
                 reqid = self.L.qz_submit(self.ctx, ctypes.byref(req))
             else:
                 reqid = self.L.qz_submit_with_cut(self.ctx, ctypes.byref(req), ctypes.byref(keep))
@@ -690,6 +694,12 @@ class Engine:
         """generate for a chat turn. Closes thinking and continues once if the model ends
         inside its thinking or reaches think_budget. Reuse the cached prefix when
         available. Counts and times cover both parts."""
+        def answer_options():
+            schema = kw.get("schema")
+            if not schema:
+                return kw
+            compiled, flags = schema
+            return dict(kw, schema=(compiled, flags & ~(SCHEMA_THINK | SCHEMA_IN_THINK)))
         if think_budget == 0:
             close = self.dialect.left_thinking("", think_open, complete=False)
             if close:
@@ -705,7 +715,7 @@ class Engine:
                     st.n_prompt, st.stop = len(prompt), 2
                     return "", [], st, "stop"
                 more, ids2, st2, finish = self.generate(list(prompt) + close_ids, left, on_text, *args, want_ids=True,
-                                                        special=special, think_budget=None, think_open=False, **kw)
+                                                        special=special, think_budget=None, think_open=False, **answer_options())
                 st2.n_prompt = len(prompt)
                 st2.n_cached = min(st2.n_cached, len(prompt))
                 st2.n_gen = len(close_ids) + st2.n_gen
@@ -744,7 +754,7 @@ class Engine:
             return text, ids, st, finish
         ids = ids + close_ids
         more, ids2, st2, finish = self.generate(list(prompt) + ids, left, on_text, *args, want_ids=True,
-                                                special=special, think_budget=None, think_open=False, **kw)
+                                                special=special, think_budget=None, think_open=False, **answer_options())
         for f in ("prefill_ms", "decode_ms", "prefill_cycles", "decode_cycles", "decode_tok", "wide_cycles"):
             setattr(st2, f, getattr(st, f) + getattr(st2, f))
         st2.n_prompt, st2.n_cached, st2.n_gen = st.n_prompt, st.n_cached, len(ids) + st2.n_gen

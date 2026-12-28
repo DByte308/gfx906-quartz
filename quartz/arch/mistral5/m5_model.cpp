@@ -33,7 +33,9 @@ struct context final : qz_ctx {
     int prompt_rows(const int32_t * prompt, const std::vector<uint64_t> & keys, int n, int max_new,
                     qz_stats & st, sampling * draws);
     bool keyed_sampling() const override { return true; }
+#ifdef QZ_XGRAMMAR
     bool supports_schema() const override { return true; }
+#endif
     bool supports_yield() const override { return seq.on; }
     void kv_stats(int & resident, int & total) const override {
         resident = seq.resident_rows();
@@ -117,6 +119,7 @@ struct context final : qz_ctx {
             if (seq.npg && page_count(n_prompt + max_new) > seq.npg)
                 return fail("prompt and output exceed the KV pool");
             std::unique_ptr<sampling> draws;
+#ifdef QZ_XGRAMMAR
             std::unique_ptr<qz_schema_run> schema;
             if (req_schema) {
                 schema = std::make_unique<qz_schema_run>(req_schema, req_schema_flags);
@@ -130,6 +133,9 @@ struct context final : qz_ctx {
             }
             if (smp || schema) draws = std::make_unique<sampling>(spec);
             if (schema) draws->schema = schema.get();
+#else
+            if (smp) draws = std::make_unique<sampling>(spec);
+#endif
             std::vector<int32_t> ids(prompt, prompt+n_prompt);
             std::vector<uint64_t> keys(prompt, prompt+n_prompt);
             if (n_images && !pictures.place(ids, keys, images, n_images)) return finish(-1);

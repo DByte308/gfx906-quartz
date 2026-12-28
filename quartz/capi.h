@@ -107,7 +107,7 @@ int      qz_generate_mm(qz_ctx * c, const int32_t * prompt, int n_prompt, const 
 // that open and close the thinking and open a tool call (-1: none), and is kept as long
 // as the model. qz_schema_compile takes a schema and returns null with the reason in err
 // when any part of it could not be enforced. A request that carries the result keeps its
-// own reference, so qz_schema_free may follow qz_submit. Any thread.
+// own reference, so qz_schema_free may follow qz_submit_schema. Any thread.
 typedef struct qz_schema qz_schema;
 void *   qz_schema_open(void * tok, int n_vocab, const int32_t * stop, int n_stop,
                         int think_open, int think_close, int tool_call);
@@ -133,11 +133,9 @@ typedef struct qz_req_c {
     const qz_sampling_c * smp;          // null: greedy
     const char * owner;                 // as qz_set_owner: null / empty derives it from the prompt
     qz_emit_cb cb; void * user;
-    const qz_schema * schema;           // null: free text. An arch without support refuses it
-    int schema_flags;                   // QZ_SCHEMA_*
 } qz_req_c;
 // everything is copied at submit: the caller's arrays can go away. Returns the request
-// id (> 0), or -1 when the ctx is being destroyed or cannot apply the request's schema. The argument checks of qz_generate
+// id (> 0), or -1 when the ctx is being destroyed. The argument checks of qz_generate
 // run inside the generate on the engine thread; qz_wait reports their failure exactly
 // as the direct call would have.
 int      qz_submit(qz_ctx * c, const qz_req_c * r);
@@ -146,6 +144,10 @@ int      qz_submit(qz_ctx * c, const qz_req_c * r);
 // number of tokens it kept from THIS round (1..n). Supporting engines can then
 // save a continuation at that boundary. Zero retains the usual callback stop.
 int      qz_submit_with_cut(qz_ctx * c, const qz_req_c * r, const int * keep);
+// Keep qz_req_c and the existing submit ABI unchanged. keep may be null or
+// follow qz_submit_with_cut. Returns -1 for a missing or unsupported schema.
+int      qz_submit_schema(qz_ctx * c, const qz_req_c * r, const qz_schema * schema,
+                          int schema_flags, const int * keep);
 // blocks until the request is done: the generate's rc, *out as generate filled it. Each
 // id is waited once; an unknown or already-waited one returns -1 with stop -1.
 int      qz_wait(qz_ctx * c, int id, qz_stats * out);

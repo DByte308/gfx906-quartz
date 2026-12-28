@@ -112,6 +112,7 @@ class CutLib(FakeLib):
 
 def make_engine(q, dialect, vocab, control, rounds_script, think_open_render="PROMPT"):
     eng = q.Engine.__new__(q.Engine)
+    eng.schemas = None
     eng.arch = "nemochonk" if dialect.__class__.__name__ == "Mistral" else "qwen4exp"
     eng.dialect = dialect
     eng.L = FakeLib(vocab, rounds_script)

@@ -114,7 +114,8 @@ struct qz_sched {
     // generate on the engine thread, and qz_wait reports their failure exactly as the
     // direct call would have. Returns the request id (> 0), or -1 when the ctx is being
     // destroyed.
-    int submit(const qz_req_c & r, const int * keep = nullptr) {
+    int submit(const qz_req_c & r, const int * keep = nullptr,
+               const qz_schema * schema = nullptr, int schema_flags = 0) {
         auto req = std::make_shared<qz_req>();
         req->n_prompt = r.n_prompt;
         if (r.prompt && r.n_prompt > 0) req->prompt.assign(r.prompt, r.prompt + r.n_prompt);
@@ -123,7 +124,7 @@ struct qz_sched {
         req->max_new = r.max_new;
         req->n_stop = r.n_stop;
         if (r.stop && r.n_stop > 0) req->stop.assign(r.stop, r.stop + r.n_stop);
-        if (r.schema) { req->schema = r.schema->impl; req->schema_flags = r.schema_flags; }
+        if (schema) { req->schema = schema->impl; req->schema_flags = schema_flags; }
         if (r.smp) { req->smp = *r.smp; req->greedy = false; req->seed0 = r.smp->seed; }
         req->owner = r.owner ? r.owner : "";
         req->cb_keep = keep;

@@ -27,11 +27,17 @@ class qz_schema_run {
 
     // One bit per id, id i in word i/32 at bit i%32. Null: every id is allowed. The words
     // hold until the next accept. serial names their content, for the copy on the cards.
+#ifdef QZ_XGRAMMAR
     const int32_t * mask();
     uint64_t serial() const { return serial_; }
 
     // The next token of the answer, in order. Drafts that were not taken never come here.
     void accept(int32_t id);
+#else
+    const int32_t * mask() const { return nullptr; }
+    uint64_t serial() const { return 0; }
+    void accept(int32_t) {}
+#endif
 
   private:
     enum class phase { start, think, answer, free };
