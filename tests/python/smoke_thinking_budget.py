@@ -282,6 +282,19 @@ def main():
               and d["choices"][0]["message"]["content"] == "ANS!",
               "calls=%r msg=%r" % (qeng.L.calls, d["choices"][0]["message"]))
 
+        # The first token of a two-token MTP round hits the budget. A closing
+        # tag alone would fill the remaining room, so there is no second pass.
+        qeng.L = FakeLib(vocab, [[[20], [21, 22]]])
+        st, raw = post_raw(port, "/v1/chat/completions",
+                           {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 3,
+                            "thinking_budget_tokens": 2, "return_tokens": True})
+        d = json.loads(raw)
+        check("qwen counts only the kept tokens when a budget cuts the last round",
+              st == 200 and len(qeng.L.calls) == 1 and d["choices"][0]["finish_reason"] == "length"
+              and d["tokens"] == [20, 21] and d["usage"]["completion_tokens"] == 2
+              and d["usage"]["total_tokens"] == 4 and d["timings"]["predicted_n"] == 2,
+              "response=%r" % d)
+
         # 10. Qwen quoted `</think>` inside reasoning stays in thinking until budget hits
         qeng.L = FakeLib(vocab, [
             [[24, 13], [25, 20], [21]],
@@ -295,6 +308,17 @@ def main():
               st == 200 and len(qeng.L.calls) == 2 and qeng.L.calls[1]["prompt"] == [1, 2, 24, 13, 25, 20, 13]
               and d["choices"][0]["message"]["content"] == "ANS",
               "calls=%r msg=%r" % (qeng.L.calls, d["choices"][0]["message"]))
+
+        # An inserted tag is always a boundary, even in unfinished inline code.
+        qeng.L = FakeLib(vocab, [[[24, 21]], [[30]]])
+        st, raw = post_raw(port, "/v1/chat/completions",
+                           {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 6,
+                            "thinking_budget_tokens": 1, "return_tokens": True})
+        d = json.loads(raw)
+        check("qwen budget after a backtick keeps the answer out of reasoning",
+              st == 200 and d["tokens"] == [24, 13, 30]
+              and d["choices"][0]["message"]["reasoning_content"] == "use `"
+              and d["choices"][0]["message"]["content"] == "ANS", "response=%r" % d)
 
         # 11. Qwen think_open=True with budget=0 skips pass 1 and emits 0 reasoning tokens
         qeng.L = FakeLib(vocab, [

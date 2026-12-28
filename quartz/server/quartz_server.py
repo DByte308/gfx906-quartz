@@ -663,6 +663,9 @@ class Engine:
                 return tag + more, close_ids + ids2, st2, finish
         text, ids, st, finish = self.generate(prompt, max_new, on_text, *args, want_ids=True, special=special,
                                               record=record, think_budget=think_budget, think_open=think_open, **kw)
+        if finish == "think_budget":
+            # MTP counts the full round before the callback can cut it short.
+            st.n_gen = len(ids)
         watch = kw.get("watch")
         if watch is not None and watch.gone:
             if finish == "think_budget":
@@ -682,7 +685,7 @@ class Engine:
             log("#%d hit thinking budget after %d tokens: closed it to get the answer" % (st.req_id, len(ids)))
         else:
             log("#%d ended inside its thinking after %d tokens: closed it to get the answer" % (st.req_id, len(ids)))
-        tag = self.dialect.mark + close
+        tag = (self.dialect.budget_mark if hit_budget else self.dialect.mark) + close
         if on_text(tag) is False:
             if hit_budget:
                 st.stop = 2
