@@ -137,6 +137,7 @@ inline mtp_round launch_mtp(ref_engine & e, int id, int pos, bool trace, int tes
         k.draft_blocks = resident_blocks(k, m5_draft);
         k.verify_blocks = resident_blocks(k, m5_verify<2>);
     }
+    decode_watchdog::guard wd_guard(e.watchdog);
     e.resident_boundary(false);
     auto draft_on = [&](int c) {
         auto & k = e.card[c];
@@ -177,8 +178,9 @@ inline mtp_round launch_mtp(ref_engine & e, int id, int pos, bool trace, int tes
         for (int c = 0; c < QZ_NC; ++c) {
             const auto & r = result[c][t].result;
             if (r.error[1]) {
-                fprintf(stderr, "mistral5: MTP exchange timeout on card %d row %d at ticket %u (seen %u)\n",
-                        c, t, unsigned(r.error[3]), unsigned(r.error[4]));
+                fprintf(stderr, "mistral5: MTP exchange error on card %d row %d (code %d, ticket/n %u, seen %u)\n",
+                        c, t, r.error[2], unsigned(r.error[3]), unsigned(r.error[4]));
+                fflush(stderr);
                 exit(1);
             }
             if (r.ticket != e.link.ticket || r.barriers+VERIFY_ROWS >= BARRIER_STRIDE ||

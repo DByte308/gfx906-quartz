@@ -217,6 +217,9 @@ struct cycle_grid {
 
     template<int Hop>
     __device__ __forceinline__ void send_flag(int slot_idx, bool heads = false) const {
+        // Once this card has given up on an exchange, stop advancing the peer's flags
+        // so the peer cannot read overwritten inbox slots from later layers.
+        if (__hip_atomic_load(&a.control[0].result.error[1], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT)) return;
         const auto f = make_flags<Hop>(heads);
         __threadfence_system();
         qz_xflag_release(a.rank, peer_k(a.rank, Hop), f.peer, ticket, slot_idx);
@@ -1028,6 +1031,7 @@ struct cycle_grid {
         if (bx < T && !__hip_atomic_load(&a.control[0].result.error[1], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT)) {
             const float * peer = path.mine->slot[s].data + offset + bx * (2 * INDEX_K);
             cycle_index_merge<(Hop*2 < QZ_NC)>(p.scores + bx*n, selection(bx), peer, reinterpret_cast<const int *>(peer + INDEX_K),
+                                               n, a.control[0].result.error,
                                                (a.rank & Hop) != 0, reinterpret_cast<unsigned *>(scratch()), tx);
         }
         bar(phase::mqa);
@@ -1752,6 +1756,7 @@ inline int launch_cycle(ref_engine & e, int id, int pos, bool trace, sampling * 
         if (k.cycle_blocks > cycle_profile::max_grid) throw std::runtime_error("cycle profiling grid too large");
 #endif
     }
+    decode_watchdog::guard wd_guard(e.watchdog);
     e.resident_boundary(false);
     for (int c = 0; c < QZ_NC; ++c) {
         auto & k = e.card[c];
@@ -1768,8 +1773,9 @@ inline int launch_cycle(ref_engine & e, int id, int pos, bool trace, sampling * 
         k.on();
         ref_check(hipMemcpy(out+c, &k.control->result, sizeof(cycle_result), hipMemcpyDeviceToHost), "cycle result");
         if (out[c].error[1]) {
-            fprintf(stderr, "mistral5: cycle exchange timeout on rank %d at ticket %u (seen %u)\n",
-                    c, unsigned(out[c].error[3]), unsigned(out[c].error[4]));
+            fprintf(stderr, "mistral5: cycle exchange error on rank %d (code %d, ticket/n %u, seen %u)\n",
+                    c, out[c].error[2], unsigned(out[c].error[3]), unsigned(out[c].error[4]));
+            fflush(stderr);
             exit(1);
         }
         if (out[c].barriers >= BARRIER_STRIDE || out[c].ticket != e.link.ticket+expected)

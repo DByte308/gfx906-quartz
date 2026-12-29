@@ -145,7 +145,8 @@ __host__ __device__ constexpr bool index_split(int pos) { return pos+1 >= QZ_NC*
 // scores by position, for a further hop to send.
 template<bool Keep>
 __device__ __forceinline__ void cycle_index_merge(float * scores, int * selected, const float * peer_scores,
-                                                  const int * peer_ids, bool upper, unsigned * hist, int tx) {
+                                                  const int * peer_ids, int n_pos, int * xerr,
+                                                  bool upper, unsigned * hist, int tx) {
     // Most keys share a few digits. Neighbouring lanes count them in separate
     // LDS banks. hist holds 256*copies words.
     constexpr int M = INDEX_K/CYCLE_THREADS, copies = 16;
@@ -157,12 +158,22 @@ __device__ __forceinline__ void cycle_index_merge(float * scores, int * selected
     {
         int mine[M], theirs[M];
         float a[M], b[M];
+        bool bad = false;
+        int first_bad = 0;
         #pragma unroll
         for (int m = 0; m < M; ++m) {
             const int i = m*CYCLE_THREADS+tx;
             mine[m] = qz_gp(selected)[i];
             b[m] = __builtin_nontemporal_load(qz_gp(peer_scores)+i);
             theirs[m] = __builtin_nontemporal_load(qz_gp(peer_ids)+i);
+            if (unsigned(theirs[m]) >= unsigned(n_pos)) {
+                if (!bad) first_bad = theirs[m];
+                bad = true;
+            }
+        }
+        if (__syncthreads_or(bad)) {
+            if (bad && atomicCAS(&xerr[1], 0, 1) == 0) { xerr[2] = 2; xerr[3] = n_pos; xerr[4] = first_bad; }
+            return;
         }
         #pragma unroll
         for (int m = 0; m < M; ++m) a[m] = qz_gp(scores)[mine[m]];

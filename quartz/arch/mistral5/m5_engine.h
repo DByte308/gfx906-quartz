@@ -1,6 +1,12 @@
 // Mistral5 TP engine storage, shared by qz_ctx and the standalone R1 probe.
 // Included inside namespace m5 after m5_hparams.h and m5_ref_kernels.h.
 #pragma once
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
+#include <unistd.h>
 #include "kernels/dev.h"
 
 // Prefill rows per step: CHUNK at most, SMALL_CHUNK when the context needs the memory.
@@ -338,6 +344,61 @@ struct engine_card : buffers {
 
 #include "m5_xchg.h"
 
+// Host-side watchdog for persistent decode grids. If another process shares a GPU
+// and occupies CUs while a persistent grid launches, qz_grid_barrier on that card can
+// deadlock permanently. One idle thread per engine checks an atomic deadline every
+// 250 ms and calls _exit(1) if a single decode step exceeds the limit, releasing the
+// GPU immediately and letting QZ_RUN_RESTARTS restart the server.
+struct decode_watchdog {
+    std::atomic<int64_t> deadline_ms{0};
+    int64_t last_limit_ms = 10000;
+    std::mutex m;
+    std::condition_variable cv;
+    bool stop = false, started = false;
+    std::thread t;
+
+    static int64_t now_ms() {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
+    void start_if_needed() {
+        if (started) return;
+        started = true;
+        t = std::thread([this] {
+            std::unique_lock<std::mutex> l(m);
+            while (!stop) {
+                cv.wait_for(l, std::chrono::milliseconds(250), [this] { return stop; });
+                if (stop) break;
+                const int64_t dl = deadline_ms.load(std::memory_order_relaxed);
+                if (dl && now_ms() >= dl) {
+                    fprintf(stderr, "mistral5: decode kernel did not finish within %.0f s "
+                                    "(another process may be sharing a GPU and stalling the persistent grid)\n",
+                            double(last_limit_ms) / 1000.0);
+                    fflush(stderr);
+                    _exit(1);
+                }
+            }
+        });
+    }
+    void arm(int64_t limit_ms = 10000) {
+        start_if_needed();
+        last_limit_ms = limit_ms;
+        deadline_ms.store(now_ms() + limit_ms, std::memory_order_relaxed);
+    }
+    void disarm() { deadline_ms.store(0, std::memory_order_relaxed); }
+    ~decode_watchdog() {
+        if (!started) return;
+        { std::lock_guard<std::mutex> l(m); stop = true; }
+        cv.notify_one();
+        t.join();
+    }
+    struct guard {
+        decode_watchdog & wd;
+        explicit guard(decode_watchdog & w, int64_t limit_ms = 10000) : wd(w) { wd.arm(limit_ms); }
+        ~guard() { wd.disarm(); }
+    };
+};
+
 struct engine {
     hparams hp{};
     int capacity = 0, chunk_limit = CHUNK, message_start = -1;
@@ -346,6 +407,7 @@ struct engine {
     weights w;
     engine_card card[QZ_NC];
     pair_exchange link;
+    decode_watchdog watchdog;
 
     engine() = default;
     engine(const engine &) = delete;
