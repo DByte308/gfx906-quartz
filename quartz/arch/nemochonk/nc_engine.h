@@ -509,6 +509,8 @@ struct nc_layer {
     __half * w_rtr_lat_qs = nullptr, * idx_q_b_qs = nullptr;
     int8_t * eh_proj_qv = nullptr;
     __half * eh_proj_qs = nullptr;
+    uint8_t * eh_proj_q4v = nullptr;
+    __half  * eh_proj_q4s = nullptr;
     // Attention DSA indexer
     const float * idx_q_norm = nullptr, * idx_q_norm_b = nullptr;
     const float * idx_k_norm = nullptr, * idx_k_norm_b = nullptr;
@@ -628,6 +630,8 @@ struct nc_card {
     __half * e3_fc_f16 = nullptr;                // [D, 3*D] FP16 (prefill_mtp_kv)
     int8_t * e3_fc_qv  = nullptr;                // [D, 3*D] Q8_0 (verify)
     __half * e3_fc_qs  = nullptr;                // [D, 3*D/32] FP16 scales
+    uint8_t * e3_fc_q4v = nullptr;               // [D, 3*D/2] Q4_0 shadow for EAGLE-3 drafter
+    __half  * e3_fc_q4s = nullptr;               // [D, 3*D/32] FP16 scales
     __half * e3_taps   = nullptr;                // [M_MAX, 2, D] FP16 (taps 0, 1)
     int8_t * e3_aq     = nullptr;                // [NC_MTP_MAX_T, 3*D] Q8_0
     float  * e3_as     = nullptr;                // [NC_MTP_MAX_T, 3*D/32] FP32 scales
@@ -650,6 +654,8 @@ struct nc_card {
     uint64_t * dec_out_d = nullptr;
     uint2    * mtp_out_h = nullptr;
     uint2    * mtp_out_d = nullptr;
+    uint64_t * ver_out_h = nullptr;
+    uint64_t * ver_out_d = nullptr;
     uint8_t  * eng_dec_mbox_d = nullptr;
     hipGraphExec_t dec_exec = nullptr;
     hipGraphExec_t dec_exec_l0 = nullptr;
@@ -765,6 +771,7 @@ struct nc_engine {
     int pos_cur = 0;   // current sequence length in cache
     uint32_t ar_seq = 0;
     uint32_t am_seq = 0;
+    uint32_t ver_am_seq = 0;
     uint32_t dec_seq = 0;
     uint32_t eng_mbox_seq = 0;
     bool dec_meta_valid = false;
@@ -1008,6 +1015,7 @@ struct nc_engine {
             if (K.argmax_ih) (void) hipHostFree(K.argmax_ih);
             if (K.dec_out_h) (void) hipHostFree(K.dec_out_h);
             if (K.mtp_out_h) (void) hipHostFree(K.mtp_out_h);
+            if (K.ver_out_h) (void) hipHostFree(K.ver_out_h);
             if (K.eng_pkt_h[0]) (void) hipHostFree(K.eng_pkt_h[0]);
             if (K.eng_pkt_h[1]) (void) hipHostFree(K.eng_pkt_h[1]);
             void * eng_ptrs[] = { K.eng_kv_qv, K.eng_kv_qs, K.eng_gate, K.eng_pkt_d,
@@ -1616,6 +1624,10 @@ struct nc_engine {
                     memset(K.mtp_out_h, 0, 64);
                     if (hipHostGetDevicePointer((void **) &K.mtp_out_d, K.mtp_out_h, 0) != hipSuccess) K.mtp_out_d = nullptr;
                 }
+                if (hipHostMalloc((void **) &K.ver_out_h, 64, coh_flags) == hipSuccess) {
+                    memset(K.ver_out_h, 0, 64);
+                    if (hipHostGetDevicePointer((void **) &K.ver_out_d, K.ver_out_h, 0) != hipSuccess) K.ver_out_d = nullptr;
+                }
             }
             const size_t sdma_bytes = (size_t) M_MAX * D / 2 + ((size_t) M_MAX * D / 32) * sizeof(__half);
             NC_CHECK(qz_dmalloc(&K.sdma_out, sdma_bytes, "nc sdma"));
@@ -1823,18 +1835,26 @@ struct nc_engine {
                     };
                     if (K.e3_fc_f16) make_q8_f16(K.e3_fc_f16, D, 3 * D, K.e3_fc_qv, K.e3_fc_qs);
                     bind_q8(K.output, K.out_qv, K.out_qs);
-                    // Lossless Q4_0 LM-head shadow exclusively for blk.40 EAGLE-3/MTP drafter (2x less HBM2, trunk verifies in Q8_0!)
-                    if (TP == 4 && K.out_qv && K.out_qs && (K.output.K & 31) == 0 &&
-                        (!getenv("QZ_NC_MTP_Q4_LM") || atoi(getenv("QZ_NC_MTP_Q4_LM")) != 0)) {
-                        const size_t n_el = (size_t) K.output.N * K.output.K;
+                    // Lossless Q4_0 shadows exclusively for blk.40 EAGLE-3/MTP drafter + e3_fc (2x less HBM2, trunk verifies in Q8_0!)
+                    auto make_mtp_q4 = [&](const int8_t * qv, const __half * qs, int N, int K_dim,
+                                           uint8_t *& q4v, __half *& q4s, const char * tag) {
+                        if (TP != 4 || !qv || !qs || N <= 0 || K_dim <= 0 || (K_dim & 31) != 0) return;
+                        const size_t n_el = (size_t) N * K_dim;
                         const int n_blk = (int) (n_el >> 5);
-                        alloc_owned(K.out_q4v, (n_el >> 1) * sizeof(uint8_t), "nc mtp q4lmv");
-                        alloc_owned(K.out_q4s, (size_t) n_blk * sizeof(__half), "nc mtp q4lms");
-                        k_nc_quant_q8_to_q4<<<(n_blk + 7) / 8, 256, 0, K.st>>>(K.out_qv, K.out_qs, K.out_q4v, K.out_q4s, n_blk);
-                    }
+                        alloc_owned(q4v, (n_el >> 1) * sizeof(uint8_t), tag);
+                        alloc_owned(q4s, (size_t) n_blk * sizeof(__half), tag);
+                        k_nc_quant_q8_to_q4<<<(n_blk + 7) / 8, 256, 0, K.st>>>(qv, qs, q4v, q4s, n_blk);
+                    };
+                    const bool use_mtp_q4_lm    = (!getenv("QZ_NC_MTP_Q4_LM")    || atoi(getenv("QZ_NC_MTP_Q4_LM"))    != 0);
+                    const bool use_mtp_q4_dense = (!getenv("QZ_NC_MTP_Q4_DENSE") || atoi(getenv("QZ_NC_MTP_Q4_DENSE")) != 0);
+                    if (use_mtp_q4_lm) make_mtp_q4(K.out_qv, K.out_qs, K.output.N, K.output.K, K.out_q4v, K.out_q4s, "nc mtp q4lm");
+                    if (use_mtp_q4_dense && K.e3_fc_qv) make_mtp_q4(K.e3_fc_qv, K.e3_fc_qs, D, 3 * D, K.e3_fc_q4v, K.e3_fc_q4s, "nc mtp q4e3fc");
                     for (int il = 0; il < hp.n_layer_all; ++il) {
                         auto & l = K.ly[il];
-                        if (l.is_mtp) bind_q8(l.nextn_eh_proj, l.eh_proj_qv, l.eh_proj_qs);
+                        if (l.is_mtp) {
+                            bind_q8(l.nextn_eh_proj, l.eh_proj_qv, l.eh_proj_qs);
+                            if (use_mtp_q4_dense) make_mtp_q4(l.eh_proj_qv, l.eh_proj_qs, l.nextn_eh_proj.N, l.nextn_eh_proj.K, l.eh_proj_q4v, l.eh_proj_q4s, "nc mtp q4eh");
+                        }
                         if (l.is_recr) {
                             const int n_raw = l.wq.N + l.wk.N + l.wv.N + l.wg.N + l.ssm_alpha.N + l.ssm_beta.N;
                             const int n_pad = (n_raw + 63) & ~63;
@@ -1871,6 +1891,8 @@ struct nc_engine {
                             if (il < hp.n_layer) {
                                 build_r8(l.wo, l.wo_r8, l.wo_rs);
                                 build_q4(l.wo, l.wo_q4v, l.wo_q4s);
+                            } else if (use_mtp_q4_dense) {
+                                make_mtp_q4(l.wo_qv, l.wo_qs, l.wo.N, l.wo.K, l.wo_q4v, l.wo_q4s, "nc mtp q4wo");
                             }
                         } else {
                             if (l.w_att_qkv && l.n_att_qkv > 0 && il < hp.n_layer) {
@@ -1908,6 +1930,8 @@ struct nc_engine {
                             if (il < hp.n_layer) {
                                 build_r8(l.wo, l.wo_r8, l.wo_rs);
                                 build_q4(l.wo, l.wo_q4v, l.wo_q4s);
+                            } else if (use_mtp_q4_dense) {
+                                make_mtp_q4(l.wo_qv, l.wo_qs, l.wo.N, l.wo.K, l.wo_q4v, l.wo_q4s, "nc mtp q4wo");
                             }
                         }
                         if (l.has_ffn && !l.is_moe) {
@@ -1953,6 +1977,8 @@ struct nc_engine {
                             if (il < hp.n_layer) {
                                 build_r8(l.ffn_down_shexp, l.sh_dn_r8, l.sh_dn_rs);
                                 build_q4(l.ffn_down_shexp, l.sh_dn_q4v, l.sh_dn_q4s);
+                            } else if (use_mtp_q4_dense) {
+                                make_mtp_q4(l.sh_dn_qv, l.sh_dn_qs, l.ffn_down_shexp.N, l.ffn_down_shexp.K, l.sh_dn_q4v, l.sh_dn_q4s, "nc mtp q4shdn");
                             }
                         }
                     }
@@ -2334,9 +2360,10 @@ struct nc_engine {
     template <int N, bool SPARSE = false, bool BATCHED = false, int SEQ_T = 1>
     void run_multi_tok_graph_t(const int32_t * toks, int p0, const int32_t * pos, const int * slots,
                                int32_t * pred_out, bool chained_toks = false, bool sync_mtp = false,
-                               const int32_t * last_eng_tok = nullptr, int last_eng_pos = 0,
+                               int32_t * last_eng_tok = nullptr, int last_eng_pos = 0,
                                const std::function<void(uint8_t *)> & on_eng_mbox = {},
-                               const std::function<void()> & on_eng_spec = {}) {
+                               const std::function<void()> & on_eng_spec = {},
+                               uint32_t deferred_mtp_aseq = 0) {
         static_assert(!BATCHED || (N % SEQ_T == 0));
         constexpr int B = BATCHED ? (N / SEQ_T) : 1;
         const bool cfg_ver_fuse = cfg_ver_fuse_on();
@@ -2356,6 +2383,9 @@ struct nc_engine {
             }
         }
         const bool use_mbox_eng = has_mbox_eng();
+        static const bool cfg_ver_p2p_am = (!getenv("QZ_NC_VER_P2P_AM") || atoi(getenv("QZ_NC_VER_P2P_AM")) != 0);
+        const bool use_ver_p2p_am = (!BATCHED && cfg_ver_p2p_am && TP == 4 && qz_link == QZ_LINK_P2P &&
+                                     N <= NC_MTP_MAX_T && C[0].ver_out_d != nullptr && C[0].ver_out_h != nullptr);
         auto & exec0 = [&]() -> hipGraphExec_t & {
             if constexpr (BATCHED) return SPARSE ? C[0].batch_exec_sparse[B][SEQ_T] : C[0].batch_exec[B][SEQ_T];
             else                   return SPARSE ? C[0].ver_exec_sparse[N]          : C[0].ver_exec[N];
@@ -2404,7 +2434,10 @@ struct nc_engine {
                         e3_slot);
                     if (to_head && do_mtp) {
                         if (has_eagle3) {
-                            if constexpr (N >= 6) {
+                            if (K.e3_fc_q4v) {
+                                k_nc_ver_gemv_q4_rpb8<N, true><<<(D + 7) / 8, 256, 0, K.st>>>(
+                                    K.e3_aq, K.e3_as, K.e3_fc_q4v, K.e3_fc_q4s, K.mtp_h, 3 * D, D);
+                            } else if constexpr (N >= 6) {
                                 k_nc_ver_b32v2_q8<N, 2, true, false><<<(D + 15) / 16, 256, 0, K.st>>>(
                                     K.e3_aq, K.e3_as, K.e3_fc_qv, K.e3_fc_qs, K.mtp_h, 3 * D, D);
                             } else {
@@ -2798,6 +2831,22 @@ struct nc_engine {
                     k_nc_ver_lm_head_q8_preq_argmax<N><<<n_blk, 256, 0, K.st>>>(
                         K.aq_cur, K.as_cur, K.out_qv, K.out_qs, K.logits, (int32_t *) (K.logits + N * n_blk), D, valid, c * nvl, n_blk);
                 }
+                if constexpr (!BATCHED && TP == 4) {
+                    if (use_ver_p2p_am) {
+                        k_nc_ver_p2p_argmax<N><<<N, 256, 0, K.st>>>(
+                            K.logits, (const int32_t *) (K.logits + N * n_blk), n_blk,
+                            K.am_in[0], K.am_in[1], K.am_flag[0], K.am_flag[1],
+                            C[c ^ 1].am_in[0], C[c ^ 1].am_flag[0],
+                            C[c ^ 3].am_in[1], C[c ^ 3].am_flag[1],
+                            K.meta_d, (c == 0) ? K.ver_out_d : nullptr);
+                        hipGraph_t g = nullptr;
+                        NC_CHECK(hipStreamEndCapture(K.st, &g));
+                        hipGraphExec_t * dst_exec = SPARSE ? &K.ver_exec_sparse[N] : &K.ver_exec[N];
+                        NC_CHECK(hipGraphInstantiate(dst_exec, g, nullptr, nullptr, 0));
+                        NC_CHECK(hipGraphDestroy(g));
+                        continue;
+                    }
+                }
                 k_nc_ver_argmax_reduce<N><<<N, 256, 0, K.st>>>(
                     K.logits, (const int32_t *) (K.logits + N * n_blk), n_blk, K.argmax_v, K.argmax_i);
                 NC_CHECK(hipMemcpyAsync(K.argmax_vh, K.argmax_v, (size_t) N * sizeof(float), hipMemcpyDeviceToHost, K.st));
@@ -2812,6 +2861,7 @@ struct nc_engine {
         }
         invalidate_dec_meta();
         const uint32_t base = ar_seq; ar_seq = base + 256u;
+        const uint32_t vseq = use_ver_p2p_am ? (++ver_am_seq) : 0u;
         const uint32_t mbox_seq = use_mbox_eng ? (++eng_mbox_seq) : 0u;
         const bool split_ver_l0 = (!BATCHED && !use_mbox_eng && engram.enabled && (SPARSE ? C[0].ver_exec_sparse_l0[N] : C[0].ver_exec_l0[N]) != nullptr);
         for (int c = 0; c < TP; ++c) {
@@ -2853,7 +2903,7 @@ struct nc_engine {
                     mh[0] = 0;
                 }
                 mh[1] = p0; mh[2] = (int32_t) base;
-                mh[3] = 0; mh[4] = 0; mh[5] = (int32_t) mbox_seq;
+                mh[3] = 0; mh[4] = (int32_t) vseq; mh[5] = (int32_t) mbox_seq;
                 NC_CHECK(hipMemcpyAsync(K.meta_d, mh, 6 * sizeof(int32_t), hipMemcpyHostToDevice, K.st));
             }
             if (split_ver_l0) {
@@ -2871,6 +2921,20 @@ struct nc_engine {
                 __atomic_store_n((uint32_t *) eng_dec_mbox_h, mbox_seq, __ATOMIC_RELEASE);
                 if (on_eng_spec) on_eng_spec();
             } else {
+                if (deferred_mtp_aseq != 0 && last_eng_tok != nullptr) {
+                    bool got_m = false;
+                    if (cfg_spin_sync_on()) {
+                        const uint32_t * seq_p = (const uint32_t *) (C[0].mtp_out_h + 1);
+                        for (int sp = 0; sp < 2000000; ++sp) {
+                            if (__atomic_load_n(seq_p, __ATOMIC_ACQUIRE) >= deferred_mtp_aseq) { got_m = true; break; }
+                            host_cpu_pause();
+                        }
+                    }
+                    if (!got_m) {
+                        for (int c = 0; c < TP; ++c) { on(c); NC_CHECK(hipStreamSynchronize(C[c].st)); }
+                    }
+                    *last_eng_tok = (int32_t) C[0].mtp_out_h[0].x;
+                }
                 if (last_eng_tok != nullptr) {
                     engram.prepare_tokens(last_eng_tok, last_eng_pos, 1, eng_dec_mbox_h + 64 + (size_t) (N - 1) * NC_ENG_PKT_BYTES);
                 } else if (toks != nullptr) {
@@ -2892,6 +2956,29 @@ struct nc_engine {
                 on(c); auto & K = C[c];
                 NC_CHECK(hipGraphLaunch(SPARSE ? K.ver_exec_sparse[N] : K.ver_exec[N], K.st));
             }
+        }
+        if (use_ver_p2p_am) {
+            bool got_all = false;
+            if (cfg_spin_sync_on()) {
+                for (int sp = 0; sp < 4000000; ++sp) {
+                    bool ok = true;
+                    for (int s = 0; s < N; ++s) {
+                        const uint64_t pk = __atomic_load_n(C[0].ver_out_h + s, __ATOMIC_ACQUIRE);
+                        if ((uint32_t) (pk >> 32) < vseq) { ok = false; break; }
+                        pred_out[s] = (int32_t) (uint32_t) pk;
+                    }
+                    if (ok) { got_all = true; break; }
+                    host_cpu_pause();
+                }
+            }
+            if (!got_all) {
+                for (int c = 0; c < TP; ++c) { on(c); NC_CHECK(hipStreamSynchronize(C[c].st)); }
+                for (int s = 0; s < N; ++s) {
+                    const uint64_t pk = __atomic_load_n(C[0].ver_out_h + s, __ATOMIC_ACQUIRE);
+                    pred_out[s] = (int32_t) (uint32_t) pk;
+                }
+            }
+            return;
         }
         for (int c = 0; c < TP; ++c) { on(c); NC_CHECK(hipStreamSynchronize(C[c].st)); }
         for (int s = 0; s < N; ++s) pred_out[s] = reduce_tp_argmax(s);
@@ -4427,7 +4514,11 @@ struct nc_engine {
                 k_nc_mtp_eh_norm_q8<false><<<1, 384, 0, K.st>>>(
                     (const uint16_t *) K.tok_embd.v, K.meta_d, K.mtp_h,
                     l.nextn_enorm, l.nextn_hnorm, K.aq_eh, K.as_eh, D, hp.rms_eps);
-                k_nc_ver_gemv_q8_rpb4<1, false, false><<<D / 4, 256, 0, K.st>>>(K.aq_eh, K.as_eh, l.eh_proj_qv, l.eh_proj_qs, K.mtp_x, 2 * D, D);
+                if (l.eh_proj_q4v) {
+                    k_nc_dec_gemv_q4_rpb8<false><<<(D + 7) / 8, 256, 0, K.st>>>(K.aq_eh, K.as_eh, l.eh_proj_q4v, l.eh_proj_q4s, K.mtp_x, 2 * D, D);
+                } else {
+                    k_nc_ver_gemv_q8_rpb4<1, false, false><<<D / 4, 256, 0, K.st>>>(K.aq_eh, K.as_eh, l.eh_proj_qv, l.eh_proj_qs, K.mtp_x, 2 * D, D);
+                }
                 k_nc_mtp_norm2_q8<<<1, 384, 0, K.st>>>(
                     K.mtp_x, l.attn_norm, K.aq_cur, K.as_cur, l.ffn_pre_exp_norm, K.aq_sh, K.as_sh, D, hp.rms_eps);
                 const int n_att = l.wq.N + l.wk.N + l.wv.N + (need_ik ? l.idx_k.N : 0);
@@ -4471,7 +4562,11 @@ struct nc_engine {
                         K.ar_flag[0][0], K.ar_flag[1][0], C[c ^ 1].ar_flag[0][0], C[c ^ 3].ar_flag[1][0],
                         (const uint32_t *) (K.meta_d + 2), 2u, 1);
                 }
-                k_nc_ver_gemv_q8_rpb4<1, false, false><<<D / 4, 256, 0, K.st>>>(K.aq_sh_mid, K.as_sh_mid, l.wo_qv, l.wo_qs, K.upd, l.wo.K, D);
+                if (l.wo_q4v) {
+                    k_nc_dec_gemv_q4_rpb8<false><<<(D + 7) / 8, 256, 0, K.st>>>(K.aq_sh_mid, K.as_sh_mid, l.wo_q4v, l.wo_q4s, K.upd, l.wo.K, D);
+                } else {
+                    k_nc_ver_gemv_q8_rpb4<1, false, false><<<D / 4, 256, 0, K.st>>>(K.aq_sh_mid, K.as_sh_mid, l.wo_qv, l.wo_qs, K.upd, l.wo.K, D);
+                }
                 if (fast_moe) {
                     k_nc_mtp_ar_add_norm_rtr_lat_q8<<<1 + (hp.n_expert + hp.moe_latent + 5) / 6, 384, 0, K.st>>>(
                         K.upd, K.mtp_x, K.mtp_x, l.ffn_norm, K.aq_cur, K.as_cur,
@@ -4620,22 +4715,22 @@ struct nc_engine {
     }
 
     void run_verify_graph(const int32_t * toks, int T, int p0, int32_t * pred_out, bool chained_toks = false,
-                          const int32_t * last_eng_tok = nullptr, int last_eng_pos = 0) {
+                          int32_t * last_eng_tok = nullptr, int last_eng_pos = 0, uint32_t deferred_mtp_aseq = 0) {
         const bool sparse = (p0 + T > hp.idx_top_k);
         if (sparse) {
-            if (T == 1)      run_multi_tok_graph_t<1, true, false>(toks, p0, nullptr, nullptr, pred_out, chained_toks, false, last_eng_tok, last_eng_pos);
-            else if (T == 2) run_multi_tok_graph_t<2, true, false>(toks, p0, nullptr, nullptr, pred_out, chained_toks, false, last_eng_tok, last_eng_pos);
-            else if (T == 3) run_multi_tok_graph_t<3, true, false>(toks, p0, nullptr, nullptr, pred_out, chained_toks, false, last_eng_tok, last_eng_pos);
-            else if (T == 4) run_multi_tok_graph_t<4, true, false>(toks, p0, nullptr, nullptr, pred_out, chained_toks, false, last_eng_tok, last_eng_pos);
-            else if (T == 5) run_multi_tok_graph_t<5, true, false>(toks, p0, nullptr, nullptr, pred_out, chained_toks, false, last_eng_tok, last_eng_pos);
-            else             run_multi_tok_graph_t<6, true, false>(toks, p0, nullptr, nullptr, pred_out, chained_toks, false, last_eng_tok, last_eng_pos);
+            if (T == 1)      run_multi_tok_graph_t<1, true, false>(toks, p0, nullptr, nullptr, pred_out, chained_toks, false, last_eng_tok, last_eng_pos, {}, {}, deferred_mtp_aseq);
+            else if (T == 2) run_multi_tok_graph_t<2, true, false>(toks, p0, nullptr, nullptr, pred_out, chained_toks, false, last_eng_tok, last_eng_pos, {}, {}, deferred_mtp_aseq);
+            else if (T == 3) run_multi_tok_graph_t<3, true, false>(toks, p0, nullptr, nullptr, pred_out, chained_toks, false, last_eng_tok, last_eng_pos, {}, {}, deferred_mtp_aseq);
+            else if (T == 4) run_multi_tok_graph_t<4, true, false>(toks, p0, nullptr, nullptr, pred_out, chained_toks, false, last_eng_tok, last_eng_pos, {}, {}, deferred_mtp_aseq);
+            else if (T == 5) run_multi_tok_graph_t<5, true, false>(toks, p0, nullptr, nullptr, pred_out, chained_toks, false, last_eng_tok, last_eng_pos, {}, {}, deferred_mtp_aseq);
+            else             run_multi_tok_graph_t<6, true, false>(toks, p0, nullptr, nullptr, pred_out, chained_toks, false, last_eng_tok, last_eng_pos, {}, {}, deferred_mtp_aseq);
         } else {
-            if (T == 1)      run_multi_tok_graph_t<1, false, false>(toks, p0, nullptr, nullptr, pred_out, chained_toks, false, last_eng_tok, last_eng_pos);
-            else if (T == 2) run_multi_tok_graph_t<2, false, false>(toks, p0, nullptr, nullptr, pred_out, chained_toks, false, last_eng_tok, last_eng_pos);
-            else if (T == 3) run_multi_tok_graph_t<3, false, false>(toks, p0, nullptr, nullptr, pred_out, chained_toks, false, last_eng_tok, last_eng_pos);
-            else if (T == 4) run_multi_tok_graph_t<4, false, false>(toks, p0, nullptr, nullptr, pred_out, chained_toks, false, last_eng_tok, last_eng_pos);
-            else if (T == 5) run_multi_tok_graph_t<5, false, false>(toks, p0, nullptr, nullptr, pred_out, chained_toks, false, last_eng_tok, last_eng_pos);
-            else             run_multi_tok_graph_t<6, false, false>(toks, p0, nullptr, nullptr, pred_out, chained_toks, false, last_eng_tok, last_eng_pos);
+            if (T == 1)      run_multi_tok_graph_t<1, false, false>(toks, p0, nullptr, nullptr, pred_out, chained_toks, false, last_eng_tok, last_eng_pos, {}, {}, deferred_mtp_aseq);
+            else if (T == 2) run_multi_tok_graph_t<2, false, false>(toks, p0, nullptr, nullptr, pred_out, chained_toks, false, last_eng_tok, last_eng_pos, {}, {}, deferred_mtp_aseq);
+            else if (T == 3) run_multi_tok_graph_t<3, false, false>(toks, p0, nullptr, nullptr, pred_out, chained_toks, false, last_eng_tok, last_eng_pos, {}, {}, deferred_mtp_aseq);
+            else if (T == 4) run_multi_tok_graph_t<4, false, false>(toks, p0, nullptr, nullptr, pred_out, chained_toks, false, last_eng_tok, last_eng_pos, {}, {}, deferred_mtp_aseq);
+            else if (T == 5) run_multi_tok_graph_t<5, false, false>(toks, p0, nullptr, nullptr, pred_out, chained_toks, false, last_eng_tok, last_eng_pos, {}, {}, deferred_mtp_aseq);
+            else             run_multi_tok_graph_t<6, false, false>(toks, p0, nullptr, nullptr, pred_out, chained_toks, false, last_eng_tok, last_eng_pos, {}, {}, deferred_mtp_aseq);
         }
     }
 
@@ -4702,6 +4797,7 @@ struct nc_engine {
         float cum_p = 1.0f;
         draft_out[0] = tok0;
         bool have_all_host_drafts = true;
+        uint32_t deferred_aseq = 0;
         for (int d = 0; d < mtp_k; ++d) {
             const uint32_t aseq = use_p2p_am ? (aseq0 + (uint32_t) d) : (++am_seq);
             for (int c = 0; c < TP; ++c) {
@@ -4715,6 +4811,17 @@ struct nc_engine {
                     eng_dst_base + (size_t) d * NC_ENG_PKT_BYTES);
             }
             if (use_p2p_am) {
+                const bool is_last_step = (d + 1 == mtp_k);
+                const bool sp_last = (p0 + mtp_k + 1 > hp.idx_top_k);
+                const bool can_defer_last = (is_last_step && use_mbox_eng && engram.enabled && hp.n_layer > 1 &&
+                                             (sp_last ? C[0].ver_exec_sparse[mtp_k + 1] : C[0].ver_exec[mtp_k + 1]) != nullptr);
+                if (can_defer_last) {
+                    // Zero-bubble Draft->Verify: enqueue ver_exec immediately on GPU streams while final draft runs,
+                    // then spin on mtp_out_h and fill the final Engram mailbox slot overlapped with GPU Layer 0!
+                    deferred_aseq = aseq;
+                    actual_k = d + 1;
+                    break;
+                }
                 const bool need_step_res = (engram.enabled || (d + 1 < mtp_k && use_early_stop));
                 if (need_step_res) {
                     bool got = false;
@@ -4789,7 +4896,7 @@ struct nc_engine {
         }
         const auto tp1 = mtp_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         run_verify_graph(nullptr, T_act, p0, pred_out, true,
-                         (engram.enabled && hp.n_layer > 1) ? &draft_out[actual_k] : nullptr, p0 + actual_k);
+                         (engram.enabled && hp.n_layer > 1) ? &draft_out[actual_k] : nullptr, p0 + actual_k, deferred_aseq);
         if (mtp_prof) {
             const auto tp2 = std::chrono::steady_clock::now();
             static int p_cnt = 0;
@@ -4846,8 +4953,13 @@ struct nc_engine {
                             k_nc_mtp_eh_norm_q8<false><<<KL, 384, 0, K.st>>>(
                                 (const uint16_t *) K.tok_embd.v, K.toks_d + 1, K.mtp_h,
                                 ml.nextn_enorm, ml.nextn_hnorm, K.aq_eh, K.as_eh, D, hp.rms_eps);
-                            k_nc_ver_gemv_q8_rpb4<KL, false, false><<<D / 4, 256, 0, K.st>>>(
-                                K.aq_eh, K.as_eh, ml.eh_proj_qv, ml.eh_proj_qs, K.cur, 2 * D, D);
+                            if (ml.eh_proj_q4v) {
+                                k_nc_ver_gemv_q4_rpb8<KL, false><<<(D + 7) / 8, 256, 0, K.st>>>(
+                                    K.aq_eh, K.as_eh, ml.eh_proj_q4v, ml.eh_proj_q4s, K.cur, 2 * D, D);
+                            } else {
+                                k_nc_ver_gemv_q8_rpb4<KL, false, false><<<D / 4, 256, 0, K.st>>>(
+                                    K.aq_eh, K.as_eh, ml.eh_proj_qv, ml.eh_proj_qs, K.cur, 2 * D, D);
+                            }
                             k_nc_mtp_norm1_q8_batch<<<KL, 384, 0, K.st>>>(
                                 K.cur, ml.attn_norm, K.aq_cur, K.as_cur, D, hp.rms_eps);
                             k_nc_ver_att_qkv_q8_rpb4<KL><<<(n_kv + 3) / 4, 256, 0, K.st>>>(

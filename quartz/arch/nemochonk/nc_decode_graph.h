@@ -634,6 +634,44 @@ __global__ __launch_bounds__(256, 8) void k_nc_dec_gemv_q4_rpb8(
     }
 }
 
+// Batched T-token Q4_0 GEMV (8 rows/block, 32 lanes/row, reuses Q4 weights across all T tokens).
+// Used exclusively by EAGLE-3 drafter (e3_fc, blk.40 eh_proj commit) — 100% lossless (trunk stays Q8_0).
+// Grid: <<<(N + 7) / 8, 256>>>
+template <int T, bool ACC = false>
+__global__ __launch_bounds__(256, (T <= 4) ? 6 : 4) void k_nc_ver_gemv_q4_rpb8(
+        const int8_t * __restrict__ aq, const float * __restrict__ as,
+        const uint8_t * __restrict__ q4v, const __half * __restrict__ q4s,
+        float * __restrict__ dst, int K, int N) {
+    const int tid = threadIdx.x, sub = tid >> 5, lane32 = tid & 31;
+    const int r = blockIdx.x * 8 + sub;
+    if (r >= N) return;
+    const int nblk = K >> 5;
+    const uint4 * w4 = qz_gp((const uint4 *) (q4v + (size_t) r * (K >> 1)));
+    const __half * qsr = qz_gp(q4s + (size_t) r * nblk);
+    float sum[T];
+    #pragma unroll
+    for (int t = 0; t < T; ++t) sum[t] = 0.0f;
+    for (int b = lane32; b < nblk; b += 32) {
+        const uint4 wv = w4[b];
+        const float ws = __half2float(qsr[b]);
+        #pragma unroll
+        for (int t = 0; t < T; ++t) {
+            const int4 * a4 = (const int4 *) (aq + (size_t) t * K);
+            const int4 a0 = a4[b * 2 + 0], a1 = a4[b * 2 + 1];
+            const int32_t d = nc_dg_q4_dot32_i32(a0, a1, wv, nc_dg_q4_sub8(a0, a1));
+            sum[t] = __builtin_fmaf((float) d, as[(size_t) t * nblk + b] * ws, sum[t]);
+        }
+    }
+    #pragma unroll
+    for (int t = 0; t < T; ++t) {
+        const float v = nc_wsum32(sum[t]);
+        if (lane32 == 0) {
+            if constexpr (ACC) dst[(size_t) t * N + r] += v;
+            else               dst[(size_t) t * N + r]  = v;
+        }
+    }
+}
+
 // Q8_0 helpers (nc_dg_sdot4_16 defined above)
 
 __device__ __forceinline__ void nc_dg_quant_a_q8(
@@ -1947,6 +1985,76 @@ __global__ __launch_bounds__(256) void k_nc_copy_f32_vec(
     float4 * d4 = (float4 *) dst;
     const float4 * s4 = (const float4 *) src;
     for (int i = threadIdx.x; i < D4; i += 256) d4[i] = s4[i];
+}
+
+// 23h. Fused N-token Verify P2P Argmax -> Coherent Host Memory (eliminates 8 D2H DMAs + 4x hipStreamSynchronize!)
+//      Uses double-buffered am_in/am_flag slots [8..13] and [16..21] (disjoint from slots [0..3] of mtp_top2_p2p_step).
+//      Grid: <<<N, 256>>>
+template <int N>
+__global__ __launch_bounds__(256) void k_nc_ver_p2p_argmax(
+        const float * __restrict__ blk_v, const int32_t * __restrict__ blk_i, int n_blk,
+        const uint2 * __restrict__ my_in0, const uint2 * __restrict__ my_in1,
+        const uint32_t * __restrict__ my_f0, const uint32_t * __restrict__ my_f1,
+        uint2 * __restrict__ p1_in0, uint32_t * __restrict__ p1_f0,
+        uint2 * __restrict__ p2_in1, uint32_t * __restrict__ p2_f1,
+        const int32_t * __restrict__ meta_d,
+        uint64_t * __restrict__ host_out_d) {
+    __shared__ float sv[256];
+    __shared__ int32_t si[256];
+    const int s = blockIdx.x, tid = threadIdx.x;
+    const float * bv_in = blk_v + (size_t) s * n_blk;
+    const int32_t * bi_in = blk_i + (size_t) s * n_blk;
+    float bv = -1e30f;
+    int32_t bi = 0;
+    for (int i = tid; i < n_blk; i += 256) {
+        const float v = bv_in[i];
+        const int32_t idx = bi_in[i];
+        if (v > bv || (v == bv && idx < bi)) { bv = v; bi = idx; }
+    }
+    sv[tid] = bv; si[tid] = bi;
+    __syncthreads();
+    for (int st = 128; st > 0; st >>= 1) {
+        if (tid < st) {
+            const float ov = sv[tid + st];
+            const int32_t oi = si[tid + st];
+            if (ov > sv[tid] || (ov == sv[tid] && oi < si[tid])) { sv[tid] = ov; si[tid] = oi; }
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        bv = sv[0]; bi = si[0];
+        const uint32_t vseq = (uint32_t) meta_d[4];
+        const int slot = 8 + ((int) (vseq & 1u)) * 8 + s;
+        p1_in0[slot] = make_uint2(__float_as_uint(bv), (uint32_t) bi);
+        __threadfence_system();
+        __hip_atomic_store(p1_f0 + slot, vseq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        while (__hip_atomic_load(my_f0 + slot, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < vseq)
+            __builtin_amdgcn_s_sleep(0);
+        __builtin_amdgcn_buffer_wbinvl1();
+        {
+            const uint2 p0 = my_in0[slot];
+            const float pv = __uint_as_float(p0.x);
+            const int32_t pi = (int32_t) p0.y;
+            if (pv > bv || (pv == bv && pi < bi)) { bv = pv; bi = pi; }
+        }
+        p2_in1[slot] = make_uint2(__float_as_uint(bv), (uint32_t) bi);
+        __threadfence_system();
+        __hip_atomic_store(p2_f1 + slot, vseq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        while (__hip_atomic_load(my_f1 + slot, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) < vseq)
+            __builtin_amdgcn_s_sleep(0);
+        __builtin_amdgcn_buffer_wbinvl1();
+        {
+            const uint2 p1 = my_in1[slot];
+            const float pv = __uint_as_float(p1.x);
+            const int32_t pi = (int32_t) p1.y;
+            if (pv > bv || (pv == bv && pi < bi)) { bv = pv; bi = pi; }
+        }
+        if (host_out_d) {
+            __threadfence_system();
+            __hip_atomic_store(host_out_d + s, ((uint64_t) vseq << 32) | (uint64_t) (uint32_t) bi,
+                               __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        }
+    }
 }
 
 } // namespace nc
