@@ -1663,6 +1663,9 @@ struct nc_engine {
                         ok = ok && st.load_to_f32_gpu("mtp_layers.0.shortcut_moe_pre_norm.weight", const_cast<float *>(ml.ffn_pre_exp_norm), D);
                         ok = ok && st.load_to_f32_gpu("mtp_layers.0.routed_expert_norm.weight",    const_cast<float *>(ml.ffn_routed_norm), hp.moe_latent);
                         ok = ok && st.load_to_f32_gpu("mtp_layers.0.gate.weight", const_cast<float *>((const float *) ml.ffn_gate_inp.v), (size_t) hp.n_expert * D);
+                        if (ok && st.has("mtp_layers.0.router_biases") && ml.ffn_exp_probs_b) {
+                            ok = st.load_to_f32_gpu("mtp_layers.0.router_biases", const_cast<float *>(ml.ffn_exp_probs_b), hp.n_expert);
+                        }
                         auto overlay_bf16 = [&](const char * key, nc_w & w, int full_N, int full_K, int r0, int rn, int c0, int cn) -> bool {
                             void * dst = const_cast<void *>(w.v);
                             if (w.type != GGML_TYPE_BF16) {
