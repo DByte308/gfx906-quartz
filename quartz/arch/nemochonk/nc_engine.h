@@ -556,6 +556,8 @@ struct nc_card {
     std::vector<void *> owned_bufs;
     int8_t * out_qv = nullptr;
     __half * out_qs = nullptr;
+    uint8_t * out_q4v = nullptr;
+    __half * out_q4s = nullptr;
     const float * output_norm = nullptr;
     const float * hc_head_read = nullptr;
     std::vector<nc_layer> ly;
@@ -1821,6 +1823,15 @@ struct nc_engine {
                     };
                     if (K.e3_fc_f16) make_q8_f16(K.e3_fc_f16, D, 3 * D, K.e3_fc_qv, K.e3_fc_qs);
                     bind_q8(K.output, K.out_qv, K.out_qs);
+                    // Lossless Q4_0 LM-head shadow exclusively for blk.40 EAGLE-3/MTP drafter (2x less HBM2, trunk verifies in Q8_0!)
+                    if (TP == 4 && K.out_qv && K.out_qs && (K.output.K & 31) == 0 &&
+                        (!getenv("QZ_NC_MTP_Q4_LM") || atoi(getenv("QZ_NC_MTP_Q4_LM")) != 0)) {
+                        const size_t n_el = (size_t) K.output.N * K.output.K;
+                        const int n_blk = (int) (n_el >> 5);
+                        alloc_owned(K.out_q4v, (n_el >> 1) * sizeof(uint8_t), "nc mtp q4lmv");
+                        alloc_owned(K.out_q4s, (size_t) n_blk * sizeof(__half), "nc mtp q4lms");
+                        k_nc_quant_q8_to_q4<<<(n_blk + 7) / 8, 256, 0, K.st>>>(K.out_qv, K.out_qs, K.out_q4v, K.out_q4s, n_blk);
+                    }
                     for (int il = 0; il < hp.n_layer_all; ++il) {
                         auto & l = K.ly[il];
                         if (l.is_mtp) bind_q8(l.nextn_eh_proj, l.eh_proj_qv, l.eh_proj_qs);
@@ -2690,16 +2701,10 @@ struct nc_engine {
                             k_nc_ver_moe_up_mxfp4<<<dim3((fl / 32) * hp.n_expert_used, N), 256, 0, K.st>>>(
                                 K.aq, K.as, (const uint8_t *) l.ffn_up_exps.v, (const uint8_t *) l.ffn_up_exps.s,
                                 K.exp_ids, K.aq + lat_q_off, K.as + lat_s_off, hp.moe_latent, fl, hp.n_expert_used);
-                            if constexpr (N >= 6) {
-                                if (fl == 1024) {
-                                    k_nc_ver_moe_dn_mxfp4_v2<5, true><<<dim3((hp.moe_latent / 8) * 5, N), 256, 0, K.st>>>(
-                                        K.aq + lat_q_off, K.as + lat_s_off, (const uint8_t *) l.ffn_down_exps.v, (const uint8_t *) l.ffn_down_exps.s,
-                                        K.exp_ids, K.exp_wts, K.routed, fl, hp.moe_latent, hp.n_expert_used);
-                                } else {
-                                    k_nc_ver_moe_dn_mxfp4<true><<<dim3((hp.moe_latent / 8) * 5, N), 256, 0, K.st>>>(
-                                        K.aq + lat_q_off, K.as + lat_s_off, (const uint8_t *) l.ffn_down_exps.v, (const uint8_t *) l.ffn_down_exps.s,
-                                        K.exp_ids, K.exp_wts, K.routed, fl, hp.moe_latent, hp.n_expert_used);
-                                }
+                            if (fl == 1024) {
+                                k_nc_ver_moe_dn_mxfp4_v2<5, true><<<dim3((hp.moe_latent / 8) * 5, N), 256, 0, K.st>>>(
+                                    K.aq + lat_q_off, K.as + lat_s_off, (const uint8_t *) l.ffn_down_exps.v, (const uint8_t *) l.ffn_down_exps.s,
+                                    K.exp_ids, K.exp_wts, K.routed, fl, hp.moe_latent, hp.n_expert_used);
                             } else {
                                 k_nc_ver_moe_dn_mxfp4<true><<<dim3((hp.moe_latent / 8) * 5, N), 256, 0, K.st>>>(
                                     K.aq + lat_q_off, K.as + lat_s_off, (const uint8_t *) l.ffn_down_exps.v, (const uint8_t *) l.ffn_down_exps.s,
@@ -4560,9 +4565,15 @@ struct nc_engine {
                 const int valid = std::min(nvl, std::max(0, d_vocab - c * nvl));
                 const int n_blk = (valid + 31) / 32;
                 if (n_blk > 0) {
-                    k_nc_lm_head_q8_preq_top2<<<n_blk, 256, 0, K.st>>>(
-                        K.aq_cur, K.as_cur, K.out_qv, K.out_qs,
-                        K.logits, (int32_t *) (K.logits + n_blk), K.logits + 2 * n_blk, D, valid, c * nvl);
+                    if (K.out_q4v) {
+                        k_nc_lm_head_q4_preq_top2<<<n_blk, 256, 0, K.st>>>(
+                            K.aq_cur, K.as_cur, K.out_q4v, K.out_q4s,
+                            K.logits, (int32_t *) (K.logits + n_blk), K.logits + 2 * n_blk, D, valid, c * nvl);
+                    } else {
+                        k_nc_lm_head_q8_preq_top2<<<n_blk, 256, 0, K.st>>>(
+                            K.aq_cur, K.as_cur, K.out_qv, K.out_qs,
+                            K.logits, (int32_t *) (K.logits + n_blk), K.logits + 2 * n_blk, D, valid, c * nvl);
+                    }
                 }
                 if constexpr (TP == 4) {
                     if (use_p2p_am) {

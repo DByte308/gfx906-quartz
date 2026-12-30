@@ -879,6 +879,88 @@ __global__ __launch_bounds__(256, 4) void k_nc_lm_head_q8_preq_top2(
     }
 }
 
+// 2x-less-HBM2 Q4_0 LM-Head Top-2 kernel exclusively for blk.40 EAGLE-3/MTP drafter (100% lossless: trunk verifies in Q8_0!)
+// 8 sub-warps of 32 lanes per block, 32 rows/block (4 rows/sub-warp), D=3072 -> 96 blocks = exact 3 blocks/lane, 0 idle lanes!
+__global__ __launch_bounds__(256, 4) void k_nc_lm_head_q4_preq_top2(
+        const int8_t * __restrict__ aq_cur, const float * __restrict__ as_cur,
+        const uint8_t * __restrict__ q4v, const __half * __restrict__ q4s,
+        float * __restrict__ blk_v1, int32_t * __restrict__ blk_i1, float * __restrict__ blk_v2,
+        int D, int valid_vocab, int vocab_off) {
+    __shared__ float sv1[8], sv2[8];
+    __shared__ int32_t si1[8];
+    const int tid = threadIdx.x, sub = tid >> 5, lane32 = tid & 31;
+    const int r_base = blockIdx.x * 32;
+    const int4 * a4 = (const int4 *) aq_cur;
+    float bv1 = -1e30f, bv2 = -1e30f;
+    int32_t bi1 = 0;
+    if (D == 3072) {
+        const int b0 = lane32, b1 = lane32 + 32, b2 = lane32 + 64;
+        const int4 a00 = a4[b0 * 2], a01 = a4[b0 * 2 + 1];
+        const int4 a10 = a4[b1 * 2], a11 = a4[b1 * 2 + 1];
+        const int4 a20 = a4[b2 * 2], a21 = a4[b2 * 2 + 1];
+        const int32_t s0 = nc_dg_q4_sub8(a00, a01);
+        const int32_t s1 = nc_dg_q4_sub8(a10, a11);
+        const int32_t s2 = nc_dg_q4_sub8(a20, a21);
+        const float sc0 = as_cur[b0], sc1 = as_cur[b1], sc2 = as_cur[b2];
+        for (int r = sub; r < 32; r += 8) {
+            const int row = r_base + r;
+            if (row < valid_vocab) {
+                const uint4 * w4 = qz_gp((const uint4 *) (q4v + (size_t) row * 1536));
+                const __half * qsr = qz_gp(q4s + (size_t) row * 96);
+                float sum = (float) nc_dg_q4_dot32_i32(a00, a01, w4[b0], s0) * (sc0 * __half2float(qsr[b0]));
+                sum = __builtin_fmaf((float) nc_dg_q4_dot32_i32(a10, a11, w4[b1], s1), sc1 * __half2float(qsr[b1]), sum);
+                sum = __builtin_fmaf((float) nc_dg_q4_dot32_i32(a20, a21, w4[b2], s2), sc2 * __half2float(qsr[b2]), sum);
+                #pragma unroll
+                for (int off = 16; off >= 1; off >>= 1) sum += __shfl_xor(sum, off, 32);
+                if (lane32 == 0) {
+                    if (sum > bv1 || (sum == bv1 && row < bi1)) { bv2 = bv1; bv1 = sum; bi1 = row; }
+                    else if (sum > bv2) { bv2 = sum; }
+                }
+            }
+        }
+    } else {
+        const int nblk = D >> 5;
+        for (int r = sub; r < 32; r += 8) {
+            const int row = r_base + r;
+            if (row < valid_vocab) {
+                const uint4 * w4 = (const uint4 *) (q4v + (size_t) row * (D >> 1));
+                const __half * qsr = q4s + (size_t) row * nblk;
+                float sum = 0.0f;
+                for (int b = lane32; b < nblk; b += 32) {
+                    const int4 a0 = a4[b * 2], a1 = a4[b * 2 + 1];
+                    sum = __builtin_fmaf((float) nc_dg_q4_dot32_i32(a0, a1, w4[b], nc_dg_q4_sub8(a0, a1)),
+                                         as_cur[b] * __half2float(qsr[b]), sum);
+                }
+                #pragma unroll
+                for (int off = 16; off >= 1; off >>= 1) sum += __shfl_xor(sum, off, 32);
+                if (lane32 == 0) {
+                    if (sum > bv1 || (sum == bv1 && row < bi1)) { bv2 = bv1; bv1 = sum; bi1 = row; }
+                    else if (sum > bv2) { bv2 = sum; }
+                }
+            }
+        }
+    }
+    if (lane32 == 0) { sv1[sub] = bv1; si1[sub] = bi1; sv2[sub] = bv2; }
+    __syncthreads();
+    if (tid == 0) {
+        float gv1 = sv1[0], gv2 = sv2[0];
+        int32_t gi1 = si1[0];
+        #pragma unroll
+        for (int w = 1; w < 8; ++w) {
+            const float wv1 = sv1[w], wv2 = sv2[w];
+            const int32_t wi1 = si1[w];
+            if (wv1 > gv1 || (wv1 == gv1 && wi1 < gi1)) {
+                gv2 = fmaxf(gv1, wv2); gv1 = wv1; gi1 = wi1;
+            } else {
+                gv2 = fmaxf(gv2, wv1);
+            }
+        }
+        blk_v1[blockIdx.x] = gv1;
+        blk_i1[blockIdx.x] = gi1 + vocab_off;
+        blk_v2[blockIdx.x] = gv2;
+    }
+}
+
 // Reduce per-block Top-2 into out_v[0]=top1_v, out_v[1]=top2_v, out_i[0]=top1_i (safe for n_blk == 0!)
 __global__ __launch_bounds__(256) void k_nc_top2_reduce(
         const float * __restrict__ blk_v1, const int32_t * __restrict__ blk_i1,
