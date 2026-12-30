@@ -1012,15 +1012,15 @@ __global__ __launch_bounds__(256, T == 1 ? 8 : (T <= 8 ? 4 : 3)) void k_nc_ver_a
     }
 }
 
-// B5s. Batched T-token Q8 sdot4 Sparse QSA Verify kernels (0-spill LDS qv + 1x Q8 ikc read = 2x less HBM2 + sdot4!)
+// B5s. Batched T-token Q8 sdot4 Sparse QSA Verify kernels (0-spill LDS qv + 1x Q8 ikc read + 2x smaller uint16_t BF16 keys!)
 template <int T>
 __global__ __launch_bounds__(256, (T <= 4 ? 4 : (T <= 8 ? 3 : 2))) void k_nc_ver_dsa_score(
         const float * __restrict__ iq,      // [T][4][128]
         const float * __restrict__ iw,      // [T][4]
         const int8_t * __restrict__ ikc_q8, // [max_ctx][128]
         const float * __restrict__ ikc_qs,  // [max_ctx]
-        float * __restrict__ scores,        // [T][stride]
-        uint32_t * __restrict__ g_buf,      // [T][8196] (hist1 at +0)
+        uint16_t * __restrict__ scores,     // [T][stride] ordered BF16 sort keys (2x less HBM2!)
+        uint32_t * __restrict__ g_buf,      // [T][516] (hist1[256] at +0, hist2[256] at +256, meta[4] at +512)
         const int32_t * __restrict__ p0_d,
         int stride,
         int kv_rank = 0, int kv_tp = 1,
@@ -1092,14 +1092,15 @@ __global__ __launch_bounds__(256, (T <= 4 ? 4 : (T <= 8 ? 3 : 2))) void k_nc_ver
                               + fmaxf((float) d1 * (s_qsc[t][1] * ksc), 0.0f) * s_wt[t][1]
                               + fmaxf((float) d2 * (s_qsc[t][2] * ksc), 0.0f) * s_wt[t][2]
                               + fmaxf((float) d3 * (s_qsc[t][3] * ksc), 0.0f) * s_wt[t][3];
-                    scores[(size_t) t * stride + p] = tot;
                     uint32_t u = __float_as_uint(tot);
-                    uint32_t b = ((u & 0x80000000u) ? ~u : (u ^ 0x80000000u)) >> 20;
-                    const unsigned long long zmask = __ballot(b == 0x800u);
-                    if (b == 0x800u) {
-                        if (lane == (__ffsll(zmask) - 1)) atomicAdd(&g_buf[(size_t) t * 8196 + 0x800u], (uint32_t) __popcll(zmask));
+                    uint16_t k16 = (uint16_t) (((u & 0x80000000u) ? ~u : (u ^ 0x80000000u)) >> 16);
+                    scores[(size_t) t * stride + p] = k16;
+                    uint32_t b = (uint32_t) (k16 >> 8);
+                    const unsigned long long zmask = __ballot(b == 0x80u);
+                    if (b == 0x80u) {
+                        if (lane == (__ffsll(zmask) - 1)) atomicAdd(&g_buf[(size_t) t * 516 + 0x80u], (uint32_t) __popcll(zmask));
                     } else {
-                        atomicAdd(&g_buf[(size_t) t * 8196 + b], 1u);
+                        atomicAdd(&g_buf[(size_t) t * 516 + b], 1u);
                     }
                 }
             }
@@ -1107,23 +1108,20 @@ __global__ __launch_bounds__(256, (T <= 4 ? 4 : (T <= 8 ? 3 : 2))) void k_nc_ver
     }
 }
 
-__global__ __launch_bounds__(512, 2) void k_nc_ver_dsa_find_cut(
-        uint32_t * __restrict__ g_buf, // [T][8196]
+__global__ __launch_bounds__(256, 4) void k_nc_ver_dsa_find_cut(
+        uint32_t * __restrict__ g_buf, // [T][516]
         int stage,
         int top_k) {
-    __shared__ uint32_t s_warp[8];
+    __shared__ uint32_t s_warp[4];
     const int t = blockIdx.x;
-    uint32_t * base_t = g_buf + (size_t) t * 8196;
-    const uint32_t * hist = (stage == 0) ? base_t : (base_t + 4096);
-    uint32_t * meta = base_t + 8192;
+    uint32_t * base_t = g_buf + (size_t) t * 516;
+    const uint32_t * hist = (stage == 0) ? base_t : (base_t + 256);
+    uint32_t * meta = base_t + 512;
     const int tid = threadIdx.x, wave = tid >> 6, lane = tid & 63;
     const uint32_t need = (stage == 0) ? (uint32_t) top_k : meta[1];
     if (need == 0u) return;
-    const int base = tid * 8;
-    uint32_t h0 = hist[base + 0], h1 = hist[base + 1], h2 = hist[base + 2], h3 = hist[base + 3];
-    uint32_t h4 = hist[base + 4], h5 = hist[base + 5], h6 = hist[base + 6], h7 = hist[base + 7];
-    uint32_t s = h0 + h1 + h2 + h3 + h4 + h5 + h6 + h7;
-    uint32_t ws = s;
+    const uint32_t h = hist[tid];
+    uint32_t ws = h;
     #pragma unroll
     for (int off = 1; off < 64; off <<= 1) {
         uint32_t up = __shfl_down(ws, off, 64);
@@ -1131,23 +1129,18 @@ __global__ __launch_bounds__(512, 2) void k_nc_ver_dsa_find_cut(
     }
     if (lane == 0) s_warp[wave] = ws;
     __syncthreads();
-    uint32_t above = ws - s;
-    for (int w = wave + 1; w < 8; ++w) above += s_warp[w];
-    uint32_t hv[8] = { h0, h1, h2, h3, h4, h5, h6, h7 };
-    #pragma unroll
-    for (int j = 7; j >= 0; --j) {
-        if (above < need && above + hv[j] >= need) {
-            if (stage == 0) { meta[0] = (uint32_t) (base + j); meta[1] = need - above; }
-            else            { meta[2] = (uint32_t) (base + j); }
-        }
-        above += hv[j];
+    uint32_t above = ws - h;
+    for (int w = wave + 1; w < 4; ++w) above += s_warp[w];
+    if (above < need && above + h >= need) {
+        if (stage == 0) { meta[0] = (uint32_t) tid; meta[1] = need - above; }
+        else            { meta[2] = (uint32_t) tid; }
     }
 }
 
 __global__ __launch_bounds__(256, 4) void k_nc_ver_dsa_topk_p2(
-        const float * __restrict__ scores, // [T][stride]
-        int32_t * __restrict__ sel_idx,    // [T][top_k]
-        uint32_t * __restrict__ g_buf,     // [T][8196]
+        const uint16_t * __restrict__ scores, // [T][stride]
+        int32_t * __restrict__ sel_idx,       // [T][top_k]
+        uint32_t * __restrict__ g_buf,        // [T][516]
         const int32_t * __restrict__ p0_d,
         int stride, int top_k,
         int kv_rank = 0, int kv_tp = 1,
@@ -1162,28 +1155,27 @@ __global__ __launch_bounds__(256, 4) void k_nc_ver_dsa_topk_p2(
         for (int p = gid; p < top_k; p += gstr) sel[p] = (p < n) ? p : -1;
         return;
     }
-    const float * sc = scores + (size_t) t * stride;
-    uint32_t * base_t = g_buf + (size_t) t * 8196;
-    uint32_t * hist2 = base_t + 4096;
-    uint32_t * meta  = base_t + 8192;
+    const uint16_t * sc = scores + (size_t) t * stride;
+    uint32_t * base_t = g_buf + (size_t) t * 516;
+    uint32_t * hist2 = base_t + 256;
+    uint32_t * meta  = base_t + 512;
     const uint32_t cut1 = meta[0];
     for (int p = gid; p < n; p += gstr) {
-        uint32_t u = __float_as_uint(sc[p]);
-        uint32_t k = (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
-        uint32_t b1 = k >> 20;
+        const uint32_t k = (uint32_t) sc[p];
+        const uint32_t b1 = k >> 8;
         if (b1 > cut1) {
             uint32_t idx = atomicAdd(&meta[3], 1u);
             if (idx < (uint32_t) top_k) sel[idx] = p;
         } else if (b1 == cut1) {
-            atomicAdd(&hist2[(k >> 8) & 0xFFFu], 1u);
+            atomicAdd(&hist2[k & 0xFFu], 1u);
         }
     }
 }
 
 __global__ __launch_bounds__(256, 4) void k_nc_ver_dsa_topk_p3(
-        const float * __restrict__ scores, // [T][stride]
-        int32_t * __restrict__ sel_idx,    // [T][top_k]
-        uint32_t * __restrict__ g_buf,     // [T][8196]
+        const uint16_t * __restrict__ scores, // [T][stride]
+        int32_t * __restrict__ sel_idx,       // [T][top_k]
+        uint32_t * __restrict__ g_buf,        // [T][516]
         const int32_t * __restrict__ p0_d,
         int stride, int top_k, int pass,
         int kv_rank = 0, int kv_tp = 1,
@@ -1191,18 +1183,17 @@ __global__ __launch_bounds__(256, 4) void k_nc_ver_dsa_topk_p3(
     const int t = blockIdx.y;
     const int gt = pos_arr ? pos_arr[t] : (*p0_d + t);
     const int n = (kv_tp > 1) ? ((gt >= kv_rank) ? ((gt - kv_rank) / kv_tp + 1) : 0) : (gt + 1);
-    uint32_t * meta = g_buf + (size_t) t * 8196 + 8192;
+    uint32_t * meta = g_buf + (size_t) t * 516 + 512;
     if (n <= top_k || meta[1] == 0u || meta[3] >= (uint32_t) top_k) return;
-    const float * sc = scores + (size_t) t * stride;
+    const uint16_t * sc = scores + (size_t) t * stride;
     int32_t * sel = sel_idx + (size_t) t * top_k;
     const uint32_t cut1 = meta[0], cut2 = meta[2];
     const int gid = (int) blockIdx.x * 256 + threadIdx.x;
     const int gstr = (int) gridDim.x * 256;
     for (int p = gid; p < n; p += gstr) {
-        uint32_t u = __float_as_uint(sc[p]);
-        uint32_t k = (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
-        if ((k >> 20) == cut1) {
-            uint32_t b2 = (k >> 8) & 0xFFFu;
+        const uint32_t k = (uint32_t) sc[p];
+        if ((k >> 8) == cut1) {
+            const uint32_t b2 = k & 0xFFu;
             if ((pass == 0 && b2 > cut2) || (pass == 1 && b2 == cut2)) {
                 uint32_t idx = atomicAdd(&meta[3], 1u);
                 if (idx < (uint32_t) top_k) sel[idx] = p;
@@ -1214,9 +1205,9 @@ __global__ __launch_bounds__(256, 4) void k_nc_ver_dsa_topk_p3(
 // Deterministic tie-fill (pass 1) + in-LDS ascending bitonic sort of sel_idx[t][0..top_k-1]
 // Eliminates atomicAdd index-order nondeterminism in sparse DSA attention (< 3 us per layer).
 __global__ __launch_bounds__(512, 2) void k_nc_ver_dsa_topk_p3_sort(
-        const float * __restrict__ scores, // [T][stride]
-        int32_t * __restrict__ sel_idx,    // [T][top_k]
-        uint32_t * __restrict__ g_buf,     // [T][8196]
+        const uint16_t * __restrict__ scores, // [T][stride]
+        int32_t * __restrict__ sel_idx,       // [T][top_k]
+        uint32_t * __restrict__ g_buf,        // [T][516]
         const int32_t * __restrict__ p0_d,
         int stride, int top_k,
         int kv_rank = 0, int kv_tp = 1,
@@ -1230,23 +1221,18 @@ __global__ __launch_bounds__(512, 2) void k_nc_ver_dsa_topk_p3_sort(
     const int n = (kv_tp > 1) ? ((gt >= kv_rank) ? ((gt - kv_rank) / kv_tp + 1) : 0) : (gt + 1);
     if (n <= top_k) return;
     int32_t * sel = sel_idx + (size_t) t * top_k;
-    uint32_t * meta = g_buf + (size_t) t * 8196 + 8192;
+    uint32_t * meta = g_buf + (size_t) t * 516 + 512;
     if (tid == 0) s_out = meta[3];
     __syncthreads();
     // Deterministic ascending tie-fill if pass 0 left slots open
     if (meta[1] != 0u && s_out < (uint32_t) top_k) {
-        const float * sc = scores + (size_t) t * stride;
-        const uint32_t cut1 = meta[0], cut2 = meta[2];
+        const uint16_t * sc = scores + (size_t) t * stride;
+        const uint32_t cut_k16 = (meta[0] << 8) | meta[2];
         const int wave64 = tid >> 6, lane64 = tid & 63;
         const uint64_t lt_mask = (1ULL << lane64) - 1ULL;
         const int n_round = (n + 511) & ~511;
         for (int p = tid; p < n_round; p += 512) {
-            bool cond = false;
-            if (p < n) {
-                const uint32_t u = __float_as_uint(sc[p]);
-                const uint32_t k = (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
-                cond = ((k >> 20) == cut1) && (((k >> 8) & 0xFFFu) == cut2);
-            }
+            bool cond = (p < n) && ((uint32_t) sc[p] == cut_k16);
             const uint64_t m = __ballot(cond);
             if (lane64 == 0) s_wcnt[wave64] = (uint32_t) __popcll((unsigned long long) m);
             __syncthreads();
@@ -1306,14 +1292,18 @@ __global__ __launch_bounds__(256, 4) void k_nc_ver_mqa_splitk_part(
         int kv_rank = 0, int kv_tp = 1,
         const int32_t * __restrict__ ptab = nullptr,
         const int32_t * __restrict__ pos_arr = nullptr,
-        const int32_t * const * __restrict__ ptab_arr = nullptr) {
+        const int32_t * const * __restrict__ ptab_arr = nullptr,
+        int win_loc = 0, int sink_loc = 0) {
     __shared__ float sm[4], sl[4], sa[4][4][64];
     const int h = blockIdx.x, s = blockIdx.y, t = blockIdx.z;
     const int tid = threadIdx.x, wave = tid >> 6, lane = tid & 63;
     const int gpos = pos_arr ? pos_arr[t] : (*p0_d + t);
     const int32_t * pt = ptab_arr ? ptab_arr[t] : ptab;
     const int pos = (kv_tp > 1) ? ((gpos >= kv_rank) ? ((gpos - kv_rank) / kv_tp) : -1) : gpos;
-    const int n_tot = sel ? top_k : (pos + 1);
+    const int n_full = pos + 1;
+    const bool use_win = (!sel && win_loc > 0 && n_full > win_loc + sink_loc);
+    const int n_tot = sel ? top_k : (use_win ? (sink_loc + win_loc) : n_full);
+    const int win_off = use_win ? (n_full - win_loc - sink_loc) : 0;
     const int chunk = (n_tot + NC_MQA_SPLITK - 1) / NC_MQA_SPLITK;
     const int i0 = s * chunk;
     const int i1 = (i0 + chunk < n_tot) ? (i0 + chunk) : n_tot;
@@ -1330,7 +1320,7 @@ __global__ __launch_bounds__(256, 4) void k_nc_ver_mqa_splitk_part(
     int i_cur = i0 + wave;
     int p_cur = -1;
     while (i_cur < i1) {
-        int p = srow ? srow[i_cur] : i_cur;
+        int p = srow ? srow[i_cur] : ((use_win && i_cur >= sink_loc) ? (i_cur + win_off) : i_cur);
         if (p >= 0 && p <= pos) { p_cur = p; break; }
         i_cur += 4;
     }
@@ -1343,7 +1333,7 @@ __global__ __launch_bounds__(256, 4) void k_nc_ver_mqa_splitk_part(
             int i_nxt = i_cur + 4;
             int p_nxt = -1;
             while (i_nxt < i1) {
-                int p = srow ? srow[i_nxt] : i_nxt;
+                int p = srow ? srow[i_nxt] : ((use_win && i_nxt >= sink_loc) ? (i_nxt + win_off) : i_nxt);
                 if (p >= 0 && p <= pos) { p_nxt = p; break; }
                 i_nxt += 4;
             }
@@ -1835,7 +1825,7 @@ __global__ __launch_bounds__(256, 4) void k_nc_ver_att_ag_kv_store(
         if (tid == 0) { kc_qs[p] = gmk / 127.0f; vc_qs[p] = gmv / 127.0f; }
         __syncthreads();
 
-        if (idx_k && ikc) {
+        if (idx_k && (ikc || (ikc_q8 && ikc_qs))) {
             float * ik_row = idx_k + (size_t) row * 128;
             const float x_raw = (tid < 128) ? ik_row[tid] : 0.0f;
             float sum = nc_wsum64(x_raw);
@@ -1851,7 +1841,7 @@ __global__ __launch_bounds__(256, 4) void k_nc_ver_att_ag_kv_store(
             if (tid < 128) {
                 ik_v = diff * inv * (idx_k_norm ? idx_k_norm[tid] : 1.0f) + (idx_k_norm_b ? idx_k_norm_b[tid] : 0.0f);
                 ik_row[tid] = ik_v;
-                ikc[(size_t) p * 128 + tid] = __float2half_rn(ik_v);
+                if (ikc) ikc[(size_t) p * 128 + tid] = __float2half_rn(ik_v);
                 float am = fabsf(ik_v);
                 #pragma unroll
                 for (int off = 1; off < 64; off <<= 1) am = fmaxf(am, __shfl_xor(am, off, 64));
@@ -2917,12 +2907,12 @@ __global__ __launch_bounds__(256) void k_nc_batch_kv_store(
     kc_q8[(size_t) p * 256 + tid] = (int8_t) ik;
     vc_q8[(size_t) p * 256 + tid] = (int8_t) iv;
     if (tid == 0) { kc_qs[p] = gmk / 127.0f; vc_qs[p] = gmv / 127.0f; }
-    if (IK && ikc && ikc_q8 && ikc_qs) {
+    if (IK && ikc_q8 && ikc_qs) {
         const int d = tid;
         float v = 0.0f;
         if (d < 128) {
             v = IK[(size_t) row * 128 + d];
-            ikc[(size_t) p * 128 + d] = __float2half_rn(v);
+            if (ikc) ikc[(size_t) p * 128 + d] = __float2half_rn(v);
             float am = fabsf(v);
             am = fmaxf(am, __shfl_xor(am, 1, 64)); am = fmaxf(am, __shfl_xor(am, 2, 64));
             am = fmaxf(am, __shfl_xor(am, 4, 64)); am = fmaxf(am, __shfl_xor(am, 8, 64));

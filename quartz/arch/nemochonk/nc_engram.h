@@ -14,6 +14,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -24,6 +25,7 @@
 #include <fstream>
 #include <functional>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -998,14 +1000,39 @@ struct nc_engram_host {
     // Causal token history for active sequence
     std::vector<int32_t> hist;
 
-    // Exact 128-bit 4-gram host packet cache (4096 slots x 6544 B = 26.8 MB: skips BPE/madvise/24 mmap copies on repeated n-grams!)
-    static constexpr size_t PKT_CACHE_SLOTS = 4096;
-    struct pkt_cache_entry {
+    // Exact 128-bit 4-gram host packet cache (65536 slots x ~6.5 KB = ~432 MB, lock-free seqlock for MT prefill & decode!)
+    static constexpr size_t PKT_CACHE_SLOTS = 65536;
+    struct alignas(64) pkt_cache_entry {
+        mutable std::atomic<uint64_t> ver{0};
         uint64_t k0 = 0;
         uint64_t k1 = 0;
         uint8_t  raw[NC_ENG_TOK_BYTES];
     };
-    mutable std::vector<pkt_cache_entry> pkt_cache;
+    mutable std::unique_ptr<pkt_cache_entry[]> pkt_cache;
+    size_t pkt_cache_len = 0;
+
+    inline bool pkt_cache_read(uint32_t slot, uint64_t k0, uint64_t k1, uint8_t * dst) const {
+        if (!pkt_cache || pkt_cache_len != PKT_CACHE_SLOTS) return false;
+        const auto & ce = pkt_cache[(size_t) slot];
+        const uint64_t v1 = ce.ver.load(std::memory_order_acquire);
+        if ((v1 & 1ULL) != 0ULL) return false;
+        if (ce.k0 != k0 || ce.k1 != k1) return false;
+        if (dst) memcpy(dst, ce.raw, NC_ENG_TOK_BYTES);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        return ce.ver.load(std::memory_order_relaxed) == v1;
+    }
+
+    inline void pkt_cache_write(uint32_t slot, uint64_t k0, uint64_t k1, const uint8_t * src) const {
+        if (!pkt_cache || pkt_cache_len != PKT_CACHE_SLOTS) return;
+        auto & ce = pkt_cache[(size_t) slot];
+        uint64_t v1 = ce.ver.load(std::memory_order_relaxed);
+        if ((v1 & 1ULL) != 0ULL) return;
+        if (!ce.ver.compare_exchange_strong(v1, v1 + 1ULL, std::memory_order_acq_rel, std::memory_order_relaxed)) return;
+        ce.k0 = k0;
+        ce.k1 = k1;
+        memcpy(ce.raw, src, NC_ENG_TOK_BYTES);
+        ce.ver.store(v1 + 2ULL, std::memory_order_release);
+    }
 
     // Persistent zero-allocation worker scratch + persistent 8-worker prefill pool
     static constexpr int MAX_WORKERS = 8;
@@ -1254,7 +1281,8 @@ struct nc_engram_host {
 #ifdef SYS_pidfd_open
         pidfd = (int) ::syscall(SYS_pidfd_open, ::getpid(), 0);
 #endif
-        pkt_cache.resize(PKT_CACHE_SLOTS);
+        pkt_cache.reset(new pkt_cache_entry[PKT_CACHE_SLOTS]());
+        pkt_cache_len = PKT_CACHE_SLOTS;
         sc[0].ensure_init();
         enabled = true;
         fprintf(stderr, "nemochonk: NemoSand Engram ENABLED (slot0 L1 | alpha=%.2f tau=%.3f smask=%.1f,%.1f,%.1f%s%s | %.1f GB mmap)\n",
@@ -1393,7 +1421,7 @@ struct nc_engram_host {
         const int n = i1 - i0;
         if ((int) ws.rids.size() < n * NC_ENG_N_COLS) ws.rids.resize((size_t) n * NC_ENG_N_COLS);
         if ((int) ws.dead.size() < n) ws.dead.resize((size_t) n);
-        const bool do_cache = use_pkt_cache && (pkt_cache.size() == PKT_CACHE_SLOTS);
+        const bool do_cache = use_pkt_cache && (pkt_cache_len == PKT_CACHE_SLOTS);
         if (do_cache) {
             if ((int) ws.cached.size() < n) ws.cached.resize((size_t) n);
             if ((int) ws.ck0.size() < n)    ws.ck0.resize((size_t) n);
@@ -1433,9 +1461,7 @@ struct nc_engram_host {
             uint32_t csl = 0;
             make_4gram_key(ws.ds_ids, false, toks, k0, k1, csl);
             if (do_cache) {
-                const auto & ce = pkt_cache[(size_t) csl];
-                if (ce.k0 == k0 && ce.k1 == k1) {
-                    memcpy(dst_pkt + (size_t) i * NC_ENG_PKT_BYTES + NC_ENG_PKT_RAW_OFF, ce.raw, NC_ENG_TOK_BYTES);
+                if (pkt_cache_read(csl, k0, k1, dst_pkt + (size_t) i * NC_ENG_PKT_BYTES + NC_ENG_PKT_RAW_OFF)) {
                     ws.cached[(size_t) idx] = 1;
                     continue;
                 }
@@ -1476,10 +1502,7 @@ struct nc_engram_host {
                 }
             }
             if (do_cache) {
-                auto & ce = pkt_cache[(size_t) ws.cslot[(size_t) idx]];
-                ce.k0 = ws.ck0[(size_t) idx];
-                ce.k1 = ws.ck1[(size_t) idx];
-                memcpy(ce.raw, dst_tok, NC_ENG_TOK_BYTES);
+                pkt_cache_write(ws.cslot[(size_t) idx], ws.ck0[(size_t) idx], ws.ck1[(size_t) idx], dst_tok);
             }
         }
     }
@@ -1540,10 +1563,7 @@ struct nc_engram_host {
             uint64_t k0 = 0, k1 = 0;
             uint32_t csl = 0;
             make_4gram_key(ws.ds_ids, false, toks, k0, k1, csl);
-            if (pkt_cache.size() == PKT_CACHE_SLOTS) {
-                const auto & ce = pkt_cache[(size_t) csl];
-                if (ce.k0 == k0 && ce.k1 == k1) continue;
-            }
+            if (pkt_cache_read(csl, k0, k1, nullptr)) continue;
             hash_from_toks(toks, r);
             for (int c = 0; c < NC_ENG_N_COLS; ++c) {
                 const int32_t rid = r[c];
@@ -1585,7 +1605,7 @@ struct nc_engram_host {
                         }
                     }
                     if (active) {
-                        if (i0_l < i1_l) work_slice(p0_l, i0_l, i1_l, skip_l, dst_l, sc[t]);
+                        if (i0_l < i1_l) work_slice(p0_l, i0_l, i1_l, skip_l, dst_l, sc[t], /*use_pkt_cache=*/true);
                         std::unique_lock<std::mutex> lk(pool_mtx);
                         if (++done_bg == active_bg) {
                             lk.unlock();
@@ -1619,7 +1639,7 @@ struct nc_engram_host {
             ++job_gen;
         }
         cv_go.notify_all();
-        work_slice(p0, b0, std::min(b1, b0 + chunk), skip_dec, dst_pkt, sc[0]);
+        work_slice(p0, b0, std::min(b1, b0 + chunk), skip_dec, dst_pkt, sc[0], /*use_pkt_cache=*/true);
         {
             std::unique_lock<std::mutex> lk(pool_mtx);
             cv_done.wait(lk, [&]() { return done_bg == active_bg; });
@@ -1689,7 +1709,7 @@ struct nc_engram_host {
         ws.ensure_init();
         if ((int) ws.rids.size() < tot * NC_ENG_N_COLS) ws.rids.resize((size_t) tot * NC_ENG_N_COLS);
         if ((int) ws.dead.size() < tot) ws.dead.resize((size_t) tot);
-        const bool do_cache = (pkt_cache.size() == PKT_CACHE_SLOTS);
+        const bool do_cache = (pkt_cache_len == PKT_CACHE_SLOTS);
         if (do_cache) {
             if ((int) ws.cached.size() < tot) ws.cached.resize((size_t) tot);
             if ((int) ws.ck0.size() < tot)    ws.ck0.resize((size_t) tot);
@@ -1733,9 +1753,7 @@ struct nc_engram_host {
                 uint32_t csl = 0;
                 make_4gram_key(ws.ds_ids, false, toks, k0, k1, csl);
                 if (do_cache) {
-                    const auto & ce = pkt_cache[(size_t) csl];
-                    if (ce.k0 == k0 && ce.k1 == k1) {
-                        memcpy(items[k].dst_pkt + (size_t) i * NC_ENG_PKT_BYTES + NC_ENG_PKT_RAW_OFF, ce.raw, NC_ENG_TOK_BYTES);
+                    if (pkt_cache_read(csl, k0, k1, items[k].dst_pkt + (size_t) i * NC_ENG_PKT_BYTES + NC_ENG_PKT_RAW_OFF)) {
                         ws.cached[(size_t) idx] = 1;
                         continue;
                     }
@@ -1779,10 +1797,7 @@ struct nc_engram_host {
                     }
                 }
                 if (do_cache) {
-                    auto & ce = pkt_cache[(size_t) ws.cslot[(size_t) idx]];
-                    ce.k0 = ws.ck0[(size_t) idx];
-                    ce.k1 = ws.ck1[(size_t) idx];
-                    memcpy(ce.raw, dst_tok, NC_ENG_TOK_BYTES);
+                    pkt_cache_write(ws.cslot[(size_t) idx], ws.ck0[(size_t) idx], ws.ck1[(size_t) idx], dst_tok);
                 }
             }
         }
@@ -1846,10 +1861,7 @@ struct nc_engram_host {
                 uint64_t k0 = 0, k1 = 0;
                 uint32_t csl = 0;
                 make_4gram_key(ws.ds_ids, false, toks, k0, k1, csl);
-                if (pkt_cache.size() == PKT_CACHE_SLOTS) {
-                    const auto & ce = pkt_cache[(size_t) csl];
-                    if (ce.k0 == k0 && ce.k1 == k1) continue;
-                }
+                if (pkt_cache_read(csl, k0, k1, nullptr)) continue;
                 hash_from_toks(toks, r);
                 for (int c = 0; c < NC_ENG_N_COLS; ++c) {
                     const int32_t rid = r[c];

@@ -2259,13 +2259,13 @@ __global__ void k_nc_kv_store(const float * __restrict__ K,
             vc[(size_t) p * HD + d] = __float2half_rn(V[(size_t) row * HD + d]);
         }
     }
-    if (IK && ikc) {
+    if (IK && (ikc || (ikc_q8 && ikc_qs))) {
         if (ikc_q8 && ikc_qs && idx_d == 128 && blockDim.x >= 128) {
             const int d = tid;
             float v = 0.0f;
             if (d < 128) {
                 v = IK[(size_t) row * 128 + d];
-                ikc[(size_t) p * 128 + d] = __float2half_rn(v);
+                if (ikc) ikc[(size_t) p * 128 + d] = __float2half_rn(v);
                 float am = fabsf(v);
                 am = fmaxf(am, __shfl_xor(am, 1, 64));
                 am = fmaxf(am, __shfl_xor(am, 2, 64));
@@ -2291,12 +2291,12 @@ __global__ void k_nc_kv_store(const float * __restrict__ K,
     }
 }
 
-// Fused 4-head ReLU-weighted reduction of rocBLAS HHS DSA dots (FP16, 64-aligned ldc) [nb][4][ldc] -> scores[nb][ldc]
-// Vectorized 4-element uint2 loads/float4 stores! Grid: dim3(((n_vis + 3) / 4 + 255) / 256, nb), block: 256
+// Fused 4-head ReLU-weighted reduction of DSA dots (FP16, 64-aligned ldc) [nb][4][ldc] -> uint16_t ordered BF16 keys [nb][ldc]
+// Vectorized 4-element uint2 loads / ushort4 (64-bit) stores (2x less HBM2)! Grid: dim3(((n_vis + 3) / 4 + 255) / 256, nb), block: 256
 __global__ void __launch_bounds__(256, 4) k_nc_dsa_reduce4(
         const __half * __restrict__ dots, // [nb][4][ldc]
         const float * __restrict__ iw,    // [nb][4]
-        float * __restrict__ scores,      // [nb][ldc]
+        uint16_t * __restrict__ scores,   // [nb][ldc] ordered BF16 sort keys (2x less HBM2!)
         int p0_strip, int n_vis, int ldc, int nb,
         int kv_rank = 0, int kv_tp = 1) {
     const int p4 = (int) blockIdx.x * 256 + threadIdx.x;
@@ -2315,13 +2315,97 @@ __global__ void __launch_bounds__(256, 4) k_nc_dsa_reduce4(
         const float2 b = __half22float2(*reinterpret_cast<const __half2 *>(&u.y));
         return make_float4(a.x, a.y, b.x, b.y);
     };
+    auto to_k16 = [](float f) -> uint16_t {
+        uint32_t u = __float_as_uint(f);
+        return (uint16_t) (((u & 0x80000000u) ? ~u : (u ^ 0x80000000u)) >> 16);
+    };
     const float4 d0 = load4(0), d1 = load4(1), d2 = load4(2), d3 = load4(3);
-    const float4 tot = make_float4(
-        fmaxf(d0.x, 0.0f) * w0 + fmaxf(d1.x, 0.0f) * w1 + fmaxf(d2.x, 0.0f) * w2 + fmaxf(d3.x, 0.0f) * w3,
-        fmaxf(d0.y, 0.0f) * w0 + fmaxf(d1.y, 0.0f) * w1 + fmaxf(d2.y, 0.0f) * w2 + fmaxf(d3.y, 0.0f) * w3,
-        fmaxf(d0.z, 0.0f) * w0 + fmaxf(d1.z, 0.0f) * w1 + fmaxf(d2.z, 0.0f) * w2 + fmaxf(d3.z, 0.0f) * w3,
-        fmaxf(d0.w, 0.0f) * w0 + fmaxf(d1.w, 0.0f) * w1 + fmaxf(d2.w, 0.0f) * w2 + fmaxf(d3.w, 0.0f) * w3);
-    ((float4 *) (scores + (size_t) r * ldc))[p4] = tot;
+    const uint16_t k0 = to_k16(fmaxf(d0.x, 0.0f) * w0 + fmaxf(d1.x, 0.0f) * w1 + fmaxf(d2.x, 0.0f) * w2 + fmaxf(d3.x, 0.0f) * w3);
+    const uint16_t k1 = to_k16(fmaxf(d0.y, 0.0f) * w0 + fmaxf(d1.y, 0.0f) * w1 + fmaxf(d2.y, 0.0f) * w2 + fmaxf(d3.y, 0.0f) * w3);
+    const uint16_t k2 = to_k16(fmaxf(d0.z, 0.0f) * w0 + fmaxf(d1.z, 0.0f) * w1 + fmaxf(d2.z, 0.0f) * w2 + fmaxf(d3.z, 0.0f) * w3);
+    const uint16_t k3 = to_k16(fmaxf(d0.w, 0.0f) * w0 + fmaxf(d1.w, 0.0f) * w1 + fmaxf(d2.w, 0.0f) * w2 + fmaxf(d3.w, 0.0f) * w3);
+    const uint2 packed = make_uint2((uint32_t) k0 | ((uint32_t) k1 << 16),
+                                    (uint32_t) k2 | ((uint32_t) k3 << 16));
+    ((uint2 *) (scores + (size_t) r * ldc))[p4] = packed;
+}
+
+// 16x K-reuse Paged Q8 sdot4 DSA Lightning Indexer for incremental long-context prefill:
+// Reads ikc_q8 (INT8 = 2x less HBM2) directly via ptab_d -> 0 linear_ikc gather, 0 dots_f16 intermediate!
+// Grid: dim3((n_vis + 31) / 32, (m + 15) / 16), block: 256 (32 keys/block, 8 threads/key)
+__global__ void __launch_bounds__(256, 3) k_nc_dsa_score_q8_pf16(
+        const float * __restrict__ iq,      // [m][4][128]
+        const float * __restrict__ iw,      // [m][4]
+        const int8_t * __restrict__ ikc_q8, // [max_ctx][128]
+        const float * __restrict__ ikc_qs,  // [max_ctx]
+        uint16_t * __restrict__ scores,     // [m][stride] ordered BF16 sort keys (2x less HBM2!)
+        int p0, int n_vis, int stride, int m,
+        int kv_rank, int kv_tp,
+        const int32_t * __restrict__ ptab) {
+    __shared__ int4  s_qv[16][4][8]; // 8 KB LDS
+    __shared__ float s_qsc[16][4];
+    __shared__ float s_wt[16][4];
+    const int tid = threadIdx.x, lane = tid & 63, sub = lane & 7;
+    const int q0 = blockIdx.y * 16;
+    const int nq = (q0 + 16 <= m) ? 16 : (m - q0);
+    for (int qid = tid; qid < nq * 4 * 8; qid += 256) {
+        const int r = qid >> 5;
+        const int h = (qid >> 3) & 3;
+        const float4 * qp = (const float4 *) (iq + (size_t) (q0 + r) * 512 + h * 128 + sub * 16);
+        const float4 v0 = qp[0], v1 = qp[1], v2 = qp[2], v3 = qp[3];
+        float am = fmaxf(fmaxf(fmaxf(fabsf(v0.x), fabsf(v0.y)), fmaxf(fabsf(v0.z), fabsf(v0.w))),
+                         fmaxf(fmaxf(fabsf(v1.x), fabsf(v1.y)), fmaxf(fabsf(v1.z), fabsf(v1.w))));
+        am = fmaxf(am, fmaxf(fmaxf(fmaxf(fabsf(v2.x), fabsf(v2.y)), fmaxf(fabsf(v2.z), fabsf(v2.w))),
+                             fmaxf(fmaxf(fabsf(v3.x), fabsf(v3.y)), fmaxf(fabsf(v3.z), fabsf(v3.w)))));
+        am = fmaxf(am, __shfl_xor(am, 1, 64));
+        am = fmaxf(am, __shfl_xor(am, 2, 64));
+        am = fmaxf(am, __shfl_xor(am, 4, 64));
+        const float id = am > 0.0f ? (127.0f / am) : 0.0f;
+        s_qv[r][h][sub] = make_int4(nc_q8_pack4(v0, id), nc_q8_pack4(v1, id),
+                                    nc_q8_pack4(v2, id), nc_q8_pack4(v3, id));
+        if (sub == 0) { s_qsc[r][h] = am / 127.0f; s_wt[r][h] = iw[(size_t) (q0 + r) * 4 + h]; }
+    }
+    __syncthreads();
+    const int p = (int) blockIdx.x * 32 + (tid >> 3);
+    if (p >= n_vis) return;
+    const int pp = nc_kv_phys(ptab, p, kv_tp);
+    const int4 kv = ((const int4 *) (ikc_q8 + (size_t) pp * 128))[sub];
+    const float ksc = ikc_qs[pp];
+    const int gp_key = (kv_tp > 1) ? (p * kv_tp + kv_rank) : p;
+    for (int r = 0; r < nq; ++r) {
+        const int row = q0 + r;
+        if (gp_key > p0 + row) {
+            if (sub == 0) scores[(size_t) row * stride + p] = 0x8000u;
+            continue;
+        }
+        int32_t d0 = __builtin_amdgcn_sdot4(s_qv[r][0][sub].x, kv.x, 0, false);
+        d0 = __builtin_amdgcn_sdot4(s_qv[r][0][sub].y, kv.y, d0, false);
+        d0 = __builtin_amdgcn_sdot4(s_qv[r][0][sub].z, kv.z, d0, false);
+        d0 = __builtin_amdgcn_sdot4(s_qv[r][0][sub].w, kv.w, d0, false);
+        int32_t d1 = __builtin_amdgcn_sdot4(s_qv[r][1][sub].x, kv.x, 0, false);
+        d1 = __builtin_amdgcn_sdot4(s_qv[r][1][sub].y, kv.y, d1, false);
+        d1 = __builtin_amdgcn_sdot4(s_qv[r][1][sub].z, kv.z, d1, false);
+        d1 = __builtin_amdgcn_sdot4(s_qv[r][1][sub].w, kv.w, d1, false);
+        int32_t d2 = __builtin_amdgcn_sdot4(s_qv[r][2][sub].x, kv.x, 0, false);
+        d2 = __builtin_amdgcn_sdot4(s_qv[r][2][sub].y, kv.y, d2, false);
+        d2 = __builtin_amdgcn_sdot4(s_qv[r][2][sub].z, kv.z, d2, false);
+        d2 = __builtin_amdgcn_sdot4(s_qv[r][2][sub].w, kv.w, d2, false);
+        int32_t d3 = __builtin_amdgcn_sdot4(s_qv[r][3][sub].x, kv.x, 0, false);
+        d3 = __builtin_amdgcn_sdot4(s_qv[r][3][sub].y, kv.y, d3, false);
+        d3 = __builtin_amdgcn_sdot4(s_qv[r][3][sub].z, kv.z, d3, false);
+        d3 = __builtin_amdgcn_sdot4(s_qv[r][3][sub].w, kv.w, d3, false);
+        d0 += __shfl_xor(d0, 1, 64); d0 += __shfl_xor(d0, 2, 64); d0 += __shfl_xor(d0, 4, 64);
+        d1 += __shfl_xor(d1, 1, 64); d1 += __shfl_xor(d1, 2, 64); d1 += __shfl_xor(d1, 4, 64);
+        d2 += __shfl_xor(d2, 1, 64); d2 += __shfl_xor(d2, 2, 64); d2 += __shfl_xor(d2, 4, 64);
+        d3 += __shfl_xor(d3, 1, 64); d3 += __shfl_xor(d3, 2, 64); d3 += __shfl_xor(d3, 4, 64);
+        if (sub == 0) {
+            float tot = fmaxf((float) d0 * (s_qsc[r][0] * ksc), 0.0f) * s_wt[r][0]
+                      + fmaxf((float) d1 * (s_qsc[r][1] * ksc), 0.0f) * s_wt[r][1]
+                      + fmaxf((float) d2 * (s_qsc[r][2] * ksc), 0.0f) * s_wt[r][2]
+                      + fmaxf((float) d3 * (s_qsc[r][3] * ksc), 0.0f) * s_wt[r][3];
+            uint32_t u = __float_as_uint(tot);
+            scores[(size_t) row * stride + p] = (uint16_t) (((u & 0x80000000u) ? ~u : (u ^ 0x80000000u)) >> 16);
+        }
+    }
 }
 
 // 16x K-reuse Tiled DSA Lightning Indexer scores: 1 block (256 thr = 4 waves = 4 keys) scores 16 query rows!
@@ -2368,34 +2452,30 @@ __global__ void __launch_bounds__(256, 3) k_nc_dsa_score_pf16(
     }
 }
 
-// Fast 2-level 12-bit LDS histogram DSA Top-K selector (3 passes vs 34 passes = ~11x faster at 24k+ ctx!)
-// Grid: <<<m, 512>>>
-__global__ void __launch_bounds__(512, 2) k_nc_dsa_topk(
-        const float * __restrict__ scores,
+// Fast 2-level 8-bit BF16 LDS histogram DSA Top-K selector (2x less HBM2, 9 KB LDS -> 3-4 blocks/CU, 100% deterministic!)
+// Grid: <<<m, 256>>>
+__global__ void __launch_bounds__(256, 4) k_nc_dsa_topk(
+        const uint16_t * __restrict__ scores,
         int32_t * __restrict__ sel_idx,
         int p0, int stride, int top_k, int m,
         int kv_rank = 0, int kv_tp = 1) {
-    __shared__ uint32_t hist[4096];
-    __shared__ uint32_t s_warp[8];
+    __shared__ uint32_t hist[256];
+    __shared__ int32_t  s_sel[2048];
+    __shared__ uint32_t s_warp[4];
+    __shared__ uint32_t s_wcnt[4];
     __shared__ uint32_t s_cut, s_cum, s_out;
     const int row = blockIdx.x;
     if (row >= m) return;
     const int gpos = p0 + row;
     const int n = (kv_tp > 1) ? ((gpos >= kv_rank) ? ((gpos - kv_rank) / kv_tp + 1) : 0) : (gpos + 1);
     if (n <= top_k) return;
-    const float * sc = scores + (size_t) row * stride;
+    const uint16_t * sc = scores + (size_t) row * stride;
     int32_t * dst = sel_idx + (size_t) row * top_k;
     const int tid = threadIdx.x, wave = tid >> 6, lane = tid & 63;
 
-    auto fkey = [](float f) -> uint32_t {
-        uint32_t u = __float_as_uint(f);
-        return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
-    };
     auto find_cut = [&](uint32_t need) {
-        const int base = tid * 8;
-        uint32_t s = hist[base] + hist[base + 1] + hist[base + 2] + hist[base + 3]
-                   + hist[base + 4] + hist[base + 5] + hist[base + 6] + hist[base + 7];
-        uint32_t ws = s;
+        const uint32_t h = hist[tid];
+        uint32_t ws = h;
         #pragma unroll
         for (int off = 1; off < 64; off <<= 1) {
             uint32_t up = __shfl_down(ws, off, 64);
@@ -2403,28 +2483,23 @@ __global__ void __launch_bounds__(512, 2) k_nc_dsa_topk(
         }
         if (lane == 0) s_warp[wave] = ws;
         __syncthreads();
-        uint32_t above = ws - s;
-        for (int w = wave + 1; w < 8; ++w) above += s_warp[w];
-        #pragma unroll
-        for (int j = 7; j >= 0; --j) {
-            const uint32_t h = hist[base + j];
-            if (above < need && above + h >= need) {
-                s_cut = (uint32_t) (base + j);
-                s_cum = above;
-            }
-            above += h;
+        uint32_t above = ws - h;
+        for (int w = wave + 1; w < 4; ++w) above += s_warp[w];
+        if (above < need && above + h >= need) {
+            s_cut = (uint32_t) tid;
+            s_cum = above;
         }
         __syncthreads();
     };
 
-    // Pass 1: 12-bit coarse histogram on bits [31:20] (warp-ballot aggregate 0.0f bin 0x800 to kill 64-way LDS atomic storm!)
-    for (int b = tid; b < 4096; b += 512) hist[b] = 0u;
+    // Pass 1: 8-bit coarse histogram on bits [15:8] (warp-ballot aggregate 0.0f bin 0x80!)
+    hist[tid] = 0u;
     __syncthreads();
-    for (int p = tid; p < n; p += 512) {
-        const uint32_t b = fkey(sc[p]) >> 20;
-        const unsigned long long zmask = __ballot(b == 0x800u);
-        if (b == 0x800u) {
-            if (lane == (__ffsll(zmask) - 1)) atomicAdd(&hist[0x800u], (uint32_t) __popcll(zmask));
+    for (int p = tid; p < n; p += 256) {
+        const uint32_t b = (uint32_t) (sc[p] >> 8);
+        const unsigned long long zmask = __ballot(b == 0x80u);
+        if (b == 0x80u) {
+            if (lane == (__ffsll(zmask) - 1)) atomicAdd(&hist[0x80u], (uint32_t) __popcll(zmask));
         } else {
             atomicAdd(&hist[b], 1u);
         }
@@ -2434,73 +2509,62 @@ __global__ void __launch_bounds__(512, 2) k_nc_dsa_topk(
     const uint32_t cut1 = s_cut;
     const uint32_t rem1 = (uint32_t) top_k - s_cum;
 
-    // Pass 2: emit b1 > cut1, build fine 12-bit histogram on bits [19:8] for b1 == cut1
-    // Deterministic 8-warp LDS prefix-sum emit (0 atomicAdd -> strict ascending p order!)
-    __shared__ uint32_t s_wcnt[8];
-    for (int b = tid; b < 4096; b += 512) hist[b] = 0u;
+    // Pass 2: emit b1 > cut1, build fine 8-bit histogram on bits [7:0] for b1 == cut1
+    hist[tid] = 0u;
     if (tid == 0) s_out = 0u;
     __syncthreads();
-    const int wave64 = tid >> 6;
-    const int lane64 = tid & 63;
-    const uint64_t lt_mask = (1ULL << lane64) - 1ULL;
+    const uint64_t lt_mask = (1ULL << lane) - 1ULL;
     auto emit_ordered = [&](bool cond, int p) {
-        const uint64_t m = __ballot(cond);
-        if (lane64 == 0) s_wcnt[wave64] = (uint32_t) __popcll((unsigned long long) m);
+        const uint64_t bm = __ballot(cond);
+        if (lane == 0) s_wcnt[wave] = (uint32_t) __popcll((unsigned long long) bm);
         __syncthreads();
         uint32_t woff = 0u;
-        for (int w = 0; w < wave64; ++w) woff += s_wcnt[w];
-        const uint32_t total = woff + s_wcnt[wave64];
+        for (int w = 0; w < wave; ++w) woff += s_wcnt[w];
         const uint32_t base = s_out;
         if (cond) {
-            const uint32_t idx = base + woff + (uint32_t) __popcll((unsigned long long) (m & lt_mask));
-            if (idx < (uint32_t) top_k) dst[idx] = p;
+            const uint32_t idx = base + woff + (uint32_t) __popcll((unsigned long long) (bm & lt_mask));
+            if (idx < (uint32_t) top_k) s_sel[idx] = p;
         }
         __syncthreads();
         if (tid == 0) {
-            uint32_t sum = 0u;
-            for (int w = 0; w < 8; ++w) sum += s_wcnt[w];
-            s_out = base + sum;
+            s_out = base + s_wcnt[0] + s_wcnt[1] + s_wcnt[2] + s_wcnt[3];
         }
         __syncthreads();
-        (void) total;
     };
-    const int n_round = (n + 511) & ~511;
-    for (int p = tid; p < n_round; p += 512) {
+    const int n_round = (n + 255) & ~255;
+    for (int p = tid; p < n_round; p += 256) {
         const bool valid = (p < n);
-        const uint32_t k = valid ? fkey(sc[p]) : 0u;
-        const uint32_t b1 = k >> 20;
+        const uint32_t k = valid ? (uint32_t) sc[p] : 0u;
+        const uint32_t b1 = k >> 8;
         emit_ordered(valid && (b1 > cut1), p);
-        if (valid && b1 == cut1) atomicAdd(&hist[(k >> 8) & 0xFFFu], 1u);
+        if (valid && b1 == cut1) atomicAdd(&hist[k & 0xFFu], 1u);
     }
     __syncthreads();
     if (rem1 > 0u && s_out < (uint32_t) top_k) {
         find_cut(rem1);
         const uint32_t cut2 = s_cut;
+        const uint32_t cut_k16 = (cut1 << 8) | cut2;
 
         // Pass 3: emit b1 == cut1 && b2 > cut2, then fill ties in strict ascending p order
-        for (int p = tid; p < n_round; p += 512) {
+        for (int p = tid; p < n_round; p += 256) {
             const bool valid = (p < n);
-            const uint32_t k = valid ? fkey(sc[p]) : 0u;
-            emit_ordered(valid && (k >> 20) == cut1 && ((k >> 8) & 0xFFFu) > cut2, p);
+            const uint32_t k = valid ? (uint32_t) sc[p] : 0u;
+            emit_ordered(valid && (k >> 8) == cut1 && (k & 0xFFu) > cut2, p);
         }
         if (s_out < (uint32_t) top_k) {
-            for (int p = tid; p < n_round; p += 512) {
+            for (int p = tid; p < n_round; p += 256) {
                 const bool valid = (p < n);
-                const uint32_t k = valid ? fkey(sc[p]) : 0u;
-                emit_ordered(valid && (k >> 20) == cut1 && ((k >> 8) & 0xFFFu) == cut2, p);
+                emit_ordered(valid && (uint32_t) sc[p] == cut_k16, p);
                 if (s_out >= (uint32_t) top_k) break;
             }
         }
     }
-    // Sort dst[0..top_k-1] ascending in LDS (reusing hist[4096]) for 100% deterministic attention order
-    if (top_k <= 4096 && (top_k & (top_k - 1)) == 0) {
-        int32_t * s_sel = reinterpret_cast<int32_t *>(hist);
-        __syncthreads();
-        for (int i = tid; i < top_k; i += 512) s_sel[i] = dst[i];
+    // In-LDS ascending bitonic sort of s_sel[0..top_k-1] for 100% deterministic attention order
+    if (top_k <= 2048 && (top_k & (top_k - 1)) == 0) {
         __syncthreads();
         for (int k = 2; k <= top_k; k <<= 1) {
             for (int j = k >> 1; j > 0; j >>= 1) {
-                for (int i = tid; i < top_k; i += 512) {
+                for (int i = tid; i < top_k; i += 256) {
                     const int ixj = i ^ j;
                     if (ixj > i) {
                         const int32_t a = s_sel[i], b = s_sel[ixj];
@@ -2514,7 +2578,7 @@ __global__ void __launch_bounds__(512, 2) k_nc_dsa_topk(
                 __syncthreads();
             }
         }
-        for (int i = tid; i < top_k; i += 512) dst[i] = s_sel[i];
+        for (int i = tid; i < top_k; i += 256) dst[i] = s_sel[i];
     }
 }
 

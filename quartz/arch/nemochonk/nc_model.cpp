@@ -53,6 +53,7 @@ struct nc_ctx final : qz_ctx {
     int sys_end_tok = -1;
     int inst_tok = -1;
     int inst_end_tok = -1;
+    int tool_res_end_tok = -1;
     bool prefix_has_mtp = false;
 
     void init_prefix() {
@@ -785,14 +786,15 @@ struct nc_ctx final : qz_ctx {
                 }
                 if (head_cut < 64) head_cut = -1;
                 if (head_cut >= 64 && head_cut < n_prompt) prefix.head = head_cut;
-                // Also pin a snapshot at the last [/INST] (just before [THINK]) so multi-turn
-                // reasoning chats (which strip [THINK] from prior turns) bind 99.9% of Turn 1!
-                if (inst_end_tok >= 0) {
-                    for (int i = n_prompt - 1; i >= 256; --i) {
-                        if (prompt[i] == inst_end_tok) { tail_cut = i; break; }
+                // Also pin a snapshot at the last [/INST] or [/TOOL_RESULTS] (just before [THINK])
+                // so multi-turn reasoning chats AND tool-call agent loops (which strip [THINK] from
+                // prior turns) bind 99.99% of the previous turn instead of falling back up to 4096 tok!
+                const int cut_floor = std::max(std::max(head_cut, 0) + 256, p_start + 1);
+                if (inst_end_tok >= 0 || tool_res_end_tok >= 0) {
+                    for (int i = n_prompt - 1; i >= cut_floor; --i) {
+                        if (prompt[i] == inst_end_tok || prompt[i] == tool_res_end_tok) { tail_cut = i; break; }
                     }
                 }
-                if (tail_cut <= std::max(head_cut, 0) + 256) tail_cut = -1;
             }
 
             int next_tok = 0;
@@ -853,8 +855,11 @@ struct nc_ctx final : qz_ctx {
                 const bool last = (p0 + m == n_prompt);
                 const int next_p0 = p0 + m;
                 const int next_m  = (!last && !batch_tick) ? calc_chunk_m(next_p0) : 0;
+                // Skip blk.40 prefill_mtp_kv on middle chunks outside EAGLE-3's sliding window + sinks (100% lossless!)
+                const int e3_win = engine.has_eagle3 ? engine.eagle3_draft_win() : 0;
+                const bool chunk_need_mtp = need_mtp && (e3_win <= 0 || p0 < 256 || (p0 + m + e3_win + 256 >= n_prompt));
                 next_tok = engine.forward_chunk(prompt + p0, m, p0, last, img_ptrs,
-                                                n_images > 0 ? (irow.data() + p0) : nullptr, need_mtp,
+                                                n_images > 0 ? (irow.data() + p0) : nullptr, chunk_need_mtp,
                                                 next_m > 0 ? (prompt + next_p0) : nullptr, next_p0, next_m,
                                                 (next_m > 0 && n_images > 0) ? (irow.data() + next_p0) : nullptr);
                 ++st.prefill_cycles;
@@ -1006,7 +1011,8 @@ qz_ctx * qz_nemochonk_create(const char * path, const qz_create_opts & o) {
                     if (ctx->sys_end_tok < 0 && strcmp(piece, "[/SYSTEM_PROMPT]") == 0) ctx->sys_end_tok = (int) id;
                     else if (ctx->inst_tok < 0 && strcmp(piece, "[INST]") == 0) ctx->inst_tok = (int) id;
                     else if (ctx->inst_end_tok < 0 && strcmp(piece, "[/INST]") == 0) ctx->inst_end_tok = (int) id;
-                    if (ctx->sys_end_tok >= 0 && ctx->inst_tok >= 0 && ctx->inst_end_tok >= 0) break;
+                    else if (ctx->tool_res_end_tok < 0 && strcmp(piece, "[/TOOL_RESULTS]") == 0) ctx->tool_res_end_tok = (int) id;
+                    if (ctx->sys_end_tok >= 0 && ctx->inst_tok >= 0 && ctx->inst_end_tok >= 0 && ctx->tool_res_end_tok >= 0) break;
                 }
             }
         }

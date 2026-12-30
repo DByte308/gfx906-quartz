@@ -1085,16 +1085,16 @@ __global__ __launch_bounds__(256, 4) void k_nc_dec_moe_dn_shup_q4(
     }
 }
 
-// 22b. Graph-compatible m=1 Zero-Spill Q8 sdot4 DSA Lightning Indexer score + fused coarse 12-bit histogram!
-//      Caches quantized qv[4][8] in 544B of LDS (0 VGPR spills, down from 32 spills/32 reloads!) + 8 threads/key sdot4!
+// 22b. Graph-compatible m=1 Zero-Spill Q8 sdot4 DSA Lightning Indexer score + fused coarse 8-bit BF16 histogram!
+//      Caches quantized qv[4][8] in 544B of LDS (0 VGPR spills) + 8 threads/key sdot4 + 2x smaller uint16_t scores!
 //      Grid: <<<240, 256>>> (exact 60 CUs x 4 blocks/CU)
 __global__ __launch_bounds__(256, 4) void k_nc_dec_dsa_score_m1(
         const float * __restrict__ iq,      // [4][128]
         const float * __restrict__ iw,      // [4] (scaled by 1/sqrt(512))
         const int8_t * __restrict__ ikc_q8, // [max_ctx][128]
         const float * __restrict__ ikc_qs,  // [max_ctx]
-        float * __restrict__ scores,        // [max_ctx]
-        uint32_t * __restrict__ g_hist,     // [4096] pre-zeroed coarse histogram
+        uint16_t * __restrict__ scores,     // [max_ctx] ordered BF16 sort keys (2x less HBM2!)
+        uint32_t * __restrict__ g_hist,     // [256] pre-zeroed coarse histogram
         const int32_t * __restrict__ p0_d,
         int pos_off = 0,
         int kv_rank = 0, int kv_tp = 1,
@@ -1144,13 +1144,14 @@ __global__ __launch_bounds__(256, 4) void k_nc_dec_dsa_score_m1(
                       + fmaxf((float) d1 * (qsc1 * ksc), 0.0f) * w1
                       + fmaxf((float) d2 * (qsc2 * ksc), 0.0f) * w2
                       + fmaxf((float) d3 * (qsc3 * ksc), 0.0f) * w3;
-            scores[p] = tot;
+            uint32_t u = __float_as_uint(tot);
+            uint16_t k16 = (uint16_t) (((u & 0x80000000u) ? ~u : (u ^ 0x80000000u)) >> 16);
+            scores[p] = k16;
             if (g_hist) {
-                uint32_t u = __float_as_uint(tot);
-                uint32_t b = ((u & 0x80000000u) ? ~u : (u ^ 0x80000000u)) >> 20;
-                const unsigned long long zmask = __ballot(b == 0x800u);
-                if (b == 0x800u) {
-                    if (lane == (__ffsll(zmask) - 1)) atomicAdd(&g_hist[0x800u], (uint32_t) __popcll(zmask));
+                uint32_t b = (uint32_t) (k16 >> 8);
+                const unsigned long long zmask = __ballot(b == 0x80u);
+                if (b == 0x80u) {
+                    if (lane == (__ffsll(zmask) - 1)) atomicAdd(&g_hist[0x80u], (uint32_t) __popcll(zmask));
                 } else {
                     atomicAdd(&g_hist[b], 1u);
                 }
@@ -1540,7 +1541,7 @@ __global__ __launch_bounds__(256, 4) void k_nc_dec_att_ag_kv_store(
         __syncthreads();
 
         // LayerNorm(idx_k[0..127]) + store ikc FP16 & ikc_q8/qs (skipped cleanly on EAGLE-3 blk.40 where idx_k == nullptr!)
-        if (idx_k && ikc) {
+        if (idx_k && (ikc || (ikc_q8 && ikc_qs))) {
             const float x_raw = (tid < 128) ? idx_k[tid] : 0.0f;
             float sum = nc_wsum64(x_raw);
             if (lane == 0) s_a[wave] = sum;
@@ -1555,7 +1556,7 @@ __global__ __launch_bounds__(256, 4) void k_nc_dec_att_ag_kv_store(
             if (tid < 128) {
                 ik_v = diff * inv * (idx_k_norm ? idx_k_norm[tid] : 1.0f) + (idx_k_norm_b ? idx_k_norm_b[tid] : 0.0f);
                 idx_k[tid] = ik_v;
-                ikc[(size_t) p * 128 + tid] = __float2half_rn(ik_v);
+                if (ikc) ikc[(size_t) p * 128 + tid] = __float2half_rn(ik_v);
                 float am = fabsf(ik_v);
                 #pragma unroll
                 for (int off = 1; off < 64; off <<= 1) am = fmaxf(am, __shfl_xor(am, off, 64));
