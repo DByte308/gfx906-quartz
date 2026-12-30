@@ -4736,9 +4736,9 @@ struct nc_engine {
 
     // Zero-inter-draft-sync chained MTP draft + verify with lossless top1-top2 logit-gap early stopping.
     // Returns actual_k in [1, mtp_k] (number of drafted tokens verified; T_actual = actual_k + 1).
-    int run_mtp_draft_and_verify(int32_t tok0, int mtp_k, int p0, int32_t * draft_out, int32_t * pred_out) {
+    int run_mtp_draft_and_verify(int32_t tok0, int mtp_k, int p0, int32_t * draft_out, int32_t * pred_out, float gap_override = -1.0f) {
         const int p_mtp0 = p0 - 1;
-        const float gap_thr = mtp_draft_gap();
+        const float gap_thr = (gap_override >= 0.0f) ? gap_override : mtp_draft_gap();
         const float cump_thr = mtp_draft_cump();
         const bool use_early_stop = (cump_thr > 0.0f || gap_thr > 0.0f);
         const bool has_idx = (!has_eagle3 && C[0].ly[hp.n_layer].idx_q_b.v != nullptr);

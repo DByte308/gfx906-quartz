@@ -907,6 +907,10 @@ struct nc_ctx final : qz_ctx {
 
             int cur_pos = n_prompt;
             int32_t cur_tok = next_tok;
+            static const bool cfg_adapt_gap = (!getenv("QZ_NC_MTP_ADAPT_GAP") || atoi(getenv("QZ_NC_MTP_ADAPT_GAP")) != 0);
+            const float base_gap = engine.mtp_draft_gap();
+            const bool use_adapt_gap = (cfg_adapt_gap && engine.has_eagle3 && base_gap > 0.0f && engine.mtp_draft_cump() <= 0.0f);
+            float ema_acc = 0.75f;
             while (why == 0 && st.n_gen < max_new) {
                 if (aborted.load()) { why = 2; break; }
                 if (yield_flag.load()) { why = 5; break; }
@@ -917,7 +921,14 @@ struct nc_ctx final : qz_ctx {
                 const int mtp_k = can_mtp ? std::min(cur_mtp_k, std::min(rem - 1, max_k_ctx)) : 0;
                 if (mtp_k >= 1) {
                     int32_t draft[nc::NC_MTP_MAX_T], pred[nc::NC_MTP_MAX_T], emit[nc::NC_MTP_MAX_T];
-                    const int actual_k = engine.run_mtp_draft_and_verify(cur_tok, mtp_k, cur_pos, draft, pred);
+                    float gap_ov = -1.0f;
+                    if (use_adapt_gap) {
+                        const float d = ema_acc - 0.75f;
+                        gap_ov = base_gap - ((d > 0.0f) ? (d * 8.0f) : (d * 6.0f));
+                        if (gap_ov < 2.5f) gap_ov = 2.5f;
+                        if (gap_ov > 6.5f) gap_ov = 6.5f;
+                    }
+                    const int actual_k = engine.run_mtp_draft_and_verify(cur_tok, mtp_k, cur_pos, draft, pred, gap_ov);
                     const int T = actual_k + 1;
                     ++st.decode_cycles;
                     int n_emit = 0, n_acc = 1, k_last = 0;
@@ -933,6 +944,10 @@ struct nc_ctx final : qz_ctx {
                             if (is_stop(pred[j + 1])) { why = 1; break; }
                             emit[n_emit++] = pred[j + 1];
                         }
+                    }
+                    if (use_adapt_gap && actual_k > 0) {
+                        const float r_acc = (float) (n_acc - 1) / (float) actual_k;
+                        ema_acc = 0.75f * ema_acc + 0.25f * r_acc;
                     }
                     st.decode_tok += n_acc;
                     if (n_emit > 0) {
