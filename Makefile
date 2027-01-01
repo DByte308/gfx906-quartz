@@ -114,6 +114,7 @@ $(CONFIG):
 # (deterministic, layout dependent: QZ_Q4_MSCHK T3 differed from T2).
 $(BIN)/obj/quartz/arch/qwen4/%.o: override CXXFLAGS += -fno-strict-aliasing
 $(BIN)/obj/quartz/arch/mistral5/%.o: override CXXFLAGS += -fno-strict-aliasing
+$(BIN)/obj/quartz/arch/agnes/%.o: override CXXFLAGS += -fno-strict-aliasing
 
 XG_BUILD = @mkdir -p $(@D) && $(XG_CXX) -O2 -std=c++17 -fPIC $(XG_DEF) $(INC) $(XG_INC) \
 	-MMD -MP -MF $(@:.o=.d) -MT $@ -c $< -o $@

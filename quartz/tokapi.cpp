@@ -54,6 +54,7 @@ struct tok_pre {
     splitter split;                          // the regex, or iterative_split
 };
 const tok_pre TOK_PRES[] = {
+    { "qwen2",    { QWEN35_RE }, false, splitter::REGEX },
     { "qwen35",   { QWEN35_RE }, false, splitter::REGEX },
     { "qwen4",    { QWEN35_RE }, false, splitter::REGEX },   // llama.cpp: LLAMA_VOCAB_PRE_TYPE_QWEN35
     { "inkling2", {}, true, splitter::GPT4O },

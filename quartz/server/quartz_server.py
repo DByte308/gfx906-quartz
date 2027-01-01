@@ -401,6 +401,10 @@ class Engine:
             if drafted == 2:
                 return "dflash2-serial"
             return "mtp" if drafted else "plain"
+        if self.arch == "agnes_pro":
+            if drafted == 3:
+                return "dflash2-tp4"
+            return "mtp" if drafted else "plain"
         return "dspark" if drafted else "plain"
 
     def _load_template(self):

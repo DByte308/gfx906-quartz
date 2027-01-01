@@ -623,7 +623,7 @@ class _MistralStream:
         return calls
 
 
-DIALECTS = {"qwen35": Qwen, "qwen4exp": Qwen4, "inkling2_loop": Inkling, "nemochonk": Mistral}
+DIALECTS = {"qwen35": Qwen, "qwen4exp": Qwen4, "inkling2_loop": Inkling, "nemochonk": Mistral, "agnes_pro": Qwen}
 
 
 def for_arch(arch):

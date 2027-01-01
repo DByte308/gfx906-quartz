@@ -18,6 +18,7 @@ static const qz_arch_entry qz_archs[] = {
     { "qwen4exp",      qz_qwen4_create },
     { "inkling2_loop", qz_inkling2_create },
     { "nemochonk",    qz_mistral5_create, 0 },
+    { "agnes_pro",    qz_agnes_create, 0 },
 };
 
 static qz_ctx * create_model(const char * model, const int * max_ctx, int slot_t, int adapt_slack) {
