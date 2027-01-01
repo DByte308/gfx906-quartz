@@ -1192,7 +1192,7 @@ __global__ void __launch_bounds__(256, 4) k_ag_vg_qsa_reduce_q8(
 //    5a) k_ag_vg_moe_router_sh: Grid: (209), Block: (256), weight-shared across M tokens!
 // ---------------------------------------------------------------------------
 template <int M>
-__global__ void __launch_bounds__(256, 4) k_ag_vg_moe_router_sh(
+__global__ void __launch_bounds__(256, (M >= 6 ? 6 : 4)) k_ag_vg_moe_router_sh(
     const ag_ver_args * __restrict__ V,
     int l_idx,
     const int8_t * __restrict__ qv,
@@ -1411,7 +1411,7 @@ __global__ void __launch_bounds__(128, 8) k_ag_vg_moe_act_q8(
 //    5d) k_ag_vg_moe_down_dedup: Zero-LDS Split-U=4 High-Occupancy 2-Expert-Pipelined MoE Down!
 //        Grid: (4 * 160 + 80 = 720), Block: (128) -> __launch_bounds__(128, 4): 0 spills across ALL M!
 template <int M>
-__global__ void __launch_bounds__(128, 4) k_ag_vg_moe_down_dedup(
+__global__ void __launch_bounds__(128, (M >= 6 ? 6 : 4)) k_ag_vg_moe_down_dedup(
     const ag_ver_args * __restrict__ V,
     int l_idx,
     const float * __restrict__ moe_wts,
@@ -1644,8 +1644,7 @@ __global__ void __launch_bounds__(256, 1) k_ag_vg_ar_c3c2_only(
     if (tid == 0) {
         __threadfence_system();
         const unsigned int prev = __scoped_atomic_fetch_add(ar_cnt1, 1u, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE);
-        if (prev + 1u == 4u) {
-            *ar_cnt1 = 0u;
+        if (((prev + 1u) & 3u) == 0u) {
             auto * gf = reinterpret_cast<unsigned int __attribute__((address_space(1))) *>(uintptr_t(cp.xflag_peer1));
             __scoped_atomic_store_n(gf, xs, __ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
         }
@@ -1683,8 +1682,7 @@ __global__ void __launch_bounds__(256, 1) k_ag_vg_ar_c3c2_only(
     if (tid == 0) {
         __threadfence_system();
         const unsigned int prev = __scoped_atomic_fetch_add(ar_cnt2, 1u, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE);
-        if (prev + 1u == 4u) {
-            *ar_cnt2 = 0u;
+        if (((prev + 1u) & 3u) == 0u) {
             auto * gf = reinterpret_cast<unsigned int __attribute__((address_space(1))) *>(uintptr_t(cp.xflag_peer2));
             __scoped_atomic_store_n(gf, xs, __ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
         }
