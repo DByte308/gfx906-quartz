@@ -125,7 +125,7 @@ template<class Kernel> inline int resident_blocks(engine_card & k, Kernel kernel
     const int cu = qz_card_ncu(k.rank);
     ref_check(hipOccupancyMaxActiveBlocksPerMultiprocessor(&active, kernel, CYCLE_THREADS, 0), "MTP residency");
     if (active < 1 || cu < std::max(LOCAL_Q,D/CYCLE_THREADS)) throw std::runtime_error("no resident MTP grid");
-    return std::min(cu*std::min(active,2), INDEX_K/(2*(CYCLE_THREADS/WAVE)));
+    return std::min(cu*std::min(active, max_blocks_per_cu(k)), INDEX_K/(2*(CYCLE_THREADS/WAVE)));
 }
 
 inline mtp_round launch_mtp(ref_engine & e, int id, int pos, bool trace, int test_id = -1,

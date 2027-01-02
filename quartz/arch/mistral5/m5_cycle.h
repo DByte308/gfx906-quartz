@@ -1732,6 +1732,50 @@ inline cycle_args cycle_arguments(ref_engine & e, int c, int id, int pos, bool t
             e.hp.rms_eps, e.hp.ln_eps, e.hp.ssm_decay_min, e.hp.expert_scale, trace, sampled};
 }
 
+// A persistent grid-barrier kernel that fills 100% of a GPU's static occupancy
+// (2 blocks/CU) can deadlock at qz_grid_barrier if a display compositor (Wayland/Xorg)
+// concurrently occupies a CU on that card. Detect connected DRM displays via sysfs
+// and cap that card to 1 block/CU unless overridden with QZ_M5_BLOCKS_PER_CU.
+inline bool card_has_display(int dev, std::string * bdf_out = nullptr) {
+    char bdf[32] = {};
+    if (hipDeviceGetPCIBusId(bdf, sizeof(bdf), dev) != hipSuccess) return false;
+    for (char * p = bdf; *p; ++p)
+        if (*p >= 'A' && *p <= 'F') *p = char(*p - 'A' + 'a');
+    if (bdf_out) *bdf_out = bdf;
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path drm = fs::path("/sys/bus/pci/devices") / bdf / "drm";
+    if (!fs::is_directory(drm, ec)) return false;
+    for (const auto & card_ent : fs::directory_iterator(drm, ec)) {
+        const std::string cname = card_ent.path().filename().string();
+        if (cname.rfind("card", 0) != 0) continue;
+        for (const auto & conn : fs::directory_iterator(card_ent.path(), ec)) {
+            std::ifstream f(conn.path() / "status");
+            std::string status;
+            if (f >> status && status == "connected") return true;
+        }
+    }
+    return false;
+}
+
+inline int max_blocks_per_cu(const engine_card & k) {
+    const int env_cap = qz_env_int("QZ_M5_BLOCKS_PER_CU", 0);
+    if (env_cap > 0) return std::clamp(env_cap, 1, 2);
+    static int cached[QZ_NC]{};
+    if (!cached[k.rank]) {
+        std::string bdf;
+        if (card_has_display(k.dev, &bdf)) {
+            cached[k.rank] = 1;
+            fprintf(stderr, "mistral5: card %d (HIP %d, %s) has a connected display; "
+                            "capping persistent grid to 1 block/CU (set QZ_M5_BLOCKS_PER_CU=2 to override)\n",
+                    k.rank, k.dev, bdf.c_str());
+        } else {
+            cached[k.rank] = 2;
+        }
+    }
+    return cached[k.rank];
+}
+
 // No work is enqueued until all grids have been sized.
 // Never exceed the occupancy bound of the compiled kernel.
 inline int launch_cycle(ref_engine & e, int id, int pos, bool trace, sampling * draws = nullptr) {
@@ -1744,7 +1788,7 @@ inline int launch_cycle(ref_engine & e, int id, int pos, bool trace, sampling * 
         ref_check(hipOccupancyMaxActiveBlocksPerMultiprocessor(&active, m5_cycle, CYCLE_THREADS, 0), "cycle residency");
         if (active < 1 || cu < std::max(LOCAL_Q, D/CYCLE_THREADS)) throw std::runtime_error("no resident Mistral5 decode grid");
         // One winning ID per wave in the idle indexer buffer.
-        k.cycle_blocks = std::min(cu*std::min(active,2), INDEX_K/(CYCLE_THREADS/WAVE));
+        k.cycle_blocks = std::min(cu*std::min(active, max_blocks_per_cu(k)), INDEX_K/(CYCLE_THREADS/WAVE));
 #ifdef QZ_M5_CYCLE_PROFILE
         if (k.cycle_blocks > cycle_profile::max_grid) throw std::runtime_error("cycle profiling grid too large");
 #endif
